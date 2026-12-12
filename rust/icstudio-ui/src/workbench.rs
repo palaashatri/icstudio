@@ -4043,13 +4043,26 @@ const MAX_CONSOLE_PARAM_TEXT_CHARS: usize = 256;
 /// [`Workbench::record_console_action`]).
 #[derive(Debug, Clone, PartialEq)]
 struct ConsoleLogReadout {
-    /// `(seq, rendered line)` in log order for the shown entries:
-    /// `seq` renders the element id (`inspector-console-log-<seq>`)
-    /// and `line` is `#<seq> <kind> <outcome> <summary>` (see
-    /// [`console_log_line`]).
-    lines: Vec<(String, String)>,
+    /// Shown entries in log order: `seq` renders the element id
+    /// (`inspector-console-log-<seq>`) and the Replay button id
+    /// (`inspector-console-log-replay-<seq>`), `line` is
+    /// `#<seq> <kind> <outcome> <summary>` (see
+    /// [`console_log_line`]), and `argv` is the entry's validated
+    /// replay argv (`crate::console_log::entry_argv`) -- `Some`
+    /// renders the row's Replay button, `None` (the honest majority:
+    /// ephemeral, route, menu/gesture, malformed-argv and replay
+    /// entries) renders the plain line alone.
+    lines: Vec<ConsoleLogReadoutLine>,
     /// Exact number of log entries, including any beyond the cap.
     total: usize,
+}
+
+/// One shown Session log row (see [`ConsoleLogReadout`]).
+#[derive(Debug, Clone, PartialEq)]
+struct ConsoleLogReadoutLine {
+    seq: u64,
+    line: String,
+    argv: Option<Vec<String>>,
 }
 
 /// Builds the Session log readout from every entry of the log (in
@@ -4063,7 +4076,11 @@ fn console_log_readout(entries: &[ConsoleLogEntry]) -> ConsoleLogReadout {
     let start = total.saturating_sub(MAX_CONSOLE_LOG_PANEL_ENTRIES);
     let lines = entries[start..]
         .iter()
-        .map(|entry| (entry.seq.to_string(), console_log_line(entry)))
+        .map(|entry| ConsoleLogReadoutLine {
+            seq: entry.seq,
+            line: console_log_line(entry),
+            argv: crate::console_log::entry_argv(entry),
+        })
         .collect();
     ConsoleLogReadout { lines, total }
 }
@@ -4133,6 +4150,220 @@ fn console_params_json(pairs: &[(&str, &str)]) -> String {
         })
         .collect();
     format!("{{{}}}", members.join(","))
+}
+
+/// Returns `params_json` (a compact object from
+/// [`console_params_json`]) with an `"argv":[...]` member appended:
+/// the honestly-replayable CLI argv for this entry (console phase
+/// 2), built by the caller only from values it already parsed at
+/// its hook site. Unlike the field-text members, argv elements pass
+/// through verbatim (escaped only) -- truncating a path or a
+/// parameter value would make the recorded argv a lie -- so the
+/// store's 64 KiB entry cap is the bound: an entry pushed over it
+/// fails recording by name in `last_error` and the action itself
+/// is unharmed (the phase-1 recording-failure semantics, see
+/// [`Workbench::record_console_action`]).
+fn console_params_with_argv(params_json: &str, argv: &[String]) -> String {
+    let elements: Vec<String> = argv
+        .iter()
+        .map(|arg| format!("\"{}\"", icstudio_platform::json::escape(arg)))
+        .collect();
+    let member = format!("\"argv\":[{}]", elements.join(","));
+    let trimmed = params_json.trim();
+    if trimmed == "{}" {
+        format!("{{{member}}}")
+    } else if let Some(body) = trimmed.strip_suffix('}') {
+        format!("{body},{member}}}")
+    } else {
+        // Callers only hand this a `console_params_json` object;
+        // anything else is a caller bug the store parse in
+        // `record_console_action` will name -- keep the text intact
+        // rather than inventing a shape here.
+        params_json.to_string()
+    }
+}
+
+/// The CLI `simulate` argv honestly constructible at the Simulate
+/// hook (console phase 2): the store-backed session's root and
+/// schematic name, the already-parsed analysis/solver/adaptive/
+/// model-package chips, the already-parsed `--param` overrides
+/// (the `BTreeMap` parse result, in its sorted order), and -- when
+/// a temperature was set -- the already-validated trimmed
+/// temperature field text verbatim (the exact typed Celsius, the
+/// same recovery [`parse_simulate_corners_temperature`] documents;
+/// subtracting 273.15 from kelvin would drift values such as
+/// `20.1` and desynchronise the replayed run identity). The GUI
+/// offers only Op/Tran (no DC/AC/noise controls, no persist), so
+/// those forms are the whole argv; the transient stop/step are
+/// the handler's own constants ([`TRAN_STOP_TIME`] /
+/// [`TRAN_TIME_STEP`], spelled as the inspector readout spells
+/// them). Nothing is re-parsed: every element is a value the
+/// handler itself already read or parsed. Ephemeral sessions
+/// never reach this helper -- the handler's no-session exit
+/// records no argv at all.
+fn simulate_replay_argv(
+    root: &Path,
+    schematic: &str,
+    controls: &SimulationControls,
+    overrides: &BTreeMap<String, String>,
+    temperature_k: Option<f64>,
+    temperature_text: &str,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "simulate".to_string(),
+        "--path".to_string(),
+        root.display().to_string(),
+        "--schematic".to_string(),
+        schematic.to_string(),
+        "--analysis".to_string(),
+    ];
+    match controls.analysis {
+        SimulationAnalysisChoice::Op => argv.push("op".to_string()),
+        SimulationAnalysisChoice::Tran => {
+            argv.push("tran".to_string());
+            argv.push("--stop-time".to_string());
+            argv.push(format!("{TRAN_STOP_TIME:e}"));
+            argv.push("--time-step".to_string());
+            argv.push(format!("{TRAN_TIME_STEP:e}"));
+        }
+    }
+    argv.push("--package".to_string());
+    argv.push(controls.model_package.name().to_string());
+    argv.push("--solver".to_string());
+    argv.push(controls.solver.name().to_string());
+    if controls.adaptive_enabled() {
+        argv.push("--adaptive".to_string());
+    }
+    if temperature_k.is_some() {
+        let celsius = temperature_text.trim();
+        if !celsius.is_empty() {
+            argv.push("--temperature-celsius".to_string());
+            argv.push(celsius.to_string());
+        }
+    }
+    for (name, value) in overrides {
+        argv.push("--param".to_string());
+        argv.push(format!("{name}={value}"));
+    }
+    argv
+}
+
+/// The saved-setup `experiment run` argv for a completed experiment
+/// arm (console phase 2): CLI `experiment run --path PATH --name
+/// NAME`, the exact USAGE form. Recorded ONLY when the existing
+/// provenance mechanism ([`Workbench::loaded_experiment_setup`])
+/// returned the loaded setup's name at the arm's completed-run
+/// history site AND the stored setup's kind is this arm's kind:
+/// provenance carries no kind of its own, so a corners load left
+/// untouched while the Monte Carlo arm ran would otherwise record
+/// an argv that replays a different experiment -- the kind check
+/// (one store read of the named setup at record time; any failure
+/// or mismatch is simply no argv) keeps the subset honest. The
+/// replay then runs on the CLI's stored-files semantics (the
+/// stored setup spec over the stored schematic), not the GUI
+/// session copy the arm measured -- see the Session log panel
+/// copy. Failure exits of every arm record no argv: provenance is
+/// only proven (by the existing mechanism, at record time) on the
+/// completed-run exit where the history site already checks it.
+fn experiment_run_replay_argv(root: &Path, setup: Option<&str>, kind: &str) -> Option<Vec<String>> {
+    let setup = setup?;
+    let stored = ExperimentStore::open(root, setup).ok()?;
+    if stored.kind != kind {
+        return None;
+    }
+    Some(vec![
+        "experiment".to_string(),
+        "run".to_string(),
+        "--path".to_string(),
+        root.display().to_string(),
+        "--name".to_string(),
+        setup.to_string(),
+    ])
+}
+
+/// Maximum bytes captured from each stream of one replayed CLI run
+/// (console phase 2): 64 KiB per stream, mirroring the session-log
+/// entry cap's order of magnitude. Output past the cap is
+/// discarded (the writer still reports it consumed, so the CLI
+/// run is never failed by our capture bound) and the truncation
+/// is noted on the first line taken from that stream.
+const MAX_REPLAY_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// A [`std::io::Write`] sink keeping at most a fixed byte cap:
+/// writes past the cap are consumed and dropped, with `truncated`
+/// set. Never fails, so a verbose replay cannot error through the
+/// capture path.
+struct CappedWriter {
+    bytes: Vec<u8>,
+    truncated: bool,
+    cap: usize,
+}
+
+impl CappedWriter {
+    fn new(cap: usize) -> Self {
+        CappedWriter {
+            bytes: Vec::new(),
+            truncated: false,
+            cap,
+        }
+    }
+
+    /// Captured text (lossy UTF-8: a cap cutting a multi-byte
+    /// character still yields readable text).
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.cap.saturating_sub(self.bytes.len());
+        let taken = room.min(buf.len());
+        self.bytes.extend_from_slice(&buf[..taken]);
+        if taken < buf.len() {
+            self.truncated = true;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The first line of one captured replay stream, with a
+/// ` [truncated]` note when the capture cap cut the stream.
+fn replay_first_line(text: &str, truncated: bool) -> String {
+    let line = text.lines().next().unwrap_or("").trim_end();
+    if truncated {
+        if line.is_empty() {
+            "[truncated]".to_string()
+        } else {
+            format!("{line} [truncated]")
+        }
+    } else {
+        line.to_string()
+    }
+}
+
+/// Runs one recorded `argv` through the in-process CLI dispatch
+/// ([`icstudio_cli::run`]) with each stream captured under
+/// [`MAX_REPLAY_CAPTURE_BYTES`], returning
+/// `(exit code, first stdout line, first stderr line)`. Synchronous,
+/// exactly like the handlers that record entries: the click handler
+/// blocks on the replay just as the Simulate/Signoff buttons block
+/// on their engines.
+fn run_replay_argv(argv: &[String]) -> (i32, String, String) {
+    let mut out = CappedWriter::new(MAX_REPLAY_CAPTURE_BYTES);
+    let mut err = CappedWriter::new(MAX_REPLAY_CAPTURE_BYTES);
+    let code = icstudio_cli::run(argv, &mut out, &mut err);
+    let out_truncated = out.truncated;
+    let err_truncated = err.truncated;
+    (
+        code,
+        replay_first_line(&out.text(), out_truncated),
+        replay_first_line(&err.text(), err_truncated),
+    )
 }
 
 /// Runs one simulation with run-only parameter `overrides` applied to the
@@ -14930,6 +15161,112 @@ impl Workbench {
     /// LVS, and for PEX only on the persisted-annotation path. All
     /// engine/annotation computation finishes before any file is
     /// created, so a failed run writes nothing.
+    /// The CLI signoff argv honestly constructible at the Signoff
+    /// handler (console phase 2), from state the handler itself
+    /// reads: the tool chip, the open layout session's root and
+    /// name, the rules source exactly as `execute_signoff`
+    /// resolves it (the trimmed deck path verbatim -- a relative
+    /// deck then resolves under the `--path` project first in the
+    /// CLI reader too -- or `--rules-from-attached` for the DRC
+    /// generated deck), and the persist chip. Forms are the exact
+    /// CLI USAGE forms: `drc run --path PATH --layout NAME
+    /// (--rules FILE | --rules-from-attached) [--persist]`,
+    /// `lvs run --path PATH --layout NAME --schematic NAME --rules
+    /// FILE [--persist]`, `pex run --path PATH --layout NAME
+    /// --rules FILE [--schematic NAME] [--persist]`.
+    ///
+    /// Bounds, each yielding no argv rather than a guessed one:
+    /// no layout session (or an empty layout name); a rules-source
+    /// combination `execute_signoff` itself refuses (both or
+    /// neither source for DRC, a blank deck or the from-attached
+    /// flag for LVS/PEX) -- the check here reads only the same
+    /// trimmed text and toggle state the runner checks, it does
+    /// not re-read or re-compile any deck; LVS with no
+    /// store-backed schematic session (the CLI reads the STORED
+    /// schematic, so an ephemeral GUI copy would replay different
+    /// bytes); PEX under persist with an ephemeral schematic open
+    /// (the GUI back-annotates its session copy -- same bound).
+    /// PEX without persist never touches a schematic in the GUI
+    /// run either, so its argv carries no `--schematic`, and PEX
+    /// under persist with a store-backed schematic carries that
+    /// session's name (stored-files semantics on replay, as the
+    /// panel copy states). A failed run's entry still carries
+    /// this argv when built: replaying it through the CLI fails
+    /// the same way, which is the honest record of the attempt.
+    fn signoff_replay_argv(&self, tool: SignoffTool, rules_path: &str) -> Option<Vec<String>> {
+        let canvas = self.layout.as_ref()?;
+        let session = canvas.session.as_ref()?;
+        if session.name.is_empty() {
+            return None;
+        }
+        let rules = rules_path.trim();
+        let from_attached = canvas.signoff_from_attached;
+        let mut argv: Vec<String> = vec![
+            tool.cli_name().to_string(),
+            "run".to_string(),
+            "--path".to_string(),
+            session.root.display().to_string(),
+            "--layout".to_string(),
+            session.name.clone(),
+        ];
+        match tool {
+            SignoffTool::Drc => {
+                // Exactly one source: invalid iff the deck is
+                // present exactly when the toggle is set (both)
+                // or absent exactly when it is not (neither).
+                if (!rules.is_empty()) == from_attached {
+                    return None;
+                }
+                if from_attached {
+                    argv.push("--rules-from-attached".to_string());
+                } else {
+                    argv.push("--rules".to_string());
+                    argv.push(rules.to_string());
+                }
+            }
+            SignoffTool::Lvs => {
+                if from_attached || rules.is_empty() {
+                    return None;
+                }
+                let schematic_session = self
+                    .schematic
+                    .as_ref()
+                    .and_then(|schematic| schematic.session.as_ref())?;
+                argv.push("--schematic".to_string());
+                argv.push(schematic_session.name.clone());
+                argv.push("--rules".to_string());
+                argv.push(rules.to_string());
+            }
+            SignoffTool::Pex => {
+                if from_attached || rules.is_empty() {
+                    return None;
+                }
+                argv.push("--rules".to_string());
+                argv.push(rules.to_string());
+                if canvas.signoff_persist {
+                    match self.schematic.as_ref() {
+                        None => {}
+                        Some(schematic) => match schematic.session.as_ref() {
+                            Some(schematic_session) => {
+                                argv.push("--schematic".to_string());
+                                argv.push(schematic_session.name.clone());
+                            }
+                            None => {
+                                if schematic.ephemeral.is_some() {
+                                    return None;
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        if canvas.signoff_persist {
+            argv.push("--persist".to_string());
+        }
+        Some(argv)
+    }
+
     fn run_signoff_with_rules_path(&mut self, rules_path: &str) {
         // Session-log params/kind captured before the run (the
         // engine and layout name are read from the open canvas the
@@ -14951,6 +15288,19 @@ impl Workbench {
             ("layout", &console_layout),
             ("rules", rules_path),
         ]);
+        // Console phase 2: the honestly-replayable CLI argv from
+        // the state read at this handler (tool, layout session,
+        // rules source as typed/trimmed or the from-attached
+        // toggle, persist chip -- see `signoff_replay_argv` for
+        // the exact bound). Built before the run so both exits
+        // below record the same argv; `None` (no layout session,
+        // an invalid rules-source combination, or a schematic
+        // replay would need an ephemeral copy) records the plain
+        // phase-1 params.
+        let console_params = match self.signoff_replay_argv(console_tool, rules_path) {
+            Some(argv) => console_params_with_argv(&console_params, &argv),
+            None => console_params,
+        };
         match self.execute_signoff(rules_path) {
             Ok(readout) => {
                 let console_kind = format!("signoff.{}", readout.tool.cli_name());
@@ -15318,6 +15668,26 @@ impl Workbench {
                 return;
             }
         };
+        // Console phase 2: from here on both inputs are parsed, so
+        // the CLI argv is honestly constructible from values this
+        // handler already holds (see `simulate_replay_argv`) and
+        // both remaining exits record it. The two parse-failure
+        // exits above deliberately record the plain params: an
+        // unparsed params/temperature field has no honest argv
+        // (omitting the bad field would replay a different run
+        // than the one attempted). The no-session exit above
+        // records `{}` -- ephemeral sessions are never replayable.
+        let console_params = console_params_with_argv(
+            &console_params,
+            &simulate_replay_argv(
+                &root,
+                &name,
+                &controls,
+                &overrides,
+                temperature_k,
+                &temperature_text,
+            ),
+        );
         let request = controls.request(&name).with_temperature_k(temperature_k);
         let result = if overrides.is_empty() {
             icstudio_spice::run_simulation(&root, &request)
@@ -15614,6 +15984,16 @@ impl Workbench {
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
+                // Console phase 2: replayable only via the
+                // completed-run provenance proven just above
+                // (`setup`, kind-checked -- see
+                // `experiment_run_replay_argv`); every other exit
+                // of this arm records the plain params.
+                let console_params =
+                    match experiment_run_replay_argv(&root, setup.as_deref(), "corners") {
+                        Some(argv) => console_params_with_argv(&console_params, &argv),
+                        None => console_params,
+                    };
                 self.record_console_action(
                     "experiment.corners",
                     &console_params,
@@ -15935,6 +16315,14 @@ impl Workbench {
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
+                // Console phase 2: see the corners arm's note --
+                // argv only from the completed-run provenance
+                // proven above, kind-checked.
+                let console_params =
+                    match experiment_run_replay_argv(&root, setup.as_deref(), "montecarlo") {
+                        Some(argv) => console_params_with_argv(&console_params, &argv),
+                        None => console_params,
+                    };
                 self.record_console_action(
                     "experiment.montecarlo",
                     &console_params,
@@ -16259,6 +16647,14 @@ impl Workbench {
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
+                // Console phase 2: see the corners arm's note --
+                // argv only from the completed-run provenance
+                // proven above, kind-checked.
+                let console_params =
+                    match experiment_run_replay_argv(&root, setup.as_deref(), "yield") {
+                        Some(argv) => console_params_with_argv(&console_params, &argv),
+                        None => console_params,
+                    };
                 self.record_console_action(
                     "experiment.yield",
                     &console_params,
@@ -16595,6 +16991,14 @@ impl Workbench {
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
+                // Console phase 2: see the corners arm's note --
+                // argv only from the completed-run provenance
+                // proven above, kind-checked.
+                let console_params =
+                    match experiment_run_replay_argv(&root, setup.as_deref(), "optimize") {
+                        Some(argv) => console_params_with_argv(&console_params, &argv),
+                        None => console_params,
+                    };
                 self.record_console_action(
                     "experiment.optimize",
                     &console_params,
@@ -16918,6 +17322,14 @@ impl Workbench {
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
+                // Console phase 2: see the corners arm's note --
+                // argv only from the completed-run provenance
+                // proven above, kind-checked.
+                let console_params =
+                    match experiment_run_replay_argv(&root, setup.as_deref(), "sensitivity") {
+                        Some(argv) => console_params_with_argv(&console_params, &argv),
+                        None => console_params,
+                    };
                 self.record_console_action(
                     "experiment.sensitivity",
                     &console_params,
@@ -16967,7 +17379,9 @@ impl Workbench {
     /// `experiment.corners` / `experiment.montecarlo` /
     /// `experiment.optimize` / `experiment.sensitivity` /
     /// `experiment.yield`, `route.net`, `route.all`, and
-    /// `signoff.drc` / `signoff.lvs` / `signoff.pex`. `outcome` is
+    /// `signoff.drc` / `signoff.lvs` / `signoff.pex`, and `replay`
+    /// (phase 2, recorded by [`Workbench::replay_console_entry`]).
+    /// `outcome` is
     /// `"ok"` or `"error"`; `params_json` is the bounded JSON object
     /// string from [`console_params_json`], built by the caller from
     /// field texts it already read; `summary` is one-lined and cut
@@ -17064,9 +17478,11 @@ impl Workbench {
         self.console_log_memory.push(entry.clone());
         if let Some(readout) = self.console_log_readout.as_mut() {
             readout.total += 1;
-            readout
-                .lines
-                .push((entry.seq.to_string(), console_log_line(&entry)));
+            readout.lines.push(ConsoleLogReadoutLine {
+                seq: entry.seq,
+                line: console_log_line(&entry),
+                argv: crate::console_log::entry_argv(&entry),
+            });
             let excess = readout
                 .lines
                 .len()
@@ -17097,6 +17513,78 @@ impl Workbench {
     /// `last_error` (for a corrupt line it names the 1-based
     /// physical line, e.g. `invalid console log line 2 in
     /// '.../console.jsonl': ...`).
+    /// Replays one recorded session-log entry through the
+    /// in-process CLI dispatch (console phase 2), for the Session
+    /// log panel's per-entry Replay button
+    /// (`inspector-console-log-replay-<seq>`).
+    ///
+    /// `argv` is the button's captured, render-validated argv; it
+    /// is re-validated here against the in-memory entry it names
+    /// (`crate::console_log::entry_argv` must reproduce it
+    /// exactly) before anything runs -- a stale button, a
+    /// `replay` entry, or a since-edited log therefore names
+    /// `is not replayable` in `last_error` and runs nothing. The
+    /// run itself is synchronous (`icstudio_cli::run` with capped
+    /// per-stream capture, see [`run_replay_argv`]), on the CLI's
+    /// stored-files semantics: the replayed command reads the
+    /// stored schematic/layout/setup files under the recorded
+    /// `--path`, never a live GUI session copy, which is why
+    /// ephemeral and route entries (non-identical by construction
+    /// -- the GUI router's LSW stack differs from the CLI's
+    /// derivation) carry no argv and no button.
+    ///
+    /// Outcomes, recorded as exactly one new `replay` entry whose
+    /// `params` are `{of_seq, argv}` (the argv it ran, kept for
+    /// the record; the entry is itself never replayable -- see
+    /// `entry_argv`): exit 0 puts the first stdout line in the
+    /// panel's existing confirmation slot
+    /// (`console_log_export_confirmation`, shared with the export
+    /// confirmation) and records `ok` with that line as summary;
+    /// a nonzero exit puts the first stderr line in `last_error`
+    /// and records `error` with it as summary. Recording follows
+    /// the phase-1 ordering contract (called after the
+    /// `last_error` assignment is final; a recording failure
+    /// replaces it by name and never un-runs the replay).
+    fn replay_console_entry(&mut self, seq: u64, argv: Vec<String>) {
+        let replayable = self
+            .console_log_memory
+            .iter()
+            .find(|entry| entry.seq == seq)
+            .and_then(crate::console_log::entry_argv)
+            .is_some_and(|recorded| recorded == argv);
+        if !replayable {
+            self.last_error = Some(format!("console log replay entry #{seq} is not replayable"));
+            return;
+        }
+        let (code, out_line, err_line) = run_replay_argv(&argv);
+        let of_seq = seq.to_string();
+        let replay_params =
+            console_params_with_argv(&console_params_json(&[("of_seq", &of_seq)]), &argv);
+        if code == 0 {
+            let summary = if out_line.is_empty() {
+                "replay ok".to_string()
+            } else {
+                out_line
+            };
+            // The panel's existing confirmation slot (shared with
+            // the session-log export confirmation).
+            self.console_log_export_confirmation = Some(summary.clone());
+            self.last_error = None;
+            self.record_console_action("replay", &replay_params, "ok", &summary);
+        } else {
+            let summary = if !err_line.is_empty() {
+                err_line
+            } else if !out_line.is_empty() {
+                out_line
+            } else {
+                format!("replay exited with status {code}")
+            };
+            self.console_log_export_confirmation = None;
+            self.last_error = Some(summary.clone());
+            self.record_console_action("replay", &replay_params, "error", &summary);
+        }
+    }
+
     fn refresh_console_log(&mut self) {
         match self.console_log_root() {
             Some(root) => match ConsoleLogStore::read(&root) {
@@ -38236,6 +38724,65 @@ fn layout_selection_labels(canvas: &LayoutCanvas) -> Option<BTreeSet<String>> {
     }
 }
 
+/// Appends one Session log entry (see [`ConsoleLogReadout`]) to
+/// the readout column: the entry's line, and for a replayable
+/// entry its Replay button stacked directly under the line --
+/// column, not row, because the rendered line can exceed the
+/// inspector width, and a trailing button would fall outside it
+/// (unclickable) inside the 288 px dock; stacked under its line
+/// the button always fits. No per-entry wrapper div: the line and
+/// the button are direct children of the readout column, like
+/// every other inspector row.
+///
+/// This lives outside `inspector` on purpose (console phase 2):
+/// constructing the Replay button (and its click listener, which
+/// captures the entry's validated argv) inline in `inspector`
+/// grew that function's debug stack frame enough to overflow the
+/// default test-thread stack -- the layout chop test aborted at
+/// default `RUST_MIN_STACK` with the inline version and passes
+/// with the construction here. Render only reads the argv
+/// precomputed at readout build/record time (`entry_argv` in
+/// `console_log_readout` / `record_console_action`); nothing here
+/// re-walks the entry's params JSON per frame.
+#[inline(never)]
+fn push_console_log_entry<E: ParentElement>(
+    readout_div: E,
+    readout_line: &ConsoleLogReadoutLine,
+    cx: &mut Context<Workbench>,
+) -> E {
+    let seq = readout_line.seq;
+    let readout_div = readout_div.child(info_row(
+        format!("inspector-console-log-{seq}"),
+        readout_line.line.clone(),
+    ));
+    match &readout_line.argv {
+        None => readout_div,
+        Some(argv) => {
+            let replay_seq = seq;
+            let replay_argv = argv.clone();
+            readout_div.child(
+                Button::new(format!("inspector-console-log-replay-{seq}"))
+                    .label("Replay")
+                    .compact()
+                    .tooltip(
+                        "Re-run this entry through the CLI on the project's \
+                         stored files (not live session copies)",
+                    )
+                    .accessibility_label(format!("Replay session log entry {seq} through the CLI"))
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            this.replay_console_entry(replay_seq, replay_argv.clone());
+                            cx.notify();
+                        },
+                    )),
+            )
+        }
+    }
+}
+
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
     let InspectorPanels {
         snapshot,
@@ -40295,10 +40842,19 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     {
         let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
         section = section.child(info_row("inspector-console-log-scope", "GUI actions only"));
+        // Phase-2 replay bound folded into this existing row
+        // (shortened wording, same rendered height as phase 1 --
+        // an extra inspector row measurably shifts the canvas
+        // fit the drag tests assert on): a replay re-runs the
+        // recorded CLI argv on the project's stored files, never
+        // on live GUI session copies, so ephemeral entries (no
+        // stored files to read) and route entries (the GUI
+        // router's result is provably not the CLI's) are never
+        // replayable and carry no button.
         section = section.child(info_row(
             "inspector-console-log-scope-external",
-            "CLI/MCP experiment runs are in experiments/history.jsonl; \
-             external MCP-host calls are not visible to GUI",
+            "CLI/MCP: experiments/history.jsonl; external MCP not \
+             visible to GUI. Replay: stored-files only; ephemeral/route never",
         ));
         section = section.child(
             Button::new("inspector-console-log-refresh-button")
@@ -40378,11 +40934,8 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                     "no session log entries",
                 ));
             } else {
-                for (seq, line) in &readout.lines {
-                    readout_div = readout_div.child(info_row(
-                        format!("inspector-console-log-{seq}"),
-                        line.clone(),
-                    ));
+                for readout_line in &readout.lines {
+                    readout_div = push_console_log_entry(readout_div, readout_line, cx);
                 }
                 if readout.total > readout.lines.len() {
                     readout_div = readout_div.child(info_row(
@@ -55997,6 +56550,90 @@ mod tests {
         })
     }
 
+    /// Opens a workbench in a very tall (6000 px) window: the
+    /// Session log section renders last in a schematic inspector,
+    /// below the whole Simulation section, so even the extra-tall
+    /// 2400 px window leaves its Refresh/Replay controls below
+    /// the clickable fold (the layout-only panel tests fit at
+    /// 2400 px only because that inspector is the shortest form).
+    fn open_very_tall_workbench(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::EDITOR.0), px(6000.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open very-tall test window")
+        })
+    }
+
+    /// Like `history_workbench`, but in the very-tall window (see
+    /// `open_very_tall_workbench`): the Session log Refresh/Replay
+    /// controls need the headroom.
+    fn console_replay_schematic_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_very_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    /// Like `saved_experiment_load_workbench`, but in the
+    /// very-tall window so the Session log Refresh/Replay
+    /// controls below the Simulation section stay clickable.
+    fn saved_experiment_replay_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+        setups: &[(&str, &str, &str)],
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        for (name, kind, spec_text) in setups {
+            save_saved_experiment(root.path(), name, kind, spec_text);
+        }
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_very_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
     /// Temp project holding one saved layout, opened layout-only in
     /// the extra-tall window, for the Session log panel tests.
     fn console_log_layout_workbench(
@@ -56109,6 +56746,10 @@ mod tests {
                 entries[0].params.get("values").and_then(JsonValue::as_str),
                 Some("1k,2k")
             );
+            // No saved-setup provenance on a direct field-driven
+            // run: no argv, hence never replayable (phase 2).
+            assert!(entries[0].params.get("argv").is_none(), "{entries:?}");
+            assert_eq!(crate::console_log::entry_argv(&entries[0]), None);
         })
         .unwrap();
     }
@@ -56261,6 +56902,11 @@ mod tests {
                 entries[0].params.get("layer").and_then(JsonValue::as_str),
                 Some("1/0")
             );
+            // Route entries are never replayable (phase 2): the
+            // GUI router's LSW stack result is provably not the
+            // CLI derivation, so no argv is ever recorded here.
+            assert!(entries[0].params.get("argv").is_none(), "{entries:?}");
+            assert_eq!(crate::console_log::entry_argv(&entries[0]), None);
         })
         .unwrap();
     }
@@ -56306,7 +56952,13 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            // The scope copy states plainly what the log cannot see.
+            // The scope copy states plainly what the log cannot
+            // see, and (phase 2, folded into the external row at
+            // its phase-1 rendered height; the fuller "not live
+            // session copies" wording rides on the Replay
+            // button's tooltip) the replay bound: stored-files
+            // semantics, and ephemeral/route entries can never
+            // be replayed.
             assert_eq!(
                 window.find("inspector-console-log-scope").value(),
                 Some("GUI actions only")
@@ -56318,6 +56970,9 @@ mod tests {
                 .to_string();
             assert!(external.contains("experiments/history.jsonl"), "{external}");
             assert!(external.contains("not visible to GUI"), "{external}");
+            assert!(external.contains("stored-files"), "{external}");
+            assert!(external.contains("ephemeral"), "{external}");
+            assert!(external.contains("route"), "{external}");
             // No readout until Refresh is clicked (the History shape).
             assert!(window.try_find("inspector-console-log-readout").is_none());
 
@@ -56451,6 +57106,461 @@ mod tests {
             text,
             crate::console_log::serialize_entries(&console_entries(root.path()))
         );
+    }
+
+    #[test]
+    fn simulate_replay_argv_mirrors_cli_form_from_parsed_state() {
+        let controls = SimulationControls::default();
+        let overrides: BTreeMap<String, String> = [
+            ("rval".to_string(), "2k".to_string()),
+            ("gain".to_string(), "3".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        // Op + overrides + a typed temperature: the temperature
+        // element is the exact validated field text (no kelvin
+        // round-trip drift), overrides in sorted order.
+        let argv = simulate_replay_argv(
+            Path::new("/tmp/proj"),
+            "divider",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+                "--param",
+                "rval=2k",
+            ]
+        );
+        // Tran carries the handler's own stop/step constants and,
+        // with adaptive on, the flag.
+        let mut tran = SimulationControls::default();
+        tran.set_analysis(SimulationAnalysisChoice::Tran);
+        tran.toggle_adaptive();
+        let argv = simulate_replay_argv(
+            Path::new("/tmp/proj"),
+            "divider",
+            &tran,
+            &BTreeMap::new(),
+            None,
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "tran",
+                "--stop-time",
+                "1e-9",
+                "--time-step",
+                "1e-11",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--adaptive",
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_capture_caps_each_stream_and_notes_truncation() {
+        use std::io::Write as _;
+        let mut writer = CappedWriter::new(4);
+        writer.write_all(b"abcdef").expect("capped write");
+        // Consumed-but-dropped past the cap: never an io error.
+        assert!(writer.truncated);
+        assert_eq!(writer.text(), "abcd");
+        assert_eq!(
+            replay_first_line("abcd", writer.truncated),
+            "abcd [truncated]"
+        );
+        assert_eq!(replay_first_line("one\ntwo\n", false), "one");
+        assert_eq!(replay_first_line("", false), "");
+    }
+
+    #[gpui_kit::test]
+    fn console_replay_simulate_click_replays_recorded_argv(cx: &mut TestAppContext) {
+        let (root, window, _content) = console_replay_schematic_workbench(cx, "console-replay-sim");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // The store-backed simulate entry carries the exact
+            // CLI argv constructible at the handler.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let expected_argv: Vec<String> = [
+                "simulate",
+                "--path",
+                &root.path().display().to_string(),
+                "--schematic",
+                "divider",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+            let argv = crate::console_log::entry_argv(&entries[0])
+                .expect("store-backed simulate entry is replayable");
+            assert_eq!(argv, expected_argv);
+            // The serialized params carry argv as a string array.
+            let JsonValue::Array(items) = entries[0].params.get("argv").expect("argv") else {
+                panic!("params.argv must be an array: {:?}", entries[0].params);
+            };
+            assert_eq!(items.len(), expected_argv.len());
+            let run_id = entries[0]
+                .summary
+                .strip_prefix("run: ")
+                .expect("simulate summary run id")
+                .to_string();
+
+            // Direct in-process CLI dispatch on the same fixture
+            // produces the same deterministic run id.
+            let mut direct_out: Vec<u8> = Vec::new();
+            let mut direct_err: Vec<u8> = Vec::new();
+            assert_eq!(
+                icstudio_cli::run(&argv, &mut direct_out, &mut direct_err),
+                0,
+                "direct CLI run: {}",
+                String::from_utf8_lossy(&direct_err)
+            );
+            assert!(
+                String::from_utf8_lossy(&direct_out).contains(&run_id),
+                "direct output carries the deterministic run id {run_id}"
+            );
+
+            // Replay through the panel button.
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-console-log-replay-1").is_some());
+            window.click("inspector-console-log-replay-1", cx);
+            window.render_frame(cx);
+            // Entries first (authoritative, small output): the
+            // replay dispatch must have appended its entry.
+            assert_eq!(
+                console_entries(root.path()).len(),
+                2,
+                "{:?}",
+                console_entries(root.path())
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            let confirmation = window
+                .find("inspector-console-log-export-confirmation")
+                .value()
+                .expect("replay confirmation in the existing slot")
+                .to_string();
+            assert!(confirmation.contains(&run_id), "{confirmation}");
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[1].kind, "replay");
+            assert_eq!(entries[1].outcome, "ok");
+            assert_eq!(
+                entries[1].params.get("of_seq").and_then(JsonValue::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                crate::console_log::entry_argv(&entries[1]),
+                None,
+                "a replay entry is never itself replayable"
+            );
+            assert!(entries[1].summary.contains(&run_id), "{entries:?}");
+
+            // After a Refresh the replay row still has no button.
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-console-log-replay-1").is_some());
+            assert!(window.try_find("inspector-console-log-replay-2").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_replay_ephemeral_simulate_entry_has_no_argv_or_button(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()))
+            .with_schematic(parameterized_divider_fixture());
+        let (window, content) = open_very_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The Simulate handler on an ephemeral (no store
+            // session) schematic: the programmatic-call shape,
+            // exactly the no-session exit the menu routes through.
+            content.update(cx, |this, cx| {
+                this.simulate_open_schematic(cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("ephemeral simulate error")
+                .to_string();
+            assert!(error.contains("no editable schematic is open"), "{error}");
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "simulate");
+            assert_eq!(entries[0].outcome, "error");
+            assert!(entries[0].params.get("argv").is_none(), "{entries:?}");
+            assert_eq!(crate::console_log::entry_argv(&entries[0]), None);
+
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-console-log-1").is_some());
+            assert!(
+                window.try_find("inspector-console-log-replay-1").is_none(),
+                "ephemeral entries are never replayable"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_replay_experiment_with_provenance_replays_saved_setup(cx: &mut TestAppContext) {
+        let (root, window, _content) = saved_experiment_replay_workbench(
+            cx,
+            "console-replay-experiment",
+            &[(
+                "corner-load",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+            )],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // With intact provenance the completed run records the
+            // saved-setup run argv.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "experiment.corners");
+            assert_eq!(
+                crate::console_log::entry_argv(&entries[0]),
+                Some(vec![
+                    "experiment".to_string(),
+                    "run".to_string(),
+                    "--path".to_string(),
+                    root.path().display().to_string(),
+                    "--name".to_string(),
+                    "corner-load".to_string(),
+                ])
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history")
+                    .len(),
+                1
+            );
+
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-console-log-replay-1").is_some());
+            window.click("inspector-console-log-replay-1", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[1].kind, "replay");
+            assert_eq!(entries[1].outcome, "ok", "{entries:?}");
+            // The CLI `experiment run` replay recorded its own
+            // history line, under the saved setup's name.
+            let history = ExperimentStore::read_history(root.path()).expect("read history");
+            assert_eq!(history.len(), 2, "{history:?}");
+            assert_eq!(
+                history[1].get("setup").and_then(JsonValue::as_str),
+                Some("corner-load")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_replay_signoff_drc_from_attached_replays(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // The analytic attached fixture: 2 violations, 3 rules
+        // (see `SIGNOFF_ATTACHED_LEF`).
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout(
+                "attchip",
+                1e-9,
+                vec![
+                    rectangle(1, 0, 0, 0, 200, 200),
+                    rectangle(1, 0, 250, 0, 450, 200),
+                    rectangle(3, 2, 0, 250, 50, 350),
+                ],
+            ),
+        )
+        .expect("save layout");
+        let library = parse_lef(SIGNOFF_ATTACHED_LEF).expect("parse attached LEF");
+        TechnologyStore::save_new(root.path(), "techA", &library).expect("store techA");
+        LayoutStore::set_technology(root.path(), "attchip", Some("techA"))
+            .expect("write sidecar attachment");
+        let workbench = Workbench::open_layout(root.path(), "attchip").expect("open layout");
+        let (window, _content) = open_extra_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("signoff readout")
+                .to_string();
+            assert!(readout.contains("2 violation"), "{readout}");
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "signoff.drc");
+            assert_eq!(
+                crate::console_log::entry_argv(&entries[0]),
+                Some(vec![
+                    "drc".to_string(),
+                    "run".to_string(),
+                    "--path".to_string(),
+                    root.path().display().to_string(),
+                    "--layout".to_string(),
+                    "attchip".to_string(),
+                    "--rules-from-attached".to_string(),
+                ])
+            );
+
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-console-log-replay-1").is_some());
+            window.click("inspector-console-log-replay-1", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Same violation count through the CLI replay.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[1].kind, "replay");
+            assert_eq!(entries[1].outcome, "ok", "{entries:?}");
+            assert!(
+                entries[1].summary.contains("\"violationCount\":2"),
+                "replay summary: {}",
+                entries[1].summary
+            );
+            assert!(entries[0].summary.contains("2 violation"), "{entries:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_replay_failure_after_deleting_schematic_names_error_entry(cx: &mut TestAppContext) {
+        let (root, window, _content) =
+            console_replay_schematic_workbench(cx, "console-replay-failure");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(console_entries(root.path()).len(), 1);
+
+            // Delete the stored schematic between record and
+            // replay: the CLI replay must fail by name.
+            let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+            std::fs::remove_file(&schematic_file).expect("delete stored schematic");
+
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-console-log-replay-1").is_some());
+            window.click("inspector-console-log-replay-1", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("replay failure in last_error slot")
+                .to_string();
+            assert!(error.contains("icstudio:"), "{error}");
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[1].kind, "replay");
+            assert_eq!(entries[1].outcome, "error");
+            assert_eq!(
+                entries[1].params.get("of_seq").and_then(JsonValue::as_str),
+                Some("1")
+            );
+            assert!(
+                entries[1].summary.contains("icstudio:"),
+                "first stderr line recorded: {}",
+                entries[1].summary
+            );
+            assert!(error.contains(&entries[1].summary), "{error}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_replay_malformed_argv_renders_without_button_or_panic(cx: &mut TestAppContext) {
+        let (root, window, _content) = console_log_layout_workbench(cx, "console-replay-malformed");
+        for params in [r#"{"argv":[1,2]}"#, r#"{"argv":"simulate"}"#] {
+            crate::console_log::ConsoleLogStore::append(
+                root.path(),
+                &crate::console_log::ConsoleLogRecord {
+                    kind: "simulate".to_string(),
+                    params: icstudio_platform::json::parse(params).expect("params"),
+                    outcome: "ok".to_string(),
+                    summary: "bad argv".to_string(),
+                },
+            )
+            .expect("seed malformed-argv entry");
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-console-log-1").is_some());
+            assert!(window.try_find("inspector-console-log-2").is_some());
+            assert!(window.try_find("inspector-console-log-replay-1").is_none());
+            assert!(window.try_find("inspector-console-log-replay-2").is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

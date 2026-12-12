@@ -45,12 +45,17 @@ icstudio-pex = { path = "../icstudio-pex" }
 icstudio-models = { path = "../icstudio-models" }
 # Structural device package the built-in PCells are generated over.
 icstudio-pdk = { path = "../icstudio-pdk" }
+# In-process CLI dispatch for Session log replay (console phase 2):
+# `icstudio_cli::run` replays a recorded `argv` through the same
+# headless surface the binary uses. Cycle-free: icstudio-cli depends
+# only on the shared services, never on icstudio-ui.
+icstudio-cli = { path = "../icstudio-cli" }
 
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }
-# M1 surface-equivalence proof: the CLI and MCP gateway are exercised beside the UI.
-icstudio-cli = { path = "../icstudio-cli" }
+# M1 surface-equivalence proof: the MCP gateway is exercised beside the UI
+# (icstudio-cli is a normal dependency now, for replay dispatch).
 icstudio-mcp = { path = "../icstudio-mcp" }
 # The launch smoke test writes real stored designs the binary then opens.
 icstudio-schematic = { path = "../icstudio-schematic" }

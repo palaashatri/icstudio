@@ -88,6 +88,41 @@ pub struct ConsoleLogEntry {
     pub summary: String,
 }
 
+/// The replay `argv` recorded for `entry` (console phase 2), when it
+/// is honestly replayable: `params.argv` must be a non-empty JSON
+/// array of non-empty strings, and the entry itself must not be a
+/// `replay` entry (a replay entry records the argv it ran in its
+/// `params` for the record, but is never itself replayable -- that
+/// guard is what prevents replay recursion). Anything else --
+/// a missing member, a non-array, a non-string or empty element, an
+/// empty array -- is malformed as far as replay is concerned and
+/// yields `None`: the entry renders as a plain log line and never
+/// as a Replay affordance, and a hand-edited log file cannot panic
+/// the panel (validation happens here, at render-read time, on
+/// every shape). The store's read validation is deliberately
+/// unchanged (it validates the entry envelope, not `argv`): a
+/// malformed `argv` is a non-replayable entry, not a corrupt log.
+pub fn entry_argv(entry: &ConsoleLogEntry) -> Option<Vec<String>> {
+    if entry.kind == "replay" {
+        return None;
+    }
+    let JsonValue::Array(items) = entry.params.get("argv")? else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let mut argv = Vec::with_capacity(items.len());
+    for item in items {
+        let text = item.as_str()?;
+        if text.is_empty() {
+            return None;
+        }
+        argv.push(text.to_string());
+    }
+    Some(argv)
+}
+
 impl ConsoleLogEntry {
     /// The compact JSON line for this entry (no trailing newline):
     /// exactly `{"seq":N,"kind":...,"params":{...},"outcome":...,"summary":...}`
@@ -587,6 +622,56 @@ mod tests {
         assert!(
             error.to_string().contains("cannot read console log"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn entry_argv_validates_shape_defensively_and_excludes_replay_entries() {
+        let entry = |kind: &str, params: &str| ConsoleLogEntry {
+            seq: 1,
+            kind: kind.to_string(),
+            params: parse(params).expect("params JSON"),
+            outcome: "ok".to_string(),
+            summary: "done".to_string(),
+        };
+        // A well-formed argv is replayable.
+        assert_eq!(
+            entry_argv(&entry(
+                "simulate",
+                r#"{"argv":["simulate","--path","/tmp/p"]}"#
+            )),
+            Some(vec![
+                "simulate".to_string(),
+                "--path".to_string(),
+                "/tmp/p".to_string()
+            ])
+        );
+        // No argv member: plain entry.
+        assert_eq!(entry_argv(&entry("simulate", "{}")), None);
+        // Malformed shapes are non-replayable, never a panic: a
+        // non-array, non-string elements, an empty array, an empty
+        // string element.
+        for params in [
+            r#"{"argv":"simulate"}"#,
+            r#"{"argv":[1,2]}"#,
+            r#"{"argv":[]}"#,
+            r#"{"argv":["simulate",""]}"#,
+            r#"{"argv":["simulate",null]}"#,
+        ] {
+            assert_eq!(
+                entry_argv(&entry("simulate", params)),
+                None,
+                "malformed argv must be non-replayable: {params}"
+            );
+        }
+        // A replay entry records the argv it ran but is never itself
+        // replayable (no recursion).
+        assert_eq!(
+            entry_argv(&entry(
+                "replay",
+                r#"{"of_seq":"1","argv":["simulate","--path","/tmp/p"]}"#
+            )),
+            None
         );
     }
 }
