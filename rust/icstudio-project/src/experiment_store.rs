@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,7 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then the DC quad, then the tran pair, then the AC frequency, then `persist`.
+//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the all-or-none optional keys
 //! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
@@ -266,14 +266,15 @@
 //! in each branch's ordering after the HB pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then device-package
 //! pair, then the driven PSS pair, then the autonomous PSS pair, then
-//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`. Precedence pinned
+//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`. Precedence pinned
 //! by the ordering: the driven/autonomous mutual exclusion wins over
 //! the PSS/HB mutual exclusion, which wins over the DC mutual
 //! exclusion, which wins over the DC pairing, which wins over the DC
 //! values, which win over the tran mutual exclusion, which wins over
 //! the tran pairing, which wins over the tran values, which win over
 //! the AC mutual exclusion, which wins over the `acFreq` value, which
-//! wins over `persist`.
+//! wins over the noise mutual exclusion, which wins over the
+//! `noiseFreq` value, which wins over `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `tranStop` and `tranStep`: a fixed-step transient stop time and
@@ -321,7 +322,7 @@
 //! quad and before `persist`: temperature, then `modelPackage`, then
 //! supply, then device-package pair, then the driven PSS pair, then
 //! the autonomous PSS pair, then the HB pair, then the DC quad, then
-//! the tran pair, then the AC frequency, then `persist`.
+//! the tran pair, then the AC frequency, then the noise frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `acFreq`: a small-signal AC frequency in hertz, threaded into every
@@ -367,10 +368,72 @@
 //! then `modelPackage`, then supply, then device-package pair, then
 //! the driven PSS pair, then the autonomous PSS pair, then the HB
 //! pair, then the DC quad, then the tran pair, then the AC frequency,
-//! then `persist`. Precedence pinned by the ordering: every earlier
-//! check (including all tran errors) wins over the AC mutual
-//! exclusion, which wins over the `acFreq` value, which wins over
-//! `persist`.
+//! then the noise frequency, then `persist`. Precedence pinned by
+//! the ordering: every earlier check (including all tran errors)
+//! wins over the AC mutual exclusion, which wins over the `acFreq`
+//! value, which wins over the noise mutual exclusion, the
+//! `noiseFreq` value, and `persist`.
+//!
+//! A spec of any kind may also carry the single optional numeric key
+//! `noiseFreq`: a small-signal noise frequency in hertz, threaded
+//! into every measure evaluation by the surfaces as a
+//! single-frequency noise run whose measure value is the documented
+//! invented-but-precise noise measure definition -- the
+//! output-referred noise density at the measure node at that one
+//! requested frequency, in V/sqrt(Hz). The core noise analysis
+//! stores the output density as a one-sided power spectral density
+//! (`S_out(f) = sum_i |Z_i(f)|^2 S_i(f)` in V^2/Hz; the run's
+//! `outputDensity` signal carries that PSD with unit `V^2/Hz`), so
+//! the measure value is the square root of the stored PSD at that
+//! frequency (`icstudio_spice::noise_node_density`), not the stored
+//! V^2/Hz value itself and never the input-referred density. The
+//! noise arm of the shared runner is a sweep (`Analysis::Noise`
+//! start/stop/points through the core noise sweep, with the noise
+//! block naming the single output node whose density was computed),
+//! so the measure surface builds the single-frequency run
+//! `start == stop == noiseFreq` with one point; a multi-point
+//! density trace carries no defined measure value (the helper
+//! invents no interpolation or point selection) and is refused by
+//! name there. `noiseFreq` is mutually exclusive with every prior
+//! pair and with `acFreq`: after the AC frequency above has been
+//! validated, a spec carrying `noiseFreq` together with any of
+//! `pssPeriod`/`pssTimeStep` (driven wording first), then any of
+//! `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, then any of `dcSource`/`dcStart`/
+//! `dcStop`/`dcStep`, then any of `tranStop`/`tranStep`, then
+//! `acFreq`, is refused at save (and at read) with
+//! `'pssPeriod'/'noiseFreq' are mutually exclusive;
+//! pssPeriod/pssTimeStep and noiseFreq must not be given together`
+//! (or the autonomous / HB / DC / tran / AC analog naming
+//! `pssAutoPeriod`/`pssAutoTimeStep`, `hbPeriod`/`hbHarmonics`,
+//! `dcSource`/`dcStart`/`dcStop`/`dcStep`, `tranStop`/`tranStep`, or
+//! `'acFreq'/'noiseFreq' are mutually exclusive; acFreq and
+//! noiseFreq must not be given together`), before the `noiseFreq`
+//! value is examined and before `persist`. When present, `noiseFreq`
+//! must be a finite number (otherwise `'noiseFreq' must be a finite
+//! number`, the wording of [`experiment_number_value`] -- a present
+//! `null`, boolean, or string is wrong-typed, and a number text such
+//! as `1e999` is non-finite) and positive (otherwise `'noiseFreq'
+//! must be positive, found '<text>'`). Those are the only numeric
+//! bounds: they mirror the core noise frequency validation exactly
+//! (`Circuit::noise`/`noise_with_parameters` in `icstudio-spice`
+//! feed the same `ac_frequencies` as the AC analysis, requiring
+//! finite frequencies with `0 < start <= stop` and at least one
+//! point; there is no frequency cap in the core, so none is imposed
+//! here, and the single-frequency run's `start == stop == noiseFreq`
+//! with one point satisfies the ordering and point-count bounds by
+//! construction). An absent `noiseFreq` stays valid everywhere
+//! (byte-identical legacy specs). The check applies on every kind
+//! (corners, montecarlo, optimize, sensitivity, and yield), at the
+//! same point in each branch's ordering after the AC frequency and
+//! before `persist`: temperature, then `modelPackage`, then supply,
+//! then device-package pair, then the driven PSS pair, then the
+//! autonomous PSS pair, then the HB pair, then the DC quad, then the
+//! tran pair, then the AC frequency, then the noise frequency, then
+//! `persist`. Precedence pinned by the ordering: every earlier
+//! check (including all tran and AC errors) wins over the noise
+//! mutual exclusion, which wins over the `noiseFreq` value, which
+//! wins over `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -412,7 +475,10 @@
 //! exclusive with either PSS pair, with the HB pair, and with the DC
 //! quad), and a single optional positive finite `acFreq` on every
 //! kind, mutually exclusive with either PSS pair, with the HB pair,
-//! with the DC quad, and with the tran pair). Full
+//! with the DC quad, and with the tran pair, and a single optional
+//! positive finite `noiseFreq` on every kind, mutually exclusive
+//! with either PSS pair, with the HB pair, with the DC quad, with
+//! the tran pair, and with `acFreq`). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -443,7 +509,10 @@
 //! with the HB pair, and with the DC quad), and the validated single
 //! optional `acFreq` handling (also on every kind, mutually exclusive
 //! with either PSS pair, with the HB pair, with the DC quad, and with
-//! the tran pair).
+//! the tran pair), and the validated single optional `noiseFreq`
+//! handling (also on every kind, mutually exclusive with either PSS
+//! pair, with the HB pair, with the DC quad, with the tran pair, and
+//! with `acFreq`).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -2014,7 +2083,8 @@ fn experiment_validate_optional_tran_pair(spec: &JsonValue) -> Result<(), String
 /// mutual exclusions, the DC quad, the tran mutual exclusion, and the
 /// tran pair (pairing, values, and step-count bound) all win over the
 /// AC mutual exclusion, and the AC mutual exclusion wins over the
-/// `acFreq` value and over `persist`. When present, `acFreq` must be
+/// `acFreq` value, which wins over the noise mutual exclusion, the
+/// `noiseFreq` value, and `persist`. When present, `acFreq` must be
 /// a finite number ([`experiment_number_value`]'s `'acFreq' must be a
 /// finite number` -- a present `null`, boolean, or string is
 /// wrong-typed, and a number text such as `1e999` is non-finite) and
@@ -2069,6 +2139,93 @@ fn experiment_validate_optional_ac_freq(spec: &JsonValue) -> Result<(), String> 
     let frequency = text.parse::<f64>().unwrap_or(f64::NAN);
     if !frequency.is_finite() || frequency <= 0.0 {
         return Err(format!("'acFreq' must be positive, found '{text}'"));
+    }
+    Ok(())
+}
+
+/// Single optional `noiseFreq` on every kind, mutually exclusive with
+/// either PSS pair, with the HB pair, with the DC quad, with the tran
+/// pair, and with the AC frequency: absent is valid (the legacy
+/// non-noise measure, byte-identical specs when every prior pair,
+/// quad, and frequency is also absent); any `noiseFreq` present
+/// alongside any driven key, then any autonomous key, then any HB
+/// key, then any DC key, then any tran key, then `acFreq` is refused
+/// by name before the `noiseFreq` value is examined --
+/// `'pssPeriod'/'noiseFreq' are mutually exclusive;
+/// pssPeriod/pssTimeStep and noiseFreq must not be given together`
+/// (or the autonomous / HB / DC / tran / AC analog, the last naming
+/// `'acFreq'/'noiseFreq'`). Every kind branch calls this immediately
+/// after [`experiment_validate_optional_ac_freq`], so every earlier
+/// check (including all tran and AC errors) wins over the noise
+/// mutual exclusion, and the noise mutual exclusion wins over the
+/// `noiseFreq` value and over `persist`. When present, `noiseFreq`
+/// must be a finite number ([`experiment_number_value`]'s
+/// `'noiseFreq' must be a finite number` -- a present `null`,
+/// boolean, or string is wrong-typed, and a number text such as
+/// `1e999` is non-finite) and positive (`'noiseFreq' must be
+/// positive, found '<text>'`, naming the stored number text). Those
+/// are the only numeric bounds: they mirror the core noise frequency
+/// validation exactly (`Circuit::noise`/`noise_with_parameters` in
+/// `icstudio-spice` feed the same `ac_frequencies` the AC analysis
+/// uses, which requires finite frequencies with `0 < start <= stop`
+/// and at least one point, and refuses non-finite or non-positive
+/// frequencies; there is no frequency cap in the core, so none is
+/// imposed here -- a single-frequency measure run built as
+/// `start == stop == noiseFreq` with one point satisfies the core's
+/// ordering and point-count bounds by construction). The measure
+/// value is the documented invented-but-precise noise definition:
+/// the output-referred noise density at the measure node at that one
+/// frequency, `sqrt(psd)` in V/sqrt(Hz) of the stored `outputDensity`
+/// PSD in V^2/Hz (`icstudio_spice::noise_node_density`); a
+/// multi-point density trace carries no defined measure value (the
+/// helper invents no interpolation or point selection) and is
+/// refused by name there. A present `null` counts as present for the
+/// mutual exclusion and is then wrong-typed.
+fn experiment_validate_optional_noise_freq(spec: &JsonValue) -> Result<(), String> {
+    let Some(freq) = spec.get("noiseFreq") else {
+        return Ok(());
+    };
+    if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+        return Err("'pssPeriod'/'noiseFreq' are mutually exclusive; \
+             pssPeriod/pssTimeStep and noiseFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+        return Err("'pssAutoPeriod'/'noiseFreq' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and noiseFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+        return Err("'hbPeriod'/'noiseFreq' are mutually exclusive; \
+             hbPeriod/hbHarmonics and noiseFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("dcSource").is_some()
+        || spec.get("dcStart").is_some()
+        || spec.get("dcStop").is_some()
+        || spec.get("dcStep").is_some()
+    {
+        return Err("'dcSource'/'noiseFreq' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and noiseFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+        return Err("'tranStop'/'noiseFreq' are mutually exclusive; \
+             tranStop/tranStep and noiseFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("acFreq").is_some() {
+        return Err("'acFreq'/'noiseFreq' are mutually exclusive; \
+             acFreq and noiseFreq must not be given together"
+            .to_string());
+    }
+    let text = experiment_number_value(freq, "noiseFreq")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is the core noise frequency bound
+    // (see above).
+    let frequency = text.parse::<f64>().unwrap_or(f64::NAN);
+    if !frequency.is_finite() || frequency <= 0.0 {
+        return Err(format!("'noiseFreq' must be positive, found '{text}'"));
     }
     Ok(())
 }
@@ -2217,6 +2374,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
+            experiment_validate_optional_noise_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2236,6 +2394,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
+            experiment_validate_optional_noise_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -2296,6 +2455,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
+            experiment_validate_optional_noise_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2319,6 +2479,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
+            experiment_validate_optional_noise_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -6325,6 +6486,365 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-ac-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn noise_freq_is_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        const FREQ: &str = r#","noiseFreq":1000"#;
+        const MUTUAL_DRIVEN_NOISE: &str = "'pssPeriod'/'noiseFreq' are mutually exclusive; \
+             pssPeriod/pssTimeStep and noiseFreq must not be given together";
+        const MUTUAL_AUTO_NOISE: &str = "'pssAutoPeriod'/'noiseFreq' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and noiseFreq must not be given together";
+        const MUTUAL_HB_NOISE: &str = "'hbPeriod'/'noiseFreq' are mutually exclusive; \
+             hbPeriod/hbHarmonics and noiseFreq must not be given together";
+        const MUTUAL_DC_NOISE: &str = "'dcSource'/'noiseFreq' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and noiseFreq must not be given together";
+        const MUTUAL_TRAN_NOISE: &str = "'tranStop'/'noiseFreq' are mutually exclusive; \
+             tranStop/tranStep and noiseFreq must not be given together";
+        const MUTUAL_AC_NOISE: &str = "'acFreq'/'noiseFreq' are mutually exclusive; \
+             acFreq and noiseFreq must not be given together";
+        const MUTUAL_DRIVEN_AUTO: &str = "'pssPeriod'/'pssAutoPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together";
+        const MUTUAL_DRIVEN_HB: &str = "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be given together";
+        const MUTUAL_DRIVEN_TRAN: &str = "'pssPeriod'/'tranStop' are mutually exclusive; \
+             pssPeriod/pssTimeStep and tranStop/tranStep must not be given together";
+        const MUTUAL_DRIVEN_AC: &str = "'pssPeriod'/'acFreq' are mutually exclusive; \
+             pssPeriod/pssTimeStep and acFreq must not be given together";
+        const PAIRING_STOP: &str = "'tranStop' requires 'tranStep'; tranStop and tranStep \
+             must be given together";
+
+        // Absent and a valid `noiseFreq` round-trip save/open on every
+        // kind with their exact stored texts preserved; the absent
+        // specs store no `noiseFreq` key at all (byte-identical legacy).
+        let root = temporary("noise-freq-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [("absent", ""), ("freq", FREQ)] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-noise-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                if suffix == "freq" {
+                    assert!(text.contains("\"noiseFreq\":1000"), "{kind}: {text}");
+                } else {
+                    assert!(!text.contains("noiseFreq"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Wrong-typed, non-finite, and non-positive values are the
+        // named refusals on every kind, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r##","noiseFreq":"1000""##,
+                    "'noiseFreq' must be a finite number",
+                ),
+                (
+                    r#","noiseFreq":null"#,
+                    "'noiseFreq' must be a finite number",
+                ),
+                (
+                    r#","noiseFreq":true"#,
+                    "'noiseFreq' must be a finite number",
+                ),
+                (
+                    r#","noiseFreq":1e999"#,
+                    "'noiseFreq' must be a finite number",
+                ),
+                (
+                    r#","noiseFreq":0"#,
+                    "'noiseFreq' must be positive, found '0'",
+                ),
+                (
+                    r#","noiseFreq":-0"#,
+                    "'noiseFreq' must be positive, found '-0'",
+                ),
+                (
+                    r#","noiseFreq":-1000"#,
+                    "'noiseFreq' must be positive, found '-1000'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("noise-freq-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // `noiseFreq` together with either PSS pair, the HB pair, the
+        // DC quad, the tran pair, or `acFreq` is the named noise
+        // mutual-exclusion refusal on every kind, driven wording
+        // first, then autonomous, then HB, then DC, then tran, then
+        // AC. The mutual exclusion fires before the `noiseFreq`
+        // value is examined: a wrong-typed `noiseFreq` alongside the
+        // driven pair, a `null` `noiseFreq` alongside the tran pair,
+        // and a wrong-typed `noiseFreq` alongside `acFreq` still get
+        // the mutual wording.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"noiseFreq":1000"#,
+                    MUTUAL_DRIVEN_NOISE,
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"noiseFreq":1000"#,
+                    MUTUAL_AUTO_NOISE,
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5,"noiseFreq":1000"#,
+                    MUTUAL_HB_NOISE,
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"noiseFreq":1000"#,
+                    MUTUAL_DC_NOISE,
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":0.00001,"noiseFreq":1000"#,
+                    MUTUAL_TRAN_NOISE,
+                ),
+                (r#","acFreq":1000,"noiseFreq":1000"#, MUTUAL_AC_NOISE),
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"noiseFreq":"bad""##,
+                    MUTUAL_DRIVEN_NOISE,
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":0.00001,"noiseFreq":null"#,
+                    MUTUAL_TRAN_NOISE,
+                ),
+                (r##","acFreq":1000,"noiseFreq":"bad""##, MUTUAL_AC_NOISE),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("noise-freq-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): supply, driven pairing, the
+        // driven/autonomous and PSS/HB mutual exclusions, HB values,
+        // DC pairing/values, every tran error (mutual, pairing,
+        // values, step-count bound), and every AC error (mutual and
+        // value) all win over the noise mutual exclusion; the noise
+        // mutual exclusion wins over the `noiseFreq` value and
+        // `persist`; the `noiseFreq` value wins over `persist`.
+        let ordering: &[(&str, &str)] = &[
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","noiseFreq":1000}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"noiseFreq":1000}"#,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"noiseFreq":1000}"#,
+                MUTUAL_DRIVEN_AUTO,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5,"noiseFreq":1000}"#,
+                MUTUAL_DRIVEN_HB,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":11,"noiseFreq":1000}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","noiseFreq":1000}"#,
+                "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0,"noiseFreq":1000}"#,
+                "'dcStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"tranStop":0.0011,"tranStep":0.00001,"noiseFreq":1000}"#,
+                MUTUAL_DRIVEN_TRAN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"noiseFreq":1000}"#,
+                PAIRING_STOP,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"tranStep":0,"noiseFreq":1000}"#,
+                "'tranStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":3,"noiseFreq":1000}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, \
+                 found tranStop '1', tranStep '3'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"acFreq":1000,"noiseFreq":1000}"#,
+                MUTUAL_DRIVEN_AC,
+            ),
+            (
+                r##"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":"bad","noiseFreq":1000}"##,
+                "'acFreq' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":-5,"noiseFreq":1000}"#,
+                "'acFreq' must be positive, found '-5'",
+            ),
+            (
+                r##"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"noiseFreq":"bad","persist":"yes"}"##,
+                MUTUAL_DRIVEN_NOISE,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":1000,"noiseFreq":"bad","persist":"yes"}"#,
+                MUTUAL_AC_NOISE,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":-5,"persist":"yes"}"#,
+                "'noiseFreq' must be positive, found '-5'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"persist":"yes"}"#,
+                "'persist' must be a boolean",
+            ),
+        ];
+        for (text, needle) in ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind; absent and valid `noiseFreq` specs (exact
+        // text preserved) open.
+        let root = temporary("noise-freq-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-noise-{kind}"), "".to_string()),
+                (format!("good-noise-{kind}"), FREQ.to_string()),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "string-freq",
+                    r#","noiseFreq":"1000""#.to_string(),
+                    "'noiseFreq' must be a finite number".to_string(),
+                ),
+                (
+                    "zero-freq",
+                    r#","noiseFreq":0"#.to_string(),
+                    "'noiseFreq' must be positive, found '0'".to_string(),
+                ),
+                (
+                    "driven-and-noise",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"noiseFreq":1000"#.to_string(),
+                    MUTUAL_DRIVEN_NOISE.to_string(),
+                ),
+                (
+                    "dc-and-noise",
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"noiseFreq":1000"#
+                        .to_string(),
+                    MUTUAL_DC_NOISE.to_string(),
+                ),
+                (
+                    "tran-and-noise",
+                    r#","tranStop":0.0011,"tranStep":0.00001,"noiseFreq":1000"#.to_string(),
+                    MUTUAL_TRAN_NOISE.to_string(),
+                ),
+                (
+                    "ac-and-noise",
+                    r#","acFreq":1000,"noiseFreq":1000"#.to_string(),
+                    MUTUAL_AC_NOISE.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-noise-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),

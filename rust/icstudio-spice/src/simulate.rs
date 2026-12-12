@@ -1327,6 +1327,116 @@ pub fn ac_node_magnitude(summary: &SimulationSummary, node: &str) -> Result<f64,
     Ok(magnitude)
 }
 
+/// The output-referred noise density of `node`: the noise density at the
+/// single requested frequency of a noise measure run, in V/sqrt(Hz).
+///
+/// This is the measure value under a noise experiment: the
+/// output-referred noise density at the measure node at the single
+/// requested frequency (`noiseFreq` in a saved experiment spec). This
+/// definition is the documented invented-but-precise measure semantics
+/// for the noise mode, in the same precedent as [`ac_node_magnitude`]:
+/// the density at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another analysis.
+///
+/// The stored quantity it derives from, read from the landed code: the
+/// core noise analysis stores a one-sided power spectral density
+/// (`NoiseResult::output_density` in `noise.rs`, documented there as
+/// V^2/Hz at the output node, `S_out(f) = sum_i |Z_i(f)|^2 S_i(f)`), and
+/// the Noise arm of `run_bound` carries it in the sweep as the
+/// `outputDensity` signal with unit `V^2/Hz` (the unit the persisted
+/// result set records for the same signal). The helper therefore
+/// returns `sqrt(psd)` -- the square root of that stored PSD -- in
+/// `V/sqrt(Hz)`, not the stored V^2/Hz value itself.
+///
+/// The summary shape it adapts to, read from the landed code: a noise
+/// summary carries a [`NoiseSummary`] block (`summary.noise`, with the
+/// output node, the input source, and the two integrated variances --
+/// no per-node traces, and no other node's density) together with a
+/// sweep summary holding the `outputDensity` (V^2/Hz) and
+/// `inputReferred` signals over the log-spaced frequency axis. The
+/// strict gate is therefore the block's presence together with a sweep
+/// (mirroring [`pss_endpoint_node_voltage`]), and the only node with a
+/// defined density is the block's `output_node`: the core noise
+/// analysis computes densities at that one output node only, so any
+/// other node -- including a circuit node the run never measured at --
+/// is the named unknown-node refusal. The `inputReferred` signal is
+/// never read here: this measure is output-referred by definition.
+///
+/// The single-point bound: [`Analysis::Noise`] is a sweep
+/// (`start_frequency`/`stop_frequency`/`points`, log-spaced through the
+/// core's `ac_frequencies`), and this helper carries no frequency
+/// argument with which to select among swept points -- inventing an
+/// interpolation or a nearest-point rule would state a measure value
+/// no run defined. It therefore succeeds only when the `outputDensity`
+/// trace carries exactly one sample: the single-frequency run a
+/// measure surface builds as `start_frequency == stop_frequency ==
+/// noiseFreq` with `points == 1` (the core's `ac_frequencies` returns
+/// the single start frequency for one point), where that one sample's
+/// PSD is the density at `noiseFreq`. A multi-point density trace is a
+/// named error, never a silently chosen endpoint.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no noise sweep traces (a non-noise run: no
+///   noise block, or no sweep at all, as for an operating-point
+///   summary; OP, DC, tran, PSS, HB, and AC summaries all land here,
+///   never falling back to operating-point voltages, a DC summary, an
+///   AC magnitude trace, or the `inputReferred` signal);
+/// - `node` is not the noise block's output node, or the sweep carries
+///   no `outputDensity` signal (only the output node's density was
+///   computed by the run);
+/// - the density trace is empty;
+/// - the density trace carries more than one point (see the
+///   single-point bound above);
+/// - the density value itself is non-finite (a non-finite stored PSD,
+///   or a negative stored PSD whose square root is not finite).
+pub fn noise_node_density(summary: &SimulationSummary, node: &str) -> Result<f64, SimulationError> {
+    if summary.noise.is_none() || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no noise sweep traces for analysis '{}'; \
+             noise node density requires a noise run summary",
+            summary.analysis
+        )));
+    }
+    let noise = summary.noise.as_ref().expect("checked above");
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == "outputDensity");
+    if node != noise.output_node || signal.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "unknown node '{node}' in noise sweep traces \
+             (expected output node '{}' with density signal 'outputDensity')",
+            noise.output_node
+        )));
+    }
+    let signal = signal.expect("checked above");
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "noise density trace for node '{node}' ('outputDensity') is empty"
+        )));
+    }
+    if signal.samples != 1 {
+        return Err(SimulationError::runtime(format!(
+            "noise density trace for node '{node}' ('outputDensity') has {} points; \
+             noise node density measure supports only single-frequency summaries \
+             (exactly one point)",
+            signal.samples
+        )));
+    }
+    // The stored sample is the output PSD in V^2/Hz; the measure value
+    // is its square root, the density in V/sqrt(Hz) (see above).
+    let density = signal.last.sqrt();
+    if !density.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "noise density for node '{node}' is a non-finite value {density}"
+        )));
+    }
+    Ok(density)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -4710,6 +4820,296 @@ mod tests {
             error.message(),
             "AC magnitude for node 'out' is a non-finite value NaN"
         );
+    }
+
+    fn endpoint_noise_block() -> NoiseSummary {
+        NoiseSummary {
+            output_node: "out".to_string(),
+            input_source: "VIN".to_string(),
+            integrated_output_variance: 0.0,
+            integrated_input_variance: 0.0,
+        }
+    }
+
+    #[test]
+    fn noise_node_density_is_the_single_frequency_point_via_run_bound() {
+        // The resistor-divider fixture of `tests/noise.rs`
+        // (`resistor_noise_matches_johnson_nyquist`): VIN at `in`,
+        // R1 = 1 k from `in` to `out`, R2 = 1 k from `out` to ground.
+        // The core stores the output noise PSD, so the analytic stored
+        // value at `out` is the Johnson-Nyquist PSD of the parallel
+        // combination, `4 k T (R1||R2)` in V^2/Hz; the helper's measure
+        // value is its square root in V/sqrt(Hz). Through `run_bound`'s
+        // Noise arm as a single-frequency measure run at 1000 Hz
+        // (start == stop, one point). The relative band is the 1e-3
+        // the core noise test uses for this circuit's PSD (the gmin
+        // shunt perturbs it by far less).
+        const BAND: f64 = 1.0e-3;
+        let root = package_unique_temp();
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source_ac("VIN", input, ground, 0.0, crate::Complex::real(1.0));
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.resistor("R2", output, ground, 1_000.0);
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Noise {
+                start_frequency: 1_000.0,
+                stop_frequency: 1_000.0,
+                points: 1,
+                output_node: Some("out".to_string()),
+                input_source: Some("VIN".to_string()),
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("noise summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "noise");
+        let block = summary.noise().expect("noise block");
+        assert_eq!(block.output_node, "out");
+        assert_eq!(block.input_source, "VIN");
+        let sweep = summary.sweep().expect("noise sweep");
+        assert_eq!(sweep.points, 1, "single-frequency run");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "outputDensity")
+            .expect("output density signal");
+        assert_eq!(signal.unit, "V^2/Hz");
+        assert_eq!(signal.samples, 1);
+        assert_eq!(signal.preview, vec![(1_000.0, signal.last)]);
+
+        let density = noise_node_density(&summary, "out").unwrap();
+        assert_eq!(density, signal.last.sqrt());
+        let expected_psd = 4.0
+            * icstudio_models::BOLTZMANN_CONSTANT
+            * icstudio_models::NOMINAL_TEMPERATURE_K
+            * 500.0;
+        let expected = expected_psd.sqrt();
+        println!("noise density {density}, analytic expected {expected}");
+        assert!(
+            (density - expected).abs() / expected <= BAND,
+            "analytic density at noiseFreq {density} vs {expected}"
+        );
+        // A node the noise run did not measure at is unknown here,
+        // even though it is a circuit node with an operating point.
+        let error = noise_node_density(&summary, "in").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'in' in noise sweep traces \
+             (expected output node 'out' with density signal 'outputDensity')"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn noise_node_density_names_missing_sweep_missing_node_empty_multi_point_and_non_finite() {
+        const NO_NOISE: &str = "summary has no noise sweep traces for analysis";
+        const UNKNOWN_NOPE: &str = "unknown node 'nope' in noise sweep traces \
+             (expected output node 'out' with density signal 'outputDensity')";
+        // An operating-point summary has node voltages but no sweep
+        // and no noise block: the named no-noise-sweep error, never a
+        // fallback to the OP voltage or to an integrated variance.
+        let op = endpoint_test_summary("op", None, None);
+        let error = noise_node_density(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'op'; noise node density requires a noise run summary")
+        );
+
+        // AC, tran, PSS, HB, and DC summaries are not noise runs
+        // however similar their traces look: the strict noise-block
+        // gate refuses each by name, sweeps included.
+        let ac_signal = signal_summary("out|mag|", "V", &[1_000.0], &[0.5]);
+        let ac_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![ac_signal],
+        };
+        let ac = endpoint_test_summary("ac", None, Some(ac_sweep));
+        let error = noise_node_density(&ac, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'ac'; noise node density requires a noise run summary")
+        );
+        let times = vec![0.0, 1.0];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let error = noise_node_density(&tran, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'tran'; noise node density requires a noise run summary")
+        );
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let error = noise_node_density(&pss, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'pss'; noise node density requires a noise run summary")
+        );
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let error = noise_node_density(&hb, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'hb'; noise node density requires a noise run summary")
+        );
+        let dc = dc_endpoint_test_summary(
+            vec![signal_summary("out", "V", &[0.0, 1.0], &[0.0, 1.0])],
+            2,
+            1.0,
+        );
+        let error = noise_node_density(&dc, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'dc'; noise node density requires a noise run summary")
+        );
+
+        // A noise-named summary with neither block nor sweep, and one
+        // with a block but no sweep, are likewise refused.
+        let bare = endpoint_test_summary("noise", None, None);
+        let error = noise_node_density(&bare, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'noise'; noise node density requires a noise run summary")
+        );
+        let mut block_only = endpoint_test_summary("noise", None, None);
+        block_only.noise = Some(endpoint_noise_block());
+        let error = noise_node_density(&block_only, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_NOISE} 'noise'; noise node density requires a noise run summary")
+        );
+
+        // A valid single-point noise sweep: the stored PSD is 4.0
+        // V^2/Hz, so the density measure value is sqrt(4.0) = 2.0
+        // V/sqrt(Hz) -- the conversion, not the stored PSD itself.
+        let valid_signal = signal_summary("outputDensity", "V^2/Hz", &[1_000.0], &[4.0]);
+        let valid_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![valid_signal],
+        };
+        let mut valid = endpoint_test_summary("noise", None, Some(valid_sweep));
+        valid.noise = Some(endpoint_noise_block());
+        assert_eq!(noise_node_density(&valid, "out").unwrap(), 2.0);
+
+        // Missing node: any node other than the block's output node
+        // is unknown, including one named in a plain trace.
+        let error = noise_node_density(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), UNKNOWN_NOPE);
+
+        // A sweep carrying no `outputDensity` signal (here only the
+        // input-referred trace) is the same named unknown-node
+        // refusal: the density signal is the only read, never the
+        // input-referred one.
+        let referred_signal = signal_summary("inputReferred", "V^2/Hz", &[1_000.0], &[4.0]);
+        let referred_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![referred_signal],
+        };
+        let mut no_density = endpoint_test_summary("noise", None, Some(referred_sweep));
+        no_density.noise = Some(endpoint_noise_block());
+        let error = noise_node_density(&no_density, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "unknown node 'out' in noise sweep traces \
+             (expected output node 'out' with density signal 'outputDensity')"
+        );
+
+        // Empty trace for the output node.
+        let empty_signal = signal_summary("outputDensity", "V^2/Hz", &[], &[]);
+        assert_eq!(empty_signal.samples, 0);
+        let empty_sweep = SweepSummary {
+            points: 0,
+            sampled: 0,
+            start: 0.0,
+            stop: 0.0,
+            truncated: false,
+            signals: vec![empty_signal],
+        };
+        let mut empty = endpoint_test_summary("noise", None, Some(empty_sweep));
+        empty.noise = Some(endpoint_noise_block());
+        let error = noise_node_density(&empty, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "noise density trace for node 'out' ('outputDensity') is empty"
+        );
+
+        // A multi-point density trace (a real swept Noise run) is the
+        // named multi-point refusal: the helper invents no selection
+        // or interpolation among swept frequencies.
+        let multi_signal = signal_summary(
+            "outputDensity",
+            "V^2/Hz",
+            &[100.0, 1_000.0, 10_000.0],
+            &[9.0, 4.0, 1.0],
+        );
+        assert_eq!(multi_signal.samples, 3);
+        let multi_sweep = SweepSummary {
+            points: 3,
+            sampled: 3,
+            start: 100.0,
+            stop: 10_000.0,
+            truncated: false,
+            signals: vec![multi_signal],
+        };
+        let mut multi = endpoint_test_summary("noise", None, Some(multi_sweep));
+        multi.noise = Some(endpoint_noise_block());
+        let error = noise_node_density(&multi, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "noise density trace for node 'out' ('outputDensity') has 3 points; \
+             noise node density measure supports only single-frequency summaries \
+             (exactly one point)"
+        );
+
+        // A non-finite stored PSD (and a negative one, whose square
+        // root is not finite) is a named error, never a silently
+        // returned NaN.
+        for stored in [f64::NAN, -1.0] {
+            let failed_signal = signal_summary("outputDensity", "V^2/Hz", &[1_000.0], &[stored]);
+            let failed_sweep = SweepSummary {
+                points: 1,
+                sampled: 1,
+                start: 1_000.0,
+                stop: 1_000.0,
+                truncated: false,
+                signals: vec![failed_signal],
+            };
+            let mut failed = endpoint_test_summary("noise", None, Some(failed_sweep));
+            failed.noise = Some(endpoint_noise_block());
+            let error = noise_node_density(&failed, "out").unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+            assert_eq!(
+                error.message(),
+                "noise density for node 'out' is a non-finite value NaN"
+            );
+        }
     }
 
     /// RC low-pass (R = 1 k, C = 1 uF, tau = 1 ms) driven by a unit sine
