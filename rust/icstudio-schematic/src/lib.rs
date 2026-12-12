@@ -50,7 +50,7 @@ pub use symbol::{
     MAX_PIN_NAME_CHARS, MAX_PINS, MAX_SHAPES, MAX_TEXT_CHARS, PinAssignment, PinBinding,
     PinDirection, PinShape, SYMBOL_GRID, Symbol, SymbolCodec, SymbolConflict, SymbolError,
     SymbolPatch, SymbolPatchOp, SymbolPin, SymbolSaveError, SymbolShape, SymbolStore,
-    generate_symbol, symbol_from_pins,
+    generate_device_symbol, generate_symbol, import_device_symbols, symbol_from_pins,
 };
 
 /// Schematic, connectivity, or netlisting error with a human-readable message.

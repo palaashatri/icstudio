@@ -10,7 +10,14 @@
 //! [`GENERATED_BODY_MARGIN`] margin on all sides. Every generated pin has
 //! length [`GENERATED_PIN_LENGTH`] and shape [`PinShape::Line`].
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use icstudio_pdk::PrimitiveDevice;
+
+use super::codec::SymbolCodec;
 use super::ir::{PinDirection, PinShape, SYMBOL_GRID, Symbol, SymbolError, SymbolPin, SymbolShape};
+use super::store::SymbolStore;
 use crate::ir::Schematic;
 
 /// Anchor x of the right (`Output`) column, in database units.
@@ -123,4 +130,130 @@ pub fn generate_symbol(schematic: &Schematic) -> Result<Symbol, SymbolError> {
         .map(|port| (port.as_str(), schematic.port_direction(port)))
         .collect();
     symbol_from_pins(schematic.name(), &pins)
+}
+
+/// Generates the symbol for a primitive `device` from its terminals.
+///
+/// The symbol is named `device.name` verbatim and holds one pin per
+/// terminal, in `device.terminals` order, with each terminal direction
+/// converted through `From<TerminalDirection> for PinDirection`. Device
+/// metadata other than the name and terminals (kind, model, parameters,
+/// parameter definitions) does not appear in the symbol. Geometry follows
+/// [`symbol_from_pins`]: `Output` terminals anchor on the right column and
+/// every other direction on the left. The revision is zero.
+///
+/// Generation failures surface verbatim from [`symbol_from_pins`]: an
+/// invalid device or pin name, a duplicate terminal, or more than
+/// [`MAX_PINS`](super::MAX_PINS) terminals; a device with no terminals is
+/// refused with `symbol '<name>' has no pins`.
+pub fn generate_device_symbol(device: &PrimitiveDevice) -> Result<Symbol, SymbolError> {
+    let pins: Vec<(&str, PinDirection)> = device
+        .terminals
+        .iter()
+        .map(|terminal| {
+            (
+                terminal.name.as_str(),
+                PinDirection::from(terminal.direction),
+            )
+        })
+        .collect();
+    symbol_from_pins(&device.name, &pins)
+}
+
+/// Imports generated symbols for `devices` into the store at `root`.
+///
+/// All devices are pre-checked before anything is written:
+///
+/// 1. An empty `devices` slice is `Ok(vec![])` and touches nothing.
+/// 2. Duplicate device names are refused with
+///    `duplicate device name '<name>' in import` (the first duplicate in
+///    input order).
+/// 3. Every symbol is generated with [`generate_device_symbol`]; a
+///    generation failure aborts the import with that error verbatim. A
+///    device name that is not a safe symbol file name (the store's rule:
+///    a path separator, `.`, or `..`) is likewise refused before writes.
+/// 4. For each generated symbol whose name is already in
+///    [`SymbolStore::list`], the stored symbol is opened and compared
+///    against the generated one at the stored revision: the canonical
+///    [`SymbolCodec::serialize`] bytes of the opened symbol must equal
+///    those of `generated.with_revision(opened.revision())`. The codec is
+///    deterministic, so this byte equality is the semantic equality
+///    `generated.with_revision(opened.revision()) == opened`. Identical
+///    symbols are skipped. Differing symbols are collected (in input
+///    order) and refused together with
+///    `device symbols conflict with existing symbols in store: <names>`,
+///    listing every conflicting device name.
+///
+/// Only after the whole pre-check passes are new symbols saved, each as
+/// [`SymbolStore::save`] with expected revision 0 so the store assigns
+/// revision 1. Within this single call the pre-check makes validation and
+/// conflict failures write nothing; a failure of the store itself while
+/// writing later devices can still leave earlier ones saved, because the
+/// store has no multi-symbol transaction. Store failures from
+/// [`SymbolStore::list`], [`SymbolStore::open`], and
+/// [`SymbolStore::save`] surface verbatim as [`SymbolError`], which is
+/// why this function returns that type rather than a separate error type.
+///
+/// Returns the names of the newly imported devices in `devices` input
+/// order (not sorted), excluding identical existing symbols that were
+/// skipped.
+pub fn import_device_symbols(
+    devices: &[PrimitiveDevice],
+    root: &Path,
+) -> Result<Vec<String>, SymbolError> {
+    if devices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = BTreeSet::new();
+    for device in devices {
+        if !seen.insert(device.name.as_str()) {
+            return Err(SymbolError(format!(
+                "duplicate device name '{}' in import",
+                device.name
+            )));
+        }
+    }
+    // Generate (and file-name-check) everything before reading or writing
+    // the store, so a bad device aborts with nothing written.
+    let mut generated: Vec<Symbol> = Vec::with_capacity(devices.len());
+    for device in devices {
+        if device.name.contains('/')
+            || device.name.contains('\\')
+            || device.name == "."
+            || device.name == ".."
+        {
+            return Err(SymbolError(format!(
+                "symbol name '{}' is not a safe file name",
+                device.name
+            )));
+        }
+        generated.push(generate_device_symbol(device)?);
+    }
+    let existing_names: BTreeSet<String> = SymbolStore::list(root)?.into_iter().collect();
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut to_import: Vec<usize> = Vec::new();
+    for (index, (device, symbol)) in devices.iter().zip(&generated).enumerate() {
+        if existing_names.contains(&device.name) {
+            let opened = SymbolStore::open(root, &device.name)?;
+            let at_current_revision = symbol.clone().with_revision(opened.revision());
+            if SymbolCodec::serialize(&opened)? != SymbolCodec::serialize(&at_current_revision)? {
+                conflicts.push(device.name.clone());
+            }
+        } else {
+            to_import.push(index);
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(SymbolError(format!(
+            "device symbols conflict with existing symbols in store: {}",
+            conflicts.join(", ")
+        )));
+    }
+    let mut imported = Vec::with_capacity(to_import.len());
+    for index in to_import {
+        let symbol = &generated[index];
+        SymbolStore::save(root, 0, symbol)?;
+        imported.push(symbol.name().to_string());
+    }
+    Ok(imported)
 }
