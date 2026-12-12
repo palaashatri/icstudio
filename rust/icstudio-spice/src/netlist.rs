@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Instance, Netlist};
 
-use crate::{Circuit, DiodeModel, MosfetModel, SimError, VerilogAModule, Waveform};
+use crate::{
+    Circuit, Complex, DiodeModel, Element, MosfetModel, SimError, VerilogAModule, Waveform,
+};
 
 /// Parses a SPICE numeric literal with an optional scale suffix.
 ///
@@ -424,20 +426,40 @@ fn bind_instance(
         }
         DeviceKind::VoltageSource => {
             let (positive, negative) = (terminal(0)?, terminal(1)?);
+            let ac = source_ac_phasor(instance)?;
             match instance.parameters.get("waveform") {
                 Some(spec) => {
                     let waveform = parse_waveform(spec)?;
                     circuit.voltage_waveform(&instance.name, positive, negative, waveform);
+                    if let Some(ac) = ac {
+                        set_bound_source_ac(circuit, instance, ac)?;
+                    }
                 }
                 None if is_netlist_pwl(&instance.model_or_value) => {
                     // Generic netlist form `Vname n+ n- PWL(...)`: the value
                     // field itself carries the waveform.
                     let waveform = parse_netlist_pwl(&instance.model_or_value)?;
                     circuit.voltage_waveform(&instance.name, positive, negative, waveform);
+                    if let Some(ac) = ac {
+                        set_bound_source_ac(circuit, instance, ac)?;
+                    }
                 }
                 None => {
                     let value = parse_spice_value(&instance.model_or_value)?;
-                    circuit.voltage_source(&instance.name, positive, negative, value);
+                    match ac {
+                        Some(ac) => {
+                            circuit.voltage_source_ac(
+                                &instance.name,
+                                positive,
+                                negative,
+                                value,
+                                ac,
+                            );
+                        }
+                        None => {
+                            circuit.voltage_source(&instance.name, positive, negative, value);
+                        }
+                    }
                 }
             }
         }
@@ -448,10 +470,14 @@ fn bind_instance(
             // negative node, so `I1 out 0 1m` into a 1 kohm resistor to
             // ground gives +1 V at `out` in this engine's convention.
             let (positive, negative) = (terminal(0)?, terminal(1)?);
+            let ac = source_ac_phasor(instance)?;
             match instance.parameters.get("waveform") {
                 Some(spec) => {
                     let waveform = parse_waveform(spec)?;
                     circuit.current_waveform(&instance.name, positive, negative, waveform);
+                    if let Some(ac) = ac {
+                        set_bound_source_ac(circuit, instance, ac)?;
+                    }
                 }
                 None if is_netlist_pwl(&instance.model_or_value) => {
                     // Generic netlist form `Iname n+ n- PWL(...)`: the value
@@ -459,10 +485,26 @@ fn bind_instance(
                     // `parse_netlist_pwl` for the single-token caveat).
                     let waveform = parse_netlist_pwl(&instance.model_or_value)?;
                     circuit.current_waveform(&instance.name, positive, negative, waveform);
+                    if let Some(ac) = ac {
+                        set_bound_source_ac(circuit, instance, ac)?;
+                    }
                 }
                 None => {
                     let value = parse_spice_value(&instance.model_or_value)?;
-                    circuit.current_source(&instance.name, positive, negative, value);
+                    match ac {
+                        Some(ac) => {
+                            circuit.current_source_ac(
+                                &instance.name,
+                                positive,
+                                negative,
+                                value,
+                                ac,
+                            );
+                        }
+                        None => {
+                            circuit.current_source(&instance.name, positive, negative, value);
+                        }
+                    }
                 }
             }
         }
@@ -497,6 +539,119 @@ fn bind_instance(
         }
     }
     Ok(())
+}
+
+/// The AC phasor named by a voltage/current source instance's `ac` and
+/// optional `acphase` parameters, or `None` when `ac` is absent.
+///
+/// This is the standard SPICE AC-source specification: `ac` is the phasor
+/// magnitude and `acphase` its phase in degrees. Both values go through
+/// [`parse_spice_value`], like every other value in this binder, so SPICE
+/// suffix scaling applies (`ac=1m` is a 1e-3 phasor); the usual spelling is
+/// a plain number. Any finite magnitude is accepted, including a negative
+/// one (standard SPICE: a negative magnitude is a 180-degree phase flip,
+/// which [`Complex::polar`] represents directly). [`Complex::polar`] takes
+/// its angle in radians, so the degree value is converted here.
+///
+/// `acphase` without `ac` is a named error, not silently dropped: phase is
+/// a known parameter of this pair -- unlike the unrelated parameter names
+/// a binder kind ignores, following the `bind_diode` `area` precedent --
+/// and a magnitude-less phase would otherwise hide exactly the
+/// silently-zero AC excitation this binding exists to prevent. When `ac`
+/// is absent the caller keeps the historical `Complex::ZERO` phasor,
+/// identically to before, and any waveform branch still drives transient
+/// from its waveform while AC reads this phasor: the element carries both.
+fn source_ac_phasor(instance: &Instance) -> Result<Option<Complex>, SimError> {
+    let raw_ac = source_parameter(instance, "ac");
+    let raw_phase = source_parameter(instance, "acphase");
+    let Some(raw_ac) = raw_ac else {
+        return match raw_phase {
+            None => Ok(None),
+            Some(raw_phase) => Err(SimError(format!(
+                "instance '{}' source parameter 'acphase' value '{raw_phase}' requires an 'ac' magnitude parameter",
+                instance.name
+            ))),
+        };
+    };
+    let magnitude = parse_spice_value(raw_ac).map_err(|error| {
+        SimError(format!(
+            "instance '{}' source parameter 'ac' value '{raw_ac}' is invalid: {error}",
+            instance.name
+        ))
+    })?;
+    if !magnitude.is_finite() {
+        return Err(SimError(format!(
+            "instance '{}' source parameter 'ac' must be finite, got '{raw_ac}'",
+            instance.name
+        )));
+    }
+    let degrees = match raw_phase {
+        None => 0.0,
+        Some(raw_phase) => {
+            let degrees = parse_spice_value(raw_phase).map_err(|error| {
+                SimError(format!(
+                    "instance '{}' source parameter 'acphase' value '{raw_phase}' is invalid: {error}",
+                    instance.name
+                ))
+            })?;
+            if !degrees.is_finite() {
+                return Err(SimError(format!(
+                    "instance '{}' source parameter 'acphase' must be finite, got '{raw_phase}'",
+                    instance.name
+                )));
+            }
+            degrees
+        }
+    };
+    let phasor = Complex::polar(magnitude, degrees.to_radians());
+    if !phasor.re.is_finite() || !phasor.im.is_finite() {
+        return Err(SimError(format!(
+            "instance '{}' source parameter 'ac' value '{raw_ac}' with 'acphase' value '{}' is not a finite phasor",
+            instance.name,
+            raw_phase.unwrap_or("0")
+        )));
+    }
+    Ok(Some(phasor))
+}
+
+/// The raw `ac`/`acphase` parameter of a source instance, if present. The
+/// lookup is case-insensitive (SPICE parameter names are), with an exact
+/// key winning over a differently-cased duplicate -- the same rule as
+/// [`diode_area`].
+fn source_parameter<'a>(instance: &'a Instance, name: &str) -> Option<&'a str> {
+    instance
+        .parameters
+        .get(name)
+        .map(String::as_str)
+        .or_else(|| {
+            instance
+                .parameters
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        })
+}
+
+/// Sets the AC phasor on the source element just pushed by a `*_waveform`
+/// constructor (those constructors take no phasor and leave
+/// `Complex::ZERO`). The element is the last one pushed: the waveform
+/// constructors push exactly that element, and nothing runs between the
+/// push and this call.
+fn set_bound_source_ac(
+    circuit: &mut Circuit,
+    instance: &Instance,
+    ac: Complex,
+) -> Result<(), SimError> {
+    match circuit.elements_mut().last_mut() {
+        Some(Element::VoltageSource { ac: slot, .. } | Element::CurrentSource { ac: slot, .. }) => {
+            *slot = ac;
+            Ok(())
+        }
+        _ => Err(SimError(format!(
+            "instance '{}' source was not bound as a voltage or current source",
+            instance.name
+        ))),
+    }
 }
 
 /// Binds one `D` instance: anode/cathode are terminals 0/1 (SPICE order),
