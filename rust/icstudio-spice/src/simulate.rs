@@ -28,8 +28,8 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetModel, NoiseResult, PssOptions, SimError, SolverKind, TransientSolution, VerilogAModule,
-    from_netlist, from_netlist_with_model_package,
+    MosfetModel, NoiseResult, PacOptions, PacSolution, PssOptions, SimError, SolverKind,
+    TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -122,6 +122,49 @@ pub enum Analysis {
         /// Number of frequency points.
         points: usize,
     },
+    /// Periodic AC (PAC): the small-signal sideband response about
+    /// the harmonic-balance periodic steady state at the LO period
+    /// (`1/period`, exactly as in [`Self::Hb`]), for the input
+    /// frequencies log-spaced over
+    /// `start_frequency..=stop_frequency` (`points` points, through
+    /// the core's `ac_frequencies`). For each input frequency the
+    /// response is solved at the sidebands `f_in + k*f0`,
+    /// `k = -H..=H` (the core [`crate::PacOptions`] cap `H` in
+    /// `1..=10` applies, with the derived sample count
+    /// `M = 3 * (2H + 1)` not stored or folded separately).
+    ///
+    /// Experiments are deferred (Phase 1): no
+    /// experiment/measurement surface is wired to PAC runs in this
+    /// slice, only the analysis, its bounded PAC summary block, its
+    /// summary sweep, and its persisted result set. The summary
+    /// sweep is a `k = 0` preview only (`<node>|mag|` signals, the
+    /// AC precedent, under the [`MAX_SUMMARY_SIGNALS`] cap); the
+    /// persisted result set carries the full sideband contract
+    /// (`<node>|sb{k:+}|mag|` for every node and sideband). The
+    /// single-point (64 input frequencies), graded work, and
+    /// DC-crossing caps are inherited from
+    /// [`crate::PacOptions::validate`] and surface as named errors;
+    /// the sideband tail ratios are reported, not gated (the spike
+    /// S4 decision), in both the PAC and the underlying HB ratios.
+    Pac {
+        /// LO period in seconds (the HB trajectory period).
+        period: f64,
+        /// Number of retained sidebands each way, `H` (1..=10,
+        /// enforced by the core PAC validation at run time).
+        harmonics: usize,
+        /// Named independent source element driven with a unit
+        /// phasor in the `k = 0` block. The empty string selects
+        /// the first independent source element in the bound
+        /// circuit (filled in by `resolve`, like the noise input
+        /// source default).
+        input_source: String,
+        /// First input frequency in hertz.
+        start_frequency: f64,
+        /// Last input frequency in hertz.
+        stop_frequency: f64,
+        /// Number of input-frequency points.
+        points: usize,
+    },
     /// Small-signal noise sweep at the operating point.
     Noise {
         /// First frequency in hertz.
@@ -149,6 +192,7 @@ impl Analysis {
             Analysis::PssAutonomous { .. } => "pss-auto",
             Analysis::Hb { .. } => "hb",
             Analysis::Ac { .. } => "ac",
+            Analysis::Pac { .. } => "pac",
             Analysis::Noise { .. } => "noise",
         }
     }
@@ -202,6 +246,20 @@ impl Analysis {
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency)
             ),
+            Analysis::Pac {
+                period,
+                harmonics,
+                input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            } => format!(
+                "analysis: pac period={} harmonics={harmonics} input={input_source} \
+                 start={} stop={} points={points}\n",
+                canonical_number(*period),
+                canonical_number(*start_frequency),
+                canonical_number(*stop_frequency)
+            ),
             Analysis::Noise {
                 start_frequency,
                 stop_frequency,
@@ -220,65 +278,121 @@ impl Analysis {
 
     /// Fills in the defaults that need the loaded circuit: the noise output
     /// node (the first non-ground node) and input source (the first
-    /// independent source), and rejects names the circuit does not have.
+    /// independent source), and the PAC input source (an empty
+    /// `input_source` selects the first independent source), and
+    /// rejects names the circuit does not have.
     ///
     /// Every surface goes through this, so an omitted default and an explicit
     /// value produce the same analysis, and therefore the same run id.
     fn resolve(&self, circuit: &Circuit) -> Result<Analysis, SimulationError> {
-        let Analysis::Noise {
-            start_frequency,
-            stop_frequency,
-            points,
-            output_node,
-            input_source,
-        } = self
-        else {
-            return Ok(self.clone());
-        };
-        let output_node = match output_node {
-            Some(node) => node.clone(),
-            None => circuit.node_names().get(1).cloned().ok_or_else(|| {
-                SimulationError::runtime("noise analysis needs a non-ground node")
-            })?,
-        };
-        if !circuit.node_names().contains(&output_node) {
-            return Err(SimulationError::runtime(format!(
-                "unknown output node '{output_node}'"
-            )));
-        }
-        let independent = |element: &Element| match element {
-            Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
-                Some(name.clone())
+        match self {
+            Analysis::Pac {
+                period,
+                harmonics,
+                input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            } => Ok(Analysis::Pac {
+                period: *period,
+                harmonics: *harmonics,
+                input_source: resolve_pac_input_source(circuit, input_source)?,
+                start_frequency: *start_frequency,
+                stop_frequency: *stop_frequency,
+                points: *points,
+            }),
+            Analysis::Noise {
+                start_frequency,
+                stop_frequency,
+                points,
+                output_node,
+                input_source,
+            } => {
+                let output_node = match output_node {
+                    Some(node) => node.clone(),
+                    None => circuit.node_names().get(1).cloned().ok_or_else(|| {
+                        SimulationError::runtime("noise analysis needs a non-ground node")
+                    })?,
+                };
+                if !circuit.node_names().contains(&output_node) {
+                    return Err(SimulationError::runtime(format!(
+                        "unknown output node '{output_node}'"
+                    )));
+                }
+                let independent = |element: &Element| match element {
+                    Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                let input_source = match input_source {
+                    Some(source) => source.clone(),
+                    None => circuit
+                        .elements()
+                        .iter()
+                        .find_map(independent)
+                        .ok_or_else(|| {
+                            SimulationError::runtime("noise analysis needs an independent source")
+                        })?,
+                };
+                if !circuit
+                    .elements()
+                    .iter()
+                    .any(|element| independent(element).as_deref() == Some(input_source.as_str()))
+                {
+                    return Err(SimulationError::runtime(format!(
+                        "unknown independent source '{input_source}'"
+                    )));
+                }
+                Ok(Analysis::Noise {
+                    start_frequency: *start_frequency,
+                    stop_frequency: *stop_frequency,
+                    points: *points,
+                    output_node: Some(output_node),
+                    input_source: Some(input_source),
+                })
             }
-            _ => None,
-        };
-        let input_source = match input_source {
-            Some(source) => source.clone(),
-            None => circuit
-                .elements()
-                .iter()
-                .find_map(independent)
-                .ok_or_else(|| {
-                    SimulationError::runtime("noise analysis needs an independent source")
-                })?,
-        };
-        if !circuit
+            _ => Ok(self.clone()),
+        }
+    }
+}
+
+/// The PAC input source of a bound circuit: `input_source` when it
+/// names an independent source element, or — when it is empty (the
+/// documented default, mirroring the noise `input_source` default
+/// in [`Analysis::resolve`]) — the first independent source element
+/// in element order. Every failure is a named runtime error in the
+/// noise voice: no independent source at all, or a name that is not
+/// an independent source element.
+fn resolve_pac_input_source(
+    circuit: &Circuit,
+    input_source: &str,
+) -> Result<String, SimulationError> {
+    let independent = |element: &Element| match element {
+        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    let resolved = if input_source.trim().is_empty() {
+        circuit
             .elements()
             .iter()
-            .any(|element| independent(element).as_deref() == Some(input_source.as_str()))
-        {
-            return Err(SimulationError::runtime(format!(
-                "unknown independent source '{input_source}'"
-            )));
-        }
-        Ok(Analysis::Noise {
-            start_frequency: *start_frequency,
-            stop_frequency: *stop_frequency,
-            points: *points,
-            output_node: Some(output_node),
-            input_source: Some(input_source),
-        })
+            .find_map(independent)
+            .ok_or_else(|| SimulationError::runtime("pac analysis needs an independent source"))?
+    } else {
+        input_source.to_string()
+    };
+    if !circuit
+        .elements()
+        .iter()
+        .any(|element| independent(element).as_deref() == Some(resolved.as_str()))
+    {
+        return Err(SimulationError::runtime(format!(
+            "unknown independent source '{resolved}'"
+        )));
     }
+    Ok(resolved)
 }
 
 /// `-0` and `0` are the same operating point, so they format alike.
@@ -426,6 +540,39 @@ impl SimulationRequest {
     /// `harmonics` harmonics of `period` (seconds).
     pub fn hb(schematic_name: impl Into<String>, period: f64, harmonics: usize) -> Self {
         Self::new(schematic_name, Analysis::Hb { period, harmonics })
+    }
+
+    /// A periodic-AC (PAC) request: the small-signal sideband
+    /// response (`k = -harmonics..=harmonics`) about the HB
+    /// trajectory at `period` (seconds), driven by the named
+    /// independent source `input_source` with a unit phasor, swept
+    /// log-spaced over `start_frequency..=stop_frequency` at
+    /// `points` input frequencies. An empty `input_source` selects
+    /// the first independent source element of the bound circuit
+    /// (the documented default, filled in by `resolve` before the
+    /// run identity is hashed, so the default and the explicit
+    /// name are the same run).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pac(
+        schematic_name: impl Into<String>,
+        period: f64,
+        harmonics: usize,
+        input_source: impl Into<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Pac {
+                period,
+                harmonics,
+                input_source: input_source.into(),
+                start_frequency,
+                stop_frequency,
+                points,
+            },
+        )
     }
 
     /// A noise-sweep request with the default output node and input source.
@@ -764,6 +911,45 @@ pub struct HbSummary {
     pub tail_ratio: f64,
 }
 
+/// Bounded PAC counters of a periodic-AC run.
+///
+/// Only the LO period, harmonic count, the resolved input source,
+/// and the convergence counters are carried: no per-sideband data
+/// leaves the engine through a summary (the `k = 0` magnitudes are
+/// in the sweep summary preview and, when persisted, every
+/// sideband is in the result set). The `residual_ratio`/
+/// `tail_ratio` pair is the PAC block acceptance; the `hb_*`
+/// fields describe the harmonic-balance trajectory that was
+/// linearized about. Both tail ratios are reported, not gated
+/// (the spike S4 decision).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacSummary {
+    /// LO period in seconds.
+    pub period: f64,
+    /// Number of retained sidebands each way, `H`.
+    pub harmonics: usize,
+    /// Time samples per period of the HB trajectory,
+    /// `M = 3 * (2H + 1)` (derived from `harmonics` by the core
+    /// solver, reported here for convenience).
+    pub samples_per_period: usize,
+    /// Resolved input source driven with a unit phasor.
+    pub input_source: String,
+    /// Final weighted PAC block residual ratio, maximum over the
+    /// input frequencies (at most one on acceptance).
+    pub residual_ratio: f64,
+    /// PAC sideband tail ratio, maximum over the input frequencies
+    /// (reported, not gated).
+    pub tail_ratio: f64,
+    /// Accepted block Newton updates of the underlying HB
+    /// trajectory, summed over its continuation stages.
+    pub hb_newton_iterations: usize,
+    /// Final weighted HB residual ratio (at most one on
+    /// convergence).
+    pub hb_residual_ratio: f64,
+    /// HB highest-retained-harmonic tail ratio (reported).
+    pub hb_tail_ratio: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationSummary {
     analysis: String,
@@ -774,6 +960,7 @@ pub struct SimulationSummary {
     adaptive: Option<AdaptiveSummary>,
     pss: Option<PssSummary>,
     hb: Option<HbSummary>,
+    pac: Option<PacSummary>,
     iterations: usize,
     converged: bool,
     warning: Option<String>,
@@ -784,8 +971,8 @@ pub struct SimulationSummary {
 }
 
 impl SimulationSummary {
-    /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `hb`, `ac`, or
-    /// `noise`).
+    /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `hb`, `ac`,
+    /// `pac`, or `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -823,6 +1010,11 @@ impl SimulationSummary {
     /// HB counters, for a harmonic-balance run only.
     pub fn hb(&self) -> Option<&HbSummary> {
         self.hb.as_ref()
+    }
+
+    /// PAC counters, for a periodic-AC run only.
+    pub fn pac(&self) -> Option<&PacSummary> {
+        self.pac.as_ref()
     }
 
     /// Newton iterations spent by the analysis (the operating-point solve for
@@ -960,10 +1152,29 @@ impl SimulationSummary {
                     ),
                     None => String::new(),
                 };
+                // Emitted only for PAC runs, so every legacy summary JSON
+                // stays byte-identical.
+                let pac = match &self.pac {
+                    Some(pac) => format!(
+                        ",\"pac\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\
+\"inputSource\":\"{}\",\"residualRatio\":{},\"tailRatio\":{},\"hbNewtonIterations\":{},\
+\"hbResidualRatio\":{},\"hbTailRatio\":{}}}",
+                        format_voltage(pac.period),
+                        pac.harmonics,
+                        pac.samples_per_period,
+                        escape(&pac.input_source),
+                        format_voltage(pac.residual_ratio),
+                        format_voltage(pac.tail_ratio),
+                        pac.hb_newton_iterations,
+                        format_voltage(pac.hb_residual_ratio),
+                        format_voltage(pac.hb_tail_ratio)
+                    ),
+                    None => String::new(),
+                };
                 let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
                 format!(
                     "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
-\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{noise},\"signals\":[{}]{persisted}}}",
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{pac}{noise},\"signals\":[{}]{persisted}}}",
                     escape(&self.analysis),
                     escape(&self.run_id),
                     sweep.points,
@@ -1491,6 +1702,23 @@ fn sample_indices(len: usize, maximum: usize) -> Vec<usize> {
     (0..kept)
         .map(|index| ((index as f64) * ((len - 1) as f64) / ((kept - 1) as f64)).round() as usize)
         .collect()
+}
+
+/// The unit of a PAC sideband magnitude for the probe `source`:
+/// `V` for a voltage-source probe (the unit phasor is in volts),
+/// `V/A` for a current-source probe (the unit phasor is in
+/// amperes). The probe element kind comes from the bound circuit;
+/// `periodic_ac` has already rejected a non-source probe by name,
+/// so the fallback is unreachable on a successful run.
+fn pac_probe_unit(circuit: &Circuit, source: &str) -> &'static str {
+    for element in circuit.elements() {
+        match element {
+            Element::VoltageSource { name, .. } if name == source => return "V",
+            Element::CurrentSource { name, .. } if name == source => return "V/A",
+            _ => {}
+        }
+    }
+    "V"
 }
 
 /// The unit of a noise density referred to `source`: V^2/Hz for a voltage
@@ -2456,6 +2684,7 @@ fn run_bound(
         adaptive: None,
         pss: None,
         hb: None,
+        pac: None,
         iterations: 0,
         converged: true,
         warning: None,
@@ -2716,6 +2945,65 @@ fn run_bound(
                 stored = Some(waveforms.result_set(manifest.clone())?);
             }
         }
+        Analysis::Pac {
+            period,
+            harmonics,
+            input_source,
+            start_frequency,
+            stop_frequency,
+            points,
+        } => {
+            // Periodic AC about the HB trajectory at these options
+            // (library HB budgets; the run's accuracy mode threads
+            // into the core solve). The input source is resolved
+            // here with the `resolve` pattern as well as in
+            // `Analysis::resolve`: entry points resolve before
+            // dispatch, so this is idempotent there, and a direct
+            // `run_bound` caller naming no source (or an unknown
+            // one) still gets the documented default (the first
+            // independent source) or the named unknown-source
+            // rejection. The input frequencies are the AC sweep's
+            // log-spaced vector; the single-point (64), graded
+            // work, and DC-crossing caps are inherited from
+            // `PacOptions::validate` inside `periodic_ac` and
+            // surface by name. PAC measure experiments are
+            // deferred (Phase 1): no experiment wiring reaches
+            // this arm. The summary sweep is the `k = 0` preview
+            // only (`<node>|mag|` signals, the AC precedent, under
+            // the `MAX_SUMMARY_SIGNALS` cap); the persisted result
+            // set carries the full sideband contract (see
+            // `pac_persisted_signals`).
+            let input_source = resolve_pac_input_source(circuit, input_source)?;
+            let input_frequencies =
+                crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
+            let options = PacOptions {
+                period: *period,
+                harmonics: *harmonics,
+                input_source: input_source.clone(),
+                input_frequencies,
+            };
+            let solution = circuit.periodic_ac(&options, accuracy)?;
+            let unit = pac_probe_unit(circuit, &input_source);
+            summary.iterations = solution.hb_newton_iterations;
+            summary.pac = Some(PacSummary {
+                period: solution.period,
+                harmonics: solution.harmonics,
+                samples_per_period: solution.samples_per_period,
+                input_source,
+                residual_ratio: solution.residual_ratio,
+                tail_ratio: solution.tail_ratio,
+                hb_newton_iterations: solution.hb_newton_iterations,
+                hb_residual_ratio: solution.hb_residual_ratio,
+                hb_tail_ratio: solution.hb_tail_ratio,
+            });
+            summary.sweep = Some(pac_k0_summary(&solution, unit));
+            if persist {
+                stored = Some(ResultSet::new(
+                    manifest.clone(),
+                    pac_persisted_signals(&solution, unit),
+                )?);
+            }
+        }
         Analysis::Ac {
             start_frequency,
             stop_frequency,
@@ -2838,6 +3126,80 @@ fn result_set_summary(results: &ResultSet) -> SweepSummary {
         truncated,
         signals,
     }
+}
+
+/// Sweep summary of a PAC analysis: the `k = 0` preview only.
+///
+/// One `<node>|mag|` signal per non-ground node (the AC precedent)
+/// over the input-frequency axis, holding the `k = 0` sideband
+/// magnitudes, under the [`MAX_SUMMARY_SIGNALS`] cap — the
+/// transient-summary conversion adapted to a frequency axis. The
+/// summary sweep is a bounded preview, not the contract: the
+/// persisted result set carries every sideband (see
+/// `pac_persisted_signals`), while this preview drops them.
+fn pac_k0_summary(solution: &PacSolution, unit: &str) -> SweepSummary {
+    let mut signals = Vec::new();
+    let mut truncated = false;
+    if let Some(k_index) = solution
+        .sideband_offsets
+        .iter()
+        .position(|&offset| offset == 0)
+    {
+        for (node_index, node) in solution.nodes.iter().enumerate().skip(1) {
+            if signals.len() == MAX_SUMMARY_SIGNALS {
+                truncated = true;
+                break;
+            }
+            let values: Vec<f64> = solution
+                .values
+                .iter()
+                .map(|per_frequency| per_frequency[k_index][node_index].magnitude())
+                .collect();
+            let signal = signal_summary(
+                &format!("{node}|mag|"),
+                unit,
+                &solution.input_frequencies,
+                &values,
+            );
+            truncated |= signal.preview.len() < signal.samples;
+            signals.push(signal);
+        }
+    }
+    SweepSummary {
+        points: solution.input_frequencies.len(),
+        sampled: solution.input_frequencies.len().min(MAX_SUMMARY_POINTS),
+        start: solution.input_frequencies.first().copied().unwrap_or(0.0),
+        stop: solution.input_frequencies.last().copied().unwrap_or(0.0),
+        truncated,
+        signals,
+    }
+}
+
+/// The persisted PAC signals: the full sideband contract.
+///
+/// One `<node>|sb{k:+}|mag|` signal per non-ground node and
+/// sideband offset `k` (ground excluded, as in
+/// [`PacSolution::nodes`]), over the input-frequency axis, holding
+/// `|values[f][k][node]|` per input frequency `f`. The format
+/// signs every offset, so `k = 0` reads `sb+0`.
+fn pac_persisted_signals(solution: &PacSolution, unit: &str) -> Vec<Signal> {
+    let mut signals = Vec::new();
+    for (node_index, node) in solution.nodes.iter().enumerate().skip(1) {
+        for (k_index, offset) in solution.sideband_offsets.iter().enumerate() {
+            let values: Vec<f64> = solution
+                .values
+                .iter()
+                .map(|per_frequency| per_frequency[k_index][node_index].magnitude())
+                .collect();
+            signals.push(Signal {
+                name: format!("{node}|sb{offset:+}|mag|"),
+                unit: unit.to_string(),
+                axis: solution.input_frequencies.clone(),
+                values,
+            });
+        }
+    }
+    signals
 }
 
 /// Sweep summary of a noise analysis: output and input-referred densities.
@@ -3935,6 +4297,7 @@ mod tests {
             adaptive: None,
             pss,
             hb: None,
+            pac: None,
             iterations: 0,
             converged: true,
             warning: None,
@@ -5471,6 +5834,671 @@ mod tests {
                 "{error}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// RC low-pass (R = 1 k, C = 1 uF, tau = 1 ms) with a 1 kHz LO
+    /// sine (`VLO`, period 1 ms) and a distinct probe voltage source
+    /// `VPROBE` in series between the LO node and the network input:
+    /// a plain 0 V DC source in the PAC circuit, a unit AC phasor in
+    /// the AC-reference circuit (`probe_ac`), so the `k = 0` PAC
+    /// block must reproduce `Circuit::ac` on the reference circuit.
+    /// The circuit is LTI, so every `k != 0` sideband must vanish.
+    fn pac_rc_sine_circuit(probe_ac: bool) -> (Circuit, f64) {
+        let period = 1.0e-3;
+        let mut circuit = Circuit::new();
+        let lo = circuit.node("lo");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            "VLO",
+            lo,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        if probe_ac {
+            circuit.voltage_source_ac("VPROBE", lo, input, 0.0, crate::Complex::real(1.0));
+        } else {
+            circuit.voltage_source("VPROBE", lo, input, 0.0);
+        }
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-6);
+        (circuit, period)
+    }
+
+    fn pac_test_analysis(period: f64) -> Analysis {
+        pac_test_analysis_for(period, "VPROBE")
+    }
+
+    fn pac_test_analysis_for(period: f64, input_source: &str) -> Analysis {
+        Analysis::Pac {
+            period,
+            harmonics: 1,
+            input_source: input_source.to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+        }
+    }
+
+    fn endpoint_pac_block() -> PacSummary {
+        PacSummary {
+            period: 1e-3,
+            harmonics: 1,
+            samples_per_period: 9,
+            input_source: "VPROBE".to_string(),
+            residual_ratio: 0.5,
+            tail_ratio: 0.25,
+            hb_newton_iterations: 3,
+            hb_residual_ratio: 0.125,
+            hb_tail_ratio: 0.0625,
+        }
+    }
+
+    #[test]
+    fn pac_identity_folds_all_fields_not_the_derived_frequency_list() {
+        let variant = |period: f64,
+                       harmonics: usize,
+                       input_source: &str,
+                       start_frequency: f64,
+                       stop_frequency: f64,
+                       points: usize| {
+            Analysis::Pac {
+                period,
+                harmonics,
+                input_source: input_source.to_string(),
+                start_frequency,
+                stop_frequency,
+                points,
+            }
+        };
+        let analysis = variant(1e-3, 1, "VPROBE", 300.0, 1700.0, 2);
+        assert_eq!(analysis.name(), "pac");
+        // The exact fold: every stored field, and nothing derived.
+        // The log-spaced frequency list itself is a pure function of
+        // start/stop/points (the core `ac_frequencies`), so folding
+        // the three sweep fields folds the list exactly; the
+        // derived sample count `3 * (2H + 1)` is not folded either.
+        assert_eq!(
+            analysis.identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE start=300 stop=1700 points=2\n"
+        );
+        assert!(!analysis.identity_text().contains("frequencies"));
+        assert!(!analysis.identity_text().contains("samples"));
+        assert!(!analysis.identity_text().contains("9"));
+
+        // Each field differing folds differently (and therefore
+        // hashes to a different run id); the identical analysis
+        // folds alike.
+        let others = [
+            variant(2e-3, 1, "VPROBE", 300.0, 1700.0, 2),
+            variant(1e-3, 2, "VPROBE", 300.0, 1700.0, 2),
+            variant(1e-3, 1, "VLO", 300.0, 1700.0, 2),
+            variant(1e-3, 1, "", 300.0, 1700.0, 2),
+            variant(1e-3, 1, "VPROBE", 301.0, 1700.0, 2),
+            variant(1e-3, 1, "VPROBE", 300.0, 1701.0, 2),
+            variant(1e-3, 1, "VPROBE", 300.0, 1700.0, 3),
+        ];
+        let base = "model-package: open_demo_level1\n";
+        let run = |text: &str| run_identity("pacrc", "pac", &format!("{base}{text}"));
+        for other in &others {
+            assert_ne!(analysis.identity_text(), other.identity_text(), "{other:?}");
+            assert_ne!(
+                run(&analysis.identity_text()),
+                run(&other.identity_text()),
+                "{other:?}"
+            );
+        }
+        assert_eq!(analysis.identity_text(), analysis.identity_text());
+        // PAC does not collide with HB at the same period/harmonics.
+        assert_ne!(
+            analysis.identity_text(),
+            Analysis::Hb {
+                period: 1e-3,
+                harmonics: 1,
+            }
+            .identity_text()
+        );
+
+        // The builder mirrors `hb()`: same defaults, PAC analysis
+        // only, and the generic setters chain onto it.
+        let request = SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2);
+        assert_eq!(request.schematic_name, "pacrc");
+        assert_eq!(request.analysis, analysis);
+        assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
+        assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
+        assert!(!request.persist);
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.temperature_k, None);
+        assert!(request.with_persist(true).persist);
+        // An empty builder input source is carried as the empty
+        // string (the documented default); `resolve` fills it.
+        let defaulted = SimulationRequest::pac("pacrc", 1e-3, 1, "", 300.0, 1700.0, 2);
+        assert_eq!(defaulted.analysis, variant(1e-3, 1, "", 300.0, 1700.0, 2));
+    }
+
+    #[test]
+    fn pac_json_block_is_absent_from_legacy_summaries_and_present_for_pac() {
+        // `endpoint_test_summary` carries `pac: None`, exactly as
+        // every non-PAC run_bound arm does, so its legacy shapes
+        // must emit no pac block (legacy JSON byte-identical).
+        let op = endpoint_test_summary("op", None, None);
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        for summary in [&op, &tran, &pss, &hb] {
+            assert!(
+                !summary.to_json().contains("\"pac\":{"),
+                "legacy {} JSON gained a pac block: {}",
+                summary.analysis(),
+                summary.to_json()
+            );
+            assert!(summary.pac().is_none());
+        }
+        // The op shape is pinned byte-for-byte at its legacy form
+        // (unmodified by the pac block).
+        assert_eq!(
+            op.to_json(),
+            "{\"analysis\":\"op\",\"runId\":\"endpoint-test\",\"accuracy\":\
+             {\"mode\":\"moderate\",\"reltol\":1.00000e-6,\"abstol\":1.00000e-9,\
+             \"vntol\":1.00000e-9,\"maxIterations\":200},\"iterations\":0,\
+             \"converged\":true,\"solver\":\"dense\",\"nodeVoltages\":[]}"
+        );
+        // The HB block still appears for hb and only for hb.
+        assert!(hb.to_json().contains("\"hb\":{"));
+        assert!(!tran.to_json().contains("\"hb\":"));
+
+        // A PAC summary emits exactly one pac block, with the
+        // HB-style key naming.
+        let mut pac = endpoint_test_summary("pac", None, Some(sweep()));
+        pac.pac = Some(endpoint_pac_block());
+        let json = pac.to_json();
+        assert!(
+            json.contains(
+                "\"pac\":{\"period\":0.001,\"harmonics\":1,\"samplesPerPeriod\":9,\
+                 \"inputSource\":\"VPROBE\",\"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("\"hb\":{"), "{json}");
+        assert!(pac.pac().is_some());
+    }
+
+    #[test]
+    fn pac_resolve_defaults_empty_input_source_to_the_first_source() {
+        let (circuit, period) = pac_rc_sine_circuit(false);
+        // The first independent source in element order is `VLO`
+        // (the LO sine), ahead of the distinct probe `VPROBE`.
+        let resolved = pac_test_analysis_for(period, "").resolve(&circuit).unwrap();
+        assert_eq!(resolved, pac_test_analysis_for(period, "VLO"));
+        // The defaulted run and the explicit-`VLO` run are the same
+        // analysis, hence the same run id.
+        assert_eq!(
+            resolved.identity_text(),
+            pac_test_analysis_for(period, "VLO").identity_text()
+        );
+        // An explicit valid probe is kept unchanged.
+        assert_eq!(
+            pac_test_analysis(period).resolve(&circuit).unwrap(),
+            pac_test_analysis(period)
+        );
+        // Unknown names — and names of non-source elements — are
+        // named errors in the noise voice, never silently replaced.
+        for unknown in ["NOPE", "R1"] {
+            let error = pac_test_analysis_for(period, unknown)
+                .resolve(&circuit)
+                .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert_eq!(
+                error.message(),
+                format!("unknown independent source '{unknown}'")
+            );
+        }
+        // No independent source at all: the empty default has
+        // nothing to select.
+        let mut sourceless = Circuit::new();
+        let a = sourceless.node("a");
+        let ground = sourceless.ground();
+        sourceless.resistor("R1", a, ground, 1_000.0);
+        let error = pac_test_analysis_for(period, "")
+            .resolve(&sourceless)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert_eq!(error.message(), "pac analysis needs an independent source");
+    }
+
+    #[test]
+    fn pac_run_bound_defaults_an_empty_input_source_to_the_first_source() {
+        // Direct `run_bound` dispatch (entry points resolve first;
+        // the arm resolves idempotently too): an empty input source
+        // runs against the first independent source, `VLO`.
+        let root = package_unique_temp();
+        let (circuit, period) = pac_rc_sine_circuit(false);
+        let analysis = pac_test_analysis_for(period, "");
+        let summary =
+            run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, false).unwrap();
+        let counters = summary.pac().expect("pac counters");
+        assert_eq!(counters.input_source, "VLO");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_run_bound_lti_matches_ac_and_persists_every_sideband() {
+        // GMIN-derived band (mirroring `tests/pac.rs` S1): the PAC
+        // linear stamps include the `GMIN = 1e-12` S shunt on every
+        // node while `Circuit::ac` stamps no GMIN; against the
+        // fixture's ~1e-3 S branch admittances and O(1) V phasors
+        // that perturbs a coefficient by ~1e-9, and dense-LU
+        // roundoff at this size is orders below. Asserted band 5e-9.
+        const BAND: f64 = 5.0e-9;
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pac-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .unwrap();
+        let (circuit, period) = pac_rc_sine_circuit(false);
+        let analysis = pac_test_analysis(period);
+        let summary = run_bound(
+            &root,
+            &circuit,
+            "pac-canonical",
+            "pacrc",
+            "open_demo_level1",
+            &analysis,
+            AccuracyMode::Conservative,
+            true,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        println!("pac summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pac");
+        assert!(summary.hb().is_none());
+        assert!(summary.pss().is_none());
+        assert!(summary.noise().is_none());
+        let counters = summary.pac().expect("pac counters");
+        assert!((counters.period - period).abs() <= 1e-12 * period);
+        assert_eq!(counters.harmonics, 1);
+        assert_eq!(
+            counters.samples_per_period,
+            3 * (2 * counters.harmonics + 1)
+        );
+        assert_eq!(counters.input_source, "VPROBE");
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0, "{counters:?}");
+        assert!(
+            counters.hb_newton_iterations >= 1,
+            "hb trajectory must have iterated: {counters:?}"
+        );
+        assert_eq!(
+            summary.iterations(),
+            counters.hb_newton_iterations,
+            "summary iterations must be the HB Newton count"
+        );
+
+        let json = summary.to_json();
+        assert!(json.contains("\"analysis\":\"pac\""), "{json}");
+        assert!(json.contains("\"pac\":{\"period\":"), "{json}");
+        assert!(json.contains("\"harmonics\":1"), "{json}");
+        assert!(json.contains("\"samplesPerPeriod\":9"), "{json}");
+        assert!(json.contains("\"inputSource\":\"VPROBE\""), "{json}");
+        assert!(json.contains("\"residualRatio\":"), "{json}");
+        assert!(json.contains("\"tailRatio\":"), "{json}");
+        assert!(json.contains("\"hbNewtonIterations\":"), "{json}");
+        assert!(json.contains("\"hbResidualRatio\":"), "{json}");
+        assert!(json.contains("\"hbTailRatio\":"), "{json}");
+        assert!(!json.contains("\"hb\":{"), "{json}");
+
+        // The summary sweep is the k=0 preview only: three
+        // `<node>|mag|` signals over the input-frequency axis, no
+        // sideband signals, whatever the persisted set carries.
+        let sweep = summary.sweep().expect("pac sweep");
+        assert_eq!(sweep.points, 2);
+        assert_eq!(sweep.start, 300.0);
+        assert_eq!(sweep.stop, 1700.0);
+        let names: Vec<&str> = sweep.signals.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["lo|mag|", "in|mag|", "out|mag|"]);
+        for signal in &sweep.signals {
+            assert_eq!(signal.samples, 2);
+            assert_eq!(signal.unit, "V");
+            assert!(!signal.name.contains("sb"), "{}", signal.name);
+        }
+
+        // AC reference magnitudes per node and input frequency.
+        let frequencies = [300.0, 1700.0];
+        let (ac_circuit, _) = pac_rc_sine_circuit(true);
+        let ac_magnitude = |node: &str, frequency: f64| {
+            ac_circuit
+                .ac(frequency)
+                .unwrap()
+                .voltage(node)
+                .unwrap()
+                .magnitude()
+        };
+        let mut worst_summary = 0.0f64;
+        for signal in &sweep.signals {
+            let node = signal.name.strip_suffix("|mag|").unwrap();
+            for (index, frequency) in frequencies.iter().enumerate() {
+                let (axis, value) = signal.preview[index];
+                assert_eq!(axis, *frequency);
+                worst_summary = worst_summary.max((value - ac_magnitude(node, *frequency)).abs());
+            }
+        }
+        println!("pac k0 summary vs AC: worst |diff| = {worst_summary:e} (band {BAND:e})");
+        assert!(
+            worst_summary <= BAND,
+            "k=0 summary magnitudes differ from AC by {worst_summary:e}"
+        );
+
+        // Persisted: the full sideband contract — every non-ground
+        // node x every sideband, signed offsets (`sb+0` included),
+        // ground excluded, over the input-frequency axis.
+        assert_eq!(summary.persisted_run(), Some(summary.run_id()));
+        let stored = ResultStore::open(&results_root(&root).join(summary.run_id())).unwrap();
+        assert_eq!(stored.manifest().analysis, "pac");
+        assert_eq!(stored.manifest().run_id, summary.run_id());
+        assert_eq!(stored.signals().len(), 9);
+        for name in [
+            "lo|sb+0|mag|",
+            "in|sb-1|mag|",
+            "in|sb+0|mag|",
+            "in|sb+1|mag|",
+            "out|sb-1|mag|",
+            "out|sb+0|mag|",
+            "out|sb+1|mag|",
+        ] {
+            assert!(stored.signals().contains_key(name), "missing {name}");
+        }
+        assert!(!stored.signals().contains_key("0|sb+0|mag|"));
+        let carrier_scale = stored
+            .signals()
+            .values()
+            .flat_map(|signal| signal.values.iter().copied())
+            .fold(0.0, f64::max);
+        assert!(carrier_scale > 0.1, "probe transfer suspiciously small");
+        let mut worst_carrier = 0.0f64;
+        let mut worst_sideband_rel = 0.0f64;
+        for signal in stored.signals().values() {
+            assert_eq!(signal.unit, "V");
+            assert_eq!(signal.axis, frequencies.to_vec());
+            assert_eq!(signal.values.len(), frequencies.len());
+            let (node, offset) = signal
+                .name
+                .split_once('|')
+                .map(|(n, rest)| (n, rest.trim_start_matches("sb").trim_end_matches("|mag|")))
+                .unwrap();
+            if offset == "+0" {
+                for (index, frequency) in frequencies.iter().enumerate() {
+                    worst_carrier = worst_carrier
+                        .max((signal.values[index] - ac_magnitude(node, *frequency)).abs());
+                }
+            } else {
+                for value in &signal.values {
+                    worst_sideband_rel = worst_sideband_rel.max(value / carrier_scale);
+                }
+            }
+        }
+        println!(
+            "pac persisted: worst |k0 - AC| = {worst_carrier:e} (band {BAND:e}); \
+             worst |k!=0|/carrier = {worst_sideband_rel:e}; carrier = {carrier_scale:e}"
+        );
+        assert!(
+            worst_carrier <= BAND,
+            "persisted k=0 magnitudes differ from AC by {worst_carrier:e}"
+        );
+        assert!(
+            worst_sideband_rel <= 1e-12,
+            "LTI sidebands should be machine-zero relative to carrier, got {worst_sideband_rel:e}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_current_probe_persists_volt_per_amp_sideband_units() {
+        // A current-source probe drives a unit ampere phasor, so
+        // every persisted sideband magnitude (node volts per probe
+        // ampere) carries unit `V/A` — spot-checked on the full
+        // persisted path, summary preview included.
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pac-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .unwrap();
+        let period = 1.0e-3;
+        let mut circuit = Circuit::new();
+        let lo = circuit.node("lo");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            "VLO",
+            lo,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("R1", lo, output, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-6);
+        circuit.current_source("IPROBE", output, ground, 0.0);
+        let analysis = Analysis::Pac {
+            period,
+            harmonics: 1,
+            input_source: "IPROBE".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+        };
+        let summary = run_bound(
+            &root,
+            &circuit,
+            "pac-canonical",
+            "pacrc",
+            "open_demo_level1",
+            &analysis,
+            AccuracyMode::Moderate,
+            true,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(summary.pac().expect("pac counters").input_source, "IPROBE");
+        let sweep = summary.sweep().expect("pac sweep");
+        for signal in &sweep.signals {
+            assert_eq!(signal.unit, "V/A", "{}", signal.name);
+        }
+        let stored = ResultStore::open(&results_root(&root).join(summary.run_id())).unwrap();
+        assert_eq!(stored.manifest().analysis, "pac");
+        // Non-ground nodes x sidebands -1..=1.
+        assert_eq!(stored.signals().len(), 6);
+        for signal in stored.signals().values() {
+            assert_eq!(signal.unit, "V/A", "{}", signal.name);
+            assert_eq!(signal.axis, vec![300.0, 1700.0]);
+            assert!(
+                signal.values.iter().all(|v| v.is_finite()),
+                "{}",
+                signal.name
+            );
+        }
+        assert!(stored.signals().contains_key("out|sb+0|mag|"));
+        assert!(stored.signals().contains_key("out|sb+1|mag|"));
+        assert!(stored.signals().contains_key("out|sb-1|mag|"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_named_core_rejections_surface_through_run_bound() {
+        let root = package_unique_temp();
+        let (circuit, period) = pac_rc_sine_circuit(false);
+
+        // DC crossing: at `f_in = f0` the `k = -1` sideband sits
+        // exactly at DC; `PacOptions::validate` rejects it by name
+        // and the `SimError` surfaces as a runtime simulation error.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pac {
+                period,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 1_000.0,
+                stop_frequency: 1_000.0,
+                points: 1,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("crosses DC"), "{error}");
+
+        // The 64-point cap is inherited the same way.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pac {
+                period,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 65,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("input point count 65 exceeds the cap 64"),
+            "{error}"
+        );
+
+        // Unknown input source: the resolve-pattern rejection.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_test_analysis_for(period, "NOPE"),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert_eq!(error.message(), "unknown independent source 'NOPE'");
+
+        // The graded work cap, through `run_bound`: a 22-unknown
+        // resistor ladder at H = 10 has block 462, so 64 points
+        // estimate 64 * 462^3 ~= 6.3e9 block^3-units, over the
+        // 2.0e9 cap — refused by name before any solve (the ladder
+        // is never actually solved here).
+        let mut ladder = Circuit::new();
+        let ground = ladder.ground();
+        let nodes: Vec<usize> = (1..=20usize)
+            .map(|i| ladder.node(&format!("n{i}")))
+            .collect();
+        ladder.voltage_waveform(
+            "VLO",
+            nodes[0],
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        ladder.voltage_source("VPROBE", nodes[0], nodes[1], 0.0);
+        for (index, pair) in nodes.windows(2).enumerate() {
+            ladder.resistor(&format!("R{}", index + 1), pair[0], pair[1], 1_000.0);
+        }
+        ladder.resistor("RL", nodes[19], ground, 1_000.0);
+        let error = run_bound_for_test(
+            &root,
+            &ladder,
+            &Analysis::Pac {
+                period: 1e-3,
+                harmonics: 10,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 64,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("PAC work estimate"), "{error}");
+        assert!(
+            error.message().contains("exceeds the cap 2000000000"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_adaptive_request_is_rejected_as_a_request_error() {
+        // `validate_adaptive` rejects every non-tran analysis
+        // centrally; PAC inherits that rejection through
+        // `run_bound` before any solve, mirroring the HB test.
+        let root = package_unique_temp();
+        let (circuit, period) = pac_rc_sine_circuit(false);
+        let analysis = pac_test_analysis(period);
+        let direct = validate_adaptive(true, &analysis).unwrap_err();
+        assert_eq!(direct.kind(), SimulationErrorKind::Request);
+        assert!(
+            direct
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{}",
+            direct.message()
+        );
+        let error = run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, true)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
