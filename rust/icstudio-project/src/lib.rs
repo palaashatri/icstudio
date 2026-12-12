@@ -82,7 +82,8 @@ mod library_technology;
 pub use library_technology::{
     EffectiveTechnologyError, LIBRARY_TECHNOLOGY_FILE, LIBRARY_TECHNOLOGY_SCHEMA_VERSION,
     LIBRARY_TECHNOLOGY_TEMP_FILE, LibraryTechnologies, LibraryTechnologiesError,
-    LibraryTechnologyError, effective_technology_for_layout,
+    LibraryTechnologyEntry, LibraryTechnologyError, LibraryTechnologyKey,
+    effective_technology_for_layout,
 };
 
 mod store;
