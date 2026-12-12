@@ -1283,7 +1283,16 @@ fn commit_manager_mutation(
 /// are named invalid-netlist failures before any simulation, so
 /// nothing is persisted. Non-`D` `.model` lines are left for the
 /// structural parser to reject exactly as before, and a deck with no
-/// diode cards keeps the legacy behaviour byte-for-byte.
+/// diode cards keeps the legacy behaviour byte-for-byte. The extracted
+/// cards are also supplied to the execution entry's run-identity fold
+/// (presence-keyed, in addition to the package augmentation above):
+/// canonical netlist text excludes `.model` lines and the package line
+/// folds only the package name, so without it two decks differing only
+/// in `IS=` would share one run id -- and persisted runs would collide
+/// -- despite different voltages. The DC/noise source-circuit bind
+/// resolves through the same augmented package electrically; the
+/// identity folds once, at the execution entry every analysis runs
+/// through.
 fn simulate_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1604,8 +1613,13 @@ fn simulate_command(
             // only. The unified entry reproduces both former branches
             // byte-identically for a passing run (see the --param arm
             // above): the validation package folds nothing into the run
-            // identity.
-            icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
+            // identity. The extracted diode cards additionally supply
+            // the run-identity fold on this execution arm (and only
+            // here -- the DC/noise source-circuit bind above resolves
+            // electrically through the same augmented package): absent
+            // cards fold nothing, so card-free decks keep the legacy
+            // run id byte-for-byte.
+            icstudio_spice::simulate::run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
                 &path,
                 &netlist,
                 &top,
@@ -1620,6 +1634,7 @@ fn simulate_command(
                 0.0,
                 &verilog_a_modules,
                 Some(&devices),
+                &diode_models,
             )
         }
         _ => {
@@ -31505,6 +31520,112 @@ mod tests {
         assert!(
             minimum > 0.3 && maximum < 1.0,
             "swing [{minimum}, {maximum}] outside biased detector range"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_netlist_diode_is_changes_persisted_run_id() {
+        // Regression for the run-identity collision on the netlist path:
+        // two decks differing only in the diode card's `IS=` bind
+        // different voltages but previously shared one run id, so
+        // persisted runs collided and mislabelled. The extracted cards
+        // now fold (presence-keyed) into the execution entry's identity
+        // in addition to the package augmentation that binds them; the
+        // same deck twice keeps one run id, and the DC arm (whose source
+        // resolution binds through `source_circuit`) folds through the
+        // same execution entry.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let deck_low =
+            diode_detector_deck(&root, "diode_is_low.spice", ".model dmod D (IS=1e-14 N=1)")
+                .to_string_lossy()
+                .to_string();
+        let deck_high =
+            diode_detector_deck(&root, "diode_is_high.spice", ".model dmod D (IS=1e-12 N=1)")
+                .to_string_lossy()
+                .to_string();
+
+        let run = |deck: &str, persist: bool, extra: &[&str]| {
+            let mut args = vec!["simulate", "--path", &path, "--netlist", deck];
+            args.extend_from_slice(extra);
+            if persist {
+                args.push("--persist");
+            }
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 0, "{err}");
+            summary(&out)
+        };
+        let op = ["--analysis", "op"];
+
+        let low = run(&deck_low, true, &op);
+        let high = run(&deck_high, true, &op);
+        let low_run = low
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("low runId")
+            .to_string();
+        let high_run = high
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("high runId")
+            .to_string();
+        assert_ne!(
+            low_run, high_run,
+            "an IS-only difference must fold into the persisted run identity"
+        );
+        assert_eq!(
+            low.get("persistedRun").and_then(|value| value.as_str()),
+            Some(low_run.as_str())
+        );
+        assert_eq!(
+            high.get("persistedRun").and_then(|value| value.as_str()),
+            Some(high_run.as_str())
+        );
+        for run_id in [&low_run, &high_run] {
+            let stored =
+                icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_id))
+                    .unwrap_or_else(|_| panic!("persisted run {run_id} must be stored"));
+            assert_eq!(stored.manifest().run_id, *run_id);
+        }
+        assert!(
+            node_voltage(&high, "out") < node_voltage(&low, "out") - 0.05,
+            "IS=1e-12 vd {} must sit well below IS=1e-14 vd {}",
+            node_voltage(&high, "out"),
+            node_voltage(&low, "out")
+        );
+
+        // The same deck twice keeps one run id (determinism).
+        let low_again = run(&deck_low, false, &op);
+        assert_eq!(
+            low_again.get("runId").and_then(|value| value.as_str()),
+            Some(low_run.as_str())
+        );
+
+        // DC arm: source resolution binds through `source_circuit`, the
+        // run itself still folds at the execution entry.
+        let dc = [
+            "--analysis",
+            "dc",
+            "--source",
+            "I1",
+            "--start",
+            "0",
+            "--stop",
+            "0.001",
+            "--step",
+            "0.001",
+        ];
+        let dc_low = run(&deck_low, false, &dc);
+        let dc_high = run(&deck_high, false, &dc);
+        assert_eq!(
+            dc_low.get("analysis").and_then(|value| value.as_str()),
+            Some("dc")
+        );
+        assert_ne!(
+            dc_low.get("runId").and_then(|value| value.as_str()),
+            dc_high.get("runId").and_then(|value| value.as_str()),
+            "an IS-only difference must fold into the DC run identity"
         );
         let _ = std::fs::remove_dir_all(root);
     }

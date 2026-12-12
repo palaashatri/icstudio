@@ -801,7 +801,13 @@ impl McpServer {
     /// netlist errors before any simulation, so nothing is persisted.
     /// Non-`D` `.model` lines are left for the structural parser to
     /// reject exactly as before, and a deck with no diode cards keeps
-    /// the legacy call byte-identically.
+    /// the legacy call byte-identically. The extracted cards are also
+    /// supplied to the netlist branch's run-identity fold
+    /// (presence-keyed, in addition to the package augmentation above):
+    /// canonical netlist text excludes `.model` lines and the package
+    /// line folds only the package name, so without it two decks
+    /// differing only in `IS=` would share one run id -- and persisted
+    /// runs would collide -- despite different voltages.
     ///
     /// Structural `DevicePackage` selection and threading: the
     /// resolved structural package is threaded as `Some(package)` into
@@ -1374,7 +1380,7 @@ impl McpServer {
                 }
             };
             let top = netlist.top().to_string();
-            return match run_netlist_simulation_with_supply_verilog_a_and_device_package(
+            return match icstudio_spice::simulate::run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
                 active,
                 &netlist,
                 &top,
@@ -1389,6 +1395,7 @@ impl McpServer {
                 0.0,
                 &verilog_a_registry,
                 Some(&structural_package),
+                &diode_models,
             ) {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
@@ -10313,5 +10320,108 @@ mod simulate_device_package_tests {
             !required.contains(&"period"),
             "period must not be schema-required: {required:?}"
         );
+    }
+}
+
+/// Diode-card run-identity spot checks for the `simulate` netlist
+/// branch: decks differing only in the extracted `.model` card's
+/// `IS=` must not share a run id (persisted runs would collide and
+/// mislabel), while the same deck keeps one id. Mirrors the CLI
+/// `simulate_netlist_diode_is_changes_persisted_run_id` test and the
+/// integration coverage in `tests/mcp_simulate_diode.rs`.
+#[cfg(test)]
+mod diode_identity_tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_platform::json::{JsonValue, parse};
+
+    use crate::McpServer;
+
+    fn unique_temp() -> PathBuf {
+        static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-mcp-diode-identity-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn call(server: &McpServer, id: u64, arguments: &str) -> JsonValue {
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"simulate\",\"arguments\":{arguments}}}}}\n"
+        );
+        let mut output = Vec::new();
+        server
+            .serve(&mut Cursor::new(request.into_bytes()), &mut output)
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        parse(text.trim()).expect("response is JSON")
+    }
+
+    fn run_id(response: &JsonValue) -> String {
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("successful result: {response:?}"))
+            .get("structuredContent")
+            .expect("structured content")
+            .get("runId")
+            .and_then(JsonValue::as_str)
+            .expect("run id")
+            .to_string()
+    }
+
+    fn deck(is: &str) -> String {
+        format!(
+            "diode detector\n.model dmod D (IS={is} N=1)\n.subckt top out 0\nI1 out 0 1m\nD1 out 0 dmod\n.ends top\n"
+        )
+    }
+
+    #[test]
+    fn netlist_diode_is_difference_changes_run_id() {
+        let root = unique_temp();
+        icstudio_project::ProjectStore::create(
+            &root,
+            "simulate-diode-identity-demo",
+            icstudio_project::ObjectId::new(0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc),
+        )
+        .unwrap();
+        std::fs::write(root.join("diode_low.spice"), deck("1e-14")).unwrap();
+        std::fs::write(root.join("diode_high.spice"), deck("1e-12")).unwrap();
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        let low = run_id(&call(
+            &server,
+            1,
+            "{\"netlist\":\"diode_low.spice\",\"analysis\":\"op\",\"persist\":true}",
+        ));
+        let high = run_id(&call(
+            &server,
+            2,
+            "{\"netlist\":\"diode_high.spice\",\"analysis\":\"op\",\"persist\":true}",
+        ));
+        assert_ne!(
+            low, high,
+            "an IS-only difference must fold into the MCP run identity"
+        );
+        for id in [&low, &high] {
+            assert!(
+                root.join(".icstudio/results").join(id).exists(),
+                "persisted run {id} must be stored"
+            );
+        }
+
+        // The same deck twice keeps one run id.
+        let low_again = run_id(&call(
+            &server,
+            3,
+            "{\"netlist\":\"diode_low.spice\",\"analysis\":\"op\"}",
+        ));
+        assert_eq!(low_again, low);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

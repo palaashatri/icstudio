@@ -27,9 +27,9 @@ use icstudio_schematic::{
 };
 
 use crate::{
-    AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, Element, HbOptions, MosfetModel,
-    NoiseResult, PssOptions, SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
-    from_netlist_with_model_package,
+    AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
+    MosfetModel, NoiseResult, PssOptions, SimError, SolverKind, TransientSolution, VerilogAModule,
+    from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -1440,6 +1440,13 @@ pub fn run_simulation_with_accuracy_and_device_package(
         None,
         // ...and no Verilog-A registry (empty folds nothing).
         &BTreeMap::new(),
+        // ...and no supplied diode cards: this path binds only the
+        // named built-in model package, whose cards are fully
+        // determined by the folded package-name line, so there are no
+        // extracted cards to fold (empty folds nothing, byte-identical
+        // legacy text). Extracted-card decks run through the netlist
+        // entry with the diode map below.
+        &BTreeMap::new(),
     )
 }
 
@@ -1520,10 +1527,42 @@ fn verilog_a_identity_text(registry: &BTreeMap<String, VerilogAModule>) -> Strin
     text
 }
 
+/// The run-identity lines folded for diode model cards supplied alongside
+/// a run: one line per card, sorted by model name (the map is a
+/// [`BTreeMap`], so iteration order is canonical and insertion order
+/// never matters), rendering all four card fields with
+/// [`canonical_number`] -- saturation current, emission coefficient,
+/// thermal voltage, and the `XTI` exponent. The thermal voltage is not
+/// settable from a `.model` card, but a hand-built card can differ in
+/// it and it changes the bound circuit, so it folds too.
+///
+/// Empty map adds nothing (byte-identical legacy text). A non-empty map
+/// always adds its lines, even when a card equals the defaults: the map
+/// is an explicit supply channel (extracted deck cards on the netlist
+/// path), not a package-derived set -- the built-in packages' own
+/// default `diode` card is never folded through here, so runs that bind
+/// it without any supplied cards keep their historical run ids.
+fn diode_identity_text(diode_models: &BTreeMap<String, DiodeModel>) -> String {
+    if diode_models.is_empty() {
+        return String::new();
+    }
+    let mut text = String::new();
+    for (name, card) in diode_models {
+        text.push_str(&format!(
+            "diode: {name} is={} n={} vt={} xti={}\n",
+            canonical_number(card.saturation_current),
+            canonical_number(card.emission),
+            canonical_number(card.thermal_voltage),
+            canonical_number(card.xti)
+        ));
+    }
+    text
+}
+
 /// The run-identity input text: canonical netlist, model package, accuracy,
 /// solver, the adaptive flag, an optional temperature line, an optional
-/// supply line, an optional Verilog-A registry block, and the analysis
-/// parameters (see [`Analysis::identity_text`]).
+/// supply line, an optional Verilog-A registry block, an optional diode
+/// card block, and the analysis parameters (see [`Analysis::identity_text`]).
 ///
 /// With no temperature requested the text is byte-identical to the format
 /// used before temperature corners existed, so historical run ids are
@@ -1537,7 +1576,13 @@ fn verilog_a_identity_text(registry: &BTreeMap<String, VerilogAModule>) -> Strin
 /// not collide with the absent-override run. A Verilog-A registry folds
 /// in the same way (see [`verilog_a_identity_text`]): empty adds nothing,
 /// non-empty always adds its lines, so a run bound against a companion
-/// module never collides with the registry-free run.
+/// module never collides with the registry-free run. Diode cards fold
+/// presence-keyed in exactly the same way (see [`diode_identity_text`]):
+/// the canonical netlist text excludes `.model` lines (the structural
+/// parser extracts them away) and the model-package line folds only the
+/// package *name*, so without this block two decks differing only in a
+/// diode card -- or a caller-supplied map differing in any field --
+/// would collide on one run id with different voltages.
 #[allow(clippy::too_many_arguments)]
 fn run_input_text(
     canonical: &str,
@@ -1548,6 +1593,7 @@ fn run_input_text(
     temperature_k: Option<f64>,
     supply: Option<(&str, f64)>,
     verilog_a_registry: &BTreeMap<String, VerilogAModule>,
+    diode_models: &BTreeMap<String, DiodeModel>,
     analysis: &Analysis,
 ) -> String {
     let temperature = match temperature_k {
@@ -1559,8 +1605,9 @@ fn run_input_text(
         None => String::new(),
     };
     let verilog_a = verilog_a_identity_text(verilog_a_registry);
+    let diode = diode_identity_text(diode_models);
     format!(
-        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{supply}{verilog_a}{}",
+        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{supply}{verilog_a}{diode}{}",
         accuracy.name(),
         solver.name(),
         adaptive,
@@ -1892,7 +1939,12 @@ pub fn run_netlist_simulation_with_supply_and_verilog_a(
 /// violation is rejected by name before binding (no run exists);
 /// when `None` this is exactly
 /// [`run_netlist_simulation_with_supply_and_verilog_a`], which
-/// delegates here.
+/// delegates here. This entry supplies no diode cards: it delegates
+/// with an empty diode map to
+/// [`run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models`],
+/// so its run identity is the historical one byte-for-byte; callers
+/// running decks with extracted `.model` diode cards use that entry
+/// to fold the cards into the identity.
 #[allow(clippy::too_many_arguments)]
 pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
     root: &Path,
@@ -1909,6 +1961,72 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
     supply_volts: f64,
     registry: &BTreeMap<String, VerilogAModule>,
     package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply_source,
+        supply_volts,
+        registry,
+        package,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`run_netlist_simulation_with_supply_verilog_a_and_device_package`]
+/// additionally folding caller-supplied diode model cards into the run
+/// identity.
+///
+/// Exactly the unified wrapper's signature plus `diode_models`: every
+/// knob (temperature, supply override, solver, adaptive, Verilog-A
+/// registry, validation-only device package) behaves as there, and the
+/// netlist is bound from `models` exactly as there. The supplied map
+/// folds into the run identity presence-keyed (see `run_input_text`/
+/// `diode_identity_text`): empty adds nothing, so this entry with an
+/// empty map -- including the wrapper above, which delegates here --
+/// is byte-identical to the historical run identity; non-empty adds
+/// one canonical line per card (all four fields, sorted by name),
+/// independent of the analysis, so decks differing only in a diode
+/// card (for example only in `IS=`) never collide on one run id while
+/// producing different voltages.
+///
+/// Contract: `diode_models` is an identity-supply channel, not a second
+/// binding channel. It must mirror the diode cards the caller has
+/// folded into `models` (the CLI/MCP extraction flow augments its
+/// package clone with the extracted cards -- refusing any name
+/// collision with an existing package model -- and passes the same map
+/// here); binding itself always reads `models`, so this entry never
+/// merges, overwrites, or re-checks collisions. The one collision
+/// semantics end-to-end is therefore the augmentation refusal at the
+/// extraction callers. This entry lives in `icstudio_spice::simulate`
+/// (the crate's public `simulate` module) rather than the crate-root
+/// re-export list, so existing callers of the unified wrapper keep
+/// their signatures and legacy identities untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+    registry: &BTreeMap<String, VerilogAModule>,
+    package: Option<&DevicePackage>,
+    diode_models: &BTreeMap<String, DiodeModel>,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
@@ -1935,6 +2053,7 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
         temperature_k,
         supply,
         registry,
+        diode_models,
     )
 }
 
@@ -1955,6 +2074,7 @@ fn run_bound(
     temperature_k: Option<f64>,
     supply: Option<(&str, f64)>,
     verilog_a_registry: &BTreeMap<String, VerilogAModule>,
+    diode_models: &BTreeMap<String, DiodeModel>,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
@@ -1969,7 +2089,9 @@ fn run_bound(
     // absent adds nothing, preserving historical run ids byte-identically
     // (see `run_input_text`). A supply override changes the result by
     // construction and folds in the same `Some`-only way, as does a
-    // non-empty Verilog-A registry.
+    // non-empty Verilog-A registry, and as do supplied diode cards (the
+    // canonical text excludes `.model` lines and the package line folds
+    // only the package name, so extracted cards need their own fold).
     let run_input = run_input_text(
         canonical,
         model_package_name,
@@ -1979,6 +2101,7 @@ fn run_bound(
         temperature_k,
         supply,
         verilog_a_registry,
+        diode_models,
         analysis,
     );
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
@@ -2765,6 +2888,7 @@ mod tests {
             None,
             None,
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &analysis,
         );
         // The exact format in force before temperature corners existed.
@@ -2786,6 +2910,7 @@ mod tests {
                 false,
                 Some(temperature_k),
                 None,
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &analysis,
             );
@@ -2844,6 +2969,7 @@ mod tests {
             None,
             None,
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &analysis,
         );
         // The exact format in force before supply corners existed (and
@@ -2868,6 +2994,7 @@ mod tests {
                 None,
                 Some(("VDD", volts)),
                 &BTreeMap::new(),
+                &BTreeMap::new(),
                 &analysis,
             );
             assert_ne!(corner, absent, "supply {volts} V");
@@ -2886,6 +3013,7 @@ mod tests {
             false,
             Some(350.0),
             Some(("VDD", 0.9)),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &analysis,
         );
@@ -2907,6 +3035,7 @@ mod tests {
             false,
             None,
             None,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &analysis,
         );
@@ -2945,6 +3074,7 @@ mod tests {
                 None,
                 None,
                 registry,
+                &BTreeMap::new(),
                 &analysis,
             )
         };
@@ -2957,6 +3087,236 @@ mod tests {
             "a different module source must fold differently"
         );
         assert!(one.contains("verilog-a: va_resistor="), "{one:?}");
+    }
+
+    #[test]
+    fn absent_diode_models_keep_legacy_and_present_folds_all_four_fields() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Op;
+        let identity = |diode_models: &BTreeMap<String, DiodeModel>| {
+            run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                None,
+                None,
+                &BTreeMap::new(),
+                diode_models,
+                &analysis,
+            )
+        };
+        let absent = identity(&BTreeMap::new());
+        // The exact format in force before diode cards folded (and still
+        // in force when no cards are supplied).
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        assert_eq!(diode_identity_text(&BTreeMap::new()), "");
+
+        // A non-empty map always folds, even a card equal to the
+        // defaults: presence is the key, so supplied cards never
+        // collide with the absent-map run.
+        let base = DiodeModel::default();
+        let present = |card: DiodeModel| identity(&BTreeMap::from([("dmod".to_string(), card)]));
+        assert_ne!(
+            present(base),
+            absent,
+            "a supplied default card must not collide with absent"
+        );
+        assert_eq!(present(base), present(base), "deterministic folding");
+        // Each of the four fields folds on its own. The thermal voltage
+        // folds too although no `.model` card sets it: hand-built cards
+        // can differ in it and it changes the bound circuit.
+        for (label, card) in [
+            (
+                "IS",
+                DiodeModel {
+                    saturation_current: 1e-12,
+                    ..base
+                },
+            ),
+            (
+                "N",
+                DiodeModel {
+                    emission: 1.2,
+                    ..base
+                },
+            ),
+            (
+                "thermal voltage",
+                DiodeModel {
+                    thermal_voltage: 0.03,
+                    ..base
+                },
+            ),
+            ("XTI", DiodeModel { xti: 2.0, ..base }),
+        ] {
+            assert_ne!(present(card), present(base), "{label} must fold");
+        }
+        let expected_line = format!(
+            "diode: dmod is={} n={} vt={} xti={}\n",
+            canonical_number(base.saturation_current),
+            canonical_number(base.emission),
+            canonical_number(base.thermal_voltage),
+            canonical_number(base.xti)
+        );
+        assert!(
+            present(base).contains(&expected_line),
+            "folded identity must name the card canonically: {:?}",
+            present(base)
+        );
+
+        // Map insertion order never matters (canonical BTreeMap order).
+        let mut forward = BTreeMap::new();
+        forward.insert("amod".to_string(), base);
+        forward.insert(
+            "zmod".to_string(),
+            DiodeModel {
+                emission: 1.1,
+                ..base
+            },
+        );
+        let mut reverse = BTreeMap::new();
+        reverse.insert(
+            "zmod".to_string(),
+            DiodeModel {
+                emission: 1.1,
+                ..base
+            },
+        );
+        reverse.insert("amod".to_string(), base);
+        assert_eq!(identity(&forward), identity(&reverse));
+        let text = diode_identity_text(&forward);
+        assert!(
+            text.find("amod").unwrap() < text.find("zmod").unwrap(),
+            "cards fold sorted by name: {text:?}"
+        );
+    }
+
+    /// The CLI/MCP extraction flow at spice level: the extracted card is
+    /// folded into a clone of the built-in package (binding channel) and
+    /// the same map is supplied to the diode-folding netlist entry
+    /// (identity channel).
+    fn diode_package_with_card(
+        card: DiodeModel,
+    ) -> (DeviceModelPackage, BTreeMap<String, DiodeModel>) {
+        let mut models = device_model_package("open_demo_level1").unwrap();
+        models
+            .models
+            .insert("dmod".to_string(), DeviceModel::Diode(card));
+        let map = BTreeMap::from([("dmod".to_string(), card)]);
+        (models, map)
+    }
+
+    fn netlist_diode_run(
+        root: &Path,
+        text: &str,
+        card: DiodeModel,
+        analysis: &Analysis,
+    ) -> SimulationSummary {
+        let netlist = SpiceParser::parse(text).unwrap();
+        let (models, map) = diode_package_with_card(card);
+        run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
+            root,
+            &netlist,
+            "top",
+            &models,
+            analysis,
+            AccuracyMode::Moderate,
+            false,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            0.0,
+            &BTreeMap::new(),
+            None,
+            &map,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn netlist_diode_is_difference_folds_run_identity_op() {
+        // Two decks differing only in the diode card's saturation
+        // current produce different operating-point voltages and must
+        // not share a run id (persisted runs would otherwise collide
+        // and mislabel). The canonical netlist text is identical for
+        // both -- `.model` lines never reach it -- so only the diode
+        // fold distinguishes them.
+        let root = package_unique_temp();
+        let text = "diode detector\n\
+                    .subckt top out 0\nI1 out 0 1m\nD1 out 0 dmod\n.ends top\n";
+        let card = DiodeModel::default();
+        let low = netlist_diode_run(&root, text, card, &Analysis::Op);
+        let low_again = netlist_diode_run(&root, text, card, &Analysis::Op);
+        assert_eq!(
+            low.run_id(),
+            low_again.run_id(),
+            "the same deck and card keep one run id"
+        );
+        let high_card = DiodeModel {
+            saturation_current: 1e-12,
+            ..card
+        };
+        let high = netlist_diode_run(&root, text, high_card, &Analysis::Op);
+        assert_ne!(
+            low.run_id(),
+            high.run_id(),
+            "an IS-only difference must fold into the run identity"
+        );
+        assert!(low.converged() && high.converged());
+        let vd = |summary: &SimulationSummary| {
+            summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == "out")
+                .map(|(_, voltage)| *voltage)
+                .expect("out voltage")
+        };
+        // Vt * ln(100) ~ 0.119 V separates the two operating points.
+        assert!(
+            vd(&high) < vd(&low) - 0.05,
+            "IS=1e-12 vd {} must sit well below IS=1e-14 vd {}",
+            vd(&high),
+            vd(&low)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn netlist_diode_is_difference_folds_run_identity_hb() {
+        // The diode fold is analysis-independent: an HB run over a deck
+        // differing only in IS folds differently, exactly as OP does.
+        let root = package_unique_temp();
+        let text = "hb diode detector\n\
+                    .subckt top in out 0\n\
+                    V1 in 0 0 waveform=sine:1.4,0.05,1k,0,0\n\
+                    R1 in out 1k\nD1 out 0 dmod\nR2 out 0 1k\n.ends top\n";
+        let analysis = Analysis::Hb {
+            period: 1e-3,
+            harmonics: 10,
+        };
+        let low = netlist_diode_run(&root, text, DiodeModel::default(), &analysis);
+        let high_card = DiodeModel {
+            saturation_current: 1e-12,
+            ..DiodeModel::default()
+        };
+        let high = netlist_diode_run(&root, text, high_card, &analysis);
+        assert!(low.hb().is_some(), "low-IS run is an HB run");
+        assert!(high.hb().is_some(), "high-IS run is an HB run");
+        assert_ne!(
+            low.run_id(),
+            high.run_id(),
+            "an IS-only difference must fold into the HB run identity"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3606,6 +3966,7 @@ mod tests {
             adaptive,
             None,
             None,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         )
     }
