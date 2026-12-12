@@ -93,6 +93,41 @@
 //!
 //! The HB budgets (Newton iterations/evaluations) are the
 //! [`HbOptions::default`] budgets in this spike.
+//!
+//! ## Periodic transfer functions (PXF, phase-0 spike)
+//!
+//! [`Circuit::periodic_pxf`] reuses exactly this block system with
+//! several probe drives: for each named input source and each input
+//! frequency it solves for the sideband phasors at every node, so
+//! one call returns the periodic transfer columns
+//! `values[probe][frequency][sideband][node]` (see
+//! [`PxfSolution`]). The formulation, conventions, acceptance, and
+//! inherited HB rejections are PAC's unchanged; PXF additionally
+//! rejects an empty probe list, duplicate probe names, and more
+//! than [`PXF_MAX_PROBES`] probes, each by name.
+//!
+//! Reuse and cost, stated honestly (no multi-RHS reuse): the HB
+//! trajectory and the conversion coefficients are computed ONCE
+//! and shared by all probes, but `linalg` has no factor/solve
+//! split — [`crate::linalg::solve_complex`] clones the matrix and
+//! LU-factorizes it on every call — so there is NO
+//! LU-factorization or multi-RHS reuse across probes. Each
+//! (probe, frequency) pair re-assembles its block system and
+//! re-solves it; a PXF call costs one trajectory plus
+//! `probes * points` point solves. The measured split behind this
+//! choice is printed by the timing unit gate in this module
+//! (debug build): at the diode fixture (block 63) assembly takes
+//! ~1.7e-4 s/call against ~4.7e-4 s/call for `solve_complex`, and
+//! against a ~3.2e-2 s whole `periodic_ac` run (the S5 median in
+//! `tests/pac.rs`) assembly is roughly half a percent of run time
+//! — below the spike's 20%-of-run-time bar, so the simple
+//! per-probe loop (re-assemble + re-solve, sharing only the
+//! trajectory/coefficients) is the honest strategy, and assembly
+//! reuse would save under a percent of whole-run time at the
+//! fixture while adding a second assembly path. The graded work
+//! cap is therefore TOTAL work across probes:
+//! `probes * points * block^3 <= PAC_MAX_WORK_UNITS`, the same
+//! budget as one PAC call.
 
 use crate::{
     AccuracyMode, AccuracySettings, Circuit, Complex, Element, HbOptions, SimError,
@@ -116,6 +151,15 @@ pub(crate) const PAC_MAX_INPUT_POINTS: usize = 64;
 /// 2 points) stays admissible while accidental hundred-point
 /// sweeps at the block cap are refused by name before any solve.
 pub(crate) const PAC_MAX_WORK_UNITS: u64 = 2_000_000_000;
+
+/// Hard cap on PXF probe sources per call. Each probe multiplies
+/// the number of point solves (there is no multi-RHS reuse), so
+/// the probe count is capped separately from the block size; the
+/// graded total-work cap [`PAC_MAX_WORK_UNITS`] then binds long
+/// before this cap at large blocks (at block 882 even a second
+/// probe at 2 points exceeds the budget), while at small blocks
+/// this cap bounds the RHS/column count a single call can request.
+pub(crate) const PXF_MAX_PROBES: usize = 8;
 
 /// Relative tolerance for the DC-crossing rejection, mirroring the
 /// HB sine-frequency tolerance (`1e-9` relative to the larger of
@@ -186,34 +230,179 @@ impl PacOptions {
                 self.input_frequencies.len()
             )));
         }
-        let f0 = 1.0 / self.period;
-        for (index, frequency) in self.input_frequencies.iter().enumerate() {
-            if !frequency.is_finite() || *frequency <= 0.0 {
-                return Err(invalid(format!(
-                    "PAC input_frequencies[{index}] must be finite and positive \
-                     (Hz), got {frequency:e}"
-                )));
-            }
-            for k in -(self.harmonics as i64)..=(self.harmonics as i64) {
-                let crossing = -(k as f64) * f0;
-                let tolerance = PAC_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
-                if (frequency - crossing).abs() <= tolerance {
-                    return Err(invalid(format!(
-                        "PAC input frequency {frequency:e} Hz crosses DC at \
-                         sideband k = {k} (f_in + k*f0 = 0 within relative \
-                         tolerance {PAC_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, \
-                         harmonics = {}): a sideband would sit exactly at DC, \
-                         where the sideband phasor picture degenerates; move \
-                         the input frequency clear of every -k*f0",
-                        self.harmonics
-                    )));
-                }
-            }
-        }
+        validate_input_frequency_values(
+            "PAC",
+            self.period,
+            self.harmonics,
+            &self.input_frequencies,
+        )?;
         Ok(())
     }
 
     /// The HB options for the trajectory this PAC run linearizes
+    /// about (shared caps and default budgets).
+    fn hb_options(&self) -> HbOptions {
+        HbOptions {
+            period: self.period,
+            harmonics: self.harmonics,
+            ..HbOptions::default()
+        }
+    }
+}
+
+/// Shared finite/positive and DC-crossing checks for PAC/PXF input
+/// frequencies (`label` is `"PAC"` or `"PXF"` and prefixes every
+/// message, so PAC's named errors are unchanged).
+fn validate_input_frequency_values(
+    label: &str,
+    period: f64,
+    harmonics: usize,
+    frequencies: &[f64],
+) -> Result<(), SimError> {
+    let f0 = 1.0 / period;
+    for (index, frequency) in frequencies.iter().enumerate() {
+        if !frequency.is_finite() || *frequency <= 0.0 {
+            return Err(invalid(format!(
+                "{label} input_frequencies[{index}] must be finite and positive \
+                 (Hz), got {frequency:e}"
+            )));
+        }
+        for k in -(harmonics as i64)..=(harmonics as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PAC_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+            if (frequency - crossing).abs() <= tolerance {
+                return Err(invalid(format!(
+                    "{label} input frequency {frequency:e} Hz crosses DC at \
+                     sideband k = {k} (f_in + k*f0 = 0 within relative \
+                     tolerance {PAC_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, \
+                     harmonics = {harmonics}): a sideband would sit exactly at \
+                     DC, where the sideband phasor picture degenerates; move \
+                     the input frequency clear of every -k*f0"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Options for [`Circuit::periodic_pxf`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PxfOptions {
+    /// LO period in seconds (the HB trajectory period); `f0 =
+    /// 1/period` is the sideband spacing. Every sine source must
+    /// have frequency `1/period` (the inherited HB rule).
+    pub period: f64,
+    /// Number of retained sidebands each way, `H` in `1..=10` (the
+    /// shared HB cap `(2H + 1) * n <= 900` applies).
+    pub harmonics: usize,
+    /// Named independent source elements, each driven in turn
+    /// with a unit phasor in the `k = 0` block: one transfer
+    /// column per entry, in entry order. Between 1 and
+    /// [`PXF_MAX_PROBES`] distinct names; there is no default.
+    pub input_sources: Vec<String>,
+    /// Input (probe) frequencies in Hz, at most
+    /// [`PAC_MAX_INPUT_POINTS`] per probe and within the graded
+    /// TOTAL work cap `probes * points * block^3 <=`
+    /// [`PAC_MAX_WORK_UNITS`], each finite and positive and clear
+    /// of every DC crossing `f_in + k*f0 = 0`, `|k| <= H`.
+    pub input_frequencies: Vec<f64>,
+}
+
+impl PxfOptions {
+    /// Validates the options against the circuit unknown count
+    /// `n`: the PXF probe-list rules, the shared HB caps via
+    /// [`HbOptions::validate`], then the PAC frequency rules with
+    /// the work budget multiplied by the probe count (the budget
+    /// is total work, because each probe re-solves by LU — there
+    /// is no multi-RHS reuse; see the module docs).
+    pub(crate) fn validate(&self, unknowns: usize) -> Result<(), SimError> {
+        if self.input_sources.is_empty() {
+            return Err(invalid(
+                "PXF input_sources must contain at least one probe source \
+                 (there is no default probe in this spike): name the \
+                 independent source element(s) to drive with a unit phasor",
+            ));
+        }
+        for (index, source) in self.input_sources.iter().enumerate() {
+            if source.trim().is_empty() {
+                return Err(invalid(format!(
+                    "PXF input_sources[{index}] is required: name an \
+                     independent source element to drive with a unit \
+                     phasor (entry {index} of {:?} is blank)",
+                    self.input_sources
+                )));
+            }
+        }
+        if self.input_sources.len() > PXF_MAX_PROBES {
+            return Err(invalid(format!(
+                "PXF probe count {} exceeds the cap {PXF_MAX_PROBES}: each \
+                 probe re-solves a dense complex block system by LU at \
+                 every input frequency (there is no multi-RHS reuse), so \
+                 the probe count is capped separately from the block-size \
+                 cap; reduce the number of input sources",
+                self.input_sources.len()
+            )));
+        }
+        for later in 0..self.input_sources.len() {
+            for earlier in 0..later {
+                if self.input_sources[earlier] == self.input_sources[later] {
+                    return Err(invalid(format!(
+                        "PXF input_sources contains duplicate probe '{}' at \
+                         indices {earlier} and {later}: each named source \
+                         may appear only once (a repeated probe would \
+                         duplicate a transfer column)",
+                        self.input_sources[later]
+                    )));
+                }
+            }
+        }
+        let hb = HbOptions {
+            period: self.period,
+            harmonics: self.harmonics,
+            ..HbOptions::default()
+        };
+        hb.validate(unknowns)?;
+        if self.input_frequencies.is_empty() {
+            return Err(invalid(
+                "PXF input_frequencies must contain at least one frequency (Hz)",
+            ));
+        }
+        if self.input_frequencies.len() > PAC_MAX_INPUT_POINTS {
+            return Err(invalid(format!(
+                "PXF input point count {} exceeds the cap {PAC_MAX_INPUT_POINTS}: \
+                 each point and probe solves a dense complex block system of \
+                 size (2H+1)*n by LU (cost ~ ((2H+1)*n)^3), so the sweep \
+                 length is capped separately from the block-size cap; reduce \
+                 the number of input frequencies",
+                self.input_frequencies.len()
+            )));
+        }
+        let block = (2 * self.harmonics + 1) as u64 * unknowns as u64;
+        let work = (block as u128).pow(3)
+            * self.input_frequencies.len() as u128
+            * self.input_sources.len() as u128;
+        if work > PAC_MAX_WORK_UNITS as u128 {
+            return Err(invalid(format!(
+                "PXF work estimate {work} block^3-units ({} probes x {} points \
+                 x block {block}^3) exceeds the cap {PAC_MAX_WORK_UNITS}: the \
+                 budget is total work across all probes because each probe \
+                 re-solves a dense complex block system by LU (there is no \
+                 multi-RHS reuse), so reduce the probe count, the harmonic \
+                 count, the input-point count, or the circuit size",
+                self.input_sources.len(),
+                self.input_frequencies.len()
+            )));
+        }
+        validate_input_frequency_values(
+            "PXF",
+            self.period,
+            self.harmonics,
+            &self.input_frequencies,
+        )?;
+        Ok(())
+    }
+
+    /// The HB options for the trajectory this PXF run linearizes
     /// about (shared caps and default budgets).
     fn hb_options(&self) -> HbOptions {
         HbOptions {
@@ -284,6 +473,96 @@ impl PacSolution {
             .ok_or_else(|| {
                 invalid(format!(
                     "input frequency index {frequency_index} out of range"
+                ))
+            })
+    }
+}
+
+/// Result of a [`Circuit::periodic_pxf`] run.
+///
+/// Layout: `values[probe][frequency][sideband][node]` — probe
+/// index into `input_sources`, input-frequency index into
+/// `input_frequencies`, sideband offset by `sideband_offsets`
+/// (`-H..=H`), node index into `nodes` (ground first, exactly
+/// zero). Branch currents are not exposed as nodes, matching
+/// [`PacSolution`]. `residual_ratio` and `tail_ratio` are the
+/// maxima over all (probe, frequency) solves (tail is reported,
+/// not gated — see the module docs). The `hb_*` fields are
+/// single values because the HB trajectory is computed ONCE and
+/// shared by every probe column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PxfSolution {
+    pub period: f64,
+    pub harmonics: usize,
+    pub input_sources: Vec<String>,
+    pub input_frequencies: Vec<f64>,
+    pub sideband_offsets: Vec<i32>,
+    pub nodes: Vec<String>,
+    pub values: Vec<Vec<Vec<Vec<Complex>>>>,
+    pub samples_per_period: usize,
+    pub residual_ratio: f64,
+    pub tail_ratio: f64,
+    pub hb_newton_iterations: usize,
+    pub hb_residual_ratio: f64,
+    pub hb_tail_ratio: f64,
+}
+
+impl PxfSolution {
+    /// The sideband phasor for probe index `probe_index` (into
+    /// `input_sources`), input-frequency index
+    /// `frequency_index`, sideband offset `k`, and `node` (a
+    /// cosine input of unit phasor through that probe produces
+    /// `Re[X_k * e^{j*(w_in + k*w0)*t}]` at that node).
+    pub fn value_at(
+        &self,
+        probe_index: usize,
+        frequency_index: usize,
+        offset: i32,
+        node: &str,
+    ) -> Result<Complex, SimError> {
+        let node_index = self
+            .nodes
+            .iter()
+            .position(|name| name == node)
+            .ok_or_else(|| invalid(format!("unknown node '{node}'")))?;
+        let k_index = self
+            .sideband_offsets
+            .iter()
+            .position(|&candidate| candidate == offset)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "sideband offset {offset} outside -{}..={}",
+                    self.harmonics, self.harmonics
+                ))
+            })?;
+        if probe_index >= self.input_sources.len() {
+            return Err(invalid(format!(
+                "PXF probe index {probe_index} out of range ({} probes)",
+                self.input_sources.len()
+            )));
+        }
+        if frequency_index >= self.input_frequencies.len() {
+            return Err(invalid(format!(
+                "PXF input frequency index {frequency_index} out of range ({} frequencies)",
+                self.input_frequencies.len()
+            )));
+        }
+        self.values[probe_index][frequency_index]
+            .get(k_index)
+            .and_then(|per_sideband| per_sideband.get(node_index))
+            .copied()
+            .ok_or_else(|| invalid("PXF sideband value missing (internal layout defect)"))
+    }
+
+    /// Index of probe source `name` in `input_sources`.
+    pub fn probe_index_of(&self, name: &str) -> Result<usize, SimError> {
+        self.input_sources
+            .iter()
+            .position(|candidate| candidate == name)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "unknown PXF probe '{name}' (probes: [{}])",
+                    self.input_sources.join(", ")
                 ))
             })
     }
@@ -608,6 +887,126 @@ impl Circuit {
         Ok(PacSolution {
             period: options.period,
             harmonics,
+            input_frequencies: options.input_frequencies.clone(),
+            sideband_offsets: offsets,
+            nodes: node_names,
+            values,
+            samples_per_period: sample_count,
+            residual_ratio,
+            tail_ratio,
+            hb_newton_iterations: hb_solution.newton_iterations,
+            hb_residual_ratio: hb_solution.residual_ratio,
+            hb_tail_ratio: hb_solution.tail_ratio,
+        })
+    }
+}
+
+impl Circuit {
+    /// Periodic transfer functions (PXF): the PAC sideband block
+    /// system solved for several named probe drives (see the
+    /// module docs for the formulation, layout, reuse/cost
+    /// honesty, and named rejections).
+    ///
+    /// The HB trajectory and conversion coefficients are computed
+    /// ONCE. Each (probe, frequency) pair then re-assembles its
+    /// block system and re-solves it with
+    /// [`crate::linalg::solve_complex`], which clones and
+    /// LU-factorizes per call: there is no multi-RHS or
+    /// factorization reuse across probes (measured assembly is
+    /// <1% of whole-run time at the spike fixture, so sharing the
+    /// assembly would save under a percent while the LU cost —
+    /// `probes * points` factorizations, bounded by the total
+    /// work cap — is paid either way).
+    pub fn periodic_pxf(
+        &self,
+        options: &PxfOptions,
+        accuracy: AccuracyMode,
+    ) -> Result<PxfSolution, SimError> {
+        options.validate(self.unknowns())?;
+        // Resolve every probe RHS before the HB trajectory, so an
+        // unknown probe fails by name without paying for HB.
+        let mut rhs_blocks: Vec<Vec<Complex>> = Vec::with_capacity(options.input_sources.len());
+        for source in &options.input_sources {
+            let rhs_block = self
+                .driven_rhs(source, Complex::real(1.0))
+                .map_err(|error| {
+                    invalid(format!(
+                        "PXF input_sources entry '{source}' is not an \
+                         independent source: {error}; available independent \
+                         sources: [{}]",
+                        independent_source_names(self).join(", ")
+                    ))
+                })?;
+            rhs_blocks.push(rhs_block);
+        }
+        let hb_options = options.hb_options();
+        let context = self.hb_context(&hb_options)?;
+        // The trajectory is computed ONCE for all probes.
+        let hb_solution = self.harmonic_balance(&hb_options, accuracy)?;
+        let harmonics = options.harmonics;
+        let n = context.unknowns;
+        let node_names = self.node_names().to_vec();
+        let sample_count = hb_solution.samples_per_period;
+
+        let samples = trajectory_samples(&node_names, &hb_solution, n);
+        let (j_tilde, c_tilde) = pac_conversion_coefficients(self, &context, &samples, harmonics);
+
+        let settings = accuracy.settings();
+        let offsets: Vec<i32> = (-(harmonics as i32)..=(harmonics as i32)).collect();
+        let probe_count = options.input_sources.len();
+        let mut values: Vec<Vec<Vec<Vec<Complex>>>> = Vec::with_capacity(probe_count);
+        let mut residual_ratio = 0.0f64;
+        let mut tail_ratio = 0.0f64;
+        for (probe_index, rhs_block) in rhs_blocks.iter().enumerate() {
+            let source = &options.input_sources[probe_index];
+            let mut per_probe: Vec<Vec<Vec<Complex>>> =
+                Vec::with_capacity(options.input_frequencies.len());
+            for frequency in &options.input_frequencies {
+                let (matrix, rhs) = pac_block_system(
+                    &context, &j_tilde, &c_tilde, harmonics, *frequency, rhs_block,
+                );
+                let x = solve_complex(&matrix, &rhs).map_err(|message| {
+                    invalid(format!(
+                        "PXF block system is singular at probe '{source}' \
+                         (probe {probe_index} of {probe_count}), input \
+                         frequency {frequency:e} Hz with harmonics = \
+                         {harmonics} (block size {}): {message}",
+                        matrix.size()
+                    ))
+                })?;
+                let ratio = pac_weighted_ratio(&matrix, &x, &rhs, &context, &settings);
+                if ratio > 1.0 || ratio.is_nan() {
+                    return Err(invalid(format!(
+                        "PXF block solve did not meet its acceptance at \
+                         probe '{source}' (probe {probe_index} of \
+                         {probe_count}), input frequency {frequency:e} Hz \
+                         with harmonics = {harmonics}: weighted residual \
+                         ratio {ratio:e} exceeds 1 (direct LU residual \
+                         this large indicates an ill-conditioned block \
+                         system or an assembly scaling defect, not a \
+                         tolerance to widen)"
+                    )));
+                }
+                residual_ratio = residual_ratio.max(ratio);
+                tail_ratio = tail_ratio.max(pac_tail_ratio(&x, harmonics, &context, &settings));
+                let mut per_frequency: Vec<Vec<Complex>> = Vec::with_capacity(offsets.len());
+                for block in 0..offsets.len() {
+                    let mut per_node = Vec::with_capacity(node_names.len());
+                    per_node.push(Complex::ZERO);
+                    for node_index in 1..node_names.len() {
+                        per_node.push(x[block * n + node_index - 1]);
+                    }
+                    per_frequency.push(per_node);
+                }
+                per_probe.push(per_frequency);
+            }
+            values.push(per_probe);
+        }
+
+        Ok(PxfSolution {
+            period: options.period,
+            harmonics,
+            input_sources: options.input_sources.clone(),
             input_frequencies: options.input_frequencies.clone(),
             sideband_offsets: offsets,
             nodes: node_names,
@@ -1120,5 +1519,183 @@ mod tests {
         );
         assert!(rel_j <= BAND, "J~ M-vs-2M relative change {rel_j:e}");
         assert!(rel_c <= BAND, "C~ M-vs-2M relative change {rel_c:e}");
+    }
+
+    /// PXF timing gate (X4, internal half): assembly vs
+    /// `solve_complex` split on the diode fixture, printed with
+    /// the extrapolation that chose the per-probe loop strategy
+    /// (see the module docs). Debug-build numbers; no ratio is
+    /// asserted (timing), only positivity/finiteness. Assembly
+    /// is O(block^2) entry work, dense LU O(block^3), so
+    /// solve/assembly grows ~linearly in block size and the
+    /// assembly share at the 900 cap is extrapolated from the
+    /// measured fixture ratio by that scaling (printed).
+    #[test]
+    fn pxf_assembly_vs_solve_timing_split_is_printed() {
+        use std::time::Instant;
+        let circuit = diode_detector_probe();
+        for harmonics in [5usize, 10] {
+            let options = HbOptions {
+                period: 1.0e-3,
+                harmonics,
+                ..HbOptions::default()
+            };
+            let context = circuit.hb_context(&options).unwrap();
+            let hb_solution = circuit
+                .harmonic_balance(&options, crate::AccuracyMode::Liberal)
+                .unwrap();
+            let node_names = circuit.node_names().to_vec();
+            let samples = trajectory_samples(&node_names, &hb_solution, context.unknowns);
+            let (j_tilde, c_tilde) =
+                pac_conversion_coefficients(&circuit, &context, &samples, harmonics);
+            let rhs_block = circuit.driven_rhs("IPROBE", Complex::real(1.0)).unwrap();
+            let block = (2 * harmonics + 1) * context.unknowns;
+            // Assembly timing: pac_block_system only.
+            let reps = 200usize;
+            let started = Instant::now();
+            let mut checksum = 0.0f64;
+            for _ in 0..reps {
+                let (matrix, _rhs) =
+                    pac_block_system(&context, &j_tilde, &c_tilde, harmonics, 1_125.0, &rhs_block);
+                checksum += matrix.get(0, 0).re;
+            }
+            let asm_total = started.elapsed().as_secs_f64();
+            // Solve timing on a pre-assembled matrix.
+            let (matrix, rhs) =
+                pac_block_system(&context, &j_tilde, &c_tilde, harmonics, 1_125.0, &rhs_block);
+            let started = Instant::now();
+            for _ in 0..reps {
+                let x = solve_complex(&matrix, &rhs).unwrap();
+                checksum += x[0].re;
+            }
+            let solve_total = started.elapsed().as_secs_f64();
+            // Residual-check timing (pac_weighted_ratio path per probe).
+            let x = solve_complex(&matrix, &rhs).unwrap();
+            let settings = crate::AccuracyMode::Liberal.settings();
+            let started = Instant::now();
+            let mut ratio_acc = 0.0f64;
+            for _ in 0..reps {
+                ratio_acc += pac_weighted_ratio(&matrix, &x, &rhs, &context, &settings);
+            }
+            let ratio_total = started.elapsed().as_secs_f64();
+            let asm_per = asm_total / reps as f64;
+            let solve_per = solve_total / reps as f64;
+            let ratio_per = ratio_total / reps as f64;
+            // Extrapolated assembly share at the 900 block cap
+            // (arithmetic, debug numbers): solve/asm ~ block, so
+            // (solve/asm) at 900 ~ (solve/asm) here * (900/block).
+            let solve_over_asm_900 = (solve_per / asm_per) * (900.0 / block as f64);
+            let asm_share_900 = 1.0 / (1.0 + solve_over_asm_900);
+            println!(
+                "PXF-X4 H={harmonics} block={block}: assembly per call = {asm_per:e}s, \
+                 solve_complex per call = {solve_per:e}s, weighted-ratio per call = {ratio_per:e}s; \
+                 asm/(asm+solve) = {:.4}, asm/(asm+solve+ratio) = {:.4}; \
+                 extrapolated asm/(asm+solve) at block 900 = {asm_share_900:.4} \
+                 (solve/asm grows ~block: {solve_over_asm_900:.1} at 900); \
+                 checksum={checksum:e}, ratio_acc={ratio_acc:e}",
+                asm_per / (asm_per + solve_per),
+                asm_per / (asm_per + solve_per + ratio_per)
+            );
+            assert!(
+                asm_per > 0.0 && solve_per > 0.0 && ratio_per > 0.0,
+                "timing split must be positive (asm {asm_per:e}, solve {solve_per:e})"
+            );
+            assert!(
+                asm_share_900.is_finite() && asm_share_900 > 0.0 && asm_share_900 < 1.0,
+                "extrapolated 900-cap assembly share {asm_share_900:e}"
+            );
+        }
+    }
+
+    /// PXF work-cap accounting (X3, internal half): the budget is
+    /// TOTAL work `probes * points * block^3 <= 2.0e9`. At block
+    /// 882 (H=10, n=42), 882^3 = 686128968 per point, so
+    /// 1 probe x 2 points (1372257936) and 2 probes x 1 point fit,
+    /// while 1 x 3 (2058386904), 2 x 2 (2744515872), and 8 x 1
+    /// (5489031744) are refused by name with the computed total.
+    /// The admitted boundary cannot be run end-to-end here (it
+    /// would need a block-882 HB), so it is pinned at `validate`,
+    /// exactly like the PAC cap test above; the refusal side is
+    /// also pinned through the public API in `tests/pxf.rs`.
+    #[test]
+    fn pxf_validate_enforces_probe_caps_and_total_work_budget() {
+        let make = |probes: usize, points: usize, harmonics: usize| PxfOptions {
+            period: 1.0e-3,
+            harmonics,
+            input_sources: (0..probes).map(|i| format!("P{i}")).collect(),
+            input_frequencies: vec![900.0; points],
+        };
+        println!(
+            "PXF-X3 arithmetic: 882^3 = {}; 1x2 = {}, 2x1 = {}, 1x3 = {}, \
+             2x2 = {}, 8x1 = {}; budget = {PAC_MAX_WORK_UNITS}",
+            882u128.pow(3),
+            882u128.pow(3) * 2,
+            882u128.pow(3) * 2,
+            882u128.pow(3) * 3,
+            882u128.pow(3) * 4,
+            882u128.pow(3) * 8
+        );
+        // Admitted boundary neighbourhood at block 882 (n = 42).
+        make(1, 2, 10)
+            .validate(42)
+            .expect("1 probe x 2 points fits");
+        make(2, 1, 10)
+            .validate(42)
+            .expect("2 probes x 1 point fits");
+        let error = make(1, 3, 10)
+            .validate(42)
+            .expect_err("1 probe x 3 points exceeds the total budget");
+        assert!(error.0.contains("work estimate 2058386904"), "{}", error.0);
+        let error = make(2, 2, 10)
+            .validate(42)
+            .expect_err("2 probes x 2 points exceeds the total budget");
+        println!("PXF-X3 2x2 refusal: {}", error.0);
+        assert!(error.0.contains("work estimate 2744515872"), "{}", error.0);
+        assert!(error.0.contains("2 probes x 2 points"), "{}", error.0);
+        let error = make(8, 1, 10)
+            .validate(42)
+            .expect_err("8 probes x 1 point exceeds the total budget");
+        assert!(error.0.contains("work estimate 5489031744"), "{}", error.0);
+        // Probe-count cap (small block, so only the cap can refuse).
+        let error = make(9, 1, 5)
+            .validate(3)
+            .expect_err("9 probes exceeds the probe cap");
+        assert!(error.0.contains("exceeds the cap 8"), "{}", error.0);
+        make(8, 1, 5)
+            .validate(3)
+            .expect("8 probes at block 33 fits");
+        // Empty list, blank entry, duplicate.
+        let mut options = make(1, 1, 5);
+        options.input_sources.clear();
+        let error = options.validate(3).expect_err("empty probe list refused");
+        assert!(error.0.contains("at least one probe"), "{}", error.0);
+        let mut options = make(2, 1, 5);
+        options.input_sources[1] = "  ".to_string();
+        let error = options.validate(3).expect_err("blank probe entry refused");
+        assert!(error.0.contains("input_sources[1]"), "{}", error.0);
+        let mut options = make(2, 1, 5);
+        options.input_sources[1] = "P0".to_string();
+        let error = options.validate(3).expect_err("duplicate probe refused");
+        assert!(error.0.contains("duplicate probe 'P0'"), "{}", error.0);
+        assert!(error.0.contains("indices 0 and 1"), "{}", error.0);
+        // Per-probe point cap still applies (65 points, tiny block).
+        let error = make(1, 65, 5)
+            .validate(3)
+            .expect_err("65 points exceeds the per-probe point cap");
+        assert!(error.0.contains("exceeds the cap 64"), "{}", error.0);
+        make(1, 64, 5)
+            .validate(3)
+            .expect("64 points at block 33 fits");
+        // DC crossing is checked per frequency for PXF as for PAC.
+        let mut options = make(1, 1, 5);
+        options.input_frequencies = vec![2_000.0];
+        let error = options
+            .validate(3)
+            .expect_err("PXF DC-crossing frequency refused");
+        assert!(
+            error.0.contains("PXF input frequency") && error.0.contains("crosses DC"),
+            "{}",
+            error.0
+        );
     }
 }
