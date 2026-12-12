@@ -19,6 +19,18 @@
 //! [`ProjectSnapshot`] and that every name is a safe component under
 //! [`ProjectNames`](crate::ProjectNames). Linking a view that already has
 //! a link *replaces* that link; there is at most one link per view.
+//!
+//! The `rename_*`/`drop_*`/`copy_*` fix-ups rekey this file after a
+//! project-model rename, delete, or copy. They are not transactional
+//! with the authoritative project snapshot: a crash between saving the
+//! snapshot and saving these links can leave stale entries behind.
+//! Stale entries are ignored at resolve time (the snapshot decides
+//! which `(library, cell, view)` exist), and the fix-ups are safe to
+//! re-run — copies skip destinations that already hold the identical
+//! link, and renames/drops with no source entries affect nothing — so
+//! a re-run converges. Like the snapshot file itself this registry is
+//! not branch-scoped: branches carry only `project.icst`, while
+//! `view-links.json` stays with the working project.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -171,6 +183,11 @@ pub enum ViewLinksError {
         cell: String,
         view: String,
     },
+    /// A rename/copy destination already holds a link that would be
+    /// clobbered or merged. The message names the destination scope or
+    /// view; fix-up operations check this before mutating, so the map is
+    /// unchanged when this error is returned.
+    DestinationExists(String),
 }
 
 impl std::fmt::Display for ViewLinksError {
@@ -195,6 +212,7 @@ impl std::fmt::Display for ViewLinksError {
                 cell,
                 view,
             } => write!(f, "no view link for '{library}/{cell}/{view}'"),
+            ViewLinksError::DestinationExists(message) => f.write_str(message),
         }
     }
 }
@@ -482,6 +500,206 @@ impl ViewLinks {
                 cell,
                 view,
             })
+    }
+
+    /// Rekeys every link of `old_library` to `new_library`; returns the
+    /// number of links rekeyed.
+    ///
+    /// Destination collision is checked before any mutation: if the
+    /// source has links and any link already sits under `new_library`
+    /// (including `new_library == old_library` with source links, i.e.
+    /// rename-to-self), this errors with
+    /// `view link destination library '<new>' already exists` and the
+    /// map is unchanged. No silent merge. With no source links this is
+    /// a no-op returning `0`, so a re-run after an already-applied
+    /// rename converges instead of erroring.
+    pub fn rename_library(
+        &mut self,
+        old_library: &str,
+        new_library: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let old_library = validate_view_component("library", old_library)?;
+        let new_library = validate_view_component("library", new_library)?;
+        let has_source = self.links.keys().any(|key| key.0 == old_library);
+        if !has_source {
+            return Ok(0);
+        }
+        if self.links.keys().any(|key| key.0 == new_library) {
+            return Err(ViewLinksError::DestinationExists(format!(
+                "view link destination library '{new_library}' already exists"
+            )));
+        }
+        let mut rebuilt = BTreeMap::new();
+        let mut affected = 0;
+        for ((library, cell, view), link) in std::mem::take(&mut self.links) {
+            let library = if library == old_library {
+                affected += 1;
+                new_library.clone()
+            } else {
+                library
+            };
+            rebuilt.insert((library, cell, view), link);
+        }
+        self.links = rebuilt;
+        Ok(affected)
+    }
+
+    /// Rekeys every link of the cell `(library, old_cell)` to `new_cell`;
+    /// returns the number of links rekeyed. The cell analogue of
+    /// [`ViewLinks::rename_library`]: a destination collision (including
+    /// rename-to-self with source links) is
+    /// `view link destination cell '<library>/<new>' already exists`,
+    /// checked before mutation; no source links is a no-op returning `0`.
+    pub fn rename_cell(
+        &mut self,
+        library: &str,
+        old_cell: &str,
+        new_cell: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let library = validate_view_component("library", library)?;
+        let old_cell = validate_view_component("cell", old_cell)?;
+        let new_cell = validate_view_component("cell", new_cell)?;
+        let has_source = self
+            .links
+            .keys()
+            .any(|key| key.0 == library && key.1 == old_cell);
+        if !has_source {
+            return Ok(0);
+        }
+        if self
+            .links
+            .keys()
+            .any(|key| key.0 == library && key.1 == new_cell)
+        {
+            return Err(ViewLinksError::DestinationExists(format!(
+                "view link destination cell '{library}/{new_cell}' already exists"
+            )));
+        }
+        let mut rebuilt = BTreeMap::new();
+        let mut affected = 0;
+        for ((lib, cell, view), link) in std::mem::take(&mut self.links) {
+            let cell = if lib == library && cell == old_cell {
+                affected += 1;
+                new_cell.clone()
+            } else {
+                cell
+            };
+            rebuilt.insert((lib, cell, view), link);
+        }
+        self.links = rebuilt;
+        Ok(affected)
+    }
+
+    /// Drops every link of `library`; returns the number dropped. A
+    /// library with no links drops `0`, so re-runs converge.
+    pub fn drop_library(&mut self, library: &str) -> Result<usize, ViewLinksError> {
+        let library = validate_view_component("library", library)?;
+        let before = self.links.len();
+        self.links.retain(|key, _| key.0 != library);
+        Ok(before - self.links.len())
+    }
+
+    /// Drops every link of the cell `(library, cell)`; returns the number
+    /// dropped. A cell with no links drops `0`.
+    pub fn drop_cell(&mut self, library: &str, cell: &str) -> Result<usize, ViewLinksError> {
+        let library = validate_view_component("library", library)?;
+        let cell = validate_view_component("cell", cell)?;
+        let before = self.links.len();
+        self.links
+            .retain(|key, _| !(key.0 == library && key.1 == cell));
+        Ok(before - self.links.len())
+    }
+
+    /// Duplicates every link of `source_library` under `new_library`,
+    /// pointing at the *same* stored artifacts; returns the number of
+    /// links newly inserted.
+    ///
+    /// Collision is checked for every source entry before any mutation:
+    /// a destination view holding a *different* link errors with
+    /// `view link destination '<new>/<cell>/<view>' already exists` and
+    /// the map is unchanged. A destination view already holding the
+    /// identical link is skipped (not counted), so a crash re-run after
+    /// a partial copy converges: identical destinations stay, missing
+    /// ones are inserted. Copying a library onto itself therefore
+    /// inserts `0`.
+    pub fn copy_library(
+        &mut self,
+        source_library: &str,
+        new_library: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let source_library = validate_view_component("library", source_library)?;
+        let new_library = validate_view_component("library", new_library)?;
+        let sources: Vec<(String, String, ViewLink)> = self
+            .links
+            .iter()
+            .filter(|((library, _, _), _)| library == &source_library)
+            .map(|((_, cell, view), link)| (cell.clone(), view.clone(), link.clone()))
+            .collect();
+        for (cell, view, link) in &sources {
+            if let Some(existing) =
+                self.links
+                    .get(&(new_library.clone(), cell.clone(), view.clone()))
+                && existing != link
+            {
+                return Err(ViewLinksError::DestinationExists(format!(
+                    "view link destination '{new_library}/{cell}/{view}' already exists"
+                )));
+            }
+        }
+        let mut affected = 0;
+        for (cell, view, link) in sources {
+            let key = (new_library.clone(), cell, view);
+            if !self.links.contains_key(&key) {
+                affected += 1;
+            }
+            self.links.insert(key, link);
+        }
+        Ok(affected)
+    }
+
+    /// Duplicates every link of the cell `(source_library, source_cell)`
+    /// under `(dest_library, dest_cell)`, pointing at the same stored
+    /// artifacts; returns the number of links newly inserted. The cell
+    /// analogue of [`ViewLinks::copy_library`], with the same
+    /// pre-mutation differing-destination check and identical-destination
+    /// skip (copying a cell onto itself inserts `0`).
+    pub fn copy_cell(
+        &mut self,
+        source_library: &str,
+        source_cell: &str,
+        dest_library: &str,
+        dest_cell: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let source_library = validate_view_component("library", source_library)?;
+        let source_cell = validate_view_component("cell", source_cell)?;
+        let dest_library = validate_view_component("library", dest_library)?;
+        let dest_cell = validate_view_component("cell", dest_cell)?;
+        let sources: Vec<(String, ViewLink)> = self
+            .links
+            .iter()
+            .filter(|((library, cell, _), _)| library == &source_library && cell == &source_cell)
+            .map(|((_, _, view), link)| (view.clone(), link.clone()))
+            .collect();
+        for (view, link) in &sources {
+            if let Some(existing) =
+                self.links
+                    .get(&(dest_library.clone(), dest_cell.clone(), view.clone()))
+                && existing != link
+            {
+                return Err(ViewLinksError::DestinationExists(format!(
+                    "view link destination '{dest_library}/{dest_cell}/{view}' already exists"
+                )));
+            }
+        }
+        let mut affected = 0;
+        for (view, link) in sources {
+            let key = (dest_library.clone(), dest_cell.clone(), view);
+            if !self.links.contains_key(&key) {
+                affected += 1;
+            }
+            self.links.insert(key, link);
+        }
+        Ok(affected)
     }
 
     /// The link stored for `(library, cell, view)`, if any.
@@ -812,5 +1030,230 @@ mod tests {
         )
         .is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Links built directly (no snapshot needed for fix-up tests):
+    /// `analog/inv/{schematic,symbol}`, `analog/amp/layout`,
+    /// `digital/nand/schematic`.
+    fn fixup_links() -> ViewLinks {
+        let mut links = ViewLinks::new();
+        links.links.insert(
+            ("analog".into(), "inv".into(), "schematic".into()),
+            schematic_link("inv_sch"),
+        );
+        links.links.insert(
+            ("analog".into(), "inv".into(), "symbol".into()),
+            ViewLink {
+                kind: LinkKind::Symbol,
+                name: "inv_sym".into(),
+            },
+        );
+        links.links.insert(
+            ("analog".into(), "amp".into(), "layout".into()),
+            ViewLink {
+                kind: LinkKind::Layout,
+                name: "amp_layout".into(),
+            },
+        );
+        links.links.insert(
+            ("digital".into(), "nand".into(), "schematic".into()),
+            schematic_link("nand_sch"),
+        );
+        links
+    }
+
+    #[test]
+    fn rename_fixups_rekey_and_count() {
+        let mut links = fixup_links();
+        assert_eq!(links.rename_library("analog", "analog2").unwrap(), 3);
+        assert_eq!(
+            links
+                .get("analog2", "inv", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("inv_sch")
+        );
+        assert_eq!(links.get("analog", "inv", "schematic"), None);
+        assert_eq!(
+            links
+                .get("digital", "nand", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("nand_sch")
+        );
+        assert_eq!(links.len(), 4);
+        // Re-running a rename with no source entries converges.
+        assert_eq!(links.rename_library("analog", "analog2").unwrap(), 0);
+
+        assert_eq!(links.rename_cell("analog2", "inv", "inverter").unwrap(), 2);
+        assert_eq!(
+            links
+                .get("analog2", "inverter", "symbol")
+                .map(|link| link.name.as_str()),
+            Some("inv_sym")
+        );
+        assert_eq!(links.get("analog2", "inv", "symbol"), None);
+        assert_eq!(links.rename_cell("analog2", "inv", "inverter").unwrap(), 0);
+        assert_eq!(links.len(), 4);
+    }
+
+    #[test]
+    fn drop_fixups_remove_scopes_and_converge() {
+        let mut links = fixup_links();
+        assert_eq!(links.drop_cell("analog", "inv").unwrap(), 2);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links.get("analog", "inv", "schematic"), None);
+        assert_eq!(links.drop_cell("analog", "inv").unwrap(), 0);
+
+        assert_eq!(links.drop_library("analog").unwrap(), 1);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links.drop_library("analog").unwrap(), 0);
+        assert_eq!(links.drop_library("digital").unwrap(), 1);
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn copy_fixups_duplicate_same_artifacts_and_are_idempotent() {
+        let mut links = fixup_links();
+
+        // Library copy points at the same stored artifacts.
+        assert_eq!(links.copy_library("analog", "analog_copy").unwrap(), 3);
+        assert_eq!(
+            links.get("analog_copy", "inv", "schematic"),
+            links.get("analog", "inv", "schematic")
+        );
+        assert_eq!(
+            links.get("analog_copy", "amp", "layout"),
+            links.get("analog", "amp", "layout")
+        );
+        assert_eq!(links.len(), 7);
+        // Crash re-run: identical destinations are skipped.
+        assert_eq!(links.copy_library("analog", "analog_copy").unwrap(), 0);
+        assert_eq!(links.len(), 7);
+        // Copying onto itself also inserts nothing.
+        assert_eq!(links.copy_library("analog", "analog").unwrap(), 0);
+        assert_eq!(links.len(), 7);
+
+        // Cell copy across libraries.
+        assert_eq!(
+            links
+                .copy_cell("analog", "inv", "digital", "inv_copy")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            links.get("digital", "inv_copy", "symbol"),
+            links.get("analog", "inv", "symbol")
+        );
+        assert_eq!(
+            links
+                .copy_cell("analog", "inv", "digital", "inv_copy")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            links.copy_cell("analog", "inv", "analog", "inv").unwrap(),
+            0
+        );
+        assert_eq!(links.len(), 9);
+    }
+
+    #[test]
+    fn copy_fixup_converges_from_a_partial_copy() {
+        let mut links = fixup_links();
+        // One destination entry already copied (identical) before a crash.
+        links.links.insert(
+            ("analog_copy".into(), "inv".into(), "schematic".into()),
+            schematic_link("inv_sch"),
+        );
+        assert_eq!(links.copy_library("analog", "analog_copy").unwrap(), 2);
+        assert_eq!(links.len(), 7);
+        assert_eq!(links.copy_library("analog", "analog_copy").unwrap(), 0);
+    }
+
+    #[test]
+    fn fixup_collisions_abort_before_mutation() {
+        // rename_library onto a library that already has links.
+        let mut links = fixup_links();
+        let before = links.clone();
+        let error = links.rename_library("analog", "digital").unwrap_err();
+        assert!(
+            matches!(error, ViewLinksError::DestinationExists(_)),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "view link destination library 'digital' already exists"
+        );
+        assert_eq!(links, before);
+
+        // rename_library to itself (with source links present).
+        let error = links.rename_library("analog", "analog").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "view link destination library 'analog' already exists"
+        );
+        assert_eq!(links, before);
+
+        // rename_cell onto an existing cell.
+        let error = links.rename_cell("analog", "inv", "amp").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "view link destination cell 'analog/amp' already exists"
+        );
+        assert_eq!(links, before);
+
+        // rename_cell to itself.
+        let error = links.rename_cell("analog", "inv", "inv").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "view link destination cell 'analog/inv' already exists"
+        );
+        assert_eq!(links, before);
+
+        // copy_library where a destination view holds a different link:
+        // nothing at all is inserted, not even the non-colliding entries.
+        let mut links = fixup_links();
+        links.links.insert(
+            ("analog_copy".into(), "amp".into(), "layout".into()),
+            ViewLink {
+                kind: LinkKind::Layout,
+                name: "other_layout".into(),
+            },
+        );
+        let before = links.clone();
+        let error = links.copy_library("analog", "analog_copy").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "view link destination 'analog_copy/amp/layout' already exists"
+        );
+        assert_eq!(links, before);
+
+        // copy_cell with a differing destination link likewise aborts.
+        links.links.insert(
+            ("digital".into(), "inv_copy".into(), "symbol".into()),
+            schematic_link("other_sch"),
+        );
+        let before = links.clone();
+        let error = links
+            .copy_cell("analog", "inv", "digital", "inv_copy")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "view link destination 'digital/inv_copy/symbol' already exists"
+        );
+        assert_eq!(links, before);
+    }
+
+    #[test]
+    fn fixups_reject_invalid_names_without_mutation() {
+        let mut links = fixup_links();
+        let before = links.clone();
+        assert!(links.rename_library("analog", "bad/name").is_err());
+        assert!(links.rename_library("bad/name", "other").is_err());
+        assert!(links.rename_cell("analog", "inv", "a b").is_err());
+        assert!(links.drop_library("").is_err());
+        assert!(links.drop_cell("analog", "../escape").is_err());
+        assert!(links.copy_library("analog", "").is_err());
+        assert!(links.copy_cell("analog", "inv", "digital", "a/b").is_err());
+        assert_eq!(links, before);
     }
 }

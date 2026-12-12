@@ -78,6 +78,12 @@ pub use view_links::{
     ViewLinkEntry, ViewLinkError, ViewLinkKey, ViewLinks, ViewLinksError,
 };
 
+mod library_technology;
+pub use library_technology::{
+    LIBRARY_TECHNOLOGY_FILE, LIBRARY_TECHNOLOGY_SCHEMA_VERSION, LIBRARY_TECHNOLOGY_TEMP_FILE,
+    LibraryTechnologies, LibraryTechnologiesError, LibraryTechnologyError,
+};
+
 mod store;
 pub use store::{
     ProjectStore, ProjectStoreError, SNAPSHOT_FILE, SNAPSHOT_TEMP_FILE, STATE_DIRECTORY,
@@ -491,6 +497,277 @@ impl Project {
         Ok(next)
     }
 
+    /// Removes the library `library_name`, returning the new project.
+    ///
+    /// An unknown library is `library '<name>' does not exist`. A library
+    /// with cells requires `cascade`; without it the error is
+    /// `cannot delete library '<name>': <k> cells (use cascade)` where
+    /// `<k>` is the cell count, and nothing changes (the receiver is
+    /// immutable in any case). With `cascade` the whole subtree is
+    /// removed.
+    pub fn with_library_removed(
+        &self,
+        library_name: &str,
+        cascade: bool,
+    ) -> Result<Self, ProjectError> {
+        let library_name = ProjectNames::component("library", library_name.to_string())?;
+        let library = self
+            .libraries
+            .get(&library_name)
+            .ok_or_else(|| ProjectError::new(format!("library '{library_name}' does not exist")))?;
+        if !cascade && !library.cells.is_empty() {
+            return Err(ProjectError::new(format!(
+                "cannot delete library '{library_name}': {} cells (use cascade)",
+                library.cells.len()
+            )));
+        }
+        let mut next = self.clone();
+        next.libraries.remove(&library_name);
+        Ok(next)
+    }
+
+    /// Renames the library `old_name` to `new_name`, keeping its identity.
+    ///
+    /// The library keeps its [`ObjectId`] and every cell and view below it
+    /// keeps its id, so after a rename the library id is in general *not*
+    /// `ProjectIds::derive(project.id, "library/<new_name>")`; id and name
+    /// are recorded separately and decoding does not validate the derive
+    /// formula. An unknown source is `library '<old>' does not exist`; a
+    /// `new_name` already present (including renaming to itself) is
+    /// `library '<new>' already exists`. There is no silent merge.
+    pub fn with_library_renamed(
+        &self,
+        old_name: &str,
+        new_name: impl Into<String>,
+    ) -> Result<Self, ProjectError> {
+        let old_name = ProjectNames::component("library", old_name.to_string())?;
+        let new_name = ProjectNames::component("library", new_name.into())?;
+        if !self.libraries.contains_key(&old_name) {
+            return Err(ProjectError::new(format!(
+                "library '{old_name}' does not exist"
+            )));
+        }
+        if self.libraries.contains_key(&new_name) {
+            return Err(ProjectError::new(format!(
+                "library '{new_name}' already exists"
+            )));
+        }
+        let mut next = self.clone();
+        let mut library = next
+            .libraries
+            .remove(&old_name)
+            .expect("library existence checked above");
+        library.name = new_name.clone();
+        next.libraries.insert(new_name, library);
+        Ok(next)
+    }
+
+    /// Copies the library `source_name` to `new_name`, re-deriving all ids.
+    ///
+    /// The copied library id is
+    /// `ProjectIds::derive(self.id, "library/<new_name>")`, each copied
+    /// cell id is derived from the copied library id as `cell/<cell>`, and
+    /// each copied view id is derived from its copied cell id as
+    /// `view/<view>/<kind>` (the same derivations as the `with_*_added`
+    /// operations). The copy is a deep, independent subtree: later edits
+    /// to either side do not affect the other. An unknown source is
+    /// `library '<source>' does not exist`; an existing `new_name` is
+    /// `library '<new>' already exists`.
+    pub fn with_library_copied(
+        &self,
+        source_name: &str,
+        new_name: impl Into<String>,
+    ) -> Result<Self, ProjectError> {
+        let source_name = ProjectNames::component("library", source_name.to_string())?;
+        let new_name = ProjectNames::component("library", new_name.into())?;
+        let source = self
+            .libraries
+            .get(&source_name)
+            .ok_or_else(|| ProjectError::new(format!("library '{source_name}' does not exist")))?;
+        if self.libraries.contains_key(&new_name) {
+            return Err(ProjectError::new(format!(
+                "library '{new_name}' already exists"
+            )));
+        }
+        let new_id = ProjectIds::derive(self.id, &format!("library/{new_name}"));
+        let mut cells = BTreeMap::new();
+        for (cell_name, cell) in &source.cells {
+            let cell_id = ProjectIds::derive(new_id, &format!("cell/{cell_name}"));
+            let mut views = BTreeMap::new();
+            for (view_name, view) in &cell.views {
+                let view_id =
+                    ProjectIds::derive(cell_id, &format!("view/{view_name}/{}", view.kind));
+                views.insert(
+                    view_name.clone(),
+                    View {
+                        id: view_id,
+                        name: view.name.clone(),
+                        kind: view.kind.clone(),
+                    },
+                );
+            }
+            cells.insert(
+                cell_name.clone(),
+                Cell {
+                    id: cell_id,
+                    name: cell.name.clone(),
+                    views,
+                },
+            );
+        }
+        let mut next = self.clone();
+        next.libraries.insert(
+            new_name.clone(),
+            Library {
+                id: new_id,
+                name: new_name,
+                cells,
+            },
+        );
+        Ok(next)
+    }
+
+    /// Removes the cell `cell_name` from the library `library_name`.
+    ///
+    /// An unknown library is `library '<name>' does not exist` and an
+    /// unknown cell is `cell '<library>/<cell>' does not exist`. A cell
+    /// with views requires `cascade`; without it the error is
+    /// `cannot delete cell '<library>/<cell>': <k> views (use cascade)`.
+    /// With `cascade` the cell and its views are removed.
+    pub fn with_cell_removed(
+        &self,
+        library_name: &str,
+        cell_name: &str,
+        cascade: bool,
+    ) -> Result<Self, ProjectError> {
+        let library_name = ProjectNames::component("library", library_name.to_string())?;
+        let cell_name = ProjectNames::component("cell", cell_name.to_string())?;
+        let library = self
+            .libraries
+            .get(&library_name)
+            .ok_or_else(|| ProjectError::new(format!("library '{library_name}' does not exist")))?;
+        let cell = library.cells.get(&cell_name).ok_or_else(|| {
+            ProjectError::new(format!("cell '{library_name}/{cell_name}' does not exist"))
+        })?;
+        if !cascade && !cell.views.is_empty() {
+            return Err(ProjectError::new(format!(
+                "cannot delete cell '{library_name}/{cell_name}': {} views (use cascade)",
+                cell.views.len()
+            )));
+        }
+        let mut next = self.clone();
+        if let Some(library) = next.libraries.get_mut(&library_name) {
+            library.cells.remove(&cell_name);
+        }
+        Ok(next)
+    }
+
+    /// Renames the cell `old_name` in `library_name` to `new_name`, keeping
+    /// its identity and every view id below it.
+    ///
+    /// The cell keeps its [`ObjectId`] (see [`Project::with_library_renamed`]
+    /// for why id and name can diverge after a rename). An unknown library
+    /// is `library '<name>' does not exist`, an unknown cell is
+    /// `cell '<library>/<old>' does not exist`, and a `new_name` already in
+    /// the library (including renaming to itself) is
+    /// `cell '<library>/<new>' already exists`.
+    pub fn with_cell_renamed(
+        &self,
+        library_name: &str,
+        old_name: &str,
+        new_name: impl Into<String>,
+    ) -> Result<Self, ProjectError> {
+        let library_name = ProjectNames::component("library", library_name.to_string())?;
+        let old_name = ProjectNames::component("cell", old_name.to_string())?;
+        let new_name = ProjectNames::component("cell", new_name.into())?;
+        let library = self
+            .libraries
+            .get(&library_name)
+            .ok_or_else(|| ProjectError::new(format!("library '{library_name}' does not exist")))?;
+        if !library.cells.contains_key(&old_name) {
+            return Err(ProjectError::new(format!(
+                "cell '{library_name}/{old_name}' does not exist"
+            )));
+        }
+        if library.cells.contains_key(&new_name) {
+            return Err(ProjectError::new(format!(
+                "cell '{library_name}/{new_name}' already exists"
+            )));
+        }
+        let mut next = self.clone();
+        if let Some(library) = next.libraries.get_mut(&library_name)
+            && let Some(mut cell) = library.cells.remove(&old_name)
+        {
+            cell.name = new_name.clone();
+            library.cells.insert(new_name, cell);
+        }
+        Ok(next)
+    }
+
+    /// Copies the cell `source_cell` of `source_library` to `dest_cell` in
+    /// `dest_library`, re-deriving the cell and view ids.
+    ///
+    /// The copied cell id is derived from the destination library id as
+    /// `cell/<dest_cell>`, and each copied view id is derived from the
+    /// copied cell id as `view/<view>/<kind>`. The destination may be the
+    /// source library (under a new cell name) or another library. An
+    /// unknown source library/cell or destination library is named like
+    /// the rename operations; an existing destination cell (including
+    /// copying onto itself) is `cell '<dest_library>/<dest_cell>' already
+    /// exists`.
+    pub fn with_cell_copied(
+        &self,
+        source_library_name: &str,
+        source_cell_name: &str,
+        dest_library_name: &str,
+        dest_cell_name: impl Into<String>,
+    ) -> Result<Self, ProjectError> {
+        let source_library_name =
+            ProjectNames::component("library", source_library_name.to_string())?;
+        let source_cell_name = ProjectNames::component("cell", source_cell_name.to_string())?;
+        let dest_library_name = ProjectNames::component("library", dest_library_name.to_string())?;
+        let dest_cell_name = ProjectNames::component("cell", dest_cell_name.into())?;
+        let source_library = self.libraries.get(&source_library_name).ok_or_else(|| {
+            ProjectError::new(format!("library '{source_library_name}' does not exist"))
+        })?;
+        let source_cell = source_library.cells.get(&source_cell_name).ok_or_else(|| {
+            ProjectError::new(format!(
+                "cell '{source_library_name}/{source_cell_name}' does not exist"
+            ))
+        })?;
+        let dest_library = self.libraries.get(&dest_library_name).ok_or_else(|| {
+            ProjectError::new(format!("library '{dest_library_name}' does not exist"))
+        })?;
+        if dest_library.cells.contains_key(&dest_cell_name) {
+            return Err(ProjectError::new(format!(
+                "cell '{dest_library_name}/{dest_cell_name}' already exists"
+            )));
+        }
+        let cell_id = ProjectIds::derive(dest_library.id, &format!("cell/{dest_cell_name}"));
+        let mut views = BTreeMap::new();
+        for (view_name, view) in &source_cell.views {
+            let view_id = ProjectIds::derive(cell_id, &format!("view/{view_name}/{}", view.kind));
+            views.insert(
+                view_name.clone(),
+                View {
+                    id: view_id,
+                    name: view.name.clone(),
+                    kind: view.kind.clone(),
+                },
+            );
+        }
+        let copied = Cell {
+            id: cell_id,
+            name: dest_cell_name.clone(),
+            views,
+        };
+        let mut next = self.clone();
+        if let Some(library) = next.libraries.get_mut(&dest_library_name) {
+            library.cells.insert(dest_cell_name, copied);
+        }
+        Ok(next)
+    }
+
     /// `Project.snapshot`.
     pub fn snapshot(&self) -> ProjectSnapshot {
         ProjectSnapshot {
@@ -606,4 +883,374 @@ pub(crate) fn escape_json(value: &str) -> String {
 fn is_iso_control(c: char) -> bool {
     let n = c as u32;
     n < 0x20 || (0x7f..=0x9f).contains(&n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `analog/{inv/{schematic,schematic;layout,layout},amp/{schematic,schematic}}`
+    /// plus an empty `digital` library.
+    fn sample_project() -> Project {
+        Project::restore(ObjectId::new(1, 2), "demo", Revision::ZERO, BTreeMap::new())
+            .unwrap()
+            .with_library_added("analog")
+            .unwrap()
+            .with_library_added("digital")
+            .unwrap()
+            .with_cell_added("analog", "inv")
+            .unwrap()
+            .with_cell_added("analog", "amp")
+            .unwrap()
+            .with_view_added("analog", "inv", "schematic", "schematic")
+            .unwrap()
+            .with_view_added("analog", "inv", "layout", "layout")
+            .unwrap()
+            .with_view_added("analog", "amp", "schematic", "schematic")
+            .unwrap()
+    }
+
+    fn assert_codec_round_trip(project: &Project) {
+        assert_eq!(
+            ProjectCodec::decode(&ProjectCodec::encode(project)).unwrap(),
+            *project
+        );
+    }
+
+    #[test]
+    fn rename_library_keeps_every_id() {
+        let project = sample_project();
+        let library_id = project.libraries["analog"].id;
+        let inv_id = project.libraries["analog"].cells["inv"].id;
+        let view_id = project.libraries["analog"].cells["inv"].views["schematic"].id;
+
+        let renamed = project.with_library_renamed("analog", "analog2").unwrap();
+        assert_codec_round_trip(&renamed);
+        assert!(!renamed.libraries.contains_key("analog"));
+        let library = &renamed.libraries["analog2"];
+        assert_eq!(library.id, library_id);
+        assert_eq!(library.name, "analog2");
+        assert_eq!(library.cells["inv"].id, inv_id);
+        assert_eq!(library.cells["inv"].views["schematic"].id, view_id);
+        // The kept id is not the derive of the new name.
+        assert_ne!(
+            library_id,
+            ProjectIds::derive(project.id, "library/analog2")
+        );
+        // The receiver is unchanged.
+        assert!(project.libraries.contains_key("analog"));
+    }
+
+    #[test]
+    fn rename_cell_keeps_every_id() {
+        let project = sample_project();
+        let cell_id = project.libraries["analog"].cells["inv"].id;
+        let view_id = project.libraries["analog"].cells["inv"].views["layout"].id;
+
+        let renamed = project
+            .with_cell_renamed("analog", "inv", "inverter")
+            .unwrap();
+        assert_codec_round_trip(&renamed);
+        let cell = &renamed.libraries["analog"].cells["inverter"];
+        assert_eq!(cell.id, cell_id);
+        assert_eq!(cell.name, "inverter");
+        assert_eq!(cell.views["layout"].id, view_id);
+        assert!(!renamed.libraries["analog"].cells.contains_key("inv"));
+    }
+
+    #[test]
+    fn copy_library_re_derives_all_ids_and_is_independent() {
+        let project = sample_project();
+        let copied = project
+            .with_library_copied("analog", "analog_copy")
+            .unwrap();
+        assert_codec_round_trip(&copied);
+
+        let new_library = &copied.libraries["analog_copy"];
+        let expected_library_id = ProjectIds::derive(project.id, "library/analog_copy");
+        assert_eq!(new_library.id, expected_library_id);
+        assert_ne!(new_library.id, project.libraries["analog"].id);
+        for (cell_name, cell) in &new_library.cells {
+            assert_eq!(
+                cell.id,
+                ProjectIds::derive(expected_library_id, &format!("cell/{cell_name}"))
+            );
+            assert_ne!(cell.id, project.libraries["analog"].cells[cell_name].id);
+            for (view_name, view) in &cell.views {
+                assert_eq!(
+                    view.id,
+                    ProjectIds::derive(cell.id, &format!("view/{view_name}/{}", view.kind))
+                );
+                assert_ne!(
+                    view.id,
+                    project.libraries["analog"].cells[cell_name].views[view_name].id
+                );
+            }
+        }
+
+        // Mutation independence: editing the copy's subtree leaves the
+        // source untouched, and vice versa.
+        let mut mutated = copied.clone();
+        mutated
+            .libraries
+            .get_mut("analog_copy")
+            .unwrap()
+            .cells
+            .get_mut("inv")
+            .unwrap()
+            .views
+            .get_mut("schematic")
+            .unwrap()
+            .kind = "edited".to_string();
+        assert_eq!(
+            project.libraries["analog"].cells["inv"].views["schematic"].kind,
+            "schematic"
+        );
+        assert_eq!(
+            copied.libraries["analog_copy"].cells["inv"].views["schematic"].kind,
+            "schematic"
+        );
+        let extended = copied
+            .with_view_added("analog_copy", "inv", "symbol", "symbol")
+            .unwrap();
+        assert!(
+            !project.libraries["analog"].cells["inv"]
+                .views
+                .contains_key("symbol")
+        );
+        assert!(
+            !copied.libraries["analog_copy"].cells["inv"]
+                .views
+                .contains_key("symbol")
+        );
+        assert!(
+            extended.libraries["analog_copy"].cells["inv"]
+                .views
+                .contains_key("symbol")
+        );
+    }
+
+    #[test]
+    fn copy_cell_re_derives_ids_across_and_within_libraries() {
+        let project = sample_project();
+        let dest_library_id = project.libraries["digital"].id;
+        let copied = project
+            .with_cell_copied("analog", "inv", "digital", "inv_copy")
+            .unwrap();
+        assert_codec_round_trip(&copied);
+        let cell = &copied.libraries["digital"].cells["inv_copy"];
+        assert_eq!(
+            cell.id,
+            ProjectIds::derive(dest_library_id, "cell/inv_copy")
+        );
+        assert_ne!(cell.id, project.libraries["analog"].cells["inv"].id);
+        for (view_name, view) in &cell.views {
+            assert_eq!(
+                view.id,
+                ProjectIds::derive(cell.id, &format!("view/{view_name}/{}", view.kind))
+            );
+        }
+        assert_eq!(cell.views.len(), 2);
+
+        // Same-library copy under a new name.
+        let same_lib = project
+            .with_cell_copied("analog", "amp", "analog", "amp_copy")
+            .unwrap();
+        assert_codec_round_trip(&same_lib);
+        assert!(same_lib.libraries["analog"].cells.contains_key("amp_copy"));
+        assert!(same_lib.libraries["analog"].cells.contains_key("amp"));
+    }
+
+    #[test]
+    fn delete_refuses_non_empty_without_cascade_with_counts() {
+        let project = sample_project();
+        let error = project.with_library_removed("analog", false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot delete library 'analog': 2 cells (use cascade)"
+        );
+        let error = project
+            .with_cell_removed("analog", "inv", false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot delete cell 'analog/inv': 2 views (use cascade)"
+        );
+        let error = project
+            .with_cell_removed("analog", "amp", false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot delete cell 'analog/amp': 1 views (use cascade)"
+        );
+    }
+
+    #[test]
+    fn delete_empty_and_cascade_remove_subtrees() {
+        let project = sample_project();
+
+        // Empty library needs no cascade.
+        let next = project.with_library_removed("digital", false).unwrap();
+        assert_codec_round_trip(&next);
+        assert!(!next.libraries.contains_key("digital"));
+
+        // Cascade removes the whole library subtree.
+        let next = project.with_library_removed("analog", true).unwrap();
+        assert_codec_round_trip(&next);
+        assert!(!next.libraries.contains_key("analog"));
+        assert!(next.libraries.contains_key("digital"));
+
+        // Empty cell needs no cascade; cascade removes a cell's views.
+        let empty_cell = project.with_cell_added("digital", "empty").unwrap();
+        let next = empty_cell
+            .with_cell_removed("digital", "empty", false)
+            .unwrap();
+        assert_codec_round_trip(&next);
+        assert!(!next.libraries["digital"].cells.contains_key("empty"));
+
+        let next = project.with_cell_removed("analog", "inv", true).unwrap();
+        assert_codec_round_trip(&next);
+        assert!(!next.libraries["analog"].cells.contains_key("inv"));
+        assert!(next.libraries["analog"].cells.contains_key("amp"));
+    }
+
+    #[test]
+    fn rename_and_copy_errors_match_the_added_op_voice() {
+        let project = sample_project();
+
+        // Rename-to-self and rename/copy onto an existing name.
+        assert_eq!(
+            project
+                .with_library_renamed("analog", "analog")
+                .unwrap_err()
+                .to_string(),
+            "library 'analog' already exists"
+        );
+        assert_eq!(
+            project
+                .with_library_renamed("analog", "digital")
+                .unwrap_err()
+                .to_string(),
+            "library 'digital' already exists"
+        );
+        assert_eq!(
+            project
+                .with_library_copied("analog", "digital")
+                .unwrap_err()
+                .to_string(),
+            "library 'digital' already exists"
+        );
+        assert_eq!(
+            project
+                .with_cell_renamed("analog", "inv", "inv")
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/inv' already exists"
+        );
+        assert_eq!(
+            project
+                .with_cell_renamed("analog", "inv", "amp")
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/amp' already exists"
+        );
+        assert_eq!(
+            project
+                .with_cell_copied("analog", "inv", "analog", "amp")
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/amp' already exists"
+        );
+        assert_eq!(
+            project
+                .with_cell_copied("analog", "inv", "analog", "inv")
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/inv' already exists"
+        );
+
+        // Unknown sources.
+        for error in [
+            project.with_library_removed("nope", true).unwrap_err(),
+            project.with_library_renamed("nope", "other").unwrap_err(),
+            project.with_library_copied("nope", "other").unwrap_err(),
+            project.with_cell_removed("nope", "inv", true).unwrap_err(),
+            project
+                .with_cell_renamed("nope", "inv", "other")
+                .unwrap_err(),
+            project
+                .with_cell_copied("nope", "inv", "digital", "inv")
+                .unwrap_err(),
+            project
+                .with_cell_copied("analog", "inv", "nope", "inv")
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "library 'nope' does not exist");
+        }
+        assert_eq!(
+            project
+                .with_cell_removed("analog", "nope", true)
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/nope' does not exist"
+        );
+        assert_eq!(
+            project
+                .with_cell_renamed("analog", "nope", "other")
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/nope' does not exist"
+        );
+        assert_eq!(
+            project
+                .with_cell_copied("analog", "nope", "digital", "inv")
+                .unwrap_err()
+                .to_string(),
+            "cell 'analog/nope' does not exist"
+        );
+
+        // Invalid names go through ProjectNames validation.
+        assert!(
+            project
+                .with_library_renamed("analog", "bad/name")
+                .unwrap_err()
+                .to_string()
+                .contains("library name")
+        );
+        assert!(
+            project
+                .with_library_renamed("bad/name", "other")
+                .unwrap_err()
+                .to_string()
+                .contains("library name")
+        );
+        assert!(
+            project
+                .with_cell_renamed("analog", "inv", "bad/name")
+                .unwrap_err()
+                .to_string()
+                .contains("cell name")
+        );
+        assert!(
+            project
+                .with_library_copied("analog", "")
+                .unwrap_err()
+                .to_string()
+                .contains("library name")
+        );
+        assert!(
+            project
+                .with_cell_copied("analog", "inv", "digital", "a b")
+                .unwrap_err()
+                .to_string()
+                .contains("cell name")
+        );
+        assert!(
+            project
+                .with_library_removed("bad/name", true)
+                .unwrap_err()
+                .to_string()
+                .contains("library name")
+        );
+    }
 }
