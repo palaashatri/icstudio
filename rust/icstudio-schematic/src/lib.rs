@@ -40,10 +40,11 @@ pub use netlister::netlist;
 pub use patch::{PatchOp, SchematicPatch};
 pub use store::{SchematicConflict, SchematicSaveError, SchematicStore};
 pub use symbol::{
-    Bounds, MAX_PIN_LENGTH, MAX_PIN_NAME_CHARS, MAX_PINS, MAX_SHAPES, MAX_TEXT_CHARS,
-    PinAssignment, PinBinding, PinDirection, PinShape, SYMBOL_GRID, Symbol, SymbolCodec,
-    SymbolConflict, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolSaveError,
-    SymbolShape, SymbolStore,
+    Bounds, GENERATED_BODY_MARGIN, GENERATED_BODY_WIDTH, GENERATED_PIN_LENGTH, MAX_PIN_LENGTH,
+    MAX_PIN_NAME_CHARS, MAX_PINS, MAX_SHAPES, MAX_TEXT_CHARS, PinAssignment, PinBinding,
+    PinDirection, PinShape, SYMBOL_GRID, Symbol, SymbolCodec, SymbolConflict, SymbolError,
+    SymbolPatch, SymbolPatchOp, SymbolPin, SymbolSaveError, SymbolShape, SymbolStore,
+    generate_symbol, symbol_from_pins,
 };
 
 /// Schematic, connectivity, or netlisting error with a human-readable message.

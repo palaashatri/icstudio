@@ -10,15 +10,22 @@
 //! * [`SymbolPatch`] applies all-or-nothing editor operations.
 //! * [`Symbol::bind_instance`] and [`Schematic::bind_symbol`](crate::Schematic::bind_symbol)
 //!   check that an instance's terminals line up with the symbol pins.
+//! * [`generate_symbol`] and [`symbol_from_pins`] build a plain symbol from a
+//!   schematic's ports or an ordered pin list.
 
 mod binding;
 mod codec;
+mod generate;
 mod ir;
 mod patch;
 mod store;
 
 pub use binding::{PinAssignment, PinBinding};
 pub use codec::SymbolCodec;
+pub use generate::{
+    GENERATED_BODY_MARGIN, GENERATED_BODY_WIDTH, GENERATED_PIN_LENGTH, generate_symbol,
+    symbol_from_pins,
+};
 pub use ir::{
     Bounds, MAX_PIN_LENGTH, MAX_PIN_NAME_CHARS, MAX_PINS, MAX_SHAPES, MAX_TEXT_CHARS, PinDirection,
     PinShape, SYMBOL_GRID, Symbol, SymbolError, SymbolPin, SymbolShape,
