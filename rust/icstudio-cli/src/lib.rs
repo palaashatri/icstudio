@@ -59,11 +59,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1299,10 +1299,17 @@ fn commit_manager_mutation(
 /// by core validation with named refusals; an input frequency within
 /// relative tolerance `1e-9` of a DC crossing `f_in + k*f0 = 0` for
 /// some `|k| <= H` is rejected by name (a sideband would sit exactly
-/// at DC); and the sideband tail ratio is reported, not gated. PAC
-/// is `simulate`-only in this slice: the `experiment` arms gain no
-/// `--pac-*` flags, and PAC measure experiments are deferred to a
-/// later slice.
+/// at DC); and the sideband tail ratio is reported, not gated. The
+/// `experiment` arms gain the PAC measure mode
+/// (`--pac-period`/`--pac-harmonics`/`--pac-start-frequency`/
+/// `--pac-stop-frequency`/`--pac-points` plus the optional
+/// `--pac-input-source`, mutually exclusive with every prior
+/// measure mode; see [`optional_pss`]): the measured value is the
+/// `k = 0` magnitude at the first input frequency through
+/// [`icstudio_spice::pac_k0_node_magnitude`], and the core-only
+/// work-cap/DC-crossing constraints surface by name at run time
+/// through each arm's usual failure routing (not pre-checked at
+/// parse time).
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1792,7 +1799,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -2120,6 +2127,52 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// appended LAST (in the PSS/HB/DC/Tran/AC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no noise member.
+/// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
+/// N --pac-start-frequency HZ --pac-stop-frequency HZ
+/// --pac-points K` with the optional `--pac-input-source NAME`
+/// (mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, and the Noise flag, decided
+/// after the driven, autonomous, HB, DC, Tran, AC, and Noise
+/// stages; see [`optional_pss`]) selects a periodic-AC measure:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Pac`] with the supplied
+/// period/harmonics/frequencies/points, and the measured value is
+/// the `k = 0` sideband MAGNITUDE at the measure node at the
+/// FIRST input frequency (the `--pac-start-frequency`), through
+/// [`icstudio_spice::pac_k0_node_magnitude`] -- the documented
+/// invented PAC measure definition (`k = 0` magnitude at the
+/// first input frequency, never an interpolation between swept
+/// frequencies and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal sideband response about the HB trajectory at the
+/// LO period instead of its operating point, and the quintet
+/// folds into the persisted run identity (manifest analysis
+/// `pac`). The typed `--pac-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]); an unmatched name passes
+/// verbatim to the core's named unknown-source refusal, and an
+/// absent or explicit-empty source stays empty for the core's
+/// first-independent-source default. At parse time the
+/// period/start/stop must be finite and strictly positive, the
+/// harmonics are in `1..=10`, the points in `1..=64`, and the
+/// stop must not be below the start -- the store validator's PAC
+/// bounds, before any run. The core-only constraints are NOT
+/// pre-checked here: the graded work cap and the DC-crossing
+/// rejection are enforced by the core PAC validation at run time
+/// and surface by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PAC extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PAC-specific threading: the HB
+/// trajectory and the PAC linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
+/// [`append_pss_to_history_descriptor`], where the source member
+/// appears only when the typed source is non-empty); the printed
+/// output gains no PAC member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -2716,7 +2769,7 @@ fn append_supply_to_history_descriptor(
     }
 }
 
-/// The PSS/HB/DC/Tran/AC/Noise measure mode of an `experiment` arm: either
+/// The PSS/HB/DC/Tran/AC/Noise/PAC measure mode of an `experiment` arm: either
 /// the driven pair (`--pss-period S --pss-time-step S`, the supplied
 /// stimulus period and fixed integration step), the autonomous pair
 /// (`--pss-auto-period S --pss-auto-time-step S`, the initial period
@@ -2739,7 +2792,17 @@ fn append_supply_to_history_descriptor(
 /// Noise field is the single requested frequency the core
 /// [`icstudio_spice::Analysis::Noise`] sweep is built from
 /// (`start_frequency == stop_frequency == freq`, one point, with
-/// the measure node as its output node).
+/// the measure node as its output node). The PAC fields are the
+/// periodic-AC quintet (`--pac-period S --pac-harmonics N
+/// --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K`,
+/// plus the optional `--pac-input-source NAME` kept exactly as
+/// given, empty when absent): period/harmonics, the typed input
+/// source (resolved to its bound element name per evaluation by
+/// [`bound_experiment_dc_analysis`], the DC-source precedent; the
+/// empty name goes to the core, which resolves it to the first
+/// independent source), and the log-spaced input-frequency sweep
+/// start/stop/points the measure reads its `k = 0` magnitude at
+/// the FIRST input frequency (the start) from.
 /// The pairs/quad/flags are mutually exclusive (see [`optional_pss`]);
 /// absent all is the legacy operating point.
 ///
@@ -2781,9 +2844,17 @@ enum ExperimentPssMeasure {
     Noise {
         freq: f64,
     },
+    Pac {
+        period: f64,
+        harmonics: usize,
+        input_source: String,
+        start: f64,
+        stop: f64,
+        points: usize,
+    },
 }
 
-/// The PSS/HB/DC/Tran/AC/Noise measure mode of an `experiment` arm
+/// The PSS/HB/DC/Tran/AC/Noise/PAC measure mode of an `experiment` arm
 /// (`command` names it, e.g. `experiment corners`): the paired
 /// driven `--pss-period S --pss-time-step S`, the paired autonomous
 /// `--pss-auto-period S --pss-auto-time-step S`, the paired
@@ -3039,6 +3110,73 @@ enum ExperimentPssMeasure {
 ///     satisfies the core's ordering bound by construction, and
 ///     [`icstudio_spice::noise_node_density`]'s single-point gate
 ///     accepts exactly that run).
+/// 16. Mutual exclusion, prior measure modes versus PAC: any
+///     `--pac-period`, `--pac-harmonics`, `--pac-start-frequency`,
+///     `--pac-stop-frequency`, `--pac-points`, or
+///     `--pac-input-source` flag present (peeked, not yet consumed)
+///     together with a valid driven pair is the named usage error
+///     `{command} --pss-period/--pac-period are mutually exclusive;
+///     --pss-period/--pss-time-step and
+///     --pac-period/--pac-harmonics/--pac-start-frequency/--pac-stop-frequency/--pac-points/--pac-input-source
+///     must not be given together`, together with a valid
+///     autonomous pair the autonomous analog (`{command}
+///     --pss-auto-period/--pac-period are mutually exclusive;
+///     ...`), together with a valid HB pair the HB analog
+///     (`{command} --hb-period/--pac-period are mutually
+///     exclusive; ...`), together with a valid DC quad the DC
+///     analog (`{command} --dc-source/--pac-period are mutually
+///     exclusive; ...`), together with a valid Tran pair the Tran
+///     analog (`{command} --tran-stop/--pac-period are mutually
+///     exclusive; ...`), together with a valid AC flag the AC
+///     analog (`{command} --ac-freq/--pac-period are mutually
+///     exclusive; ...`), and together with a valid Noise flag the
+///     Noise analog (`{command} --noise-freq/--pac-period are
+///     mutually exclusive; ...`) -- the driven wording checked
+///     first, then the autonomous, then the HB, then the DC, then
+///     the Tran, then the AC, then the Noise, mirroring the store
+///     validator. Any prior-mode presence reaching this step has
+///     already survived steps 1-15, so this exclusion wins over
+///     the PAC grouping, values, and missing values, and loses to
+///     every prior pairing/value/steps/grouping/step-count/frequency
+///     error above (a driven-invalid invocation beats it exactly
+///     as it beats the step-2 exclusion).
+/// 17. PAC grouping: the five required flags all-or-none, by flag
+///     presence peeked without consuming any PAC flag (the DC
+///     step-7 peek precedent) -- exactly some but not all five
+///     present is the named grouping error naming the first
+///     present flag and the first missing flag in `--pac-period`,
+///     `--pac-harmonics`, `--pac-start-frequency`,
+///     `--pac-stop-frequency`, `--pac-points` order (`{command}
+///     --pac-period requires --pac-harmonics; --pac-period,
+///     --pac-harmonics, --pac-start-frequency, --pac-stop-frequency
+///     and --pac-points must be given together`, or the generalized
+///     form), before any PAC value (or missing value) is inspected.
+///     `--pac-input-source` alone (without all five) is the same
+///     grouping refusal: the source is present but no required
+///     flag is, so the first-present name is `--pac-input-source`
+///     and the first-missing name is `--pac-period`.
+/// 18. PAC values, consumed in the validator order -- period
+///     through [`required_positive_number`] (finite, strictly
+///     positive seconds, the `simulate --analysis pac` discipline),
+///     harmonics through the shared [`required_harmonics`] helper
+///     (`1..=10`), start and stop frequencies through
+///     `required_positive_number` (finite, strictly positive
+///     hertz, the `simulate --analysis pac` precedent), points
+///     through [`required_pac_points`] (the bounded `1..=64`
+///     parser mirroring the validator range and the simulate
+///     `ac`/`pac` points parser), then the optional
+///     `--pac-input-source` through `take_option` verbatim (an
+///     empty value is allowed and means the core default, exactly
+///     as an absent one does). Then the progression bound
+///     (`--pac-stop-frequency` must not be less than
+///     `--pac-start-frequency`, echoing the parsed inputs; equal
+///     start/stop stays the core's valid single-point sweep). The
+///     core-only constraints -- the graded work cap and the
+///     DC-crossing rejection in the core PAC validation -- are
+///     NOT pre-checked here: they surface by name at run time
+///     through each arm's usual per-evaluation failure routing,
+///     documented on every arm. All named usage errors above are
+///     reported before any schematic load or run.
 ///
 /// A flag present without a value (at the end of argv, or followed
 /// by another option) is reported by `take_option` when its flag
@@ -3067,7 +3205,12 @@ enum ExperimentPssMeasure {
 /// reported by `take_option` there. The Noise flag is consumed
 /// only in step 15: the step-14 mutual exclusion (peeked) beats a
 /// Noise missing value, and a Noise missing value alone is
-/// reported by `take_option` there. Every rejection is reported
+/// reported by `take_option` there. The PAC flags are consumed
+/// only in step 18, in period-then-harmonics-then-start-then-stop-
+/// then-points-then-input-source order: the step-16 mutual
+/// exclusion and the step-17 grouping (both peeked) beat every
+/// PAC missing value, and each PAC flag's missing value beats the
+/// later PAC flags' value checks. Every rejection is reported
 /// before any schematic load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
@@ -3085,8 +3228,9 @@ enum ExperimentPssMeasure {
 /// the GUI/MCP surfaces and the canonical saved-spec/store order
 /// (temperature, model package, supply, device-package pair, driven
 /// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, AC
-/// flag, Noise flag, then `persist`) differ.
-/// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise internal
+/// flag, Noise flag, PAC quintet plus optional input source,
+/// then `persist`) differ.
+/// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise/PAC internal
 /// order;
 /// moving pack resolution is deliberately not attempted here, and
 /// measure parsing stays where it is in every arm.
@@ -3537,13 +3681,143 @@ fn optional_pss(
     } else {
         None
     };
+    // Step 16: mutual exclusion, prior measure modes versus PAC,
+    // by flag presence (peeked, not yet consumed). Any driven,
+    // autonomous, HB, DC, Tran, AC, or Noise presence still
+    // standing here is valid (steps 1-15 returned on every
+    // unpaired, invalid, bad-ratio, partially-present,
+    // out-of-range, or bad-frequency invocation, and the earlier
+    // exclusions already fired on their mixes), so this wins over
+    // the PAC grouping, values, and missing values. The driven
+    // wording is checked first, then the autonomous, then the HB,
+    // then the DC, then the Tran, then the AC, then the Noise,
+    // mirroring the store validator.
+    let pac_flags = [
+        "--pac-period",
+        "--pac-harmonics",
+        "--pac-start-frequency",
+        "--pac-stop-frequency",
+        "--pac-points",
+    ];
+    let pac_present_flags: Vec<bool> = pac_flags
+        .iter()
+        .map(|flag| args.iter().any(|arg| arg == flag))
+        .collect();
+    let pac_input_source_present = args.iter().any(|arg| arg == "--pac-input-source");
+    if pac_present_flags.iter().any(|present| *present) || pac_input_source_present {
+        const PAC_LIST: &str = "--pac-period/--pac-harmonics/\
+            --pac-start-frequency/--pac-stop-frequency/--pac-points/--pac-input-source";
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--pac-period are mutually exclusive; \
+                 --pss-period/--pss-time-step and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--pac-period are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+        if hb.is_some() {
+            return Err(usage(format!(
+                "{command} --hb-period/--pac-period are mutually exclusive; \
+                 --hb-period/--hb-harmonics and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+        if dc.is_some() {
+            return Err(usage(format!(
+                "{command} --dc-source/--pac-period are mutually exclusive; \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+        if tran.is_some() {
+            return Err(usage(format!(
+                "{command} --tran-stop/--pac-period are mutually exclusive; \
+                 --tran-stop/--tran-step and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+        if ac.is_some() {
+            return Err(usage(format!(
+                "{command} --ac-freq/--pac-period are mutually exclusive; \
+                 --ac-freq and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+        if noise.is_some() {
+            return Err(usage(format!(
+                "{command} --noise-freq/--pac-period are mutually exclusive; \
+                 --noise-freq and {PAC_LIST} \
+                 must not be given together"
+            )));
+        }
+    }
+    // Step 17: PAC grouping, the five required flags all-or-none
+    // by peeked presence (the step-7 DC peek precedent); the
+    // optional input source alone is the same refusal. The named
+    // error echoes the first present flag and the first missing
+    // flag in period/harmonics/start/stop/points order, before
+    // any PAC value (or missing value) is inspected.
+    let pac = if pac_present_flags.iter().all(|present| !*present) && !pac_input_source_present {
+        None
+    } else if pac_present_flags.iter().all(|present| *present) {
+        // Step 18: PAC values in validator order, then the
+        // progression bound echoing the parsed inputs. The
+        // core-only work-cap and DC-crossing constraints are not
+        // pre-checked here (see the fn docs).
+        let period = required_positive_number(args, "--pac-period")?;
+        let harmonics = required_harmonics(args, "--pac-harmonics")?;
+        let start = required_positive_number(args, "--pac-start-frequency")?;
+        let stop = required_positive_number(args, "--pac-stop-frequency")?;
+        let points = required_pac_points(args, "--pac-points")?;
+        let input_source = take_option(args, "--pac-input-source")?.unwrap_or_default();
+        if stop < start {
+            return Err(usage(format!(
+                "{command} --pac-stop-frequency must be greater than or equal to \
+                 --pac-start-frequency, found --pac-start-frequency '{start}' and \
+                 --pac-stop-frequency '{stop}'"
+            )));
+        }
+        Some(ExperimentPssMeasure::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        })
+    } else {
+        let first_present = if pac_present_flags.iter().any(|present| *present) {
+            pac_flags[pac_present_flags
+                .iter()
+                .position(|present| *present)
+                .expect("some PAC flag present")]
+        } else {
+            "--pac-input-source"
+        };
+        let first_missing = pac_flags[pac_present_flags
+            .iter()
+            .position(|present| !*present)
+            .expect("some PAC flag missing")];
+        return Err(usage(format!(
+            "{command} {first_present} requires {first_missing}; \
+             --pac-period, --pac-harmonics, --pac-start-frequency, \
+             --pac-stop-frequency and --pac-points must be given together"
+        )));
+    };
     Ok(driven
         .or(autonomous)
         .or(hb)
         .or(dc)
         .or(tran)
         .or(ac)
-        .or(noise))
+        .or(noise)
+        .or(pac))
 }
 
 /// The number of points the core DC sweep
@@ -3630,14 +3904,20 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
 /// accepts, and the only output node a noise summary carries a
 /// density for, so no per-evaluation source resolution is needed
 /// and [`bound_experiment_dc_analysis`] passes it through
-/// unchanged), else
+/// unchanged), a periodic-AC run when the PAC quintet is present
+/// ([`Analysis::Pac`](icstudio_spice::Analysis::Pac), supplied
+/// period/harmonics/start/stop/points verbatim and the typed
+/// input source exactly as given -- resolved to its bound element
+/// name per evaluation by [`bound_experiment_dc_analysis`], the
+/// DC-source precedent, with the empty name left empty for the
+/// core's first-independent-source resolution), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
 /// is `pss-auto`, an HB run's is `hb`, a DC run's is `dc`, a
-/// Tran run's is `tran`, an AC run's is `ac`, and a Noise run's
-/// is `noise`, and
-/// each run id folds its pair's/quad's/flag's line. The experiment arms
+/// Tran run's is `tran`, an AC run's is `ac`, a Noise run's
+/// is `noise`, and a PAC run's is `pac`, and
+/// each run id folds its pair's/quad's/flag's/quintet's line. The experiment arms
 /// pass `adaptive=false` explicitly at every netlist entry point,
 /// so this Tran analysis always runs its fixed-step transient:
 /// there is no experiment adaptive flag and no
@@ -3678,7 +3958,19 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
 /// terms both honour a requested temperature exactly as every
 /// other analysis does, so the existing temperature threading
 /// applies unchanged: the density is temperature-dependent through
-/// both the operating point and the `4 k T` noise terms).
+/// both the operating point and the `4 k T` noise terms); PAC
+/// takes the supplied period/harmonics/start/stop/points and the
+/// typed input source verbatim (the spice layer's sine-only LO
+/// rejections, unknown input source, the graded work cap, and the
+/// DC-crossing rejection apply unchanged -- the work cap and
+/// DC-crossing are core-only constraints enforced by the core at
+/// run time, not pre-checked by this surface, so they surface by
+/// name at run through each arm's usual failure routing exactly
+/// like an extraction failure, with nothing persisted for a
+/// failed evaluation; the HB trajectory and PAC linearization
+/// solve at a requested temperature exactly as every other
+/// analysis does, so the existing temperature threading applies
+/// unchanged).
 fn experiment_measure_analysis(
     pss: Option<ExperimentPssMeasure>,
     measure: &str,
@@ -3728,6 +4020,21 @@ fn experiment_measure_analysis(
             output_node: Some(measure.to_string()),
             input_source: None,
         },
+        Some(ExperimentPssMeasure::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        }) => icstudio_spice::Analysis::Pac {
+            period,
+            harmonics,
+            input_source,
+            start_frequency: start,
+            stop_frequency: stop,
+            points,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -3765,13 +4072,25 @@ fn experiment_measure_analysis(
 /// to another analysis; the helper's single-point bound accepts
 /// exactly the one-point sweep [`experiment_measure_analysis`]
 /// builds with the measure node as the run's output node, and a
-/// multi-point trace is a named error there).
+/// multi-point trace is a named error there); under PAC, the
+/// `k = 0` sideband magnitude at the measure node at the FIRST
+/// input frequency (the quintet's `--pac-start-frequency`,
+/// `start_frequency` by the core's `ac_frequencies` construction),
+/// through [`icstudio_spice::pac_k0_node_magnitude`] -- the
+/// documented invented PAC measure definition (`k = 0` magnitude
+/// at the first input frequency, never an interpolation between
+/// swept frequencies and never a fallback to another sideband or
+/// another analysis; unlike the AC/Noise helpers there is no
+/// single-point bound -- the preview is multi-point by design and
+/// the first sample, the helper's `first`, is defined at every
+/// point count, which is exactly the sweep
+/// [`experiment_measure_analysis`] builds).
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
 /// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS/HB/DC/Tran/AC/Noise change the measured
+/// sensitivity failure), so PSS/HB/DC/Tran/AC/Noise/PAC change the measured
 /// value, never the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
@@ -3798,6 +4117,10 @@ fn experiment_measure_voltage(
         }
         Some(ExperimentPssMeasure::Noise { .. }) => {
             return icstudio_spice::noise_node_density(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        Some(ExperimentPssMeasure::Pac { .. }) => {
+            return icstudio_spice::pac_k0_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         Some(_) => {
@@ -3830,7 +4153,7 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the PSS/HB/DC/Tran/AC/Noise extension to an experiment history descriptor:
+/// Appends the PSS/HB/DC/Tran/AC/Noise/PAC extension to an experiment history descriptor:
 /// byte-for-byte the incoming descriptor when no measure pair was
 /// given, so existing history hashes keep their continuity. When the
 /// driven pair was present the descriptor gains
@@ -3864,11 +4187,19 @@ fn experiment_measure_voltage(
 /// was present it gains `,"noiseFreq":FREQ` appended LAST in the
 /// same position (the hertz value at its shared [`json_number`]
 /// spelling -- keyed on flag presence, after the AC flag's
-/// position). The
+/// position). When the PAC quintet was present it gains
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// appended LAST in the same position (period/start/stop at their
+/// shared [`json_number`] spellings, harmonics/points as plain
+/// integers, the typed source through [`json_string`] exactly as
+/// given -- keyed on quintet presence, after the Noise flag's
+/// position; the `pacInputSource` member is present only when the
+/// typed source is non-empty, so an absent source and an explicit
+/// empty one produce the identical descriptor and hash). The
 /// structural `devicePackage` selection is validation-only and never
 /// appears in a descriptor, so a measure pair/quad/flag is the last
 /// member whenever present; the printed output gains no
-/// PSS/HB/DC/Tran/AC/Noise member.
+/// PSS/HB/DC/Tran/AC/Noise/PAC member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
     pss: Option<ExperimentPssMeasure>,
@@ -3921,6 +4252,34 @@ fn append_pss_to_history_descriptor(
         ExperimentPssMeasure::Ac { freq } => format!("{base},\"acFreq\":{}}}", json_number(freq)),
         ExperimentPssMeasure::Noise { freq } => {
             format!("{base},\"noiseFreq\":{}}}", json_number(freq))
+        }
+        ExperimentPssMeasure::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        } => {
+            // Fragment order (no landed core fragment defines one;
+            // decided here and documented): period, harmonics,
+            // inputSource (only when the typed source is
+            // non-empty -- an absent or explicit-empty source is
+            // the core default and folds nothing, so omission and
+            // explicit empty hash identically), start, stop,
+            // points. The typed source is spelled through
+            // `json_string` exactly as given, like the DC source.
+            let input = if input_source.is_empty() {
+                String::new()
+            } else {
+                format!(",\"pacInputSource\":{}", json_string(&input_source))
+            };
+            format!(
+                "{base},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                json_number(period),
+                json_number(start),
+                json_number(stop)
+            )
         }
     }
 }
@@ -4059,7 +4418,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -4348,6 +4707,52 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// appended LAST (in the PSS/HB/DC/Tran/AC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no noise member.
+/// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
+/// N --pac-start-frequency HZ --pac-stop-frequency HZ
+/// --pac-points K` with the optional `--pac-input-source NAME`
+/// (mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, and the Noise flag, decided
+/// after the driven, autonomous, HB, DC, Tran, AC, and Noise
+/// stages; see [`optional_pss`]) selects a periodic-AC measure:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Pac`] with the supplied
+/// period/harmonics/frequencies/points, and the measured value is
+/// the `k = 0` sideband MAGNITUDE at the measure node at the
+/// FIRST input frequency (the `--pac-start-frequency`), through
+/// [`icstudio_spice::pac_k0_node_magnitude`] -- the documented
+/// invented PAC measure definition (`k = 0` magnitude at the
+/// first input frequency, never an interpolation between swept
+/// frequencies and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal sideband response about the HB trajectory at the
+/// LO period instead of its operating point, and the quintet
+/// folds into the persisted run identity (manifest analysis
+/// `pac`). The typed `--pac-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]); an unmatched name passes
+/// verbatim to the core's named unknown-source refusal, and an
+/// absent or explicit-empty source stays empty for the core's
+/// first-independent-source default. At parse time the
+/// period/start/stop must be finite and strictly positive, the
+/// harmonics are in `1..=10`, the points in `1..=64`, and the
+/// stop must not be below the start -- the store validator's PAC
+/// bounds, before any run. The core-only constraints are NOT
+/// pre-checked here: the graded work cap and the DC-crossing
+/// rejection are enforced by the core PAC validation at run time
+/// and surface by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PAC extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PAC-specific threading: the HB
+/// trajectory and the PAC linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
+/// [`append_pss_to_history_descriptor`], where the source member
+/// appears only when the typed source is non-empty); the printed
+/// output gains no PAC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -4918,7 +5323,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -5215,6 +5620,52 @@ fn experiment_montecarlo_json(
 /// appended LAST (in the PSS/HB/DC/Tran/AC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no noise member.
+/// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
+/// N --pac-start-frequency HZ --pac-stop-frequency HZ
+/// --pac-points K` with the optional `--pac-input-source NAME`
+/// (mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, and the Noise flag, decided
+/// after the driven, autonomous, HB, DC, Tran, AC, and Noise
+/// stages; see [`optional_pss`]) selects a periodic-AC measure:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Pac`] with the supplied
+/// period/harmonics/frequencies/points, and the measured value is
+/// the `k = 0` sideband MAGNITUDE at the measure node at the
+/// FIRST input frequency (the `--pac-start-frequency`), through
+/// [`icstudio_spice::pac_k0_node_magnitude`] -- the documented
+/// invented PAC measure definition (`k = 0` magnitude at the
+/// first input frequency, never an interpolation between swept
+/// frequencies and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal sideband response about the HB trajectory at the
+/// LO period instead of its operating point, and the quintet
+/// folds into the persisted run identity (manifest analysis
+/// `pac`). The typed `--pac-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]); an unmatched name passes
+/// verbatim to the core's named unknown-source refusal, and an
+/// absent or explicit-empty source stays empty for the core's
+/// first-independent-source default. At parse time the
+/// period/start/stop must be finite and strictly positive, the
+/// harmonics are in `1..=10`, the points in `1..=64`, and the
+/// stop must not be below the start -- the store validator's PAC
+/// bounds, before any run. The core-only constraints are NOT
+/// pre-checked here: the graded work cap and the DC-crossing
+/// rejection are enforced by the core PAC validation at run time
+/// and surface by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PAC extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PAC-specific threading: the HB
+/// trajectory and the PAC linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
+/// [`append_pss_to_history_descriptor`], where the source member
+/// appears only when the typed source is non-empty); the printed
+/// output gains no PAC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -5774,7 +6225,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -6074,6 +6525,52 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// appended LAST (in the PSS/HB/DC/Tran/AC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no noise member.
+/// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
+/// N --pac-start-frequency HZ --pac-stop-frequency HZ
+/// --pac-points K` with the optional `--pac-input-source NAME`
+/// (mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, and the Noise flag, decided
+/// after the driven, autonomous, HB, DC, Tran, AC, and Noise
+/// stages; see [`optional_pss`]) selects a periodic-AC measure:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Pac`] with the supplied
+/// period/harmonics/frequencies/points, and the measured value is
+/// the `k = 0` sideband MAGNITUDE at the measure node at the
+/// FIRST input frequency (the `--pac-start-frequency`), through
+/// [`icstudio_spice::pac_k0_node_magnitude`] -- the documented
+/// invented PAC measure definition (`k = 0` magnitude at the
+/// first input frequency, never an interpolation between swept
+/// frequencies and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal sideband response about the HB trajectory at the
+/// LO period instead of its operating point, and the quintet
+/// folds into the persisted run identity (manifest analysis
+/// `pac`). The typed `--pac-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]); an unmatched name passes
+/// verbatim to the core's named unknown-source refusal, and an
+/// absent or explicit-empty source stays empty for the core's
+/// first-independent-source default. At parse time the
+/// period/start/stop must be finite and strictly positive, the
+/// harmonics are in `1..=10`, the points in `1..=64`, and the
+/// stop must not be below the start -- the store validator's PAC
+/// bounds, before any run. The core-only constraints are NOT
+/// pre-checked here: the graded work cap and the DC-crossing
+/// rejection are enforced by the core PAC validation at run time
+/// and surface by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PAC extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PAC-specific threading: the HB
+/// trajectory and the PAC linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
+/// [`append_pss_to_history_descriptor`], where the source member
+/// appears only when the typed source is non-empty); the printed
+/// output gains no PAC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -6730,7 +7227,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -7034,6 +7531,52 @@ fn experiment_optimize_json(
 /// appended LAST (in the PSS/HB/DC/Tran/AC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no noise member.
+/// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
+/// N --pac-start-frequency HZ --pac-stop-frequency HZ
+/// --pac-points K` with the optional `--pac-input-source NAME`
+/// (mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, and the Noise flag, decided
+/// after the driven, autonomous, HB, DC, Tran, AC, and Noise
+/// stages; see [`optional_pss`]) selects a periodic-AC measure:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Pac`] with the supplied
+/// period/harmonics/frequencies/points, and the measured value is
+/// the `k = 0` sideband MAGNITUDE at the measure node at the
+/// FIRST input frequency (the `--pac-start-frequency`), through
+/// [`icstudio_spice::pac_k0_node_magnitude`] -- the documented
+/// invented PAC measure definition (`k = 0` magnitude at the
+/// first input frequency, never an interpolation between swept
+/// frequencies and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal sideband response about the HB trajectory at the
+/// LO period instead of its operating point, and the quintet
+/// folds into the persisted run identity (manifest analysis
+/// `pac`). The typed `--pac-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]); an unmatched name passes
+/// verbatim to the core's named unknown-source refusal, and an
+/// absent or explicit-empty source stays empty for the core's
+/// first-independent-source default. At parse time the
+/// period/start/stop must be finite and strictly positive, the
+/// harmonics are in `1..=10`, the points in `1..=64`, and the
+/// stop must not be below the start -- the store validator's PAC
+/// bounds, before any run. The core-only constraints are NOT
+/// pre-checked here: the graded work cap and the DC-crossing
+/// rejection are enforced by the core PAC validation at run time
+/// and surface by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PAC extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PAC-specific threading: the HB
+/// trajectory and the PAC linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
+/// [`append_pss_to_history_descriptor`], where the source member
+/// appears only when the typed source is non-empty); the printed
+/// output gains no PAC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -7898,6 +8441,33 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// bounds (there is no frequency cap in the core) -- is refused
 /// by name with the validator's wording before any flag is
 /// synthesized from it.
+/// A spec of any kind with the PAC quintet
+/// `"pacPeriod"`/`"pacHarmonics"`/`"pacStartFrequency"`/
+/// `"pacStopFrequency"`/`"pacPoints"` (plus the optional
+/// `"pacInputSource"`) likewise synthesizes the five flags with
+/// the exact stored texts (canonical integers for
+/// harmonics/points) immediately after the Noise synthesis
+/// position and before `--persist`, and `--pac-input-source`
+/// only when the stored source text is non-empty (see
+/// [`experiment_setup_pac_arg`] and
+/// [`experiment_setup_pss_args`]), so a saved run measures the
+/// PAC `k = 0` magnitude at the first input frequency and
+/// hashes exactly as the direct arm at the same quintet does;
+/// any PAC key together with either PSS pair, the HB pair, the
+/// DC quad, the Tran pair, `acFreq`, or `noiseFreq` is refused
+/// by name at synthesis with the validator's mutual-exclusion
+/// wording (the driven wording first, then the autonomous
+/// analog, then the HB analog, then the DC analog, then the
+/// Tran analog, then the AC analog, then the Noise analog), a
+/// partially-present quintet (including `pacInputSource`
+/// alone) is refused by name at synthesis too, and the values
+/// -- positive period/start/stop, harmonics in `1..=10`,
+/// points in `1..=64`, stop not below start, input source a
+/// string when present -- are refused by name with the
+/// validator's wording before any flag is synthesized from
+/// them. The core-only work-cap and DC-crossing constraints
+/// are not mirrored at synthesis: they surface by name at run
+/// time through the arm's usual failure routing.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -8425,7 +8995,171 @@ fn experiment_setup_noise_arg(spec: &JsonValue) -> Result<Option<String>, String
     Ok(Some(text.to_string()))
 }
 
-/// All stored PSS/HB/DC/Tran/AC/Noise measure selections of a saved experiment spec,
+/// The stored PAC measure selection of a saved experiment spec,
+/// when present: the stored `pacPeriod`, `pacStartFrequency`,
+/// and `pacStopFrequency` number texts verbatim, the canonical
+/// `pacHarmonics`/`pacPoints` integer texts, and the stored
+/// `pacInputSource` text verbatim when present and non-empty
+/// (so a saved run measures and hashes exactly as the direct
+/// `--pac-period`/... arm at the same quintet does). All six
+/// keys absent is `None` (no flags synthesized). The five
+/// required keys are all-or-none and `pacInputSource` alone
+/// still counts as present: some but not all five present is
+/// refused by name before any PAC value is inspected, naming
+/// the first present key and the first missing key in
+/// `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
+/// `pacStopFrequency`, `pacPoints`, `pacInputSource` order
+/// (`'<present>' requires '<missing>'; pacPeriod, pacHarmonics,
+/// pacStartFrequency, pacStopFrequency and pacPoints must be
+/// given together`) -- the store validator's grouping wording;
+/// a present `null` counts as present for the grouping and is
+/// then wrong-typed. When all five are present, the values are
+/// refused in validator order with the validator's wording:
+/// `pacPeriod` finite (`'pacPeriod' must be a finite number`)
+/// and positive (`'pacPeriod' must be positive, found
+/// '<text>'`); `pacHarmonics` an unsigned integer
+/// (`'pacHarmonics' must be an unsigned 64-bit integer`) in
+/// `1..=10` (`'pacHarmonics' must be between 1 and 10, found
+/// '<text>'`); `pacStartFrequency`/`pacStopFrequency` each
+/// finite and positive (`'<key>' must be a finite number` /
+/// `'<key>' must be positive, found '<text>'`); `pacPoints` an
+/// unsigned integer in `1..=64` (`'pacPoints' must be an
+/// unsigned 64-bit integer` / `'pacPoints' must be between 1
+/// and 64, found '<text>'`); the optional `pacInputSource` a
+/// string when present (`'pacInputSource' must be a string`,
+/// any string including empty kept verbatim -- absent, empty,
+/// or whitespace-only is the core default at run time, so no
+/// non-empty rule); and finally the progression bound
+/// `'pacStopFrequency' must be greater than or equal to
+/// 'pacStartFrequency', found pacStartFrequency '<start text>'
+/// and pacStopFrequency '<stop text>'`. The core-only work-cap
+/// and DC-crossing constraints are not mirrored here: they
+/// surface by name at run time (see [`optional_pss`]). The
+/// returned input source is `Some` only for a present non-empty
+/// stored text: an absent or empty stored source synthesizes
+/// no `--pac-input-source` flag (the descriptor decision in
+/// [`append_pss_to_history_descriptor`]). The store validator
+/// applies the same named refusals at save and at open on
+/// every kind, so this is the same refusal if a spec ever
+/// reaches synthesis unvalidated; the CLI never drops any key.
+fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPacArg>, String> {
+    let required_keys = [
+        "pacPeriod",
+        "pacHarmonics",
+        "pacStartFrequency",
+        "pacStopFrequency",
+        "pacPoints",
+    ];
+    let required_present: Vec<bool> = required_keys
+        .iter()
+        .map(|key| spec.get(key).is_some())
+        .collect();
+    let input_source_value = spec.get("pacInputSource");
+    if required_present.iter().all(|present| !*present) && input_source_value.is_none() {
+        return Ok(None);
+    }
+    if required_present.iter().any(|present| !*present) {
+        let present = required_keys
+            .iter()
+            .zip(required_present.iter())
+            .find(|(_, present)| **present)
+            .map(|(key, _)| *key)
+            .unwrap_or("pacInputSource");
+        let missing = required_keys[required_present
+            .iter()
+            .position(|present| !*present)
+            .expect("some required PAC key missing")];
+        return Err(format!(
+            "'{present}' requires '{missing}'; pacPeriod, pacHarmonics, \
+             pacStartFrequency, pacStopFrequency and pacPoints must be given together"
+        ));
+    }
+    let period_text = experiment_number_value(
+        spec.get("pacPeriod").expect("checked present above"),
+        "pacPeriod",
+    )?;
+    let period = period_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !period.is_finite() || period <= 0.0 {
+        return Err(format!(
+            "'pacPeriod' must be positive, found '{period_text}'"
+        ));
+    }
+    let harmonics_value = experiment_integer_value(
+        spec.get("pacHarmonics").expect("checked present above"),
+        "pacHarmonics",
+    )?;
+    if !(1..=10).contains(&harmonics_value) {
+        let found = match spec.get("pacHarmonics").expect("checked present above") {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pacHarmonics' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pacHarmonics' must be between 1 and 10, found '{found}'"
+        ));
+    }
+    let start_text = experiment_number_value(
+        spec.get("pacStartFrequency")
+            .expect("checked present above"),
+        "pacStartFrequency",
+    )?;
+    let start = start_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !start.is_finite() || start <= 0.0 {
+        return Err(format!(
+            "'pacStartFrequency' must be positive, found '{start_text}'"
+        ));
+    }
+    let stop_text = experiment_number_value(
+        spec.get("pacStopFrequency").expect("checked present above"),
+        "pacStopFrequency",
+    )?;
+    let stop = stop_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !stop.is_finite() || stop <= 0.0 {
+        return Err(format!(
+            "'pacStopFrequency' must be positive, found '{stop_text}'"
+        ));
+    }
+    let points_value = experiment_integer_value(
+        spec.get("pacPoints").expect("checked present above"),
+        "pacPoints",
+    )?;
+    if !(1..=64).contains(&points_value) {
+        let found = match spec.get("pacPoints").expect("checked present above") {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pacPoints' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pacPoints' must be between 1 and 64, found '{found}'"
+        ));
+    }
+    let input_source = match input_source_value {
+        Some(value) => {
+            let text = experiment_string_value(value, "pacInputSource")?;
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        None => None,
+    };
+    if stop < start {
+        return Err(format!(
+            "'pacStopFrequency' must be greater than or equal to \
+             'pacStartFrequency', found pacStartFrequency '{start_text}' \
+             and pacStopFrequency '{stop_text}'"
+        ));
+    }
+    Ok(Some((
+        period_text.to_string(),
+        harmonics_value.to_string(),
+        input_source,
+        start_text.to_string(),
+        stop_text.to_string(),
+        points_value.to_string(),
+    )))
+}
+
+/// All stored PSS/HB/DC/Tran/AC/Noise/PAC measure selections of a saved experiment spec,
 /// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
@@ -8454,13 +9188,20 @@ fn experiment_setup_noise_arg(spec: &JsonValue) -> Result<Option<String>, String
 /// Noise mutual-exclusion wording (the driven wording first, then
 /// the autonomous analog, then the HB analog, then the DC analog,
 /// then the Tran analog, then the AC analog), then the Noise
-/// frequency is synthesized (value). Absent every pair/quad/flag is
-/// `(None, None, None, None, None, None, None)` (no flags, the legacy
+/// frequency is synthesized (value), then any PAC key together
+/// with any prior pair/quad/flag is refused by name with the
+/// validator's PAC mutual-exclusion wording (the driven wording
+/// first, then the autonomous analog, then the HB analog, then
+/// the DC analog, then the Tran analog, then the AC analog, then
+/// the Noise analog), then the PAC quintet is synthesized
+/// (grouping, values, progression; `--pac-input-source` only for
+/// a present non-empty stored source). Absent every pair/quad/flag is
+/// `(None, None, None, None, None, None, None, None)` (no flags, the legacy
 /// operating-point measure). The store validator applies
 /// the same named refusals at save and at open on every kind, so
 /// this is the same refusal if a spec ever reaches synthesis
 /// unvalidated.
-/// The driven, autonomous, HB, DC, Tran, AC, and Noise stored selections
+/// The driven, autonomous, HB, DC, Tran, AC, Noise, and PAC stored selections
 /// of a saved spec, in synthesis order (see
 /// [`experiment_setup_pss_args`]).
 type ExperimentSetupMeasurePair = (
@@ -8471,7 +9212,14 @@ type ExperimentSetupMeasurePair = (
     Option<(String, String)>,
     Option<String>,
     Option<String>,
+    Option<ExperimentSetupPacArg>,
 );
+
+/// The PAC synthesis selection of a saved spec, in synthesis
+/// order (see [`experiment_setup_pac_arg`]): period text,
+/// canonical harmonics text, optional non-empty input-source
+/// text, start/stop texts, canonical points text.
+type ExperimentSetupPacArg = (String, String, Option<String>, String, String, String);
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
     let driven = experiment_setup_pss_arg(spec)?;
@@ -8614,7 +9362,60 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         }
     }
     let noise = experiment_setup_noise_arg(spec)?;
-    Ok((driven, autonomous, hb, dc, tran, ac, noise))
+    if spec.get("pacPeriod").is_some()
+        || spec.get("pacHarmonics").is_some()
+        || spec.get("pacStartFrequency").is_some()
+        || spec.get("pacStopFrequency").is_some()
+        || spec.get("pacPoints").is_some()
+        || spec.get("pacInputSource").is_some()
+    {
+        const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                                pacPoints/pacInputSource";
+        if driven.is_some() {
+            return Err(format!(
+                "'pssPeriod'/'pacPeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and {PAC_KEYS} must not be given together"
+            ));
+        }
+        if autonomous.is_some() {
+            return Err(format!(
+                "'pssAutoPeriod'/'pacPeriod' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS} must not be given together"
+            ));
+        }
+        if hb.is_some() {
+            return Err(format!(
+                "'hbPeriod'/'pacPeriod' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and {PAC_KEYS} must not be given together"
+            ));
+        }
+        if dc.is_some() {
+            return Err(format!(
+                "'dcSource'/'pacPeriod' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and {PAC_KEYS} must not be given together"
+            ));
+        }
+        if tran.is_some() {
+            return Err(format!(
+                "'tranStop'/'pacPeriod' are mutually exclusive; \
+                 tranStop/tranStep and {PAC_KEYS} must not be given together"
+            ));
+        }
+        if ac.is_some() {
+            return Err(format!(
+                "'acFreq'/'pacPeriod' are mutually exclusive; \
+                 acFreq and {PAC_KEYS} must not be given together"
+            ));
+        }
+        if noise.is_some() {
+            return Err(format!(
+                "'noiseFreq'/'pacPeriod' are mutually exclusive; \
+                 noiseFreq and {PAC_KEYS} must not be given together"
+            ));
+        }
+    }
+    let pac = experiment_setup_pac_arg(spec)?;
+    Ok((driven, autonomous, hb, dc, tran, ac, noise, pac))
 }
 
 fn experiment_setup_argv(
@@ -8710,7 +9511,7 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -8739,6 +9540,18 @@ fn experiment_setup_argv(
             }
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
+            }
+            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
+                pss_pac
+            {
+                experiment_push_arg(&mut argv, "--pac-period", pac_period);
+                experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
+                if let Some(pac_input_source) = pac_input {
+                    experiment_push_arg(&mut argv, "--pac-input-source", pac_input_source);
+                }
+                experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
+                experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
+                experiment_push_arg(&mut argv, "--pac-points", pac_points);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -8788,7 +9601,7 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -8817,6 +9630,18 @@ fn experiment_setup_argv(
             }
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
+            }
+            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
+                pss_pac
+            {
+                experiment_push_arg(&mut argv, "--pac-period", pac_period);
+                experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
+                if let Some(pac_input_source) = pac_input {
+                    experiment_push_arg(&mut argv, "--pac-input-source", pac_input_source);
+                }
+                experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
+                experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
+                experiment_push_arg(&mut argv, "--pac-points", pac_points);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -8914,7 +9739,7 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -8943,6 +9768,18 @@ fn experiment_setup_argv(
             }
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
+            }
+            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
+                pss_pac
+            {
+                experiment_push_arg(&mut argv, "--pac-period", pac_period);
+                experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
+                if let Some(pac_input_source) = pac_input {
+                    experiment_push_arg(&mut argv, "--pac-input-source", pac_input_source);
+                }
+                experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
+                experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
+                experiment_push_arg(&mut argv, "--pac-points", pac_points);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -8996,7 +9833,7 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -9025,6 +9862,18 @@ fn experiment_setup_argv(
             }
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
+            }
+            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
+                pss_pac
+            {
+                experiment_push_arg(&mut argv, "--pac-period", pac_period);
+                experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
+                if let Some(pac_input_source) = pac_input {
+                    experiment_push_arg(&mut argv, "--pac-input-source", pac_input_source);
+                }
+                experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
+                experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
+                experiment_push_arg(&mut argv, "--pac-points", pac_points);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -10512,6 +11361,14 @@ fn resolve_supply_source(
 /// persisted re-run. The
 /// descriptor and the stored `dcSource` keep the caller's name
 /// exactly as given; only the spice-bound analysis is resolved.
+/// The PAC sibling resolution (shared fn, factored here rather
+/// than a second copy): a PAC analysis's typed input source
+/// resolves exactly as the DC source does -- instance or flattened
+/// name to the bound name, unmatched verbatim to the core's
+/// unknown-source refusal -- except the empty name, which stays
+/// empty for the core's first-independent-source default; the
+/// descriptor and stored `pacInputSource` keep the caller's typed
+/// name exactly as given.
 fn bound_experiment_dc_analysis(
     analysis: &icstudio_spice::Analysis,
     top_circuit: &icstudio_netlist::Circuit,
@@ -10527,6 +11384,31 @@ fn bound_experiment_dc_analysis(
             start: *start,
             stop: *stop,
             step: *step,
+        }),
+        icstudio_spice::Analysis::Pac {
+            period,
+            harmonics,
+            input_source,
+            start_frequency,
+            stop_frequency,
+            points,
+        } => Ok(icstudio_spice::Analysis::Pac {
+            period: *period,
+            harmonics: *harmonics,
+            // The DC precedent, siblinged onto PAC: a typed
+            // instance name or a flattened bound name resolves to
+            // the flattened bound name; an unmatched name passes
+            // verbatim to the core's unknown-source refusal; the
+            // empty name (absent or explicit empty) is left empty
+            // for the core's first-independent-source resolution.
+            input_source: if input_source.is_empty() {
+                String::new()
+            } else {
+                resolve_supply_source(top_circuit, input_source)?
+            },
+            start_frequency: *start_frequency,
+            stop_frequency: *stop_frequency,
+            points: *points,
         }),
         other => Ok(other.clone()),
     }
@@ -17727,6 +18609,33 @@ fn required_harmonics(args: &mut Vec<String>, name: &str) -> Result<usize, CliEr
     Ok(value)
 }
 
+/// A bounded input-frequency point-count option value (the
+/// experiment PAC measure's `--pac-points`, an integer in
+/// `1..=64`): the `required_harmonics` shape over the PAC input
+/// point cap -- a missing flag names the flag, and a non-integer
+/// (`abc`, `1.5`) or out-of-range (`0`, `65`) value is a named
+/// usage error echoing the input. The `1..=64` bound mirrors the
+/// store validator's PAC range and the core PAC validation's
+/// 64-input-frequency cap; the base integer parse is the shared
+/// parser the simulate `ac`/`pac` arms' `--points` uses. A
+/// valueless `--pac-points` never reaches here: [`take_option`]
+/// already reports `--pac-points requires a value`.
+fn required_pac_points(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
+    let text =
+        take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
+    let value = text.parse::<usize>().map_err(|_| {
+        usage(format!(
+            "{name} requires an integer between 1 and 64, found '{text}'"
+        ))
+    })?;
+    if !(1..=64).contains(&value) {
+        return Err(usage(format!(
+            "{name} requires an integer between 1 and 64, found '{text}'"
+        )));
+    }
+    Ok(value)
+}
+
 /// A non-negative integer option value.
 fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
     let text =
@@ -17943,11 +18852,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -19509,6 +20418,73 @@ mod tests {
             )
             .unwrap();
         SchematicStore::save(&directory, 0, &divider).expect("save schematic");
+        directory
+    }
+
+    /// A project root holding a stored RC schematic (`rpac`): a
+    /// sine LO voltage source `V1` (1 kHz, period 1e-3 s) driving
+    /// `in`, a declared-parameter series resistor `rval` (1k) to
+    /// `out`, a 1 uF capacitor `C1` from `out` to ground, and a
+    /// zero-valued current probe `IPROBE` at `out`, so the
+    /// experiment arms can sweep/vary/optimize/perturb it under a
+    /// PAC measure. The bound circuit's first independent source
+    /// is `IPROBE`, so the omitted-source default measures the
+    /// probe-current closed form in [`pac_k0_probe_analytic`];
+    /// typing `V1` as the input source measures the divider
+    /// closed form in [`pac_k0_analytic`].
+    fn pac_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pac-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pac-experiment-demo",
+            icstudio_project::ObjectId::new(0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0003),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rpac")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "IPROBE",
+                    DeviceKind::CurrentSource,
+                    nets(&["out", "0"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
         directory
     }
 
@@ -23250,6 +24226,79 @@ mod tests {
             descriptor.strip_suffix('}').expect("descriptor object"),
             freq
         )
+    }
+
+    /// The expected PAC-extended history descriptor for a descriptor
+    /// and the PAC fragment text (built the documented way --
+    /// append last, after the Noise flag's position; the fragment
+    /// carries its own leading comma), rather than through the
+    /// production helper.
+    fn extended_pac_descriptor(descriptor: &str, fragment: &str) -> String {
+        format!(
+            "{}{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            fragment
+        )
+    }
+
+    /// The PAC fragment of the standard test quintet
+    /// (period 1e-3, harmonics 2, 1200..1800 Hz, 2 points) with no
+    /// typed input source.
+    const PAC_FRAGMENT_NO_SOURCE: &str = ",\"pacPeriod\":0.001,\"pacHarmonics\":2,\
+        \"pacStartFrequency\":1200,\"pacStopFrequency\":1800,\"pacPoints\":2";
+
+    /// [`PAC_FRAGMENT_NO_SOURCE`] with a typed input source member
+    /// after the harmonics (the documented fragment order).
+    fn pac_fragment_with_source(source: &str) -> String {
+        format!(
+            ",\"pacPeriod\":0.001,\"pacHarmonics\":2,\"pacInputSource\":\"{source}\",\
+             \"pacStartFrequency\":1200,\"pacStopFrequency\":1800,\"pacPoints\":2"
+        )
+    }
+
+    /// First input frequency of the standard test PAC quintet.
+    const PAC_FIRST_FREQUENCY: f64 = 1200.0;
+
+    /// `k = 0` magnitude at `out` of the [`pac_experiment_project`]
+    /// fixture at the first input frequency with series resistance
+    /// `r_ohms` and the default input source (`V1`, a unit phasor
+    /// at `in`): the RC divider `Z_C / (R + Z_C)` with
+    /// `Z_C = 1/(j w C)`, `C = 1 uF`, so
+    /// `|H| = 1 / sqrt(1 + (w R C)^2)` at `w = 2 pi * 1200` --
+    /// the unit [`icstudio_spice::pac_k0_node_magnitude`] returns
+    /// at the first frequency (the circuit is linear, so the
+    /// `k = 0` block is the plain AC response and every
+    /// conversion term vanishes).
+    fn pac_k0_analytic(r_ohms: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * PAC_FIRST_FREQUENCY;
+        let x = w * r_ohms * 1.0e-6;
+        1.0 / (1.0 + x * x).sqrt()
+    }
+
+    /// [`pac_k0_analytic`] with `IPROBE` as the input source (a
+    /// unit current phasor injected at `out`): `out` sees `R1` in
+    /// parallel with `C1` to ground (the ideal LO source holds
+    /// `in` at AC ground), so
+    /// `|V(out)| = 1 / |1/R + j w C|`.
+    fn pac_k0_probe_analytic(r_ohms: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * PAC_FIRST_FREQUENCY;
+        let conductance = 1.0 / r_ohms;
+        let susceptance = w * 1.0e-6;
+        1.0 / (conductance * conductance + susceptance * susceptance).sqrt()
+    }
+
+    /// d(`k = 0` probe magnitude)/dR of
+    /// [`pac_k0_probe_analytic`] at `r_ohms`: with
+    /// `G = 1/R`, `B = wC`, `|V| = (G^2 + B^2)^(-1/2)` and
+    /// `dG/dR = -1/R^2`, the derivative is
+    /// `G / (R^2 (G^2 + B^2)^(3/2))` -- positive: as `R` grows
+    /// the parallel conductance falls toward the capacitive
+    /// susceptance floor.
+    fn pac_k0_probe_gradient_analytic(r_ohms: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * PAC_FIRST_FREQUENCY;
+        let g = 1.0 / r_ohms;
+        let b = w * 1.0e-6;
+        g / (r_ohms * r_ohms * (g * g + b * b).powf(1.5))
     }
 
     /// Output-referred noise density at `out` of the
@@ -36179,6 +37228,1415 @@ mod tests {
                 "corners-noise-wrong-type.json",
                 r#"{"schematic":"rnoise","param":"rval","values":["1k"],"measure":"out","noiseFreq":"1000"}"#,
                 "noiseFreq",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+                assert!(
+                    !experiment_setup_stored_file(&root, setup).exists(),
+                    "{setup} stored despite the refusal"
+                );
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pac_measures_k0_first_frequency_and_persists() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pac_flags = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+
+        // The measure is the `k = 0` magnitude at the FIRST
+        // input frequency (1200 Hz) at each corner -- with the
+        // omitted input source the core default resolves to the
+        // bound circuit's first independent source, the `IPROBE`
+        // current source at `out`, so the closed form is
+        // `pac_k0_probe_analytic` -- not the operating point (the
+        // sine LO source's OP value at `out` is 0) and not the
+        // magnitude at any later swept point. The 1% relative
+        // band sits far above the combined error terms (a direct
+        // solve of this linear circuit's `k = 0` block, the
+        // ~1e-12 S GMIN shunt, and the printed-number rounding).
+        let base = experiment_corners_args(&path, "rpac", "rval", "1k,2k,3k", "out");
+        let mut pac_args = base.clone();
+        pac_args.extend(pac_flags.iter().copied());
+        let (status, pac_out, err) = run_capture(&pac_args);
+        assert_eq!(status, 0, "{err}");
+        let pac_parsed = summary(&pac_out);
+        assert_eq!(
+            pac_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pac_out}"
+        );
+        for key in ["pacPeriod", "pac_period", "pacFrequency"] {
+            assert!(
+                pac_parsed.get(key).is_none(),
+                "corners output gained '{key}': {pac_out}"
+            );
+        }
+        let pac_values = corners_values(&pac_out);
+        for (actual, r_ohms) in pac_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pac_k0_probe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "rval={r_ohms}: pac k0 {actual} vs analytic {expected} (1% band)"
+            );
+            assert!(
+                *actual > 1e-3,
+                "pac k0 {actual} must differ from the 0 V operating point"
+            );
+        }
+
+        // Persisted PAC corners store `pac` runs with distinct ids.
+        let mut persist_args = pac_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), pac_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpac-pac-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted pac manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+
+        // An unknown measure node under PAC fails per-corner
+        // exactly as under OP/AC/Noise: structured errors naming
+        // the node through the pac helper.
+        let mut missing_args =
+            experiment_corners_args(&path, "rpac", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(pac_flags.iter().copied());
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+            assert!(error.contains("PAC sweep traces"), "{error}");
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; every
+        // PAC run (plain, persisted, all-failed) appends the
+        // quintet fragment last, with no source member.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpac", "rval", &values, "out");
+        let pac_desc = extended_pac_descriptor(&legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Pac {
+                    period: 1e-3,
+                    harmonics: 2,
+                    input_source: String::new(),
+                    start: 1200.0,
+                    stop: 1800.0,
+                    points: 2,
+                }),
+            ),
+            pac_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rpac", "rval", &values, "missing-node");
+        let missing_pac_desc = extended_pac_descriptor(&missing_legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_history_hashes(&root, &[pac_desc.clone(), pac_desc, missing_pac_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_and_yield_pac_measure_k0_magnitudes() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pac_flags = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+
+        // Montecarlo: PAC samples measure the analytic `k = 0`
+        // magnitude at each draw.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rpac",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let mut pac_args = mc_base.clone();
+        pac_args.extend(pac_flags.iter().copied());
+        let (status, pac_out, err) = run_capture(&pac_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&pac_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pac_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("pac samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("pac value");
+            let expected = pac_k0_probe_analytic(drawn);
+            assert!(
+                (value - expected).abs() <= 0.01 * expected,
+                "drawn rval {drawn}: pac {value} vs analytic {expected} (1% band)"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "rpac",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_pac_desc = extended_pac_descriptor(&mc_legacy, PAC_FRAGMENT_NO_SOURCE);
+
+        // Yield: the spec brackets every analytic magnitude for
+        // rval in [1000, 3000] with a 2% margin (the probe
+        // magnitude is monotonic increasing in rval toward the
+        // susceptance floor, so the bracket is
+        // [pac(1000), pac(3000)] widened by 2%).
+        let spec_low = pac_k0_probe_analytic(1000.0) * 0.98;
+        let spec_high = pac_k0_probe_analytic(3000.0) * 1.02;
+        let spec_text = format!("{spec_low}:{spec_high}");
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let magnitude = pac_k0_probe_analytic(draw["rval"]);
+            assert!(
+                magnitude > spec_low && magnitude < spec_high,
+                "analytic pac {magnitude} at rval {} is within the spec margin",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "rpac",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            &spec_text,
+        );
+        let mut yield_pac_args = yield_base.clone();
+        yield_pac_args.extend(pac_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_pac_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "rpac",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            spec_low,
+            spec_high,
+        );
+        let yield_pac_desc = extended_pac_descriptor(&yield_legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_history_hashes(&root, &[mc_pac_desc, yield_pac_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_pac_use_the_k0_landscape() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pac_flags = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+        let band_abs = 0.01 * pac_k0_probe_analytic(1000.0);
+
+        // Optimize (honest assertion): target the analytic
+        // (probe-default) magnitude at rval = 2000 -- an interior optimum --
+        // capped at 25 iterations. The claim that can honestly
+        // be made is narrower: the PAC objective is finite and
+        // its initial value matches the analytic squared gap at
+        // the start, and the best point stays in bounds. The
+        // k=0 landscape's gradient in ohms (~1e-4 per ohm here)
+        // makes the unnormalized steepest-descent step
+        // gradient-sized, so movement cannot be asserted; the
+        // sensitivity half below proves the landscape direction
+        // (negative analytic gradient).
+        let target_value = pac_k0_probe_analytic(2000.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(pac_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "rpac",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite pac objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective <= initial_objective,
+            "objective {objective} must not exceed its initial {initial_objective}: {out}"
+        );
+        let analytic_initial_gap = (pac_k0_probe_analytic(1000.0) - target_value).abs();
+        assert!(
+            (initial_objective.sqrt() - analytic_initial_gap).abs() < band_abs,
+            "initial objective {initial_objective} vs analytic gap {analytic_initial_gap}: {out}"
+        );
+
+        // Sensitivity: gradient of the k=0 (probe-default)
+        // magnitude at rval = 1000. Step scale 1000 gives
+        // h ~= 1 ohm; the analytic gradient is positive -- the
+        // parallel-conductance magnitude rises as rval grows
+        // toward the susceptance floor. The asserted 10% band
+        // sits far above the central-difference truncation at
+        // delta = 1 ohm.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(pac_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "rpac", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("pac nominal");
+        let expected_nominal = pac_k0_probe_analytic(1000.0);
+        assert!(
+            (nominal - expected_nominal).abs() <= band_abs,
+            "pac nominal {nominal} vs analytic {expected_nominal} (band {band_abs}): {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("pac sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("pac gradient");
+        let expected_gradient = pac_k0_probe_gradient_analytic(1000.0);
+        assert!(
+            gradient.is_finite() && gradient > 0.0,
+            "gradient {gradient} vs analytic {expected_gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.10 * expected_gradient.abs(),
+            "pac gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("pac relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.10 * expected_value.abs(),
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let sens_legacy =
+            experiment_history_sensitivity_descriptor("rpac", "out", &nominal_parameters, 1000.0);
+        let sens_pac_desc = extended_pac_descriptor(&sens_legacy, PAC_FRAGMENT_NO_SOURCE);
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "rpac",
+            "out",
+            target_value,
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_pac_desc = extended_pac_descriptor(&opt_legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_history_hashes(&root, &[opt_pac_desc, sens_pac_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pac_precedence_and_rejections_before_any_run() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpac", "rval", "1k,2k", "out");
+        let pac = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+        let driven_mutual = "experiment corners \
+                             --pss-period/--pac-period are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--pac-period are mutually exclusive";
+        let hb_mutual = "experiment corners \
+                         --hb-period/--pac-period are mutually exclusive";
+        let dc_mutual = "experiment corners \
+                         --dc-source/--pac-period are mutually exclusive";
+        let tran_mutual = "experiment corners \
+                           --tran-stop/--pac-period are mutually exclusive";
+        let ac_mutual = "experiment corners \
+                         --ac-freq/--pac-period are mutually exclusive";
+        let noise_mutual = "experiment corners \
+                            --noise-freq/--pac-period are mutually exclusive";
+        let pac_list_tail = "--pac-points/--pac-input-source must not be given together";
+
+        // The direct-arm order extends through the Noise stage:
+        // PAC mutual (peeked, pac-any incl. the input source),
+        // PAC grouping, PAC values (period, harmonics, start,
+        // stop, points, source, progression). Each row pins the
+        // winning error and, where it distinguishes the order, the
+        // losing error that must not appear.
+        let mut rows: Vec<(String, Vec<&str>, &str, &str)> = vec![
+            (
+                "(a) pac + driven PSS, both valid: driven/pac mutual exclusion".into(),
+                vec!["--pss-period", "1e-3", "--pss-time-step", "5e-6"],
+                driven_mutual,
+                "requires a number",
+            ),
+            (
+                "(b) pac + autonomous PSS, both valid: auto/pac mutual exclusion".into(),
+                vec!["--pss-auto-period", "1e-3", "--pss-auto-time-step", "5e-6"],
+                auto_mutual,
+                "requires a number",
+            ),
+            (
+                "(c) pac + HB, both valid: HB/pac mutual exclusion".into(),
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "5"],
+                hb_mutual,
+                "requires a number",
+            ),
+            (
+                "(d) pac + DC quad, both valid: DC/pac mutual exclusion".into(),
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                dc_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pac + Tran pair, both valid: Tran/pac mutual exclusion".into(),
+                vec!["--tran-stop", "0.003", "--tran-step", "0.000005"],
+                tran_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pac + AC flag, both valid: AC/pac mutual exclusion".into(),
+                vec!["--ac-freq", "1000"],
+                ac_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pac + Noise flag, both valid: Noise/pac mutual exclusion".into(),
+                vec!["--noise-freq", "1000"],
+                noise_mutual,
+                "requires a number",
+            ),
+            (
+                "(f) driven-invalid beats the pac mutual exclusion".into(),
+                vec!["--pss-period", "0", "--pss-time-step", "5e-6"],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) hb-invalid beats the pac mutual exclusion".into(),
+                vec!["--hb-period", "0", "--hb-harmonics", "5"],
+                "--hb-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) noise-invalid beats the pac mutual exclusion".into(),
+                vec!["--noise-freq", "0"],
+                "--noise-freq must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) driven/pac mutual beats a pac missing value (peeked)".into(),
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pac-period",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ];
+        for prior in rows.drain(..) {
+            let (label, prior_flags, needle, forbidden) = prior;
+            let mut args = base.clone();
+            args.extend(prior_flags.iter().copied());
+            // The valid/invalid prior rows carry the full pac
+            // quintet after them (except the peeked missing-value
+            // row, whose pac presence is the bare flag itself).
+            if !label.contains("missing value") {
+                args.extend(pac.iter().copied());
+            }
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+            if label.starts_with("(a)") {
+                assert!(err.contains(pac_list_tail), "{label}: {err}");
+            }
+        }
+
+        // pacInputSource alone counts as pac presence for the
+        // mutual exclusion (a valid driven pair beats it).
+        let mut args = base.clone();
+        args.extend([
+            "--pss-period",
+            "1e-3",
+            "--pss-time-step",
+            "5e-6",
+            "--pac-input-source",
+            "V1",
+        ]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1, "pac source alone + driven");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(driven_mutual), "{err}");
+        assert!(!err.contains("must be given together\n"), "{err}");
+
+        // Grouping: each missing-one-of-five is named (first
+        // present / first missing), and the source alone is the
+        // same refusal.
+        let grouping_rows: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-harmonics requires --pac-period",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-period requires --pac-harmonics",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-period requires --pac-start-frequency",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-period requires --pac-stop-frequency",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                ],
+                "--pac-period requires --pac-points",
+            ),
+            (
+                vec!["--pac-input-source", "V1"],
+                "--pac-input-source requires --pac-period",
+            ),
+        ];
+        for (flags, needle) in grouping_rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+            assert!(
+                err.contains(
+                    "--pac-period, --pac-harmonics, --pac-start-frequency, \
+                     --pac-stop-frequency and --pac-points must be given together"
+                ),
+                "{flags:?}: {err}"
+            );
+        }
+
+        // Values in validator order, progression last.
+        let value_rows: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![
+                    "--pac-period",
+                    "0",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-period must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "0",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-harmonics requires an integer between 1 and 10, found '0'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "11",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-harmonics requires an integer between 1 and 10, found '11'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "0",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-start-frequency must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "0",
+                ],
+                "--pac-points requires an integer between 1 and 64, found '0'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "65",
+                ],
+                "--pac-points requires an integer between 1 and 64, found '65'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "abc",
+                ],
+                "--pac-points requires an integer between 1 and 64, found 'abc'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1800",
+                    "--pac-stop-frequency",
+                    "1200",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-stop-frequency must be greater than or equal to --pac-start-frequency, found --pac-start-frequency '1800' and --pac-stop-frequency '1200'",
+            ),
+            (
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                ],
+                "--pac-points requires a value",
+            ),
+        ];
+        for (flags, needle) in value_rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+        }
+
+        // Spot-check another arm through the shared parser.
+        let mut sens_args = experiment_sensitivity_args(&path, "rpac", "out", &["rval"], &[]);
+        sens_args.extend(["--noise-freq", "1000"]);
+        sens_args.extend(pac.iter().copied());
+        let (status, out, err) = run_capture(&sens_args);
+        assert_eq!(status, 1, "sensitivity spot-check");
+        assert!(out.is_empty(), "sensitivity spot-check: {out}");
+        assert!(
+            err.contains("experiment sensitivity --noise-freq/--pac-period are mutually exclusive"),
+            "sensitivity spot-check: {err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+
+        // The core-only DC-crossing constraint is NOT pre-checked
+        // at parse time: a first frequency at the LO frequency
+        // crosses DC at k = -1 and surfaces named at run through
+        // the per-corner failure routing, with nothing persisted
+        // even under --persist.
+        let mut crossing_args = experiment_corners_args(&path, "rpac", "rval", "1k", "out");
+        crossing_args.extend([
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1000",
+            "--pac-stop-frequency",
+            "1000",
+            "--pac-points",
+            "1",
+            "--persist",
+        ]);
+        let (status, crossing_out, err) = run_capture(&crossing_args);
+        assert_eq!(status, 0, "{err}");
+        let crossing_parsed = summary(&crossing_out);
+        assert_eq!(
+            crossing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(1),
+            "{crossing_out}"
+        );
+        let crossing_error = crossing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")[0]
+            .get("error")
+            .and_then(|value| value.as_str())
+            .expect("corner error")
+            .to_string();
+        assert!(crossing_error.contains("crosses DC"), "{crossing_error}");
+        let persisted = crossing_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(
+            persisted,
+            &vec![icstudio_platform::json::JsonValue::Null],
+            "{crossing_out} (nothing persisted for a failed evaluation)"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // A valid lone PAC quintet is accepted and runs.
+        let mut valid_args = experiment_corners_args(&path, "rpac", "rval", "1k", "out");
+        valid_args.extend(pac.iter().copied());
+        let (status, valid_out, err) = run_capture(&valid_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&valid_out)
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{valid_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pac_input_source_resolution_per_evaluation() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpac", "rval", "1k,2k", "out");
+        let quintet = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+        let run_with_source = |source: Option<&'static str>| {
+            let mut args = base.clone();
+            args.extend(quintet.iter().copied());
+            if let Some(source) = source {
+                args.push("--pac-input-source");
+                args.push(source);
+            }
+            args
+        };
+
+        // Omitted: the core default resolves the empty name to
+        // the bound circuit's first independent source (the
+        // `IPROBE` current source at `out` in bound element
+        // order) -- the probe-current analytic.
+        let (status, omitted_out, err) = run_capture(&run_with_source(None));
+        assert_eq!(status, 0, "{err}");
+        for (actual, r_ohms) in corners_values(&omitted_out).iter().zip([1000.0, 2000.0]) {
+            let expected = pac_k0_probe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "omitted rval={r_ohms}: {actual} vs analytic {expected}"
+            );
+        }
+
+        // Explicit empty is the same core default: byte-identical
+        // output (and the same no-source descriptor below).
+        let (status, empty_out, err) = run_capture(&run_with_source(Some("")));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(empty_out, omitted_out);
+
+        // Typed instance name `V1` resolves per evaluation to the
+        // flattened bound name and drives the LO voltage source
+        // at `in` instead -- the RC divider analytic, a different
+        // printed output whose descriptor records the typed source.
+        let (status, v1_out, err) = run_capture(&run_with_source(Some("V1")));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(v1_out, omitted_out);
+        for (actual, r_ohms) in corners_values(&v1_out).iter().zip([1000.0, 2000.0]) {
+            let expected = pac_k0_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "V1 rval={r_ohms}: {actual} vs analytic {expected}"
+            );
+        }
+
+        // Typed instance `IPROBE` (and its flattened spelling
+        // `I_IPROBE`) drive the probe-current analytic -- the
+        // same printed output as the omitted default it resolves
+        // to -- under their own typed descriptor members.
+        let (status, probe_out, err) = run_capture(&run_with_source(Some("IPROBE")));
+        assert_eq!(status, 0, "{err}");
+        for (actual, r_ohms) in corners_values(&probe_out).iter().zip([1000.0, 2000.0]) {
+            let expected = pac_k0_probe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "IPROBE rval={r_ohms}: {actual} vs analytic {expected}"
+            );
+        }
+        let (status, flattened_out, err) = run_capture(&run_with_source(Some("I_IPROBE")));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(flattened_out, probe_out);
+
+        // An unmatched name passes verbatim to the core's named
+        // unknown-source refusal, per corner.
+        let (status, unknown_out, err) = run_capture(&run_with_source(Some("NOPE")));
+        assert_eq!(status, 0, "{err}");
+        let unknown_parsed = summary(&unknown_out);
+        assert_eq!(
+            unknown_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(2),
+            "{unknown_out}"
+        );
+        for corner in unknown_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(
+                error.contains("unknown independent source 'NOPE'"),
+                "{error}"
+            );
+        }
+        assert!(!root.join(".icstudio/results").exists());
+
+        // Descriptor decision pinned: omitted and explicit-empty
+        // hash the no-source fragment; every typed source hashes
+        // its member in fragment position (after harmonics).
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpac", "rval", &values, "out");
+        assert_history_hashes(
+            &root,
+            &[
+                extended_pac_descriptor(&legacy, PAC_FRAGMENT_NO_SOURCE),
+                extended_pac_descriptor(&legacy, PAC_FRAGMENT_NO_SOURCE),
+                extended_pac_descriptor(&legacy, &pac_fragment_with_source("V1")),
+                extended_pac_descriptor(&legacy, &pac_fragment_with_source("IPROBE")),
+                extended_pac_descriptor(&legacy, &pac_fragment_with_source("I_IPROBE")),
+                extended_pac_descriptor(&legacy, &pac_fragment_with_source("NOPE")),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pac_runs_like_direct() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored quintet texts are preserved by the
+        // canonical store and synthesized verbatim after the
+        // Noise position and before `--persist`, so the saved run
+        // is the direct PAC arm's twin (byte-identical output
+        // including the descriptor hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pac-spec.json",
+            r#"{"schematic":"rpac","param":"rval","values":["1k","2k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pac-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-pac-setup"))
+                .expect("stored setup text");
+        for needle in [
+            "\"pacPeriod\":0.001",
+            "\"pacHarmonics\":2",
+            "\"pacStartFrequency\":1200",
+            "\"pacStopFrequency\":1800",
+            "\"pacPoints\":2",
+        ] {
+            assert!(
+                stored_text.contains(needle),
+                "stored text lost {needle}: {stored_text}"
+            );
+        }
+        assert!(
+            !stored_text.contains("pacInputSource"),
+            "no-source spec gained a source key: {stored_text}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pac-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rpac", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--pac-period",
+            "0.001",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpac-pac-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted pac manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+
+        // A direct OP run hashes the legacy descriptor; both PAC
+        // runs hash the PAC-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rpac", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpac", "rval", &values, "out");
+        let pac_desc = extended_pac_descriptor(&legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_history_hashes(&root, &[pac_desc.clone(), pac_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on
+        // specs that never reach the store validator: a valid
+        // quintet synthesizes the five flags (exact stored texts)
+        // after the Noise position and before `--persist`, on
+        // every kind; `--pac-input-source` appears only for a
+        // present non-empty stored source; any prior pair/quad/
+        // flag with a PAC key, a partial quintet, and
+        // out-of-bounds values are refused by name with the
+        // validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-pac-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        const PAC_SPEC: &str = "\"pacPeriod\":0.001,\"pacHarmonics\":2,\"pacStartFrequency\":1200,\"pacStopFrequency\":1800,\"pacPoints\":2";
+        for (kind, text) in [
+            (
+                "corners",
+                format!(
+                    r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out",{PAC_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "montecarlo",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PAC_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "yield",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PAC_SPEC},"spec":{{"low":0,"high":1}},"persist":true}}"#
+                ),
+            ),
+            (
+                "optimize",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","target":0.5,"parameters":[{{"name":"rval","low":500,"high":3000,"start":1000}}],{PAC_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "sensitivity",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","parameters":["rval"],{PAC_SPEC},"persist":true}}"#
+                ),
+            ),
+        ] {
+            let argv = experiment_setup_argv(&root, "corners-pac-setup", &argv_spec(kind, &text))
+                .unwrap_or_else(|error| panic!("{kind} pac spec synthesizes: {error:?}"));
+            let index_of = |flag: &str| {
+                argv.iter()
+                    .position(|arg| arg == flag)
+                    .unwrap_or_else(|| panic!("{kind} synthesized {flag}: {argv:?}"))
+            };
+            assert_eq!(
+                argv[index_of("--pac-period") + 1],
+                "0.001",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pac-harmonics") + 1],
+                "2",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pac-start-frequency") + 1],
+                "1200",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pac-stop-frequency") + 1],
+                "1800",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(argv[index_of("--pac-points") + 1], "2", "{kind}: {argv:?}");
+            assert!(
+                !argv.iter().any(|arg| arg == "--pac-input-source"),
+                "{kind} no-source spec synthesized a source flag: {argv:?}"
+            );
+            assert!(
+                index_of("--pac-points") < index_of("--persist"),
+                "{kind}: {argv:?}"
+            );
+        }
+
+        // A present non-empty stored source synthesizes its flag
+        // in fragment position (after harmonics); an empty stored
+        // source synthesizes none.
+        let with_source = r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacInputSource":"IPROBE","pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"persist":true}"#.to_string();
+        let argv = experiment_setup_argv(
+            &root,
+            "corners-pac-setup",
+            &argv_spec("corners", &with_source),
+        )
+        .unwrap_or_else(|error| panic!("pac+source spec synthesizes: {error:?}"));
+        let position = |flag: &str| argv.iter().position(|arg| arg == flag).expect(flag);
+        assert_eq!(
+            argv[position("--pac-input-source") + 1],
+            "IPROBE",
+            "{argv:?}"
+        );
+        assert!(
+            position("--pac-harmonics") < position("--pac-input-source")
+                && position("--pac-input-source") < position("--pac-start-frequency"),
+            "source flag out of fragment position: {argv:?}"
+        );
+        let empty_source = r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacInputSource":"","pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"persist":true}"#.to_string();
+        let argv = experiment_setup_argv(
+            &root,
+            "corners-pac-setup",
+            &argv_spec("corners", &empty_source),
+        )
+        .unwrap_or_else(|error| panic!("pac+empty-source spec synthesizes: {error:?}"));
+        assert!(
+            !argv.iter().any(|arg| arg == "--pac-input-source"),
+            "empty stored source synthesized a flag: {argv:?}"
+        );
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        const PAC_KEYS_WORDING: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
+            pacStopFrequency/pacPoints/pacInputSource";
+        for (label, text, needle) in [
+            (
+                "driven PSS + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,{PAC_SPEC}}}"#),
+                format!("'pssPeriod'/'pacPeriod' are mutually exclusive; pssPeriod/pssTimeStep and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "autonomous PSS + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,{PAC_SPEC}}}"#),
+                format!("'pssAutoPeriod'/'pacPeriod' are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "HB + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":5,{PAC_SPEC}}}"#),
+                format!("'hbPeriod'/'pacPeriod' are mutually exclusive; hbPeriod/hbHarmonics and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "DC + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1,{PAC_SPEC}}}"#),
+                format!("'dcSource'/'pacPeriod' are mutually exclusive; dcSource/dcStart/dcStop/dcStep and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "Tran + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","tranStop":0.003,"tranStep":0.000005,{PAC_SPEC}}}"#),
+                format!("'tranStop'/'pacPeriod' are mutually exclusive; tranStop/tranStep and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "AC + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","acFreq":1000,{PAC_SPEC}}}"#),
+                format!("'acFreq'/'pacPeriod' are mutually exclusive; acFreq and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "Noise + pac",
+                format!(r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,{PAC_SPEC}}}"#),
+                format!("'noiseFreq'/'pacPeriod' are mutually exclusive; noiseFreq and {PAC_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "pac missing points",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800}"#.to_string(),
+                "'pacPeriod' requires 'pacPoints'; pacPeriod, pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints must be given together".to_string(),
+            ),
+            (
+                "pacInputSource alone",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacInputSource":"V1"}"#.to_string(),
+                "'pacInputSource' requires 'pacPeriod'; pacPeriod, pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints must be given together".to_string(),
+            ),
+            (
+                "pacPeriod zero",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2}"#.to_string(),
+                "'pacPeriod' must be positive, found '0'".to_string(),
+            ),
+            (
+                "pacHarmonics 11",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":11,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2}"#.to_string(),
+                "'pacHarmonics' must be between 1 and 10, found '11'".to_string(),
+            ),
+            (
+                "pacHarmonics wrong-typed",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":"2","pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2}"#.to_string(),
+                "'pacHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                "pacStartFrequency zero",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":0,"pacStopFrequency":1800,"pacPoints":2}"#.to_string(),
+                "'pacStartFrequency' must be positive, found '0'".to_string(),
+            ),
+            (
+                "pacPoints 0",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":0}"#.to_string(),
+                "'pacPoints' must be between 1 and 64, found '0'".to_string(),
+            ),
+            (
+                "pacPoints 65",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":65}"#.to_string(),
+                "'pacPoints' must be between 1 and 64, found '65'".to_string(),
+            ),
+            (
+                "pacStopFrequency below start",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1800,"pacStopFrequency":1200,"pacPoints":2}"#.to_string(),
+                "'pacStopFrequency' must be greater than or equal to 'pacStartFrequency', found pacStartFrequency '1800' and pacStopFrequency '1200'".to_string(),
+            ),
+            (
+                "pacInputSource wrong-typed",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacInputSource":3,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2}"#.to_string(),
+                "'pacInputSource' must be a string".to_string(),
+            ),
+        ] {
+            let message = failure_text(
+                experiment_setup_argv(&root, "corners-pac-setup", &argv_spec("corners", &text))
+                    .unwrap_err(),
+            );
+            assert!(message.contains(&needle), "{label}: {message}");
+        }
+
+        // At the CLI surface the same bad specs are never
+        // silently dropped: the store validator refuses the save
+        // (naming the key, storing nothing).
+        for (setup, file, text, needle) in [
+            (
+                "corners-pac-points65",
+                "corners-pac-points65.json",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":65}"#,
+                "pacPoints",
+            ),
+            (
+                "corners-pac-with-noise",
+                "corners-pac-with-noise.json",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2}"#,
+                "mutually exclusive",
             ),
         ] {
             let bad_spec = experiment_setup_spec_file(&root, file, text);
