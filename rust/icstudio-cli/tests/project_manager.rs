@@ -685,6 +685,8 @@ fn attach_library_technology_round_trip_and_unknowns_leave_registry_untouched() 
     ]);
     let attached = parse(&out);
     assert_eq!(field(&attached, "library"), Some("analog"), "{out}");
+    // Additive `cell` field: `null` for the library rung.
+    assert!(is_null(&attached, "cell"), "{out}");
     assert_eq!(field(&attached, "technology"), Some("tech1"));
     assert_eq!(
         LibraryTechnologies::load(&root).unwrap().get("analog"),
@@ -736,6 +738,8 @@ fn detach_library_technology_is_idempotent() {
     ]);
     let detached = parse(&out);
     assert_eq!(field(&detached, "library"), Some("analog"), "{out}");
+    // Additive `cell` field: `null` for the library rung.
+    assert!(is_null(&detached, "cell"), "{out}");
     assert!(is_null(&detached, "technology"), "{out}");
     assert_eq!(
         LibraryTechnologies::load(&root).unwrap().get("analog"),
@@ -753,6 +757,7 @@ fn detach_library_technology_is_idempotent() {
         "--library",
         "analog",
     ]);
+    assert!(is_null(&parse(&out), "cell"), "{out}");
     assert!(is_null(&parse(&out), "technology"), "{out}");
     assert_eq!(std::fs::read(&registry_file).unwrap(), before);
 
@@ -790,6 +795,8 @@ fn library_technology_show_attached_unattached_missing_and_all() {
     ]);
     let shown = parse(&out);
     assert_eq!(field(&shown, "library"), Some("analog"), "{out}");
+    // Additive `cell` field: `null` for the library rung.
+    assert!(is_null(&shown, "cell"), "{out}");
     assert!(is_null(&shown, "technology"), "{out}");
     assert!(is_false(&shown, "exists"), "{out}");
 
@@ -849,6 +856,7 @@ fn library_technology_show_attached_unattached_missing_and_all() {
         "analog",
     ]);
     let shown = parse(&out);
+    assert!(is_null(&shown, "cell"), "{out}");
     assert_eq!(field(&shown, "technology"), Some("tech1"), "{out}");
     assert!(is_true(&shown, "exists"), "{out}");
 
@@ -861,9 +869,11 @@ fn library_technology_show_attached_unattached_missing_and_all() {
         .expect("libraries array");
     assert_eq!(entries.len(), 2, "{out}");
     assert_eq!(field(&entries[0], "library"), Some("analog"));
+    assert!(is_null(&entries[0], "cell"), "{out}");
     assert_eq!(field(&entries[0], "technology"), Some("tech1"));
     assert!(is_true(&entries[0], "exists"));
     assert_eq!(field(&entries[1], "library"), Some("digital"));
+    assert!(is_null(&entries[1], "cell"), "{out}");
     assert_eq!(field(&entries[1], "technology"), Some("tech2"));
     assert!(is_true(&entries[1], "exists"));
 
@@ -902,8 +912,357 @@ fn library_technology_show_attached_unattached_missing_and_all() {
     ]);
     let shown = parse(&out);
     assert_eq!(field(&shown, "library"), Some("missing"), "{out}");
+    assert!(is_null(&shown, "cell"), "{out}");
     assert!(is_null(&shown, "technology"), "{out}");
     assert!(is_false(&shown, "exists"), "{out}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn attach_cell_technology_round_trip_and_show() {
+    let (root, _revision) = project_with_hierarchy("attach-cell-tech");
+    let path = root.to_string_lossy().to_string();
+    store_technology(&root, "tech1");
+    store_technology(&root, "tech2");
+    let registry_file = root.join(".icstudio/library-technology.json");
+
+    // Attach the per-cell rung for `analog/inv`.
+    let out = run_ok(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "tech1",
+    ]);
+    let attached = parse(&out);
+    assert_eq!(field(&attached, "library"), Some("analog"), "{out}");
+    assert_eq!(field(&attached, "cell"), Some("inv"), "{out}");
+    assert_eq!(field(&attached, "technology"), Some("tech1"), "{out}");
+
+    // The persisted registry file is v2 and carries the cell entry.
+    let text = std::fs::read_to_string(&registry_file).unwrap();
+    assert!(text.contains("\"schemaVersion\": 2"), "{text}");
+    assert!(text.contains("\"cell\": \"inv\""), "{text}");
+    assert!(text.contains("\"library\": \"analog\""), "{text}");
+    assert!(text.contains("\"technology\": \"tech1\""), "{text}");
+
+    // The cell rung is set; the library rung stays unassigned.
+    let registry = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(registry.get_cell("analog", "inv"), Some("tech1"));
+    assert_eq!(registry.get("analog"), None);
+
+    // Show with --cell reads back the cell rung entry shape.
+    let out = run_ok(&[
+        "project",
+        "library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+    ]);
+    let shown = parse(&out);
+    assert_eq!(field(&shown, "library"), Some("analog"), "{out}");
+    assert_eq!(field(&shown, "cell"), Some("inv"), "{out}");
+    assert_eq!(field(&shown, "technology"), Some("tech1"), "{out}");
+    assert!(is_true(&shown, "exists"), "{out}");
+
+    // Single show without --cell is the (unassigned) library rung.
+    let out = run_ok(&[
+        "project",
+        "library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+    ]);
+    let shown = parse(&out);
+    assert!(is_null(&shown, "cell"), "{out}");
+    assert!(is_null(&shown, "technology"), "{out}");
+    assert!(is_false(&shown, "exists"), "{out}");
+
+    // List shows the one cell entry.
+    let out = run_ok(&["project", "library-technology", "--path", &path]);
+    let entries = parse(&out)
+        .get("libraries")
+        .and_then(JsonValue::as_array)
+        .expect("libraries array")
+        .to_vec();
+    assert_eq!(entries.len(), 1, "{out}");
+    assert_eq!(field(&entries[0], "cell"), Some("inv"), "{out}");
+    assert_eq!(field(&entries[0], "technology"), Some("tech1"), "{out}");
+    assert!(is_true(&entries[0], "exists"), "{out}");
+
+    // Attaching the library rung afterwards leaves the cell rung
+    // intact; the list orders the library rung (`cell: null`) first.
+    let out = run_ok(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--name",
+        "tech2",
+    ]);
+    assert!(is_null(&parse(&out), "cell"), "{out}");
+    let registry = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(registry.get("analog"), Some("tech2"));
+    assert_eq!(registry.get_cell("analog", "inv"), Some("tech1"));
+    let out = run_ok(&["project", "library-technology", "--path", &path]);
+    let entries = parse(&out)
+        .get("libraries")
+        .and_then(JsonValue::as_array)
+        .expect("libraries array")
+        .to_vec();
+    assert_eq!(entries.len(), 2, "{out}");
+    assert!(is_null(&entries[0], "cell"), "{out}");
+    assert_eq!(field(&entries[0], "technology"), Some("tech2"), "{out}");
+    assert_eq!(field(&entries[1], "cell"), Some("inv"), "{out}");
+    assert_eq!(field(&entries[1], "technology"), Some("tech1"), "{out}");
+
+    // Show is read-only: an unknown cell shows the unattached shape.
+    let out = run_ok(&[
+        "project",
+        "library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "missing",
+    ]);
+    let shown = parse(&out);
+    assert_eq!(field(&shown, "cell"), Some("missing"), "{out}");
+    assert!(is_null(&shown, "technology"), "{out}");
+    assert!(is_false(&shown, "exists"), "{out}");
+
+    // `--cell` without `--library` is a usage error.
+    let (status, out, err) = run(&[
+        "project",
+        "library-technology",
+        "--path",
+        &path,
+        "--cell",
+        "inv",
+    ]);
+    assert_eq!(status, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("--cell requires --library"), "{err}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn detach_cell_technology_clears_only_the_cell_rung() {
+    let (root, _revision) = project_with_hierarchy("detach-cell-tech");
+    let path = root.to_string_lossy().to_string();
+    store_technology(&root, "tech1");
+    store_technology(&root, "tech2");
+    run_ok(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--name",
+        "tech1",
+    ]);
+    run_ok(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "tech2",
+    ]);
+
+    let out = run_ok(&[
+        "project",
+        "detach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+    ]);
+    let detached = parse(&out);
+    assert_eq!(field(&detached, "library"), Some("analog"), "{out}");
+    assert_eq!(field(&detached, "cell"), Some("inv"), "{out}");
+    assert!(is_null(&detached, "technology"), "{out}");
+
+    // Only the cell rung is cleared; the library entry is intact.
+    let registry = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(registry.get("analog"), Some("tech1"));
+    assert_eq!(registry.get_cell("analog", "inv"), None);
+    let out = run_ok(&[
+        "project",
+        "library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+    ]);
+    let shown = parse(&out);
+    assert_eq!(field(&shown, "cell"), Some("inv"), "{out}");
+    assert!(is_null(&shown, "technology"), "{out}");
+    assert!(is_false(&shown, "exists"), "{out}");
+    let out = run_ok(&[
+        "project",
+        "library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+    ]);
+    let shown = parse(&out);
+    assert_eq!(field(&shown, "technology"), Some("tech1"), "{out}");
+    assert!(is_true(&shown, "exists"), "{out}");
+
+    // Detaching the cell again is idempotent and rewrites nothing.
+    let registry_file = root.join(".icstudio/library-technology.json");
+    let before = std::fs::read(&registry_file).unwrap();
+    let out = run_ok(&[
+        "project",
+        "detach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+    ]);
+    assert_eq!(field(&parse(&out), "cell"), Some("inv"), "{out}");
+    assert_eq!(std::fs::read(&registry_file).unwrap(), before);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cell_attach_and_detach_unknowns_leave_registry_untouched() {
+    let (root, _revision) = project_with_hierarchy("cell-tech-unknowns");
+    let path = root.to_string_lossy().to_string();
+    store_technology(&root, "tech1");
+    run_ok(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "tech1",
+    ]);
+    let registry_file = root.join(".icstudio/library-technology.json");
+    let before = std::fs::read(&registry_file).unwrap();
+    let assert_untouched = |status: i32, out: &str, err: &str| {
+        assert_eq!(status, 1, "{err}");
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(
+            std::fs::read(&registry_file).unwrap(),
+            before,
+            "registry bytes unchanged after: {err}"
+        );
+    };
+
+    // Unknown cell on attach.
+    let (status, out, err) = run(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "missing",
+        "--name",
+        "tech1",
+    ]);
+    assert!(
+        err.contains("cell 'analog/missing' does not exist"),
+        "{err}"
+    );
+    assert_untouched(status, &out, &err);
+
+    // Unknown library on attach (with a cell).
+    let (status, out, err) = run(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "missing",
+        "--cell",
+        "inv",
+        "--name",
+        "tech1",
+    ]);
+    assert!(err.contains("library 'missing' does not exist"), "{err}");
+    assert_untouched(status, &out, &err);
+
+    // Unknown technology on a cell attach.
+    let (status, out, err) = run(&[
+        "project",
+        "attach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "missingtech",
+    ]);
+    assert!(err.contains("unknown technology 'missingtech'"), "{err}");
+    assert_untouched(status, &out, &err);
+
+    // Unknown cell on detach.
+    let (status, out, err) = run(&[
+        "project",
+        "detach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "missing",
+    ]);
+    assert!(
+        err.contains("cell 'analog/missing' does not exist"),
+        "{err}"
+    );
+    assert_untouched(status, &out, &err);
+
+    // Unknown library on detach (with a cell).
+    let (status, out, err) = run(&[
+        "project",
+        "detach-library-technology",
+        "--path",
+        &path,
+        "--library",
+        "missing",
+        "--cell",
+        "inv",
+    ]);
+    assert!(err.contains("library 'missing' does not exist"), "{err}");
+    assert_untouched(status, &out, &err);
 
     let _ = std::fs::remove_dir_all(root);
 }

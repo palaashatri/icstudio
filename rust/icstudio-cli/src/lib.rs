@@ -114,9 +114,9 @@ Commands:\n\
 \x20 project copy-cell --path PATH --library LIB --name CELL --new-name CELL2 [--new-library LIB2] --expected-revision N [--request-id ID] [--actor ACTOR]\n\
 \x20 project rename-cell --path PATH --library LIB --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]\n\
 \x20 project delete-cell --path PATH --library LIB --name CELL [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]\n\
-\x20 project attach-library-technology --path PATH --library LIB --name TECH\n\
-\x20 project detach-library-technology --path PATH --library LIB\n\
-\x20 project library-technology --path PATH [--library LIB]\n";
+\x20 project attach-library-technology --path PATH --library LIB --name TECH [--cell CELL]\n\
+\x20 project detach-library-technology --path PATH --library LIB [--cell CELL]\n\
+\x20 project library-technology --path PATH [--library LIB] [--cell CELL]\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -515,26 +515,38 @@ fn project_command(
                 .ok_or_else(|| usage("project attach-library-technology requires --library"))?;
             let name = take_option(args, "--name")?
                 .ok_or_else(|| usage("project attach-library-technology requires --name"))?;
+            let cell = take_option(args, "--cell")?;
             require_empty(args)?;
-            // Both the library (in the authoritative snapshot) and the
-            // technology (in the technology store) are validated BEFORE
-            // any registry access or write: an unknown library is the
-            // named `library '<name>' does not exist` error and an
+            // Both the library (and, with `--cell`, the cell within it;
+            // in the authoritative snapshot) and the technology (in
+            // the technology store) are validated BEFORE any registry
+            // access or write: an unknown library is the named
+            // `library '<name>' does not exist` error, an unknown cell
+            // is `cell '<library>/<cell>' does not exist`, and an
             // unknown technology is the store's named
             // `unknown technology '<name>'` error (the same wording
-            // `technology attach` uses); on either failure the registry
-            // file (or its absence) is untouched.
-            require_known_library(&path, &library)?;
+            // `technology attach` uses); on any failure the registry
+            // file (or its absence) is untouched. With `--cell` the
+            // per-cell rung entry is attached (the library rung is a
+            // separate entry and is left alone); without it the
+            // library rung is attached exactly as before. The output
+            // gains the additive `cell` field (`null` for the library
+            // rung) documented for these commands.
+            require_known_library_and_cell(&path, &library, cell.as_deref())?;
             if !icstudio_project::TechnologyStore::list(&path)?.contains(&name) {
                 return Err(CliError::Failure(format!("unknown technology '{name}'")));
             }
             let mut registry = LibraryTechnologies::load(&path)?;
-            registry.set(&library, &name)?;
+            match &cell {
+                Some(cell) => registry.set_cell(&library, cell, &name)?,
+                None => registry.set(&library, &name)?,
+            };
             LibraryTechnologies::save(&path, &registry)?;
             writeln!(
                 out,
-                "{{\"library\":{},\"technology\":{}}}",
+                "{{\"library\":{},\"cell\":{},\"technology\":{}}}",
                 json_string(&library),
+                library_technology_cell_json(cell.as_deref()),
                 json_string(&name)
             )?;
             Ok(())
@@ -542,46 +554,74 @@ fn project_command(
         "detach-library-technology" => {
             let library = take_option(args, "--library")?
                 .ok_or_else(|| usage("project detach-library-technology requires --library"))?;
+            let cell = take_option(args, "--cell")?;
             require_empty(args)?;
-            // An unknown library is the same named error as
-            // `attach-library-technology`, before anything is removed.
-            // Detaching a known library with no assignment is an
-            // idempotent success: the registry is only rewritten when
-            // an entry was actually cleared, so an absent or already
-            // detached registry file is left byte-identical.
-            require_known_library(&path, &library)?;
+            // An unknown library (or, with `--cell`, an unknown cell)
+            // is the same named error as `attach-library-technology`,
+            // before anything is removed. With `--cell` only the
+            // per-cell rung entry is cleared (the library rung entry
+            // of the same library is intact); without it only the
+            // library rung is cleared. Detaching a known library (or
+            // cell) with no assignment is an idempotent success: the
+            // registry is only rewritten when an entry was actually
+            // cleared, so an absent or already detached registry file
+            // is left byte-identical.
+            require_known_library_and_cell(&path, &library, cell.as_deref())?;
             let mut registry = LibraryTechnologies::load(&path)?;
-            if registry.clear(&library)?.is_some() {
+            let cleared = match &cell {
+                Some(cell) => registry.clear_cell(&library, cell)?,
+                None => registry.clear(&library)?,
+            };
+            if cleared.is_some() {
                 LibraryTechnologies::save(&path, &registry)?;
             }
             writeln!(
                 out,
-                "{{\"library\":{},\"technology\":null}}",
-                json_string(&library)
+                "{{\"library\":{},\"cell\":{},\"technology\":null}}",
+                json_string(&library),
+                library_technology_cell_json(cell.as_deref())
             )?;
             Ok(())
         }
         "library-technology" => {
             let library = take_option(args, "--library")?;
+            let cell = take_option(args, "--cell")?;
             require_empty(args)?;
+            if cell.is_some() && library.is_none() {
+                return Err(usage(
+                    "project library-technology --cell requires --library",
+                ));
+            }
             // Read-only: with --library, one entry in the
             // `technology attached`-mirroring shape (see
-            // `library_technology_entry_json`); without it, every
-            // registry entry (see
-            // `bounded_library_technologies_json`). No library-exists
-            // validation here, mirroring `technology attached`, which
-            // reports a missing attachment rather than failing: a
-            // library with no assignment (known or not) shows
-            // `technology: null, exists: false`.
+            // `library_technology_entry_json`): the library rung
+            // (`cell: null`) without `--cell`, the per-cell rung with
+            // it; without `--library`, every registry entry (both
+            // rungs, see `bounded_library_technologies_json`). No
+            // library/cell-exists validation here, mirroring
+            // `technology attached`, which reports a missing
+            // attachment rather than failing: a library or cell with
+            // no assignment (known or not) shows
+            // `cell: <cell|null>, technology: null, exists: false`.
             let registry = LibraryTechnologies::load(&path)?;
             let available = icstudio_project::TechnologyStore::list(&path)?;
-            match library {
-                Some(library) => writeln!(
+            match (&library, &cell) {
+                (Some(library), Some(cell)) => writeln!(
                     out,
                     "{}",
-                    library_technology_entry_json(&library, registry.get(&library), &available)
+                    library_technology_entry_json(
+                        library,
+                        Some(cell),
+                        registry.get_cell(library, cell),
+                        &available,
+                    )
                 )?,
-                None => writeln!(
+                (Some(library), None) => writeln!(
+                    out,
+                    "{}",
+                    library_technology_entry_json(library, None, registry.get(library), &available)
+                )?,
+                _ => writeln!(
                     out,
                     "{}",
                     bounded_library_technologies_json(&registry, &available)
@@ -688,30 +728,59 @@ fn bounded_view_links_json(links: &ViewLinks) -> String {
 /// at `project`. The wording prefix is the project model's own
 /// unknown-library error; the available list mirrors the bounded
 /// naming `layout attach-technology` gives for an unknown layout.
-/// Callers validate before any registry write, so a failure leaves
-/// `library-technology.json` (or its absence) untouched.
-fn require_known_library(project: &Path, library: &str) -> Result<(), CliError> {
+/// With `cell` present, the cell must also exist in that library,
+/// reported with the project model's own unknown-cell wording,
+/// `cell '<library>/<cell>' does not exist`, plus the bounded
+/// available-cell list. Callers validate before any registry write,
+/// so a failure leaves `library-technology.json` (or its absence)
+/// untouched.
+fn require_known_library_and_cell(
+    project: &Path,
+    library: &str,
+    cell: Option<&str>,
+) -> Result<(), CliError> {
     let snapshot = icstudio_project::ProjectStore::open_snapshot(project)?;
-    if !snapshot.libraries.contains_key(library) {
+    let Some(library_entry) = snapshot.libraries.get(library) else {
         let available: Vec<String> = snapshot.libraries.keys().cloned().collect();
         return Err(CliError::Failure(format!(
             "library '{library}' does not exist; available: {}",
+            bounded_names(&available)
+        )));
+    };
+    if let Some(cell) = cell
+        && !library_entry.cells.contains_key(cell)
+    {
+        let available: Vec<String> = library_entry.cells.keys().cloned().collect();
+        return Err(CliError::Failure(format!(
+            "cell '{library}/{cell}' does not exist; available: {}",
             bounded_names(&available)
         )));
     }
     Ok(())
 }
 
+/// The `cell` member of a library-technology entry/output: the cell
+/// name as a JSON string for a per-cell rung entry, or `null` for
+/// the library rung.
+fn library_technology_cell_json(cell: Option<&str>) -> String {
+    match cell {
+        Some(cell) => json_string(cell),
+        None => "null".to_string(),
+    }
+}
+
 /// Compact JSON for one library-technology assignment:
-/// `{"library":L,"technology":T,"exists":bool}`, mirroring the
-/// uniform `{"attached":...,"exists":bool}` shape `technology
-/// attached` prints. `technology` is `null` (and `exists` `false`)
-/// when the library has no assignment; `exists` is whether the
+/// `{"library":L,"cell":C,"technology":T,"exists":bool}` (`cell`
+/// `null` for the library rung), mirroring the uniform
+/// `{"attached":...,"exists":bool}` shape `technology attached`
+/// prints. `technology` is `null` (and `exists` `false`) when the
+/// library (or cell) has no assignment; `exists` is whether the
 /// assigned technology is currently stored, so an assignment whose
 /// technology was removed from the store reports its name with
 /// `exists: false`.
 fn library_technology_entry_json(
     library: &str,
+    cell: Option<&str>,
     technology: Option<&str>,
     available: &[String],
 ) -> String {
@@ -721,8 +790,9 @@ fn library_technology_entry_json(
         None => "null".to_string(),
     };
     format!(
-        "{{\"library\":{},\"technology\":{},\"exists\":{}}}",
+        "{{\"library\":{},\"cell\":{},\"technology\":{},\"exists\":{}}}",
         json_string(library),
+        library_technology_cell_json(cell),
         technology,
         exists
     )
@@ -730,16 +800,17 @@ fn library_technology_entry_json(
 
 /// Bounded JSON listing every stored library-technology assignment
 /// for `project library-technology` without `--library`:
-/// `{"libraries":[{"library":L,"technology":T,"exists":bool},...]}`
-/// sorted by library (the registry's `BTreeMap` order), at most
+/// `{"libraries":[{"library":L,"cell":C,"technology":T,"exists":bool},...]}`
+/// sorted by `(library, cell)` with the library rung (`cell: null`)
+/// of a library first (the registry's `entries()` order), at most
 /// [`MAX_SUMMARY_ENTRIES`] entries, following the wrapped-array
 /// shape of the other list commands (`technology list` prints
 /// `{"technologies":[...]}`). Entries are the registry's raw
-/// stored assignments, including any naming a library the snapshot
-/// no longer contains (snapshot-authoritative resolution ignores
-/// such stale entries elsewhere; this command shows the registry
-/// record itself). Each entry uses the single-entry shape of
-/// [`library_technology_entry_json`].
+/// stored assignments (both rungs), including any naming a library
+/// or cell the snapshot no longer contains (snapshot-authoritative
+/// resolution ignores such stale entries elsewhere; this command
+/// shows the registry record itself). Each entry uses the
+/// single-entry shape of [`library_technology_entry_json`].
 fn bounded_library_technologies_json(
     registry: &LibraryTechnologies,
     available: &[String],
@@ -748,8 +819,13 @@ fn bounded_library_technologies_json(
         .entries()
         .iter()
         .take(MAX_SUMMARY_ENTRIES)
-        .map(|(library, technology)| {
-            library_technology_entry_json(library, Some(technology), available)
+        .map(|entry| {
+            library_technology_entry_json(
+                &entry.library,
+                entry.cell.as_deref(),
+                Some(&entry.technology),
+                available,
+            )
         })
         .collect::<Vec<_>>();
     format!("{{\"libraries\":[{}]}}", entries.join(","))
@@ -8043,16 +8119,16 @@ struct LayoutRouteOutcome {
     shapes_added: usize,
 }
 
-/// An empty, never-persisted project model for the library rung of
-/// [`effective_technology_name`]: the snapshot-less case below, and
-/// the sidecar-only probe's lower-rung inputs. Only `libraries` is
-/// consulted by the shared resolver
+/// An empty, never-persisted project model for the cell and library
+/// rungs of [`effective_technology_name`]: the snapshot-less case
+/// below, and the sidecar-only probe's lower-rung inputs. Only
+/// `libraries` is consulted by the shared resolver
 /// ([`icstudio_project::effective_technology_for_layout`] ignores
-/// linked libraries the project does not contain), so an empty map
-/// makes the per-library rung find nothing and fall through,
-/// exactly as an unlinked layout does. The remaining fields are
-/// inert placeholders (the resolver reads no other field) and the
-/// value is never saved.
+/// linked libraries/cells the project does not contain), so an
+/// empty map makes both registry rungs find nothing and fall
+/// through, exactly as an unlinked layout does. The remaining
+/// fields are inert placeholders (the resolver reads no other
+/// field) and the value is never saved.
 fn snapshot_less_project() -> icstudio_project::Project {
     icstudio_project::Project {
         id: icstudio_project::ObjectId::ZERO,
@@ -8062,11 +8138,12 @@ fn snapshot_less_project() -> icstudio_project::Project {
     }
 }
 
-/// The project model the per-library rung resolves against: the
-/// authoritative snapshot at `project` (`ProjectStore::open_snapshot`,
-/// the same read `project link-view`/`require_known_library` use,
-/// converted field-for-field to a [`icstudio_project::Project`]),
-/// or `None` when no snapshot file exists at all.
+/// The project model the cell and library rungs resolve against:
+/// the authoritative snapshot at `project`
+/// (`ProjectStore::open_snapshot`, the same read `project
+/// link-view`/`require_known_library_and_cell` use, converted
+/// field-for-field to a [`icstudio_project::Project`]), or `None`
+/// when no snapshot file exists at all.
 ///
 /// Snapshot-absent is *not* an error: `layout route` and DRC load
 /// layouts through `LayoutStore` directly and never required a
@@ -8074,17 +8151,17 @@ fn snapshot_less_project() -> icstudio_project::Project {
 /// route fixture does create one via `ProjectStore::create`, but a
 /// bare layout directory with only stored layouts/schematics must
 /// keep routing). With no snapshot there is no hierarchy, hence no
-/// library a layout could be linked from, so the caller skips the
-/// library rung entirely (empty project/links/registry) and the
-/// shared resolver falls through from the sidecar to the workspace
-/// name, byte-identical to the pre-library-rung behaviour. A
-/// snapshot that exists but does not decode (or cannot be read for
-/// any reason other than absence) is a named
-/// [`CliError::Failure`] carrying the store's wording and never
-/// falls back: with the sidecar absent (the caller checks it
+/// library or cell a layout could be linked from, so the caller
+/// skips both registry rungs entirely (empty project/links/
+/// registry) and the shared resolver falls through from the
+/// sidecar to the workspace name, byte-identical to the
+/// pre-library-rung behaviour. A snapshot that exists but does not
+/// decode (or cannot be read for any reason other than absence) is
+/// a named [`CliError::Failure`] carrying the store's wording and
+/// never falls back: with the sidecar absent (the caller checks it
 /// first), a malformed hierarchy must not silently route on the
-/// workspace technology when a per-library assignment may have
-/// been intended.
+/// workspace technology when a per-cell or per-library assignment
+/// may have been intended.
 fn project_model_for_effective_technology(
     project: &Path,
 ) -> Result<Option<icstudio_project::Project>, CliError> {
@@ -8110,10 +8187,13 @@ fn project_model_for_effective_technology(
 /// single implementation the CLI/MCP/GUI surfaces share): per-layout
 /// sidecar (`.icstudio/layouts/<layout_name>.tech`, written by
 /// `layout attach-technology` and by the DEF-import attached
-/// fallback) > per-library registry via reverse view-link lookup >
-/// workspace session attachment (`attachedTechnology` via
+/// fallback) > per-cell registry via reverse view-link lookup >
+/// per-library registry via reverse view-link lookup > workspace
+/// session attachment (`attachedTechnology` via
 /// [`attached_technology_name`], extracted here and handed to the
-/// resolver as its workspace rung). DEF import does not use this
+/// resolver as its workspace rung). The cell rung is internal to
+/// the shared helper: this wrapper carries no cell/library
+/// precedence logic of its own. DEF import does not use this
 /// helper: it resolves pre-link and keeps its workspace-only
 /// fallback (see the `layout import` arm).
 ///
@@ -8133,26 +8213,27 @@ fn project_model_for_effective_technology(
 ///   on the route/DRC path. Only a missing or whitespace-only
 ///   sidecar (which `LayoutStore::technology` reports as `None`)
 ///   falls through.
-/// * With no sidecar, the library rung's inputs load eagerly: the
-///   snapshot via [`project_model_for_effective_technology`]
-///   (absent snapshot = library rung skipped, see there; malformed
-///   snapshot = named error, no fallback), then
-///   [`ViewLinks::load`] and [`LibraryTechnologies::load`] (each a
-///   missing file = empty, per their load semantics; a malformed
-///   file = that loader's named error verbatim, no fallback to the
-///   workspace name). An unlinked layout, or one whose linked
-///   libraries are stale/unassigned, then falls silently through
-///   inside the resolver, as before.
+/// * With no sidecar, the cell and library rungs' inputs load
+///   eagerly: the snapshot via
+///   [`project_model_for_effective_technology`] (absent snapshot =
+///   both registry rungs skipped, see there; malformed snapshot =
+///   named error, no fallback), then [`ViewLinks::load`] and
+///   [`LibraryTechnologies::load`] (each a missing file = empty,
+///   per their load semantics; a malformed file = that loader's
+///   named error verbatim, no fallback to the workspace name). An
+///   unlinked layout, or one whose linked libraries/cells are
+///   stale/unassigned, then falls silently through inside the
+///   resolver, as before.
 /// * The workspace extraction error is deferred until the resolver
-///   has run: an ambiguous library rung (two linked libraries with
-///   different assigned technologies, the resolver's named
-///   `EffectiveTechnologyError::Ambiguous`) and a library hit both
-///   outrank a malformed workspace session, mirroring library >
-///   workspace precedence; the deferred error surfaces only when
-///   no higher rung supplied a name. With no higher rung hit and a
-///   well-formed session it is the workspace name verbatim (or
-///   `None`, the legacy absent-in-every-place behaviour,
-///   byte-identical).
+///   has run: an ambiguous registry rung (two linked cells or
+///   libraries with different assigned technologies, the resolver's
+///   named `EffectiveTechnologyError::Ambiguous`) and a cell or
+///   library hit both outrank a malformed workspace session,
+///   mirroring cell/library > workspace precedence; the deferred
+///   error surfaces only when no higher rung supplied a name. With
+///   no higher rung hit and a well-formed session it is the
+///   workspace name verbatim (or `None`, the legacy
+///   absent-in-every-place behaviour, byte-identical).
 ///
 /// Absent in every place is `None`. Callers load this exactly once
 /// per invocation, after typed-option resolution on the route path
@@ -8175,10 +8256,11 @@ fn effective_technology_name(
     )? {
         return Ok(Some(name));
     }
-    // No sidecar: load the library rung's inputs. A snapshot-less
-    // project skips the rung (empty inputs); a malformed snapshot,
-    // view-links, or registry file is a named error with no
-    // fallback to the workspace name.
+    // No sidecar: load the cell and library rungs' inputs (the
+    // shared resolver applies cell > library internally). A
+    // snapshot-less project skips both rungs (empty inputs); a
+    // malformed snapshot, view-links, or registry file is a named
+    // error with no fallback to the workspace name.
     let (project_model, view_links, registry) =
         match project_model_for_effective_technology(project)? {
             Some(model) => (
@@ -8193,8 +8275,8 @@ fn effective_technology_name(
             ),
         };
     // The workspace rung is last: defer its extraction error until
-    // the resolver has had its say, so a library hit or an
-    // ambiguous-library error outranks a malformed session file.
+    // the resolver has had its say, so a cell/library hit or an
+    // ambiguous-registry error outranks a malformed session file.
     let workspace_name = attached_technology_name(project);
     let workspace_argument = workspace_name.as_ref().ok().and_then(|name| name.clone());
     match icstudio_project::effective_technology_for_layout(
@@ -8218,12 +8300,12 @@ fn effective_technology_name(
 /// [`icstudio_project::TechnologyStore::open`].
 ///
 /// `None` when no rung of [`effective_technology_name`] attaches a
-/// technology (no sidecar, no linked library assignment, and no
-/// workspace attachment): callers then use their legacy
+/// technology (no sidecar, no linked cell or library assignment,
+/// and no workspace attachment): callers then use their legacy
 /// synthesized behaviour, byte-identical to having no attachment
 /// support at all. An attached-but-deleted technology -- whether
-/// named by the sidecar, by a linked library's registry assignment,
-/// or by the workspace -- surfaces the store's named
+/// named by the sidecar, by a linked cell's or library's registry
+/// assignment, or by the workspace -- surfaces the store's named
 /// `unknown technology '<name>'` error verbatim here (the shared
 /// resolver checks syntax only, never existence), and a sidecar
 /// naming a deleted technology never falls back to a valid
@@ -8366,18 +8448,21 @@ fn effective_technology_library(
 /// `effective_technology_for_layout` resolver): the layout's own
 /// `.icstudio/layouts/<layout>.tech` sidecar (written by
 /// `layout attach-technology` or recorded by a DEF-import attached
-/// fallback) wins over the per-library registry assignment of a
-/// library linked to this layout (reverse view-link lookup over
+/// fallback) wins over the per-cell registry assignment of the
+/// cell linked to this layout, which in turn wins over the
+/// per-library registry assignment of a library linked to this
+/// layout (both via reverse view-link lookup over
 /// `<path>/.icstudio/view-links.json` into
 /// `<path>/.icstudio/library-technology.json`, with the libraries
-/// taken from the authoritative snapshot), which in turn wins over
-/// the workspace session attachment (`attachedTechnology` in
-/// `<path>/.icstudio/workspace.json`). An unlinked layout skips the
-/// library rung silently, and a snapshot-less project directory
-/// has no library rung at all (see [`effective_technology_name`]
-/// for the load/error semantics of each input file). The
-/// attachment is opt-in by its presence alone: absent everywhere
-/// (missing/blank sidecar, no linked library assignment, and an
+/// and cells taken from the authoritative snapshot), which in turn
+/// wins over the workspace session attachment
+/// (`attachedTechnology` in `<path>/.icstudio/workspace.json`). An
+/// unlinked layout skips both registry rungs silently, and a
+/// snapshot-less project directory has neither registry rung at
+/// all (see [`effective_technology_name`] for the load/error
+/// semantics of each input file). The attachment is opt-in by its
+/// presence alone: absent everywhere (missing/blank sidecar, no
+/// linked cell or library assignment, and an
 /// absent, null, or blank workspace attachment or a missing
 /// workspace file) routes exactly as before -- byte-identical
 /// legacy routing with the synthesized direction alternation, via
@@ -8406,10 +8491,10 @@ fn effective_technology_library(
 /// `unknown technology '<name>'` error. A broken rung -- a corrupt
 /// sidecar or a sidecar/library name whose technology was deleted
 /// -- is a named error and never falls back to a valid lower-rung
-/// attachment, and neither does an ambiguous library rung (the
-/// layout linked from two libraries assigned different
-/// technologies), which is the resolver's named ambiguous error
-/// with nothing routed. On
+/// attachment, and neither does an ambiguous cell or library rung
+/// (the layout linked from two cells or libraries assigned
+/// different technologies), which is the resolver's named ambiguous
+/// error with nothing routed. On
 /// any of these failures nothing is routed and the layout revision
 /// is unchanged: the error surfaces before `execute_layout_route`
 /// runs any routing or commit.
@@ -8533,8 +8618,9 @@ fn layout_route_command(
         workspace_lsw_active_layer(path)?
     };
     // The effective technology for this layout (per-layout sidecar
-    // > linked library's registry assignment > workspace
-    // attachment, via the shared resolver; see
+    // > linked cell's registry assignment > linked library's
+    // registry assignment > workspace attachment, via the shared
+    // resolver; see
     // `effective_technology_name`) is loaded exactly once per
     // invocation (single-net and `--all` alike), after
     // typed-option resolution above so a malformed `routerOptions`
@@ -13263,9 +13349,9 @@ mod tests {
             "project copy-cell --path PATH --library LIB --name CELL --new-name CELL2 [--new-library LIB2] --expected-revision N [--request-id ID] [--actor ACTOR]",
             "project rename-cell --path PATH --library LIB --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]",
             "project delete-cell --path PATH --library LIB --name CELL [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]",
-            "project attach-library-technology --path PATH --library LIB --name TECH",
-            "project detach-library-technology --path PATH --library LIB",
-            "project library-technology --path PATH [--library LIB]",
+            "project attach-library-technology --path PATH --library LIB --name TECH [--cell CELL]",
+            "project detach-library-technology --path PATH --library LIB [--cell CELL]",
+            "project library-technology --path PATH [--library LIB] [--cell CELL]",
             "lef inspect --input FILE",
             "lef emit --input FILE --output FILE",
             "lef technology --input FILE [--name NAME]",
@@ -35452,6 +35538,41 @@ END LIBRARY
         LibraryTechnologies::save(root, &registry).expect("save registry");
     }
 
+    /// Links `(library/inv/layout)` to the stored layout
+    /// `layout_name` and assigns `cell_technology` to the per-cell
+    /// rung `(library, inv)` only: the cell-rung counterpart of
+    /// [`link_layout_to_library_for_test`] (whose fixture cell is
+    /// always `inv`). The library rung is left unassigned. The
+    /// caller stores the layout and the technology first.
+    fn link_layout_to_cell_for_test(
+        root: &Path,
+        library: &str,
+        cell_technology: &str,
+        layout_name: &str,
+    ) {
+        add_library_layout_view_for_test(root, library);
+        let snapshot = icstudio_project::ProjectStore::open_snapshot(root).expect("snapshot");
+        let mut links = icstudio_project::ViewLinks::load(root).expect("load links");
+        links
+            .link(
+                &snapshot,
+                library,
+                "inv",
+                "layout",
+                icstudio_project::ViewLink {
+                    kind: icstudio_project::LinkKind::Layout,
+                    name: layout_name.to_string(),
+                },
+            )
+            .expect("link layout view");
+        icstudio_project::ViewLinks::save(root, &links).expect("save links");
+        let mut registry = LibraryTechnologies::load(root).expect("load registry");
+        registry
+            .set_cell(library, "inv", cell_technology)
+            .expect("assign cell technology");
+        LibraryTechnologies::save(root, &registry).expect("save registry");
+    }
+
     #[test]
     fn layout_route_sidecar_technology_beats_workspace_attachment() {
         // Precedence: sidecar tech A (via size 80, metal2
@@ -35870,6 +35991,227 @@ END LIBRARY
         assert!(
             !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
             "sidecar tech A (80) must beat library tech B (20): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_cell_technology_beats_library_and_workspace() {
+        // Cell rung (techa, via 80) beats the library rung (techb,
+        // via 20) and the workspace attachment (techc, via 40):
+        // the tall-wall route via-hops under all three, so the
+        // 80x80 via rectangles prove the cell assignment (linked
+        // analog/inv) supplied the technology.
+        let root = layout_route_project(
+            "cliroutecellbeats",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        store_def_import_technology(
+            &root,
+            "techc",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.02 -0.02 0.02 0.02"),
+        );
+        link_layout_to_cell_for_test(&root, "analog", "techa", "route");
+        let mut registry = LibraryTechnologies::load(&root).expect("load registry");
+        registry
+            .set("analog", "techb")
+            .expect("assign library rung");
+        LibraryTechnologies::save(&root, &registry).expect("save registry");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techc"}"#);
+        assert!(
+            !layout_tech_sidecar_path_for_test(&root, "route").exists(),
+            "this case must have no sidecar"
+        );
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "cell tech A (80) must beat library tech B (20) and workspace tech C (40): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_sidecar_technology_beats_cell_registry() {
+        // Sidecar (techa, via 80) beats the linked cell's registry
+        // assignment (techb, via 20).
+        let root = layout_route_project(
+            "cliroutesidecarbeatscell",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        link_layout_to_cell_for_test(&root, "analog", "techb", "route");
+        attach_layout_technology_for_test(&root, "route", "techa");
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "sidecar tech A (80) must beat cell tech B (20): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_ambiguous_cell_technologies_error_without_routing() {
+        // Two cells link the same layout with different per-cell
+        // technologies: the shared resolver's named ambiguous error
+        // (cell-rung entries only), with no fallback to the (valid)
+        // workspace attachment and nothing routed.
+        let root = layout_route_project(
+            "clirouteambiguouscell",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        link_layout_to_cell_for_test(&root, "analog", "techa", "route");
+        link_layout_to_cell_for_test(&root, "digital", "techb", "route");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techa"}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "layout 'route' is linked from multiple libraries with different \
+                 attached technologies: analog/inv=techa, digital/inv=techb"
+            ),
+            "named ambiguous-cell error: {err}"
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 1, "revision unchanged: {err}");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            2,
+            "nothing routed: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_v1_registry_file_still_resolves_library_rung() {
+        // A hand-written schema-version-1 registry file (no `cell`
+        // keys anywhere) still loads as the library rung: the
+        // linked library's tech-a assignment applies geometrically
+        // (via 80) over the workspace attachment (techb, via 20).
+        let root = layout_route_project(
+            "cliroutev1registry",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        link_layout_to_library_for_test(&root, "analog", "techa", "route");
+        // Replace the v2 file the helper saved with hand-written v1
+        // bytes (the library assignment, no cell entry).
+        let registry_path = LibraryTechnologies::file_path(&root);
+        let v1 = "{\"schemaVersion\":1,\"libraries\":[{\"library\":\"analog\",\"technology\":\"techa\"}]}\n";
+        std::fs::write(&registry_path, v1).expect("write v1 registry");
+        let written = std::fs::read_to_string(&registry_path).expect("read v1 registry");
+        assert!(written.contains("\"schemaVersion\":1"), "{written}");
+        assert!(!written.contains("\"cell\""), "{written}");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "v1 library-rung tech A (80) must beat workspace tech B (20): {extents:?} in {routed:?}"
         );
         let _ = std::fs::remove_dir_all(root);
     }
