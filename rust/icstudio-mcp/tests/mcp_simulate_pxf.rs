@@ -403,12 +403,19 @@ fn pxf_two_probe_matches_analytic_per_probe_and_persists_sidebands() {
 
 #[test]
 fn pxf_typed_and_flattened_probe_names_spot_check() {
+    // Inverted from the landed PXF slice's spot-check, which pinned
+    // typed schematic names as a `-32001` unknown-source refusal on
+    // the schematic branch (the then-known inconsistency vs the
+    // CLI). The schematic branch now resolves each typed name
+    // against the bound circuit before building, matching the CLI,
+    // so typed, flattened, and mixed spellings all run and fold
+    // one run id.
     let root = rcpxf_project("names");
     let server = McpServer::new(root.clone(), Some(root.clone()));
     let responses = serve(
         &server,
         &[
-            // Flattened bound element names (the documented form).
+            // Flattened bound element names.
             tool_call(1, "simulate", &pxf_args("")),
             // Typed schematic instance names.
             tool_call(
@@ -416,24 +423,92 @@ fn pxf_typed_and_flattened_probe_names_spot_check() {
                 "simulate",
                 &pxf_args("").replace("\"V_APROBE\",\"I_IPROBE\"", "\"APROBE\",\"IPROBE\""),
             ),
+            // Mixed typed + flattened, persisted for the per-probe
+            // spot checks below.
+            tool_call(
+                3,
+                "simulate",
+                &pxf_args(",\"persist\":true")
+                    .replace("\"V_APROBE\",\"I_IPROBE\"", "\"APROBE\",\"I_IPROBE\""),
+            ),
         ],
     );
-    // Flattened names run and are reported verbatim in the block.
     let flattened = structured(&responses[0]);
     assert_eq!(pxf_input_sources(flattened), ["V_APROBE", "I_IPROBE"]);
-    // Spot-check the typed-name resolution outcome (see the test
-    // failure output if this diverges from the landed core).
-    assert_eq!(
-        error_code(&responses[1]),
-        -32001,
-        "typed names on schematic branch: {:?}",
-        responses[1]
-    );
-    assert!(
-        error_message(&responses[1]).contains("unknown independent source 'APROBE'"),
-        "{}",
-        error_message(&responses[1])
-    );
+    let flattened_run = flattened
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("flattened run id");
+    for response in &responses[1..] {
+        let body = structured(response);
+        assert_eq!(
+            pxf_input_sources(body),
+            ["V_APROBE", "I_IPROBE"],
+            "{body:?}"
+        );
+        assert_eq!(
+            body.get("runId").and_then(JsonValue::as_str),
+            Some(flattened_run),
+            "typed/mixed spellings must fold the flattened run id: {body:?}"
+        );
+    }
+    // Summary (first probe) k = 0 analytic spot values on the
+    // all-typed run.
+    let typed = structured(&responses[1]);
+    let out = signal_named(typed, "out|mag|");
+    for (field, frequency) in [("first", 300.0), ("last", 1700.0)] {
+        let value = out
+            .get(field)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or_else(|| panic!("{field} in {out:?}"));
+        assert_analytic(
+            value,
+            analytic_out_magnitude(frequency, 1000.0),
+            "typed summary out",
+        );
+    }
+    let input = signal_named(typed, "in|mag|");
+    for field in ["first", "last"] {
+        let value = input
+            .get(field)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or_else(|| panic!("{field} in {input:?}"));
+        assert_analytic(value, 1.0, "typed summary in");
+    }
+    // Per-probe persisted k = 0 carriers on the mixed run: the
+    // typed voltage probe and the flattened current probe.
+    let mixed = structured(&responses[2]);
+    let run_id = mixed
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun")
+        .to_string();
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+        .unwrap_or_else(|error| panic!("open persisted run {run_id}: {error:?}"));
+    let v_carrier = stored
+        .signals()
+        .get("V_APROBE|out|sb+0|mag|")
+        .expect("persisted k=0 voltage-probe out signal");
+    assert_eq!(v_carrier.unit, "V");
+    for (value, frequency) in v_carrier.values.iter().zip([300.0, 1700.0]) {
+        assert_analytic(
+            *value,
+            analytic_out_magnitude(frequency, 1000.0),
+            "mixed V_APROBE k0 out",
+        );
+    }
+    let i_carrier = stored
+        .signals()
+        .get("I_IPROBE|out|sb+0|mag|")
+        .expect("persisted k=0 current-probe out signal");
+    assert_eq!(i_carrier.unit, "V/A");
+    for (value, frequency) in i_carrier.values.iter().zip([300.0, 1700.0]) {
+        assert_analytic(
+            *value,
+            1000.0 * analytic_out_magnitude(frequency, 1000.0),
+            "mixed I_IPROBE k0 out",
+        );
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 

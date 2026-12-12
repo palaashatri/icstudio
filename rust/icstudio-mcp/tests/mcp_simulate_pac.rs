@@ -360,6 +360,70 @@ fn pac_input_source_defaults_per_the_core_resolve_contract() {
 }
 
 #[test]
+fn pac_typed_instance_name_resolves_to_the_flattened_run() {
+    let root = rcpac_project("typed");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            // Flattened bound name.
+            tool_call(1, "simulate", &pac_args(",\"inputSource\":\"V_APROBE\"")),
+            // Typed schematic instance name: resolves on the
+            // schematic branch to the same bound name and run.
+            tool_call(2, "simulate", &pac_args(",\"inputSource\":\"APROBE\"")),
+            // Truly unknown: passes through to the core, whose
+            // named runtime refusal is today's surface, unchanged.
+            tool_call(3, "simulate", &pac_args(",\"inputSource\":\"NOPE\"")),
+        ],
+    );
+    let flattened = structured(&responses[0]);
+    let typed = structured(&responses[1]);
+    assert_eq!(
+        typed
+            .get("pac")
+            .and_then(|pac| pac.get("inputSource"))
+            .and_then(JsonValue::as_str),
+        Some("V_APROBE"),
+        "{typed:?}"
+    );
+    assert_eq!(
+        typed.get("runId").and_then(JsonValue::as_str),
+        flattened.get("runId").and_then(JsonValue::as_str),
+        "typed and flattened spellings must fold the same run id"
+    );
+    // k = 0 analytic spot values at both sweep points.
+    let out = signal_named(typed, "out|mag|");
+    for (field, frequency) in [("first", 300.0), ("last", 1700.0)] {
+        let value = out
+            .get(field)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or_else(|| panic!("{field} in {out:?}"));
+        let exact = analytic_out_magnitude(frequency, 1000.0);
+        assert!(
+            (value - exact).abs() <= ANALYTIC_BAND,
+            "typed k0 out {field} {value} vs analytic {exact} at {frequency} Hz"
+        );
+    }
+    let input = signal_named(typed, "in|mag|");
+    for field in ["first", "last"] {
+        let value = input
+            .get(field)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or_else(|| panic!("{field} in {input:?}"));
+        assert!(
+            (value - 1.0).abs() <= ANALYTIC_BAND,
+            "typed k0 in {field} {value} vs unit probe phasor 1"
+        );
+    }
+    assert_eq!(error_code(&responses[2]), -32001, "{:?}", responses[2]);
+    assert_eq!(
+        error_message(&responses[2]),
+        "unknown independent source 'NOPE'"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn pac_validation_is_32602_before_the_active_project_check() {
     let unconfigured = McpServer::new(unique_temp("unconfigured"), None);
     let base = |suffix: &str| {

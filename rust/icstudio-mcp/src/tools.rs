@@ -29,12 +29,12 @@ use icstudio_schematic::{
 };
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
-    DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
+    DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Element, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SimulationSummary, SolverKind, Sparams, VerilogAModule,
     ac_node_magnitude, dc_endpoint_node_voltage, device_model_package, device_package,
-    hb_endpoint_node_voltage, load_circuit, mosfet_model, noise_node_density,
-    pac_k0_node_magnitude, parse_spice_value, parse_verilog_a, pss_endpoint_node_voltage,
-    run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    hb_endpoint_node_voltage, load_circuit, load_circuit_with_device_package, mosfet_model,
+    noise_node_density, pac_k0_node_magnitude, parse_spice_value, parse_verilog_a,
+    pss_endpoint_node_voltage, run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
     tran_endpoint_node_voltage,
 };
@@ -833,6 +833,46 @@ impl McpServer {
     /// trajectory (no multi-RHS reuse). The `experiment.*` tools
     /// gain no `pxf` arguments in this slice (documented deferred,
     /// as for `pac`).
+    ///
+    /// Schematic-branch `pac`/`pxf` input-source resolution: on the
+    /// plain stored-schematic branch only (below), a non-empty
+    /// `inputSource` (after trim) and each `inputSources` entry are
+    /// resolved against the bound circuit's independent-source
+    /// element names before the request is built, exactly as the
+    /// CLI `simulate` pac/pxf arms resolve each typed name through
+    /// `source_circuit`/`resolve_independent_source`
+    /// (`icstudio-cli` `lib.rs`, pac/pxf arms): an exact bound name
+    /// wins verbatim, else the unique bound match under the MCP
+    /// experiment match predicate (see
+    /// [`resolve_schematic_input_source`], sharing
+    /// [`resolve_bound_supply_source`]'s candidate rule) resolves
+    /// to that bound name, so a typed schematic instance name
+    /// (`APROBE`) and its flattened bound name (`V_APROBE`) build
+    /// the identical resolved analysis and therefore the same run
+    /// id. An ambiguous instance-path match is a named `-32001`
+    /// (`ambiguous independent source '<name>'; matches: ...`,
+    /// the CLI wording) before anything runs. A name with no
+    /// match passes through verbatim instead of being pre-refused
+    /// here: this preserves the MCP simulate arm's existing
+    /// surface, where a truly unknown name reaches the core and
+    /// surfaces its named runtime `unknown independent source
+    /// '<name>'` refusal (`-32001`), following the MCP experiment
+    /// precedent (`bound_experiment_analysis`: unresolved names
+    /// pass through verbatim) rather than the CLI simulate arm's
+    /// pre-refusal with an available list. An empty or
+    /// whitespace-only `pac` `inputSource` skips resolution
+    /// entirely and keeps the core first-source default, and
+    /// duplicate entries (including duplicates created by
+    /// resolution) pass through to the core's named duplicate
+    /// refusal. The `netlist` and `parameters`-override branches
+    /// are unchanged by this resolution: their names are already
+    /// bound-form (deck element names on the netlist branch, and
+    /// flattened bound names from the overridden schematic on the
+    /// parameters branch), so they keep consuming the analysis
+    /// value as built above. If the bound circuit cannot be
+    /// loaded for resolution, the typed names likewise pass
+    /// through verbatim and the shared schematic entry surfaces
+    /// its original named error unchanged.
     ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
@@ -1700,6 +1740,63 @@ impl McpServer {
         // as every other analysis); the netlist and parameters
         // branches above already consumed the same `analysis` value
         // through the shared wrapper, as for `pss`.
+        //
+        // Only this schematic branch resolves `pac`/`pxf` input
+        // sources against the bound circuit before building (see
+        // the tool docs above): the bound names are the loaded
+        // circuit's independent-source element names -- the same
+        // set the core `resolve_pac_input_source` /
+        // `resolve_pxf_input_sources` compare against -- loaded
+        // with this call's binding/model packages and validation
+        // package, exactly as the shared entry loads it. A load
+        // failure leaves the names verbatim (`None`) so the shared
+        // entry below surfaces its original named error; an
+        // ambiguous match is the one new pre-refusal (`-32001`).
+        let bound_source_names = match &analysis {
+            Analysis::Pac { input_source, .. } if !input_source.trim().is_empty() => {
+                load_circuit_with_device_package(
+                    active,
+                    &name,
+                    &binding_package_name,
+                    &model_package_name,
+                    Some(&structural_package),
+                )
+                .ok()
+                .map(|circuit| bound_independent_source_names(&circuit))
+            }
+            Analysis::Pxf { .. } => load_circuit_with_device_package(
+                active,
+                &name,
+                &binding_package_name,
+                &model_package_name,
+                Some(&structural_package),
+            )
+            .ok()
+            .map(|circuit| bound_independent_source_names(&circuit)),
+            _ => None,
+        };
+        let mut analysis = analysis;
+        if let Some(bound_names) = &bound_source_names {
+            match &mut analysis {
+                Analysis::Pac { input_source, .. } if !input_source.trim().is_empty() => {
+                    match resolve_schematic_input_source(bound_names, input_source) {
+                        Ok(resolved) => *input_source = resolved,
+                        Err(message) => return error_response(id, -32001, &message),
+                    }
+                }
+                Analysis::Pxf { input_sources, .. } => {
+                    let mut resolved_sources = Vec::with_capacity(input_sources.len());
+                    for requested in input_sources.iter() {
+                        match resolve_schematic_input_source(bound_names, requested) {
+                            Ok(resolved) => resolved_sources.push(resolved),
+                            Err(message) => return error_response(id, -32001, &message),
+                        }
+                    }
+                    *input_sources = resolved_sources;
+                }
+                _ => {}
+            }
+        }
         let request = match analysis {
             Analysis::PssAutonomous {
                 initial_period,
@@ -6889,6 +6986,29 @@ fn resolve_bound_supply_source<'a>(
     instance_names: impl Iterator<Item = &'a String>,
     source: &str,
 ) -> String {
+    let (exact, candidates) = bound_source_match(instance_names, source);
+    if exact {
+        return source.to_string();
+    }
+    match candidates.as_slice() {
+        [only] => (*only).clone(),
+        _ => source.to_string(),
+    }
+}
+
+/// The candidate rule shared by [`resolve_bound_supply_source`]
+/// (the MCP experiment supply/DC/PAC resolution) and
+/// [`resolve_schematic_input_source`] (the `simulate`
+/// schematic-branch PAC/PXF resolution): reports whether `source`
+/// itself is among `names` (an exact bound name), plus every name
+/// equal to `V_<source>` or ending in `_<source>`/`/<source>`.
+/// Callers decide what a non-unique candidate list means; this
+/// helper only collects it, preserving the experiment helper's
+/// exact/no-match behaviour above.
+fn bound_source_match<'a>(
+    instance_names: impl Iterator<Item = &'a String>,
+    source: &str,
+) -> (bool, Vec<&'a String>) {
     let prefixed = format!("V_{source}");
     let suffix_underscore = format!("_{source}");
     let suffix_slash = format!("/{source}");
@@ -6903,12 +7023,60 @@ fn resolve_bound_supply_source<'a>(
             candidates.push(name);
         }
     }
+    (exact, candidates)
+}
+
+/// The bound independent-source element names of a loaded
+/// circuit, in element order: the voltage- and current-source
+/// names the core PAC/PXF resolution compares against.
+fn bound_independent_source_names(circuit: &Circuit) -> Vec<String> {
+    circuit
+        .elements()
+        .iter()
+        .filter_map(|element| match element {
+            Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolves one caller-typed `simulate` schematic-branch PAC/PXF
+/// input source against the bound circuit's independent-source
+/// names (see the `simulate` tool docs): an exact bound name
+/// wins verbatim; else the unique candidate under the shared
+/// [`bound_source_match`] rule resolves to that bound name. An
+/// ambiguous candidate list is a named error (`-32001` at the
+/// call site) in the CLI wording
+/// `ambiguous independent source '<source>'; matches: ...`
+/// (the `resolve_independent_source` wording in `icstudio-cli`):
+/// the MCP experiment helper above cannot report this case --
+/// it returns both ambiguous and unmatched names verbatim -- so
+/// this simulate-branch helper separates them, while unmatched
+/// names still pass through verbatim here and surface the
+/// core's named `unknown independent source '<source>'` runtime
+/// refusal, preserving the MCP simulate arms' existing unknown
+/// surface (the experiment precedent in
+/// `bound_experiment_analysis`, not the CLI simulate arm's
+/// pre-refusal with an available list).
+fn resolve_schematic_input_source(bound_names: &[String], source: &str) -> Result<String, String> {
+    let (exact, candidates) = bound_source_match(bound_names.iter(), source);
     if exact {
-        return source.to_string();
+        return Ok(source.to_string());
     }
     match candidates.as_slice() {
-        [only] => (*only).clone(),
-        _ => source.to_string(),
+        [only] => Ok((*only).clone()),
+        [] => Ok(source.to_string()),
+        many => Err(format!(
+            "ambiguous independent source '{source}'; matches: {}",
+            bounded_names(
+                &many
+                    .iter()
+                    .map(|name| (*name).clone())
+                    .collect::<Vec<String>>()
+            )
+        )),
     }
 }
 
@@ -11945,5 +12113,80 @@ mod diode_identity_tests {
         ));
         assert_eq!(low_again, low);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Unit pins for the `simulate` schematic-branch PAC/PXF
+/// input-source resolver: exact wins, unique typed resolves,
+/// ambiguous is named, unmatched passes through verbatim.
+#[cfg(test)]
+mod schematic_input_source_tests {
+    use super::{resolve_bound_supply_source, resolve_schematic_input_source};
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn exact_bound_name_wins_verbatim() {
+        let bound = names(&["V_APROBE", "I_IPROBE", "APROBE"]);
+        assert_eq!(
+            resolve_schematic_input_source(&bound, "APROBE").unwrap(),
+            "APROBE"
+        );
+        assert_eq!(
+            resolve_schematic_input_source(&bound, "V_APROBE").unwrap(),
+            "V_APROBE"
+        );
+    }
+
+    #[test]
+    fn unique_typed_name_resolves_to_the_bound_name() {
+        let bound = names(&["V_APROBE", "I_IPROBE", "V_ZLO"]);
+        assert_eq!(
+            resolve_schematic_input_source(&bound, "APROBE").unwrap(),
+            "V_APROBE"
+        );
+        assert_eq!(
+            resolve_schematic_input_source(&bound, "IPROBE").unwrap(),
+            "I_IPROBE"
+        );
+        let nested = names(&["V_X1/VDD"]);
+        assert_eq!(
+            resolve_schematic_input_source(&nested, "X1/VDD").unwrap(),
+            "V_X1/VDD"
+        );
+    }
+
+    #[test]
+    fn ambiguous_typed_name_is_named_with_matches() {
+        let bound = names(&["V_X1/VDD", "V_X2/VDD"]);
+        assert_eq!(
+            resolve_schematic_input_source(&bound, "VDD").unwrap_err(),
+            "ambiguous independent source 'VDD'; matches: V_X1/VDD, V_X2/VDD"
+        );
+    }
+
+    #[test]
+    fn unmatched_name_passes_through_verbatim() {
+        let bound = names(&["V_APROBE"]);
+        assert_eq!(
+            resolve_schematic_input_source(&bound, "NOPE").unwrap(),
+            "NOPE"
+        );
+    }
+
+    #[test]
+    fn experiment_helper_keeps_pass_through_semantics() {
+        // `bound_experiment_analysis`'s helper is unchanged: exact
+        // and unique resolve, ambiguous and unmatched pass through.
+        let ambiguous = names(&["V_X1/VDD", "V_X2/VDD"]);
+        assert_eq!(resolve_bound_supply_source(ambiguous.iter(), "VDD"), "VDD");
+        let unique = names(&["V_APROBE"]);
+        assert_eq!(
+            resolve_bound_supply_source(unique.iter(), "APROBE"),
+            "V_APROBE"
+        );
+        assert_eq!(resolve_bound_supply_source(unique.iter(), "NOPE"), "NOPE");
     }
 }
