@@ -231,7 +231,16 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "experiment.delete",
             "experiment.run",
             "experiment.history",
-            "experiment.check"
+            "experiment.check",
+            "project.copyLibrary",
+            "project.renameLibrary",
+            "project.deleteLibrary",
+            "project.copyCell",
+            "project.renameCell",
+            "project.deleteCell",
+            "library.attachTechnology",
+            "library.detachTechnology",
+            "library.attachedTechnology"
         ]
     );
     for tool in &tools[2..] {

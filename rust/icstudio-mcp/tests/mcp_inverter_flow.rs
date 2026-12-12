@@ -267,7 +267,16 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "experiment.delete",
             "experiment.run",
             "experiment.history",
-            "experiment.check"
+            "experiment.check",
+            "project.copyLibrary",
+            "project.renameLibrary",
+            "project.deleteLibrary",
+            "project.copyCell",
+            "project.renameCell",
+            "project.deleteCell",
+            "library.attachTechnology",
+            "library.detachTechnology",
+            "library.attachedTechnology"
         ]
     );
 

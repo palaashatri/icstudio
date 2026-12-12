@@ -16,6 +16,7 @@ mod fieldpex;
 pub mod jobs;
 mod layout;
 mod lef;
+mod library;
 mod lvs;
 mod pex;
 mod photonics;
@@ -310,7 +311,43 @@ const TOOLS: &str = "{\"tools\":[\
  {\"name\":\"experiment.check\",\"title\":\"Check experiment history against spec bounds\",\
  \"description\":\"Evaluate the experiment run-history records stored under the active project (.icstudio/experiments/history.jsonl) against caller-supplied spec bounds, mirroring the CLI experiment check command, and return {total,evaluated,passed,failed,skipped,entries:[{seq,kind,schematic,status,reason}...]} with entries in seq order and every matching entry shown (no cap). At least one bound is required: minYield (finite number a yield entry must reach), meanRange {low,high} (finite numbers, low <= high, inclusive range a corners/montecarlo summary mean or a sensitivity nominal must lie in), or maxObjective (finite number an optimize entry must not exceed). Optional exact-match filters schematic and kind (an unknown kind lists the kinds); an entry whose kind has no given bound is skipped naming the missing bound, and a corners/montecarlo entry with no successful corner/sample fails as no successful corners/samples. The tool result succeeds even when failed > 0 (the CLI exit status is CLI-only); a missing history file is an empty history with every count zero; a corrupt line fails the call naming the line.\",\
  \"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Exact-match filter on the record schematic name\"},\"kind\":{\"type\":\"string\",\"enum\":[\"corners\",\"montecarlo\",\"optimize\",\"sensitivity\",\"yield\"],\"description\":\"Exact-match filter on the record kind\"},\"minYield\":{\"type\":\"number\",\"description\":\"Minimum recorded yield fraction a yield entry must reach (finite number; at least one of minYield, meanRange, maxObjective is required)\"},\"meanRange\":{\"type\":\"object\",\"properties\":{\"low\":{\"type\":\"number\",\"description\":\"Inclusive lower bound\"},\"high\":{\"type\":\"number\",\"description\":\"Inclusive upper bound; low <= high\"}},\"required\":[\"low\",\"high\"],\"additionalProperties\":false,\"description\":\"Inclusive [low,high] range a corners/montecarlo summary mean or a sensitivity nominal must lie in (finite numbers; at least one of minYield, meanRange, maxObjective is required)\"},\"maxObjective\":{\"type\":\"number\",\"description\":\"Maximum recorded objective an optimize entry must not exceed (finite number; at least one of minYield, meanRange, maxObjective is required)\"}},\"additionalProperties\":false},\
- \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+ \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"project.copyLibrary\",\"title\":\"Copy project library\",\
+\"description\":\"Copy the library source to newName (re-deriving every id below it) through the revision-checked transactional project service, duplicating its view links and library-technology assignment under the new name, and return the post-commit project summary at the bumped revision. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\",\"description\":\"Library to copy\"},\"newName\":{\"type\":\"string\",\"description\":\"New library name\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"source\",\"newName\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.renameLibrary\",\"title\":\"Rename project library\",\
+\"description\":\"Rename the library oldName to newName, keeping its identity and every id below it, through the revision-checked transactional project service, rekeying its view links and library-technology assignment to the new name, and return the post-commit project summary at the bumped revision. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"oldName\":{\"type\":\"string\",\"description\":\"Library to rename\"},\"newName\":{\"type\":\"string\",\"description\":\"New library name\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"oldName\",\"newName\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.deleteLibrary\",\"title\":\"Delete project library\",\
+\"description\":\"Delete the library name through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. A library with cells requires cascade:true; without it a named error reports the exact cell count and nothing is written. With cascade the whole subtree is removed and its view links and library-technology assignment are dropped. Requires expectedRevision; a stale revision is a named execution error.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Library to delete\"},\"cascade\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Remove a non-empty library (default false)\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"name\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.copyCell\",\"title\":\"Copy project cell\",\
+\"description\":\"Copy the cell cell of library library to newCell in newLibrary (default: library itself), re-deriving the cell and view ids, through the revision-checked transactional project service; the source cell view links are duplicated under the destination cell. Returns the post-commit project summary at the bumped revision. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Source library\"},\"cell\":{\"type\":\"string\",\"description\":\"Source cell\"},\"newCell\":{\"type\":\"string\",\"description\":\"New cell name\"},\"newLibrary\":{\"type\":\"string\",\"description\":\"Destination library (default: library)\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"cell\",\"newCell\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.renameCell\",\"title\":\"Rename project cell\",\
+\"description\":\"Rename the cell oldName in library library to newName, keeping its identity and every view id below it, through the revision-checked transactional project service, rekeying its view links under the new cell name, and return the post-commit project summary at the bumped revision. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Library containing the cell\"},\"oldName\":{\"type\":\"string\",\"description\":\"Cell to rename\"},\"newName\":{\"type\":\"string\",\"description\":\"New cell name\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"oldName\",\"newName\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.deleteCell\",\"title\":\"Delete project cell\",\
+\"description\":\"Delete the cell cell of library library through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. A cell with views requires cascade:true; without it a named error reports the exact view count and nothing is written. With cascade the cell and its views are removed and its view links are dropped. Requires expectedRevision; a stale revision is a named execution error.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Library containing the cell\"},\"cell\":{\"type\":\"string\",\"description\":\"Cell to delete\"},\"cascade\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Remove a cell that has views (default false)\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"cell\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"library.attachTechnology\",\"title\":\"Attach technology to library\",\
+\"description\":\"Record the stored technology name as the technology of the project library library in the per-library assignment registry (.icstudio/library-technology.json) and return {library,technology}. The library is validated in the authoritative project snapshot and the technology in the technology store before anything is written; an unknown library or technology is a named error and leaves the registry untouched. Attaching replaces any previous assignment of the library and bumps no project revision.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Project library name\"},\"name\":{\"type\":\"string\",\"description\":\"Stored technology name to assign to the library\"}},\"required\":[\"library\",\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"library.detachTechnology\",\"title\":\"Detach technology from library\",\
+\"description\":\"Clear the per-library technology assignment of the project library library from the per-library assignment registry (.icstudio/library-technology.json) and return {library,technology:null}. Idempotent: a library with no assignment succeeds unchanged, but an unknown library is a named error and leaves the registry untouched. No project revision is bumped.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Project library name\"}},\"required\":[\"library\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"library.attachedTechnology\",\"title\":\"Show library technology\",\
+\"description\":\"Return {library,technology,exists} for the project library library from the per-library assignment registry (.icstudio/library-technology.json): technology is the assigned stored technology name, or null when the library has no assignment, and exists is whether the technology store currently lists that name (false when nothing is assigned or the named technology is no longer stored). An unknown library is a named error.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Project library name\"}},\"required\":[\"library\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -725,7 +762,16 @@ impl McpServer {
             | "technology.update"
             | "technology.attached"
             | "technology.attach"
-            | "technology.detach" => {
+            | "technology.detach"
+            | "project.copyLibrary"
+            | "project.renameLibrary"
+            | "project.deleteLibrary"
+            | "project.copyCell"
+            | "project.renameCell"
+            | "project.deleteCell"
+            | "library.attachTechnology"
+            | "library.detachTechnology"
+            | "library.attachedTechnology" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -788,6 +834,21 @@ impl McpServer {
                     "technology.attached" => self.technology_attached_tool(id, &arguments),
                     "technology.attach" => self.technology_attach_tool(id, &arguments),
                     "technology.detach" => self.technology_detach_tool(id, &arguments),
+                    "project.copyLibrary" => self.project_copy_library_tool(id, &arguments),
+                    "project.renameLibrary" => self.project_rename_library_tool(id, &arguments),
+                    "project.deleteLibrary" => self.project_delete_library_tool(id, &arguments),
+                    "project.copyCell" => self.project_copy_cell_tool(id, &arguments),
+                    "project.renameCell" => self.project_rename_cell_tool(id, &arguments),
+                    "project.deleteCell" => self.project_delete_cell_tool(id, &arguments),
+                    "library.attachTechnology" => {
+                        self.library_attach_technology_tool(id, &arguments)
+                    }
+                    "library.detachTechnology" => {
+                        self.library_detach_technology_tool(id, &arguments)
+                    }
+                    "library.attachedTechnology" => {
+                        self.library_attached_technology_tool(id, &arguments)
+                    }
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
