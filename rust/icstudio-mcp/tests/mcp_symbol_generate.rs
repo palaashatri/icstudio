@@ -410,7 +410,7 @@ fn tools_list_advertises_symbol_generate_as_mutating_after_schematic_export() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(tools.len(), 78);
+    assert_eq!(tools.len(), 81);
     let mutating: Vec<&str> = tools
         .iter()
         .filter(|tool| {
@@ -421,7 +421,7 @@ fn tools_list_advertises_symbol_generate_as_mutating_after_schematic_export() {
         .filter_map(|tool| tool.get("name"))
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(mutating.len(), 33);
+    assert_eq!(mutating.len(), 36);
     assert!(mutating.contains(&"symbol.generate"));
 
     let names: Vec<&str> = tools

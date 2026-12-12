@@ -240,6 +240,9 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "project.copyCell",
             "project.renameCell",
             "project.deleteCell",
+            "project.copyView",
+            "project.renameView",
+            "project.deleteView",
             "library.attachTechnology",
             "library.detachTechnology",
             "library.attachedTechnology"

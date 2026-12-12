@@ -88,6 +88,7 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// `experiment.run`, `experiment.history`, `experiment.check`,
 /// `project.copyLibrary`, `project.renameLibrary`, `project.deleteLibrary`,
 /// `project.copyCell`, `project.renameCell`, `project.deleteCell`,
+/// `project.copyView`, `project.renameView`, `project.deleteView`,
 /// `library.attachTechnology`, `library.detachTechnology`,
 /// `library.attachedTechnology`).
 /// They are validated as JSON
@@ -189,6 +190,9 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "project.copyCell",
             "project.renameCell",
             "project.deleteCell",
+            "project.copyView",
+            "project.renameView",
+            "project.deleteView",
             "library.attachTechnology",
             "library.detachTechnology",
             "library.attachedTechnology"

@@ -1,4 +1,4 @@
-//! Library/cell manager tools (`project.copyLibrary` and kin) and
+//! Library/cell/view manager tools (`project.copyLibrary` and kin) and
 //! per-library technology tools (`library.attachTechnology` and kin).
 //!
 //! The manager tools are thin MCP adapters over
@@ -372,6 +372,148 @@ impl McpServer {
             library,
             cell_name: cell,
             cascade,
+        };
+        commit_manager_tool(self, id, expected_revision, &operation)
+    }
+
+    /// `project.copyView`: copy the view `name` of the cell `cell` of
+    /// the library `library` to `newName` in `newCell` of `newLibrary`
+    /// (each destination defaulting to its source), re-deriving the
+    /// view id and preserving its kind, through
+    /// [`TransactionalProjectService::commit_manager_operation`]. The
+    /// manager fix-ups duplicate the source view's link under the
+    /// destination view; the library-technology registry (keyed by
+    /// library and cell only) is untouched by view operations.
+    ///
+    /// Missing or wrong-typed `library`/`cell`/`name`/`newName`/
+    /// `expectedRevision` fields (and a wrong-typed `newLibrary` or
+    /// `newCell`) are invalid parameters (`-32602`), checked before
+    /// the active-project requirement (`-32003`). An unknown source
+    /// library/cell/view or destination library/cell and an existing
+    /// destination view are the project model's named `-32001`
+    /// errors, as is a stale `expectedRevision`; none of them writes
+    /// anything. On success the structured result is the post-commit
+    /// project summary.
+    pub(crate) fn project_copy_view_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let library = match named_required_string(arguments, "library") {
+            Ok(library) => library,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let cell = match named_required_string(arguments, "cell") {
+            Ok(cell) => cell,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let name = match named_required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let new_name = match named_required_string(arguments, "newName") {
+            Ok(new_name) => new_name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let new_library = match named_optional_string(arguments, "newLibrary") {
+            Ok(new_library) => new_library,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let new_cell = match named_optional_string(arguments, "newCell") {
+            Ok(new_cell) => new_cell,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match manager_expected_revision(arguments) {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let operation = ManagerOperation::CopyView {
+            source_library: library.clone(),
+            source_cell: cell.clone(),
+            source_view: name,
+            dest_library: new_library.unwrap_or(library),
+            dest_cell: new_cell.unwrap_or(cell),
+            dest_view: new_name,
+        };
+        commit_manager_tool(self, id, expected_revision, &operation)
+    }
+
+    /// `project.renameView`: rename the view `oldName` in `library` /
+    /// `cell` to `newName`, keeping its identity and kind, through
+    /// [`TransactionalProjectService::commit_manager_operation`]. The
+    /// manager fix-ups rekey the view's link under the new view name.
+    ///
+    /// Missing or wrong-typed `library`/`cell`/`oldName`/`newName`/
+    /// `expectedRevision` fields are invalid parameters (`-32602`),
+    /// checked before the active-project requirement (`-32003`). An
+    /// unknown library is `library '<name>' does not exist`, an unknown
+    /// cell is `cell '<library>/<cell>' does not exist`, an unknown
+    /// view is `view '<library>/<cell>/<old>' does not exist`, and an
+    /// existing `newName` (including renaming to itself) is `view
+    /// '<library>/<cell>/<new>' already exists` -- all `-32001` with
+    /// the project model's wording, none of which writes anything. On
+    /// success the structured result is the post-commit project
+    /// summary.
+    pub(crate) fn project_rename_view_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let library = match named_required_string(arguments, "library") {
+            Ok(library) => library,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let cell = match named_required_string(arguments, "cell") {
+            Ok(cell) => cell,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let old_name = match named_required_string(arguments, "oldName") {
+            Ok(old_name) => old_name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let new_name = match named_required_string(arguments, "newName") {
+            Ok(new_name) => new_name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match manager_expected_revision(arguments) {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let operation = ManagerOperation::RenameView {
+            library,
+            cell,
+            old_name,
+            new_name,
+        };
+        commit_manager_tool(self, id, expected_revision, &operation)
+    }
+
+    /// `project.deleteView`: delete the view `name` of the cell `cell`
+    /// of the library `library` through
+    /// [`TransactionalProjectService::commit_manager_operation`]. Views
+    /// are leaves, so there is no cascade argument: deleting an
+    /// existing view is always allowed, the emptied cell remains, and
+    /// the manager fix-ups drop the view's link.
+    ///
+    /// Missing or wrong-typed `library`/`cell`/`name`/
+    /// `expectedRevision` fields are invalid parameters (`-32602`),
+    /// checked before the active-project requirement (`-32003`); an
+    /// unknown library, cell, or view is the project model's named
+    /// `-32001`, as is a stale `expectedRevision`. On success the
+    /// structured result is the post-commit project summary.
+    pub(crate) fn project_delete_view_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let library = match named_required_string(arguments, "library") {
+            Ok(library) => library,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let cell = match named_required_string(arguments, "cell") {
+            Ok(cell) => cell,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let name = match named_required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match manager_expected_revision(arguments) {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let operation = ManagerOperation::DeleteView {
+            library,
+            cell,
+            name,
         };
         commit_manager_tool(self, id, expected_revision, &operation)
     }

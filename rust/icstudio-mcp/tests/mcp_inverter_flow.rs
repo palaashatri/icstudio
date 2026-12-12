@@ -276,6 +276,9 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "project.copyCell",
             "project.renameCell",
             "project.deleteCell",
+            "project.copyView",
+            "project.renameView",
+            "project.deleteView",
             "library.attachTechnology",
             "library.detachTechnology",
             "library.attachedTechnology"

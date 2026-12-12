@@ -1,6 +1,7 @@
-//! Library/cell manager MCP surface: `project.copyLibrary`,
+//! Library/cell/view manager MCP surface: `project.copyLibrary`,
 //! `project.renameLibrary`, `project.deleteLibrary`, `project.copyCell`,
-//! `project.renameCell`, and `project.deleteCell` over
+//! `project.renameCell`, `project.deleteCell`, `project.copyView`,
+//! `project.renameView`, and `project.deleteView` over
 //! [`icstudio_command::TransactionalProjectService::commit_manager_operation`]
 //! (the same revision-checked service path as the CLI project mutations,
 //! including the view-links and library-technology registry fix-ups),
@@ -182,6 +183,16 @@ fn project_bytes(root: &std::path::Path) -> [Vec<u8>; 3] {
         std::fs::read(ViewLinks::file_path(root)).unwrap(),
         std::fs::read(LibraryTechnologies::file_path(root)).unwrap(),
     ]
+}
+
+fn snapshot_view_names(root: &std::path::Path, library: &str, cell: &str) -> Vec<String> {
+    let snapshot = TransactionalProjectService::open(root).unwrap().snapshot();
+    snapshot
+        .libraries
+        .get(library)
+        .and_then(|library| library.cells.get(cell))
+        .map(|cell| cell.views.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn snapshot_libraries(root: &std::path::Path) -> Vec<String> {
@@ -426,6 +437,318 @@ fn copy_rename_and_delete_cells_and_libraries_end_to_end() {
             .keys()
             .all(|key| key.0 != "analog")
     );
+}
+
+#[test]
+fn rename_view_rekeys_view_link() {
+    let root = manager_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let revision = current_revision(&root);
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "project.renameView",
+            &format!(
+                "{{\"library\":\"analog\",\"cell\":\"inv\",\"oldName\":\"schematic\",\"newName\":\"sch\",\"expectedRevision\":{revision}}}"
+            ),
+        )],
+    );
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(
+        summary.get("revision").and_then(|value| value.as_i64()),
+        Some((revision + 1) as i64)
+    );
+    assert_eq!(
+        summary.get("views").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        snapshot_view_names(&root, "analog", "inv"),
+        ["sch"],
+        "the view is rekeyed under the new name"
+    );
+    let links = ViewLinks::load(&root).unwrap();
+    assert_eq!(links.get("analog", "inv", "schematic"), None);
+    let moved = links
+        .get("analog", "inv", "sch")
+        .expect("link rekeyed to the new view");
+    assert_eq!(moved.kind, LinkKind::Schematic);
+    assert_eq!(moved.name, "inv");
+}
+
+#[test]
+fn copy_view_same_cell_and_cross_cell_library_duplicates_link() {
+    let root = manager_project();
+    // A destination cell in the other library, via the fixture path.
+    commit_one(
+        &root,
+        Box::new(AddCell {
+            library: "digital".into(),
+            name: "nand".into(),
+        }),
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Same cell (newLibrary/newCell omitted default to the source):
+    // the view is duplicated and its link follows.
+    let revision = current_revision(&root);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "project.copyView",
+            &format!(
+                "{{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"newName\":\"sch\",\"expectedRevision\":{revision}}}"
+            ),
+        )],
+    );
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(
+        summary.get("revision").and_then(|value| value.as_i64()),
+        Some((revision + 1) as i64)
+    );
+    assert_eq!(
+        summary.get("views").and_then(|value| value.as_i64()),
+        Some(2)
+    );
+    assert_eq!(
+        snapshot_view_names(&root, "analog", "inv"),
+        ["sch", "schematic"]
+    );
+    let links = ViewLinks::load(&root).unwrap();
+    assert_eq!(
+        links
+            .get("analog", "inv", "schematic")
+            .map(|link| link.name.as_str()),
+        Some("inv")
+    );
+    assert_eq!(
+        links
+            .get("analog", "inv", "sch")
+            .map(|link| link.name.as_str()),
+        Some("inv")
+    );
+
+    // Cross library/cell: newLibrary and newCell address the
+    // destination, and the link is duplicated there too.
+    let revision = current_revision(&root);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "project.copyView",
+            &format!(
+                "{{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"newName\":\"schematic_copy\",\"newLibrary\":\"digital\",\"newCell\":\"nand\",\"expectedRevision\":{revision}}}"
+            ),
+        )],
+    );
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(
+        summary.get("views").and_then(|value| value.as_i64()),
+        Some(3)
+    );
+    assert_eq!(
+        snapshot_view_names(&root, "digital", "nand"),
+        ["schematic_copy"]
+    );
+    let links = ViewLinks::load(&root).unwrap();
+    assert_eq!(
+        links
+            .get("digital", "nand", "schematic_copy")
+            .map(|link| link.name.as_str()),
+        Some("inv")
+    );
+    assert!(
+        links.get("analog", "inv", "schematic").is_some(),
+        "the source link survives a copy"
+    );
+}
+
+#[test]
+fn delete_view_drops_view_and_link_without_cascade() {
+    let root = manager_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let revision = current_revision(&root);
+
+    // No cascade argument: views are leaves.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "project.deleteView",
+            &format!(
+                "{{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"expectedRevision\":{revision}}}"
+            ),
+        )],
+    );
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(
+        summary.get("revision").and_then(|value| value.as_i64()),
+        Some((revision + 1) as i64)
+    );
+    assert_eq!(
+        summary.get("views").and_then(|value| value.as_i64()),
+        Some(0)
+    );
+    assert!(
+        snapshot_view_names(&root, "analog", "inv").is_empty(),
+        "the view is gone from the snapshot"
+    );
+    // The emptied cell remains.
+    let snapshot = TransactionalProjectService::open(&root).unwrap().snapshot();
+    assert!(snapshot.libraries["analog"].cells.contains_key("inv"));
+    assert_eq!(
+        ViewLinks::load(&root)
+            .unwrap()
+            .get("analog", "inv", "schematic"),
+        None,
+        "the view link is dropped with the view"
+    );
+}
+
+#[test]
+fn view_manager_stale_revision_and_unknowns_write_nothing() {
+    let root = manager_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let before = project_bytes(&root);
+    let revision = current_revision(&root);
+    let stale = revision + 7;
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "project.renameView",
+                &format!(
+                    "{{\"library\":\"analog\",\"cell\":\"inv\",\"oldName\":\"schematic\",\"newName\":\"sch\",\"expectedRevision\":{stale}}}"
+                ),
+            ),
+            tool_call(
+                2,
+                "project.deleteView",
+                &format!(
+                    "{{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"nope\",\"expectedRevision\":{revision}}}"
+                ),
+            ),
+            tool_call(
+                3,
+                "project.renameView",
+                &format!(
+                    "{{\"library\":\"analog\",\"cell\":\"inv\",\"oldName\":\"nope\",\"newName\":\"sch\",\"expectedRevision\":{revision}}}"
+                ),
+            ),
+            tool_call(
+                4,
+                "project.copyView",
+                &format!(
+                    "{{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"nope\",\"newName\":\"sch\",\"expectedRevision\":{revision}}}"
+                ),
+            ),
+            tool_call(
+                5,
+                "project.copyView",
+                &format!(
+                    "{{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"newName\":\"sch\",\"newCell\":\"nope\",\"expectedRevision\":{revision}}}"
+                ),
+            ),
+            tool_call(
+                6,
+                "project.renameView",
+                &format!(
+                    "{{\"library\":\"analog\",\"cell\":\"inv\",\"oldName\":\"schematic\",\"newName\":\"schematic\",\"expectedRevision\":{revision}}}"
+                ),
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32001, "{response:?}");
+    }
+    assert_eq!(
+        error_message(&responses[0]),
+        format!("revision conflict: expected {stale}, current {revision}")
+    );
+    for response in &responses[1..4] {
+        assert_eq!(
+            error_message(response),
+            "view 'analog/inv/nope' does not exist"
+        );
+    }
+    assert_eq!(
+        error_message(&responses[4]),
+        "cell 'analog/nope' does not exist"
+    );
+    assert_eq!(
+        error_message(&responses[5]),
+        "view 'analog/inv/schematic' already exists"
+    );
+    // Snapshot and both registries are byte-identical afterwards.
+    assert_eq!(project_bytes(&root), before);
+}
+
+#[test]
+fn view_manager_bad_args_are_32602_before_no_active_project() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(1, "project.copyView", "{}"),
+            tool_call(
+                2,
+                "project.renameView",
+                "{\"library\":42,\"cell\":\"inv\",\"oldName\":\"schematic\",\"newName\":\"sch\",\"expectedRevision\":1}",
+            ),
+            tool_call(
+                3,
+                "project.deleteView",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"expectedRevision\":\"1\"}",
+            ),
+            tool_call(
+                4,
+                "project.copyView",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"newName\":\"sch\",\"newLibrary\":42,\"expectedRevision\":1}",
+            ),
+            tool_call(
+                5,
+                "project.copyView",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"newName\":\"sch\",\"newCell\":true,\"expectedRevision\":1}",
+            ),
+            // Valid arguments without an active project are -32003.
+            tool_call(
+                6,
+                "project.renameView",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"oldName\":\"schematic\",\"newName\":\"sch\",\"expectedRevision\":1}",
+            ),
+            tool_call(
+                7,
+                "project.deleteView",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"expectedRevision\":1}",
+            ),
+            tool_call(
+                8,
+                "project.copyView",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"schematic\",\"newName\":\"sch\",\"expectedRevision\":1}",
+            ),
+        ],
+    );
+    for response in &responses[..5] {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(
+        error_message(&responses[3]).contains("'newLibrary'"),
+        "bad newLibrary type names the field: {:?}",
+        responses[3]
+    );
+    assert!(
+        error_message(&responses[4]).contains("'newCell'"),
+        "bad newCell type names the field: {:?}",
+        responses[4]
+    );
+    for response in &responses[5..] {
+        assert_eq!(error_code(response), -32003, "{response:?}");
+    }
 }
 
 #[test]
@@ -718,7 +1041,7 @@ fn library_detach_and_attached_without_a_registry_file_write_nothing() {
 }
 
 #[test]
-fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
+fn tools_list_advertises_the_twelve_new_tools_with_honest_annotations() {
     let server = McpServer::new(unique_temp(), None);
     let responses = serve(
         &server,
@@ -731,7 +1054,7 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(tools.len(), 78);
+    assert_eq!(tools.len(), 81);
     let mut mutating: Vec<&str> = tools
         .iter()
         .filter(|tool| {
@@ -743,7 +1066,7 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
         .filter_map(JsonValue::as_str)
         .collect();
     mutating.sort();
-    assert_eq!(mutating.len(), 33);
+    assert_eq!(mutating.len(), 36);
 
     let find = |name: &str| {
         tools
@@ -797,6 +1120,8 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
         "project.deleteLibrary",
         "project.renameCell",
         "project.deleteCell",
+        "project.renameView",
+        "project.deleteView",
     ] {
         assert_eq!(
             annotations(find(name)),
@@ -837,6 +1162,54 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
     assert_eq!(
         required(find("project.deleteCell")),
         ["library", "cell", "expectedRevision"]
+    );
+    assert_eq!(
+        required(find("project.copyView")),
+        ["library", "cell", "name", "newName", "expectedRevision"]
+    );
+    assert_eq!(
+        annotations(find("project.copyView")),
+        (
+            Some(bool(false)),
+            Some(bool(false)),
+            Some(bool(false)),
+            Some(bool(false))
+        )
+    );
+    assert_eq!(
+        required(find("project.renameView")),
+        ["library", "cell", "oldName", "newName", "expectedRevision"]
+    );
+    assert_eq!(
+        required(find("project.deleteView")),
+        ["library", "cell", "name", "expectedRevision"]
+    );
+    // copyView's destinations are optional (defaulting to the
+    // source library/cell), and deleteView has no cascade property:
+    // views are leaves.
+    let copy_view = find("project.copyView");
+    let copy_properties = copy_view
+        .get("inputSchema")
+        .and_then(|schema| schema.get("properties"))
+        .expect("copyView inputSchema properties");
+    for field in ["newLibrary", "newCell"] {
+        assert!(
+            copy_properties.get(field).is_some(),
+            "copyView advertises {field}"
+        );
+        assert!(
+            !required(copy_view).iter().any(|name| name == field),
+            "copyView must not require {field}"
+        );
+    }
+    let delete_view = find("project.deleteView");
+    let view_properties = delete_view
+        .get("inputSchema")
+        .and_then(|schema| schema.get("properties"))
+        .expect("deleteView inputSchema properties");
+    assert!(
+        view_properties.get("cascade").is_none(),
+        "deleteView advertises no cascade property"
     );
 
     // Library-technology tools: attach is a plain write, detach is

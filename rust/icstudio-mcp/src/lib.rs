@@ -345,6 +345,18 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Delete the cell cell of library library through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. A cell with views requires cascade:true; without it a named error reports the exact view count and nothing is written. With cascade the cell and its views are removed and its view links are dropped. Requires expectedRevision; a stale revision is a named execution error.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Library containing the cell\"},\"cell\":{\"type\":\"string\",\"description\":\"Cell to delete\"},\"cascade\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Remove a cell that has views (default false)\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"cell\",\"expectedRevision\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.copyView\",\"title\":\"Copy project view\",\
+\"description\":\"Copy the view name of the cell cell of library library to newName in newCell of newLibrary (each destination defaulting to its source: newLibrary defaults to library and newCell defaults to cell), re-deriving the view id and preserving its kind, through the revision-checked transactional project service; the source view link is duplicated under the destination view. Returns the post-commit project summary at the bumped revision. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Source library\"},\"cell\":{\"type\":\"string\",\"description\":\"Source cell\"},\"name\":{\"type\":\"string\",\"description\":\"Source view\"},\"newName\":{\"type\":\"string\",\"description\":\"New view name\"},\"newLibrary\":{\"type\":\"string\",\"description\":\"Destination library (default: library)\"},\"newCell\":{\"type\":\"string\",\"description\":\"Destination cell (default: cell)\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"cell\",\"name\",\"newName\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.renameView\",\"title\":\"Rename project view\",\
+\"description\":\"Rename the view oldName of the cell cell in library library to newName, keeping its identity and kind, through the revision-checked transactional project service, rekeying its view link under the new view name, and return the post-commit project summary at the bumped revision. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Library containing the view\"},\"cell\":{\"type\":\"string\",\"description\":\"Cell containing the view\"},\"oldName\":{\"type\":\"string\",\"description\":\"View to rename\"},\"newName\":{\"type\":\"string\",\"description\":\"New view name\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"cell\",\"oldName\",\"newName\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"project.deleteView\",\"title\":\"Delete project view\",\
+\"description\":\"Delete the view name of the cell cell of library library through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. Views are leaves, so no cascade argument exists: deleting an existing view is always allowed, the emptied cell remains, and its view link is dropped. Requires expectedRevision; a stale revision is a named execution error and nothing is written.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Library containing the view\"},\"cell\":{\"type\":\"string\",\"description\":\"Cell containing the view\"},\"name\":{\"type\":\"string\",\"description\":\"View to delete\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current project revision\"}},\"required\":[\"library\",\"cell\",\"name\",\"expectedRevision\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"library.attachTechnology\",\"title\":\"Attach technology to library\",\
 \"description\":\"Record the stored technology name as the technology of the project library library in the per-library assignment registry (.icstudio/library-technology.json) and return {library,technology}; with the optional cell argument it instead records the per-cell rung for that cell and returns {library,cell,technology}, the cell rung outranking the library rung in the layout.route and drc.run effective-technology precedence (sidecar > cell > library > workspace) while leaving the library rung untouched. The library (and the cell, when given) is validated in the authoritative project snapshot and the technology in the technology store before anything is written; an unknown library, cell, or technology is a named error and leaves the registry untouched. Attaching replaces any previous assignment of the addressed rung and bumps no project revision.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"library\":{\"type\":\"string\",\"description\":\"Project library name\"},\"cell\":{\"type\":\"string\",\"description\":\"Optional cell name: attach the per-cell rung for this cell instead of the library rung\"},\"name\":{\"type\":\"string\",\"description\":\"Stored technology name to assign to the library (or cell)\"}},\"required\":[\"library\",\"name\"],\"additionalProperties\":false},\
@@ -780,6 +792,9 @@ impl McpServer {
             | "project.copyCell"
             | "project.renameCell"
             | "project.deleteCell"
+            | "project.copyView"
+            | "project.renameView"
+            | "project.deleteView"
             | "library.attachTechnology"
             | "library.detachTechnology"
             | "library.attachedTechnology" => {
@@ -853,6 +868,9 @@ impl McpServer {
                     "project.copyCell" => self.project_copy_cell_tool(id, &arguments),
                     "project.renameCell" => self.project_rename_cell_tool(id, &arguments),
                     "project.deleteCell" => self.project_delete_cell_tool(id, &arguments),
+                    "project.copyView" => self.project_copy_view_tool(id, &arguments),
+                    "project.renameView" => self.project_rename_view_tool(id, &arguments),
+                    "project.deleteView" => self.project_delete_view_tool(id, &arguments),
                     "library.attachTechnology" => {
                         self.library_attach_technology_tool(id, &arguments)
                     }

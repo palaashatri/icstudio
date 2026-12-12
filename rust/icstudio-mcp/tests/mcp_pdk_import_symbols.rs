@@ -378,7 +378,7 @@ fn tools_list_advertises_pdk_import_symbols_after_technology_detach() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(tools.len(), 78);
+    assert_eq!(tools.len(), 81);
     let mutating: Vec<&str> = tools
         .iter()
         .filter(|tool| {
@@ -389,7 +389,7 @@ fn tools_list_advertises_pdk_import_symbols_after_technology_detach() {
         .filter_map(|tool| tool.get("name"))
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(mutating.len(), 33);
+    assert_eq!(mutating.len(), 36);
     assert!(mutating.contains(&"pdk.importSymbols"));
 
     let names: Vec<&str> = tools
