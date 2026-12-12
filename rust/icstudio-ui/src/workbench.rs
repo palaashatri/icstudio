@@ -1954,6 +1954,29 @@ fn tran_step_default_text() -> String {
 /// the HB endpoint voltage instead of the operating point, keeping
 /// its operating-point default when all three toggles are off (see
 /// [`parse_experiment_hb_measure`]).
+///
+/// The ninth chip, `Pac`, is the bounded periodic-AC analysis: the
+/// small-signal sideband response (`k = -H..=H`) about the HB
+/// periodic steady state at the (shared) typed period, driven by the
+/// named `input_source` with a unit phasor over the shared AC sweep
+/// fields (`inspector-simulate-ac-{start,stop,points}-input`, the
+/// `Ac` chip's fields reused under this chip). Its fields are the
+/// shared period field (label `pac period (s)` there, the HB pattern),
+/// the shared HB harmonics field, the new input-source field
+/// (`inspector-simulate-pac-input-source-input`; blank passes the
+/// empty string, which the core `resolve` fills with the first
+/// independent source -- the landed Noise-pattern contract, see
+/// [`parse_simulate_pac_input_source`]), and the shared AC sweep
+/// fields. There is no time-step field under this chip (HB steps in
+/// frequency, not time). The readout's PAC row prints the summary's
+/// `PacSummary` counters (period, harmonics, samples, resolved input
+/// source, PAC residual/tail, and the underlying HB counters -- see
+/// the readout in `simulation_section`). Like Op/PSS/HB/DC/AC/Noise,
+/// `Pac` clears adaptive step control (see
+/// [`SimulationControls::set_analysis`]) and reuses the same
+/// `--param` override path. Experiments gain NO PAC toggle in this
+/// slice (deferred, the pac module docs' Phase-1 note): no experiment
+/// arm parses a PAC field, and the measure toggles are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -1995,11 +2018,19 @@ enum SimulationAnalysisChoice {
     /// prints the `NoiseSummary` counters. Like Op/PSS/HB, `Noise`
     /// clears adaptive step control.
     Noise,
+    /// Bounded periodic AC about the HB trajectory at the typed
+    /// (shared) period, retained sidebands from the shared harmonics
+    /// field, driven by the typed input source (blank = the core
+    /// resolve default, the first independent source) over the
+    /// shared AC sweep fields: the readout prints the `PacSummary`
+    /// counters (see the type docs). Like Op/PSS/HB, `Pac` clears
+    /// adaptive step control.
+    Pac,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 8] = [
+    const ALL: [SimulationAnalysisChoice; 9] = [
         SimulationAnalysisChoice::Op,
         SimulationAnalysisChoice::Tran,
         SimulationAnalysisChoice::Pss,
@@ -2008,6 +2039,7 @@ impl SimulationAnalysisChoice {
         SimulationAnalysisChoice::Dc,
         SimulationAnalysisChoice::Ac,
         SimulationAnalysisChoice::Noise,
+        SimulationAnalysisChoice::Pac,
     ];
 
     /// Visible chip text.
@@ -2021,6 +2053,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Dc => "DC",
             SimulationAnalysisChoice::Ac => "AC",
             SimulationAnalysisChoice::Noise => "Noise",
+            SimulationAnalysisChoice::Pac => "PAC",
         }
     }
 
@@ -2035,6 +2068,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Dc => "inspector-simulate-analysis-dc",
             SimulationAnalysisChoice::Ac => "inspector-simulate-analysis-ac",
             SimulationAnalysisChoice::Noise => "inspector-simulate-analysis-noise",
+            SimulationAnalysisChoice::Pac => "inspector-simulate-analysis-pac",
         }
     }
 
@@ -2086,6 +2120,14 @@ impl SimulationAnalysisChoice {
         matches!(self, SimulationAnalysisChoice::Noise)
     }
 
+    /// Whether this is the periodic-AC analysis (the shared period
+    /// and harmonics fields are the LO period and retained sideband
+    /// count there, the AC sweep fields are its input-frequency
+    /// sweep, and its own input-source field names the probe).
+    fn is_pac(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Pac)
+    }
+
     /// Label of the shared period field under this choice: driven PSS
     /// keeps the historical `pss period (s)` text byte-identically,
     /// while autonomous PSS names the initial-guess semantics.
@@ -2093,6 +2135,7 @@ impl SimulationAnalysisChoice {
         match self {
             SimulationAnalysisChoice::PssAuto => "pss-auto initial period guess (s)",
             SimulationAnalysisChoice::Hb => "hb period (s)",
+            SimulationAnalysisChoice::Pac => "pac period (s)",
             _ => "pss period (s)",
         }
     }
@@ -2417,7 +2460,7 @@ impl SimulationControls {
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
     /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
-    /// PssAuto, Hb, Dc, Ac, or Noise) clears adaptive step control: it is
+    /// PssAuto, Hb, Dc, Ac, Noise, or Pac) clears adaptive step control: it is
     /// disabled (with a hint) there, never carried silently into an
     /// operating-point or steady-state request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
@@ -2506,13 +2549,16 @@ impl SimulationControls {
     /// handler never runs a Pss/PssAuto/Hb request built here (the Hb
     /// placeholder below likewise carries a non-finite period and a
     /// zero harmonic count the spice HB validator rejects by name).
-    /// DC/AC/Noise are not built here either, for the same reason:
+    /// DC/AC/Noise/Pac are not built here either, for the same reason:
     /// their sweep fields are click-time form text threaded through
     /// [`Self::dc_request`] / [`Self::ac_request`] /
-    /// [`Self::noise_request`] after parsing, and the placeholders
+    /// [`Self::noise_request`] / [`Self::pac_request`] after parsing, and the placeholders
     /// below (blank source, non-finite bounds, zero points) are
     /// rejected by name by the spice validators rather than silently
-    /// simulating at a default. Tran is likewise not built here: its
+    /// simulating at a default. The Pac placeholder likewise carries
+    /// a non-finite period/bounds, zero harmonics/points, and an
+    /// empty input source the spice PAC validator rejects by name;
+    /// the handler never runs a Pac request built here. Tran is likewise not built here: its
     /// stop/step are the shared tran fields' click-time texts threaded
     /// through [`Self::tran_request`] after parsing (the fields are
     /// prefilled with [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`], so the
@@ -2547,6 +2593,9 @@ impl SimulationControls {
             }
             SimulationAnalysisChoice::Noise => {
                 SimulationRequest::noise(schematic_name, f64::NAN, f64::NAN, 0)
+            }
+            SimulationAnalysisChoice::Pac => {
+                SimulationRequest::pac(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0)
             }
         };
         self.with_shared_choices(request)
@@ -2643,6 +2692,49 @@ impl SimulationControls {
     /// re-runs the HB analysis it names.
     fn hb_request(&self, schematic_name: &str, period: f64, harmonics: usize) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::hb(schematic_name, period, harmonics))
+    }
+
+    /// The shared periodic-AC [`SimulationRequest`] for a stored
+    /// schematic at the already-parsed `period` (seconds; the handler
+    /// parses the shared period field, see
+    /// [`parse_simulate_pss_period`]), `harmonics` (the retained
+    /// sideband count; see [`parse_simulate_hb_harmonics`], at least 1
+    /// and at most 10), `start_frequency`/`stop_frequency` (hertz)
+    /// and `points` (the shared AC sweep fields, see
+    /// `parse_simulate_ac_sweep`'s fields), and `input_source` (the
+    /// already-*bound* independent-source name when typed, resolved
+    /// by the handler exactly like the DC/noise sources; the empty
+    /// string keeps the core `resolve` default, the first
+    /// independent source -- see [`parse_simulate_pac_input_source`]),
+    /// through the same `with_*` setters as the Op/Tran/PSS/HB arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (PAC is not Tran). The
+    /// temperature hook is applied by the handler on top, exactly as
+    /// for Op/Tran. Both Simulate paths consume this request: the
+    /// plain `run_simulation` path and the `--param` override runner,
+    /// which re-runs the overridden netlist with the passed request's
+    /// analysis verbatim, so a PAC run with parameter overrides
+    /// re-runs the PAC analysis it names.
+    #[allow(clippy::too_many_arguments)]
+    fn pac_request(
+        &self,
+        schematic_name: &str,
+        period: f64,
+        harmonics: usize,
+        input_source: &str,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::pac(
+            schematic_name,
+            period,
+            harmonics,
+            input_source,
+            start_frequency,
+            stop_frequency,
+            points,
+        ))
     }
 
     /// The shared DC-sweep [`SimulationRequest`] for a stored schematic
@@ -4146,26 +4238,62 @@ fn parse_experiment_noise_measure(noise_on: bool, freq_text: &str) -> Result<Opt
 /// at run time) in GUI wording, the [`parse_simulate_ac_freq`]
 /// precedent's shape.
 fn parse_simulate_ac_sweep_hz(field: &str, text: &str) -> Result<f64, String> {
+    parse_simulate_sweep_hz("AC", field, text)
+}
+
+/// Parses one shared sweep bound field (`analysis` is the chip name
+/// the error names, `AC` / `PAC`): a finite, positive number of
+/// hertz, blank is the named required error -- see
+/// [`parse_simulate_ac_sweep_hz`] for the shared discipline this
+/// extracts (the AC chip's fields are shared with the PAC chip, so
+/// one parser serves both, wording keyed by `analysis`).
+fn parse_simulate_sweep_hz(analysis: &str, field: &str, text: &str) -> Result<f64, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(format!(
-            "simulate AC {field} is required (blank field): enter a finite \
+            "simulate {analysis} {field} is required (blank field): enter a finite \
              positive number of hertz, found ''"
         ));
     }
     let hertz: f64 = trimmed.parse().map_err(|_| {
         format!(
-            "simulate AC {field} must be a finite positive number of \
+            "simulate {analysis} {field} must be a finite positive number of \
              hertz, found '{trimmed}'"
         )
     })?;
     if !hertz.is_finite() || hertz <= 0.0 {
         return Err(format!(
-            "simulate AC {field} must be a finite positive number of \
+            "simulate {analysis} {field} must be a finite positive number of \
              hertz, found '{trimmed}'"
         ));
     }
     Ok(hertz)
+}
+
+/// Parses the shared sweep fields (start/stop/points through
+/// [`parse_simulate_sweep_hz`] / [`parse_simulate_sweep_points`], in
+/// that field order) and then the core-mirrored bound: `stop >=
+/// start` (`analysis` is the chip name the errors name). The PAC
+/// chip reuses the AC chip's fields through this helper at `PAC`;
+/// the AC chip's own parse keeps its wrapper parsers
+/// ([`parse_simulate_ac_start`] and kin, themselves delegating to
+/// [`parse_simulate_sweep_hz`] at `AC`) with byte-identical legacy
+/// wording.
+fn parse_simulate_sweep_bounds(
+    analysis: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+) -> Result<(f64, f64, usize), String> {
+    let start = parse_simulate_sweep_hz(analysis, "start", start_text)?;
+    let stop = parse_simulate_sweep_hz(analysis, "stop", stop_text)?;
+    let points = parse_simulate_sweep_points(analysis, points_text)?;
+    if stop < start {
+        return Err(format!(
+            "simulate {analysis} stop must be greater than or equal to start, found start {start:e} Hz and stop {stop:e} Hz"
+        ));
+    }
+    Ok((start, stop, points))
 }
 
 /// Parses the AC start field (`inspector-simulate-ac-start-input`,
@@ -4244,6 +4372,49 @@ fn parse_simulate_ac_sweep(
         ));
     }
     Ok((start, stop, points))
+}
+
+/// Parses the Simulate PAC chip's input-source field
+/// (`inspector-simulate-pac-input-source-input`): the typed
+/// independent-source name, trimmed.
+///
+/// Blank semantics follow the landed core contract: the core
+/// `Analysis::Pac.input_source` is a `String` and an empty value
+/// selects the first independent source element in the bound
+/// circuit (filled in by the core `resolve` step, the Noise
+/// input-source pattern -- `resolve_pac_input_source` in
+/// `icstudio-spice`). A blank GUI field therefore passes the empty
+/// string through (never a named error, never a GUI-side default
+/// name); a non-blank field is the caller's typed name (a schematic
+/// instance name or the bound name directly), which the Simulate
+/// handler resolves to the bound element name exactly like the
+/// DC/noise sources (see `resolve_simulate_independent_source`).
+/// The returned string is the typed (or empty) name, not yet the
+/// bound element name.
+fn parse_simulate_pac_input_source(text: &str) -> String {
+    text.trim().to_string()
+}
+
+/// Parses the Simulate PAC chip's sweep/source fields for one
+/// Simulate-button run: the shared AC start/stop/points fields
+/// through [`parse_simulate_sweep_bounds`] at `PAC` (finite
+/// positive hertz, positive integer points, then `stop >= start`)
+/// and the input-source field through
+/// [`parse_simulate_pac_input_source`] (blank is the empty string:
+/// the core resolve default, not an error) -- in that field order,
+/// after the period/harmonics parses (the handler's parse order).
+/// The returned input source is the caller's typed name (or empty),
+/// not yet the bound element name.
+fn parse_simulate_pac_sweep(
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    input_text: &str,
+) -> Result<(f64, f64, usize, String), String> {
+    let (start, stop, points) =
+        parse_simulate_sweep_bounds("PAC", start_text, stop_text, points_text)?;
+    let input_source = parse_simulate_pac_input_source(input_text);
+    Ok((start, stop, points, input_source))
 }
 
 /// Parses one noise sweep bound field of the Simulate Noise chip
@@ -7300,6 +7471,7 @@ fn simulate_replay_argv_with_pss_and_hb(
         structural_pack_text,
         "",
         "",
+        "",
     )
 }
 
@@ -7336,7 +7508,17 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// --output-node <t>` plus `--input-source <t>` only when the input
 /// text is non-blank (the CLI option's omission default; the output
 /// token likewise rides only a non-blank text, though the handler
-/// reaches argv construction only after the required-output parse).
+/// reaches argv construction only after the required-output parse);
+/// under a PAC selection `--analysis pac --period <t> --harmonics
+/// <t>` plus `--input-source <t>` only when the input text is
+/// non-blank (the landed core contract: a blank input source is
+/// the empty string, which the core `resolve` fills with the first
+/// independent source -- the CLI omission default, the Noise
+/// precedent), then `--start-frequency <t> --stop-frequency <t>
+/// --points <t>` from the shared AC sweep fields (the period and
+/// harmonics texts are the shared PSS-period / HB-harmonics fields'
+/// texts; the input text is the PAC chip's own field, appended at
+/// the END of the parameter list like the tran slice's texts).
 /// All texts are the validated trimmed field texts, verbatim like
 /// the PSS/temperature elements; Op/PSS/HB arms are byte-identical to
 /// [`simulate_replay_argv_with_pss_and_hb`], and the Tran arm carries
@@ -7372,6 +7554,7 @@ fn simulate_replay_argv_with_dc_ac_noise(
     structural_pack_text: &str,
     tran_stop_text: &str,
     tran_step_text: &str,
+    pac_input_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -7449,6 +7632,24 @@ fn simulate_replay_argv_with_dc_ac_noise(
                 argv.push("--input-source".to_string());
                 argv.push(input_source.to_string());
             }
+        }
+        SimulationAnalysisChoice::Pac => {
+            argv.push("pac".to_string());
+            argv.push("--period".to_string());
+            argv.push(pss_period_text.trim().to_string());
+            argv.push("--harmonics".to_string());
+            argv.push(hb_harmonics_text.trim().to_string());
+            let input_source = pac_input_text.trim();
+            if !input_source.is_empty() {
+                argv.push("--input-source".to_string());
+                argv.push(input_source.to_string());
+            }
+            argv.push("--start-frequency".to_string());
+            argv.push(ac_start_text.trim().to_string());
+            argv.push("--stop-frequency".to_string());
+            argv.push(ac_stop_text.trim().to_string());
+            argv.push("--points".to_string());
+            argv.push(ac_points_text.trim().to_string());
         }
     }
     argv.push("--package".to_string());
@@ -12095,6 +12296,18 @@ struct SchematicForm {
     /// core default input source, the CLI `--input-source` omission
     /// precedent).
     simulate_noise_input_source: Entity<InputState>,
+    /// Run-only PAC input source
+    /// (`inspector-simulate-pac-input-source-input`): rendered only
+    /// under the Simulate `Pac` chip (beside the shared period /
+    /// harmonics / AC sweep fields), and parsed by the Simulate
+    /// button only then (the PSS fields' precedent), never applied
+    /// to the schematic and never read by any experiment arm (the
+    /// experiments gain no PAC toggle in this slice). Prefilled
+    /// blank: a blank field passes the empty string, the landed
+    /// core contract's default -- the first independent source,
+    /// filled in by the core `resolve` step (see
+    /// [`parse_simulate_pac_input_source`]).
+    simulate_pac_input_source: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -21493,6 +21706,7 @@ impl Workbench {
             noise_input_text,
             structural_registry_text,
             structural_pack_text,
+            pac_input_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -21605,6 +21819,11 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.structural_pack.read(cx).value().to_string())
                 .unwrap_or_default();
+            let pac_input_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_pac_input_source.read(cx).value().to_string())
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -21631,6 +21850,7 @@ impl Workbench {
                 noise_input_text,
                 structural_registry_text,
                 structural_pack_text,
+                pac_input_text,
             ))
         })
         else {
@@ -21689,6 +21909,20 @@ impl Workbench {
         if controls.analysis.is_tran() {
             console_param_pairs.push(("tranStop", &tran_stop_text));
             console_param_pairs.push(("tranStep", &tran_step_text));
+        }
+        if controls.analysis.is_pac() {
+            // The PAC entry's keys (mirroring the HB site above):
+            // `pacPeriod` is the shared period field's text,
+            // `pacHarmonics` the shared harmonics field's,
+            // `pacInputSource` the PAC chip's own input field's, and
+            // `pacStart`/`pacStop`/`pacPoints` the shared AC sweep
+            // fields' texts.
+            console_param_pairs.push(("pacPeriod", &pss_period_text));
+            console_param_pairs.push(("pacHarmonics", &hb_harmonics_text));
+            console_param_pairs.push(("pacInputSource", &pac_input_text));
+            console_param_pairs.push(("pacStart", &ac_start_text));
+            console_param_pairs.push(("pacStop", &ac_stop_text));
+            console_param_pairs.push(("pacPoints", &ac_points_text));
         }
         let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
@@ -21784,7 +22018,54 @@ impl Workbench {
         } else {
             None
         };
-        // DC sweep fields parse after the HB fields (the handler's
+        // PAC period/harmonics/sweep/source parse after the HB
+        // fields (the handler's parse order: params -> temperature
+        // -> period -> harmonics -> sweep/source) and only under
+        // the PAC chip, period first through the shared PSS period
+        // parser, then the harmonics count, then the shared AC
+        // sweep fields and the PAC input source through
+        // `parse_simulate_pac_sweep` (a blank input source is the
+        // empty string -- the core resolve default, not an error):
+        // a blank/invalid field names itself in the same error
+        // slot and nothing is simulated, still before argv
+        // construction below, so its console entry records the
+        // plain params like every other parse failure. Under every
+        // other chip the PAC fields are not parsed at all.
+        let mut pac_fields = if controls.analysis.is_pac() {
+            let period = match parse_simulate_pss_period(&pss_period_text) {
+                Ok(period) => period,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let harmonics = match parse_simulate_hb_harmonics(&hb_harmonics_text) {
+                Ok(harmonics) => harmonics,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let (start, stop, points, input_source) = match parse_simulate_pac_sweep(
+                &ac_start_text,
+                &ac_stop_text,
+                &ac_points_text,
+                &pac_input_text,
+            ) {
+                Ok(sweep) => sweep,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            Some((period, harmonics, start, stop, points, input_source))
+        } else {
+            None
+        };
+        // DC sweep fields parse after the PAC fields (the handler's
         // parse order) and only under the DC chip, through
         // `parse_simulate_dc_sweep` (the shared DC fields, source
         // first -- a blank/invalid field, `stop < start`, or an
@@ -21904,7 +22185,7 @@ impl Workbench {
                 return;
             }
         };
-        // DC source / noise input-source resolution after the
+        // DC source / noise input-source / PAC input-source resolution after the
         // structural selection (its validation package threads into
         // the loads) and before argv construction: the typed instance
         // names resolve session-first against the session-flattened
@@ -21921,8 +22202,9 @@ impl Workbench {
         // discipline. The replay argv below still carries the typed
         // texts verbatim (the CLI arm resolves them the same way on
         // replay).
-        let needs_source_resolution =
-            dc_sweep.is_some() || matches!(&noise_sweep, Some((_, _, _, _, Some(_))));
+        let needs_source_resolution = dc_sweep.is_some()
+            || matches!(&noise_sweep, Some((_, _, _, _, Some(_))))
+            || matches!(&pac_fields, Some((_, _, _, _, _, source)) if !source.is_empty());
         // Set when the session bound name is the resolved one and
         // differs from the stored circuit's (or the stored circuit
         // cannot be loaded): the plain no-override branch below
@@ -21934,6 +22216,13 @@ impl Workbench {
         if needs_source_resolution {
             let dc_typed_source = dc_sweep.as_ref().map(|sweep| sweep.0.clone());
             let noise_typed_input = noise_sweep.as_ref().and_then(|sweep| sweep.4.clone());
+            // A blank PAC input source needs no resolution: it
+            // passes empty and the core `resolve` selects the first
+            // independent source of the circuit actually run.
+            let pac_typed_input = pac_fields
+                .as_ref()
+                .map(|fields| fields.5.clone())
+                .filter(|source| !source.is_empty());
             let dc_session_bound = match dc_typed_source.as_deref().map(|typed| {
                 resolve_simulate_independent_source_against_session(
                     &root,
@@ -21966,6 +22255,22 @@ impl Workbench {
                 }
                 None => None,
             };
+            let pac_session_bound = match pac_typed_input.as_deref().map(|typed| {
+                resolve_simulate_independent_source_against_session(
+                    &root,
+                    &session_schematic,
+                    &structural_devices,
+                    typed,
+                )
+            }) {
+                Some(Ok(bound)) => bound,
+                Some(Err(error)) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+                None => None,
+            };
             // The stored circuit serves the fallback resolution and
             // the routing comparison. Its load failure is named
             // exactly as before when a session miss needs it; a
@@ -21981,6 +22286,7 @@ impl Workbench {
                 Err(error) => {
                     if (dc_typed_source.is_some() && dc_session_bound.is_none())
                         || (noise_typed_input.is_some() && noise_session_bound.is_none())
+                        || (pac_typed_input.is_some() && pac_session_bound.is_none())
                     {
                         let error = error.message().to_string();
                         self.last_error = Some(error.clone());
@@ -22064,6 +22370,42 @@ impl Workbench {
                     }
                 }
             }
+            if let Some(typed_input) = &pac_typed_input {
+                match &pac_session_bound {
+                    Some(bound_input) => {
+                        if let Some(fields) = pac_fields.as_mut() {
+                            fields.5 = bound_input.clone();
+                        }
+                        let stored_bound = stored_circuit.as_ref().and_then(|circuit| {
+                            resolve_simulate_independent_source(circuit, typed_input).ok()
+                        });
+                        if stored_bound.as_deref() != Some(bound_input.as_str()) {
+                            run_session_for_resolved_source = true;
+                        }
+                    }
+                    None => {
+                        if let Some(circuit) = stored_circuit.as_ref() {
+                            match resolve_simulate_independent_source(circuit, typed_input) {
+                                Ok(bound_input) => {
+                                    if let Some(fields) = pac_fields.as_mut() {
+                                        fields.5 = bound_input;
+                                    }
+                                }
+                                Err(error) => {
+                                    self.last_error = Some(error.clone());
+                                    self.record_console_action(
+                                        "simulate",
+                                        &console_params,
+                                        "error",
+                                        &error,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Console phase 2: from here on every input is parsed, so
         // the CLI argv is honestly constructible from values this
@@ -22102,6 +22444,7 @@ impl Workbench {
                 &structural_pack_text,
                 &tran_stop_text,
                 &tran_step_text,
+                &pac_input_text,
             ),
         );
         let request = if let Some((stop, step)) = tran_stop_step {
@@ -22119,6 +22462,8 @@ impl Workbench {
                 &output_node,
                 input_source.as_deref(),
             )
+        } else if let Some((period, harmonics, start, stop, points, input_source)) = pac_fields {
+            controls.pac_request(&name, period, harmonics, &input_source, start, stop, points)
         } else if let Some((period, harmonics)) = hb_period_harmonics {
             controls.hb_request(&name, period, harmonics)
         } else {
@@ -25684,6 +26029,13 @@ impl Workbench {
             simulate_noise_points: cx.new(|cx| InputState::new(window, cx)),
             simulate_noise_output_node: cx.new(|cx| InputState::new(window, cx)),
             simulate_noise_input_source: cx.new(|cx| InputState::new(window, cx)),
+            // The PAC chip's input-source field likewise starts
+            // blank: blank passes the empty string and the core
+            // `resolve` selects the first independent source (the
+            // landed contract; see the form-field docs). No
+            // saved-experiment load seeds it (no experiment spec
+            // carries it -- there is no PAC experiment toggle).
+            simulate_pac_input_source: cx.new(|cx| InputState::new(window, cx)),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -51110,6 +51462,52 @@ fn hb_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> im
     ])
 }
 
+/// The PAC fields, shown only under the PAC chip: the shared period
+/// field (id `inspector-simulate-pss-period-input`, label
+/// [`SimulationAnalysisChoice::pss_period_label`] reads `pac period
+/// (s)` there) beside the shared HB harmonics field
+/// (`inspector-simulate-hb-harmonics-input`, label `pac harmonics`
+/// here), then the PAC input-source field
+/// (`inspector-simulate-pac-input-source-input`) on its own
+/// micro-row (the Noise input-source placement precedent -- the
+/// measured-in-view shape at the 288 px inspector). The input sweep
+/// is the shared AC sweep fields row (rendered by the caller under
+/// `Ac` or `Pac`); there is deliberately no time-step field under
+/// PAC (harmonic balance has no integration step). Blank period /
+/// harmonics stay named errors on Simulate (see
+/// [`parse_simulate_pss_period`] / [`parse_simulate_hb_harmonics`]);
+/// a blank input source passes empty, the core resolve default
+/// (see [`parse_simulate_pac_input_source`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn pac_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-pss-period-input",
+                analysis.pss_period_label(),
+                &form.simulate_pss_period,
+            ),
+            text_field(
+                "inspector-simulate-hb-harmonics-input",
+                "pac harmonics",
+                &form.simulate_hb_harmonics,
+            ),
+        ]))
+        .child(field_row([text_field(
+            "inspector-simulate-pac-input-source-input",
+            "pac input source",
+            &form.simulate_pac_input_source,
+        )]))
+}
+
 /// The corners Persist chip and the shared experiment "PSS measure"
 /// chips (`inspector-experiment-pss-toggle`, driven, and
 /// `inspector-experiment-pss-auto-toggle`, autonomous) on the one
@@ -51295,8 +51693,9 @@ fn noise_fields_row(form: &SchematicForm) -> impl IntoElement {
     )])
 }
 
-/// The Simulate AC chip's sweep fields, shown only under the `Ac`
-/// chip: the start/stop pair and the points field on two
+/// The Simulate AC chip's sweep fields, shown under the `Ac` chip
+/// and (shared, the DC-fields||toggle precedent) under the `Pac`
+/// chip as its input-frequency sweep: the start/stop pair and the points field on two
 /// two-field/one-field micro-rows (the measured-in-view shape at
 /// the 288 px inspector -- see `pss_fields_row`'s placement note;
 /// three fields on one row was the measured overflow shape of the
@@ -51515,8 +51914,11 @@ fn experiment_ac_measure_row(
 }
 
 /// The analysis chips on their two micro-rows (the five legacy
-/// chips Op/Tran/Pss/PssAuto/Hb on the first, the Dc/Ac/Noise chips
-/// on the second): eight chips on one row was measured first at
+/// chips Op/Tran/Pss/PssAuto/Hb on the first, the Dc/Ac/Noise/Pac
+/// chips on the second -- the short PAC label joins the second row;
+/// its clickability at the 288 px inspector is measured by the
+/// `simulate_pac_*` GUI tests against this row, and only a miss
+/// there would earn it a dedicated row below): nine chips on one row was measured first at
 /// the 288 px inspector and does not fit -- the harness finds the
 /// eighth (Noise) chip and reads it visible, but a click at its
 /// centre misses it entirely (the DC chip sixth and the AC chip
@@ -51551,7 +51953,7 @@ fn analysis_chip_rows(
             cx,
             move |workbench| workbench.set_simulation_analysis(choice),
         );
-        if choice.is_dc() || choice.is_ac() || choice.is_noise() {
+        if choice.is_dc() || choice.is_ac() || choice.is_noise() || choice.is_pac() {
             second_row = second_row.child(chip);
         } else {
             first_row = first_row.child(chip);
@@ -51915,16 +52317,29 @@ fn simulation_section(
             if controls.analysis.is_hb() {
                 simulation = simulation.child(hb_fields_row(form, controls.analysis));
             }
-            // AC sweep fields (only under the AC chip -- the chip's
-            // own start/stop/points fields, distinct from the
-            // experiment AC freq field below; see
-            // `ac_sweep_fields_row`): the same micro-row position
+            // PAC period/harmonics/input fields (only under the PAC
+            // chip -- the shared period and harmonics fields beside
+            // the PAC input-source field, no time-step field; see
+            // `pac_fields_row`): the same micro-row position the
+            // PSS/HB fields occupy, so the Op/Tran panel height is
+            // byte-identical and the PAC tests use the taller window
+            // helper like the PSS/HB tests. Construction lives in
+            // `pac_fields_row` (`#[inline(never)]`, outside
+            // `inspector`).
+            if controls.analysis.is_pac() {
+                simulation = simulation.child(pac_fields_row(form, controls.analysis));
+            }
+            // AC sweep fields (under the AC chip -- the chip's own
+            // start/stop/points fields, distinct from the experiment
+            // AC freq field below -- and under the PAC chip, which
+            // reuses these same fields as its input-frequency sweep;
+            // see `ac_sweep_fields_row`): the same micro-row position
             // the PSS/HB fields occupy, so the Op/Tran panel height
             // is byte-identical and the AC tests use the taller
             // window helper like the PSS/HB tests. Construction
             // lives in `ac_sweep_fields_row` (`#[inline(never)]`,
             // outside `inspector`).
-            if controls.analysis.is_ac() {
+            if controls.analysis.is_ac() || controls.analysis.is_pac() {
                 simulation = simulation.child(ac_sweep_fields_row(form));
             }
             // Noise sweep fields (only under the Noise chip -- the
@@ -52863,6 +53278,29 @@ fn simulation_section(
                     hb.newton_iterations,
                     hb.residual_ratio,
                     hb.tail_ratio
+                ),
+            ));
+        }
+        // The PAC row prints the PacSummary counters verbatim
+        // (period, harmonics, samples, resolved input source, the
+        // PAC block residual/tail, and the underlying HB trajectory
+        // counters). Absent on every non-PAC summary, so those
+        // readouts stay byte-identical; the k = 0 magnitudes ride
+        // the sweep summary (`<node>|mag|` signals).
+        if let Some(pac) = summary.pac() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-pac",
+                format!(
+                    "pac: period {:e} s, harmonics {}, samples {}, input {}, residual {:e}, tail {:e}, hb newton {}, hb residual {:e}, hb tail {:e}",
+                    pac.period,
+                    pac.harmonics,
+                    pac.samples_per_period,
+                    pac.input_source,
+                    pac.residual_ratio,
+                    pac.tail_ratio,
+                    pac.hb_newton_iterations,
+                    pac.hb_residual_ratio,
+                    pac.hb_tail_ratio
                 ),
             ));
         }
@@ -60712,6 +61150,7 @@ mod tests {
             "",
             " 2e-9 ",
             "2e-11",
+            "",
         );
         assert_eq!(
             argv,
@@ -60767,6 +61206,7 @@ mod tests {
                 "",
                 &stop_text,
                 &step_text,
+                "",
             );
             assert_eq!(
                 argv,
@@ -61349,6 +61789,76 @@ mod tests {
         .expect("create project");
         SchematicStore::save(root.path(), 0, &pss_rc_fixture()).expect("save rcsine");
         let workbench = Workbench::open_schematic(root.path(), "rcsine").expect("open rcsine");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    /// Sine-LO RC fixture with a distinct zero-value probe voltage
+    /// source in series between the LO node and the RC input (the
+    /// PAC analytic fixture): `VLO` is a 1 kHz unit sine at `lo`,
+    /// `VPROBE` (0 V DC) couples `lo` to `in`, then `rval` (1k)
+    /// into 1 uF, so tau = 1 ms and the stimulus period is 1 ms.
+    /// PAC drives `VPROBE` with a unit phasor at each input
+    /// frequency, so the `k = 0` response at `out` is the RC
+    /// lowpass `1/sqrt(1+(2*pi*f*tau)^2)` (the AC closed form; an
+    /// LTI circuit's sidebands vanish -- the core S1 gate).
+    fn pac_rc_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("rcpac")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("VLO", DeviceKind::VoltageSource, nets(&["lo", "0"]), "0")
+                    .expect("VLO")
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .expect("VLO waveform"),
+            )
+            .expect("add VLO")
+            .with_instance(
+                Instance::primitive(
+                    "VPROBE",
+                    DeviceKind::VoltageSource,
+                    nets(&["lo", "in"]),
+                    "0",
+                )
+                .expect("VPROBE"),
+            )
+            .expect("add VPROBE")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .expect("C1"),
+            )
+            .expect("add C1")
+    }
+
+    /// Temp project holding the stored PAC RC schematic, opened in
+    /// a tall workbench (the PSS/HB rationale: the PAC field rows
+    /// render only under the PAC chip and push the Simulate button
+    /// below the default window's fold).
+    fn pac_rc_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &pac_rc_fixture()).expect("save rcpac");
+        let workbench = Workbench::open_schematic(root.path(), "rcpac").expect("open rcpac");
         let (window, content) = open_tall_workbench(cx, workbench);
         (root, window, content)
     }
@@ -62903,6 +63413,413 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn simulate_pac_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then Pac selected: cleared (the
+        // generic non-Tran clearing precedent, PAC included),
+        // toggling there is a no-op, and the PAC request carries
+        // the same package/solver setters as Op/Tran/PSS/HB with
+        // adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Pac);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        // The input source threaded here is the bound (flattened)
+        // name, exactly as the handler resolves it before building;
+        // the empty string is the core resolve default.
+        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Pac {
+                period: 1e-3,
+                harmonics: 5,
+                input_source: "V_VPROBE".to_string(),
+                start_frequency: 200.0,
+                stop_frequency: 20_000.0,
+                points: 3,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        let request = controls.pac_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3);
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pac {
+                input_source,
+                ..
+            } if input_source.is_empty()
+        ));
+
+        // Solver/package choices thread identically on the PAC arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        // The analysis-independent builder stays total under Pac
+        // with the rejected-by-validator placeholder (non-finite
+        // period/bounds, zero harmonics/points, empty input),
+        // exactly like the PSS/HB/DC/AC/Noise arms: the handler
+        // never runs a request built this way.
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Pac);
+        let placeholder = placeholder_controls.request("rcpac");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Pac {
+                period,
+                harmonics,
+                ref input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            } if period.is_nan()
+                && harmonics == 0
+                && input_source.is_empty()
+                && start_frequency.is_nan()
+                && stop_frequency.is_nan()
+                && points == 0
+        ));
+    }
+
+    #[test]
+    fn simulate_pac_sweep_fields_parse_blank_invalid_and_valid() {
+        // Valid: finite positive bounds, positive integer points,
+        // trimmed input source.
+        assert_eq!(
+            parse_simulate_pac_sweep(" 200 ", "20000", "3", " VPROBE ").expect("pac sweep"),
+            (200.0, 20_000.0, 3, "VPROBE".to_string())
+        );
+        // Blank input source is the empty string, not an error:
+        // the landed core contract fills it with the first
+        // independent source at `resolve` (the Noise pattern).
+        assert_eq!(
+            parse_simulate_pac_sweep("200", "20000", "3", "  ").expect("blank input"),
+            (200.0, 20_000.0, 3, String::new())
+        );
+        assert_eq!(parse_simulate_pac_input_source(" V1 "), "V1");
+        assert_eq!(parse_simulate_pac_input_source("   "), "");
+        // Equal start/stop is the core's valid repeated frequency.
+        assert_eq!(
+            parse_simulate_pac_sweep("2000", "2000", "1", "VPROBE").expect("equal bounds"),
+            (2_000.0, 2_000.0, 1, "VPROBE".to_string())
+        );
+        // Blank start (no silent default), bad stop text.
+        let error = parse_simulate_pac_sweep("", "20000", "3", "VPROBE").expect_err("blank start");
+        assert!(
+            error.contains("simulate PAC start is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_simulate_pac_sweep("200", "abc", "3", "VPROBE").expect_err("bad stop");
+        assert!(
+            error.contains("simulate PAC stop") && error.contains("'abc'"),
+            "{error}"
+        );
+        // Points: blank, zero, non-integer all named.
+        let error =
+            parse_simulate_pac_sweep("200", "20000", "", "VPROBE").expect_err("blank points");
+        assert!(
+            error.contains("simulate PAC points is required") && error.contains("blank"),
+            "{error}"
+        );
+        for text in ["0", "abc"] {
+            let error =
+                parse_simulate_pac_sweep("200", "20000", text, "VPROBE").expect_err("bad points");
+            assert!(
+                error.contains("simulate PAC points") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // stop < start: the core `ac_frequencies` bound.
+        let error =
+            parse_simulate_pac_sweep("20000", "200", "3", "VPROBE").expect_err("stop < start");
+        assert!(
+            error.contains("simulate PAC stop must be greater than or equal to start"),
+            "{error}"
+        );
+        // Non-positive / non-finite bounds name the field.
+        for text in ["0", "-200", "inf", "NaN"] {
+            let error = parse_simulate_sweep_hz("PAC", "start", text).expect_err("invalid start");
+            assert!(
+                error.contains("simulate PAC start") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_pac_replay_argv_carries_exact_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pac);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the temperature
+        // element), period/harmonics/input immediately after
+        // `--analysis pac`, then the shared AC sweep tokens; the
+        // period text is the shared PSS period field's, the
+        // harmonics text the shared HB field's, and the sweep
+        // texts the AC chip fields'. The typed input text is the
+        // PAC field's (appended at the END of the builder's
+        // parameter list, like the tran slice).
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            " 1e-3 ",
+            "",
+            " 5 ",
+            "",
+            "",
+            "",
+            "",
+            " 200 ",
+            "20000",
+            " 3 ",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            " VPROBE ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pac",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--input-source",
+                "VPROBE",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // A blank input source omits `--input-source` entirely: the
+        // landed core contract (blank = empty = the first
+        // independent source at `resolve`), the Noise omission
+        // precedent.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "  ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pac",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // Non-PAC entries are unchanged by the PAC arm: PSS
+        // through the comprehensive builder (with stray PAC texts
+        // present, the AC test's precedent) still carries exactly
+        // the PSS tokens and no PAC tokens.
+        controls.set_analysis(SimulationAnalysisChoice::Pss);
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcsine",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "2e-6",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "VPROBE",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcsine",
+                "--analysis",
+                "pss",
+                "--period",
+                "1e-3",
+                "--time-step",
+                "2e-6",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+    }
+
+    /// PAC through the `--param` override runner (the HB override
+    /// test's harness): at `rval=2k` the RC tau doubles to 2 ms, so
+    /// the overridden PAC run's `k = 0` `out|mag|` follows the 2 ms
+    /// analytic lowpass -- proving the runner re-runs the
+    /// overridden netlist with the request's PAC analysis (an
+    /// Op/Tran/HB fallthrough would carry a different analysis).
+    #[test]
+    fn simulate_pac_with_parameter_overrides_runs_pac_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-pac-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pac_rc_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save rcpac");
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pac);
+        // The bound probe name, exactly as the handler resolves the
+        // typed `VPROBE` before building.
+        let request = controls.pac_request("rcpac", 1e-3, 1, "V_VPROBE", 200.0, 20_000.0, 3);
+        let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
+            .into_iter()
+            .collect();
+        let summary = run_simulation_with_parameter_overrides(
+            root.path(),
+            "rcpac",
+            &fixture,
+            &overrides,
+            &request,
+            &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                .expect("default structural package"),
+        )
+        .expect("pac override run");
+        assert_eq!(summary.analysis(), "pac");
+        let counters = summary.pac().expect("pac counters");
+        assert_eq!(counters.harmonics, 1);
+        assert_eq!(counters.samples_per_period, 9);
+        assert_eq!(counters.input_source, "V_VPROBE");
+        assert!(counters.residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+
+        // Analytic k = 0 magnitudes at tau = 2 ms (the HB override
+        // test's band derivation: spectral exactness up to GMIN
+        // plus the Moderate weighted stopping rule, asserted at
+        // 1e-3; the summary preview is full precision).
+        const BAND: f64 = 1.0e-3;
+        let out = summary
+            .sweep()
+            .expect("pac sweep")
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out|mag|")
+            .expect("out magnitude signal");
+        assert_eq!(out.preview.len(), 3, "all three points previewed");
+        for (freq, value) in &out.preview {
+            let omega_tau = 2.0 * std::f64::consts::PI * freq * 2.0e-3;
+            let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+            println!("gui pac-override: f={freq:e} |H|={value} vs analytic {expected}");
+            assert!(
+                (value - expected).abs() <= BAND,
+                "f={freq}: {value} vs analytic {expected}"
+            );
+        }
+    }
+
     /// Temp project holding the stored divider schematic, opened in
     /// a tall workbench (the DC/noise chip field rows render only
     /// under their chips and push the Simulate button below the
@@ -63295,6 +64212,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -63362,6 +64280,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -63410,6 +64329,7 @@ mod tests {
             "100",
             "10000",
             "3",
+            "",
             "",
             "",
             "",
@@ -63480,6 +64400,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -63530,6 +64451,7 @@ mod tests {
             "3",
             "out",
             " V1 ",
+            "",
             "",
             "",
             "",
@@ -64221,6 +65143,465 @@ mod tests {
                     .map(|value| value.to_string()),
                 Some(kept_run),
                 "stop<start must keep the previous readout"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pac_on_rc_probe_matches_the_ac_closed_form_k0(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "simulate-pac-rc-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No PAC (or PSS/HB) fields under the default Op
+            // selection; the PAC chip renders inside the 288 px
+            // inspector (visible at its centre -- the harness
+            // click probe; the click below is the clickability
+            // measurement on the second chip row).
+            for field in [
+                "inspector-simulate-pac-input-source-input",
+                "inspector-simulate-hb-harmonics-input",
+                "inspector-simulate-pss-period-input",
+                "inspector-simulate-ac-start-input",
+            ] {
+                assert!(window.try_find(field).is_none(), "{field}");
+            }
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pac").selected(),
+                Some(false)
+            );
+            assert!(window.find("inspector-simulate-analysis-pac").visible());
+
+            // Baseline Tran run (adaptive on), for the run-id comparison.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: rcpac-tran-"), "{tran_run}");
+
+            // Selecting Pac clears adaptive (non-Tran precedent),
+            // shows the pac period/harmonics row, the PAC
+            // input-source field, and the shared AC sweep fields
+            // exactly once; hides the time-step field and the Tran
+            // defaults row.
+            window.click("inspector-simulate-analysis-pac", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pac").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none(),
+                "no time-step field under PAC"
+            );
+            assert!(window.find("inspector-simulate-pss-period-input").visible());
+            assert!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input")
+                    .visible()
+            );
+            assert!(
+                window
+                    .find("inspector-simulate-pac-input-source-input")
+                    .visible()
+            );
+            for field in [
+                "inspector-simulate-ac-start-input",
+                "inspector-simulate-ac-stop-input",
+                "inspector-simulate-ac-points-input",
+            ] {
+                assert!(window.find(field).visible(), "{field}");
+            }
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pss-period-input-label")
+                    .value(),
+                Some("pac period (s)")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input-label")
+                    .value(),
+                Some("pac harmonics")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pac-input-source-input-label")
+                    .value(),
+                Some("pac input source")
+            );
+
+            // 1 ms LO period (1 kHz), H = 1, probe VPROBE, sweep
+            // 200 Hz .. 20 kHz at 3 log points (200, 2000, 20000 --
+            // all clear of the k = -1 DC crossing at the 1 kHz LO
+            // frequency the core PAC validation refuses).
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "VPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pac run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpac-pac-"), "{run}");
+            assert_ne!(run, tran_run, "pac identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: pac")
+            );
+            let pac_row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("pac readout row")
+                .to_string();
+            assert!(
+                pac_row.starts_with(
+                    "pac: period 1e-3 s, harmonics 1, samples 9, input V_VPROBE, residual "
+                ),
+                "{pac_row}"
+            );
+            assert!(pac_row.contains(", tail "), "{pac_row}");
+            assert!(pac_row.contains(", hb newton "), "{pac_row}");
+            assert!(pac_row.contains(", hb residual "), "{pac_row}");
+            assert!(pac_row.contains(", hb tail "), "{pac_row}");
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+            assert!(window.try_find("inspector-simulate-hb").is_none());
+            assert!(window.try_find("inspector-simulate-pss").is_none());
+
+            // Analytic k = 0 magnitudes, derived in-test: the
+            // circuit is LTI, so PAC sidebands vanish and the
+            // k = 0 block is the AC response at each input
+            // frequency (the core S1 gate) -- the RC lowpass with
+            // tau = 1k * 1u = 1 ms under the unit-phasor probe,
+            // |H(f)| = 1/sqrt(1+(2*pi*f*tau)^2). Band derivation:
+            // the AC closed form is exact for this linear circuit
+            // up to the engine GMIN shunt (~1e-9 relative against
+            // ~1e-3 S admittances) and the Moderate HB-trajectory
+            // stopping rule bounding a trajectory coefficient by
+            // `(vntol + reltol * |x|) / |Y| ~ 1.6e-4` V (the HB
+            // GUI test's derivation, which this LTI trajectory
+            // meets at machine precision in practice); asserted
+            // at 1e-3 (the HB GUI band), far tighter than any
+            // operating-point confusion (the probe's DC value is
+            // 0, so an Op-shaped readout would read 0).
+            const BAND: f64 = 1.0e-3;
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pac summary");
+            assert_eq!(summary.analysis(), "pac");
+            let counters = summary.pac().expect("pac counters");
+            assert!((counters.period - 1e-3).abs() <= 1e-9, "{counters:?}");
+            assert_eq!(counters.harmonics, 1);
+            assert_eq!(counters.samples_per_period, 9);
+            assert_eq!(counters.input_source, "V_VPROBE");
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.residual_ratio),
+                "{counters:?}"
+            );
+            assert!(
+                counters.tail_ratio.is_finite() && counters.tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            assert!(counters.hb_newton_iterations >= 1, "{counters:?}");
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.hb_residual_ratio),
+                "{counters:?}"
+            );
+            assert!(
+                counters.hb_tail_ratio.is_finite() && counters.hb_tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            let sweep = summary.sweep().expect("pac sweep");
+            assert_eq!(sweep.points, 3);
+            let out = sweep
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pac-rc: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= BAND,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pac_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pac_rc_workbench(cx, "simulate-pac-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpac-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pac", cx);
+            macro_rules! assert_readout_kept {
+                () => {
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-run")
+                            .value()
+                            .map(|value| value.to_string()),
+                        Some(kept_run.clone()),
+                        "pac field failure must keep the previous readout"
+                    )
+                };
+            }
+            macro_rules! fill_valid_pac_fields {
+                () => {
+                    type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+                    type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+                    type_into(
+                        window,
+                        cx,
+                        "inspector-simulate-pac-input-source-input",
+                        "VPROBE",
+                    );
+                    type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+                    type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+                    type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+                };
+            }
+
+            // Blank period (everything else valid): the shared PSS
+            // period parser names it first (the handler's parse
+            // order), nothing simulated.
+            fill_valid_pac_fields!();
+            let period_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pss_period.clone())
+                .expect("pac period field");
+            set_input_value(window, cx, &period_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Valid period, blank harmonics: the shared HB parser
+            // names it.
+            set_input_value(window, cx, &period_state, "1e-3");
+            let harmonics_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_hb_harmonics.clone())
+                .expect("pac harmonics field");
+            set_input_value(window, cx, &harmonics_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank harmonics error")
+                .to_string();
+            assert!(
+                error.contains("simulate HB harmonics is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Harmonics 0 and 11: named, echoing the typed text.
+            for text in ["0", "11"] {
+                set_input_value(window, cx, &harmonics_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid harmonics error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate HB harmonics") && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &harmonics_state, "1");
+
+            // Sweep points 0 and abc: named, echoing the text.
+            let points_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_points.clone())
+                .expect("pac points field (shared AC points)");
+            for text in ["0", "abc"] {
+                set_input_value(window, cx, &points_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid points error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate PAC points") && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &points_state, "3");
+
+            // stop < start: the core-mirrored bound, named.
+            let start_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_start.clone())
+                .expect("pac start field (shared AC start)");
+            let stop_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_stop.clone())
+                .expect("pac stop field (shared AC stop)");
+            set_input_value(window, cx, &start_state, "20000");
+            set_input_value(window, cx, &stop_state, "200");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("stop<start error")
+                .to_string();
+            assert!(
+                error.contains("simulate PAC stop must be greater than or equal to start"),
+                "{error}"
+            );
+            assert_readout_kept!();
+            set_input_value(window, cx, &start_state, "200");
+            set_input_value(window, cx, &stop_state, "20000");
+
+            // Unknown input source: the handler's bound-name
+            // resolution names it (with the available sources),
+            // readout kept, nothing simulated.
+            let pac_input_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pac_input_source.clone())
+                .expect("pac input-source field");
+            set_input_value(window, cx, &pac_input_state, "NOPE");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unknown input source error")
+                .to_string();
+            assert!(
+                error.contains("unknown independent source 'NOPE'"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Blank input source is NOT an error (the landed core
+            // contract): it passes empty and the core resolves the
+            // first independent source, so the valid run succeeds
+            // and its PAC counters name the resolved source.
+            set_input_value(window, cx, &pac_input_state, "");
+            window.click("simulate-schematic", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "blank pac input source must run through the core default, error: {:?}",
+                window.find("inspector-error").value()
+            );
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("defaulted pac run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpac-pac-"), "{run}");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored defaulted pac summary");
+            let counters = summary.pac().expect("pac counters");
+            assert!(
+                !counters.input_source.is_empty(),
+                "blank input resolves to a named source: {counters:?}"
             );
         })
         .unwrap();
