@@ -704,12 +704,11 @@ impl McpServer {
     /// empty `verilogA` is an empty registry and keeps the legacy
     /// wrapper call (and run identity) byte-identically.
     ///
-    /// Structural `DevicePackage` threading: the resolved `package`
-    /// (default `sky130_style`, validated against the spice resolver)
-    /// is threaded as `Some(package)` into the package-aware spice
-    /// entries on every branch -- schematic mode's
-    /// `run_simulation_with_accuracy_and_device_package`, and the
-    /// `netlist`/`parameters` branches'
+    /// Structural `DevicePackage` selection and threading: the
+    /// resolved structural package is threaded as `Some(package)` into
+    /// the package-aware spice entries on every branch -- schematic
+    /// mode's `run_simulation_with_accuracy_and_device_package`, and
+    /// the `netlist`/`parameters` branches'
     /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`
     /// (the `parameters` branch also flattens via
     /// `netlist_with_package`) -- so primitive parameter validation
@@ -719,21 +718,39 @@ impl McpServer {
     /// binding, and nothing is persisted. The package is
     /// validation-only in spice and is not folded into the run
     /// identity, so every passing design keeps byte-identical run ids
-    /// and summaries. The `experiment.*` arms thread their existing
-    /// default structural package the same way through their flatten
-    /// and measure/persist runs (per-arm error routing unchanged:
+    /// and summaries. The `experiment.*` arms are out of scope for
+    /// this selection: they keep threading their existing default
+    /// structural package the same way through their flatten and
+    /// measure/persist runs (per-arm error routing unchanged:
     /// per-corner/sample slots, optimize objective failure, or the
     /// sensitivity whole-call `-32001`); measure-first persistence is
     /// preserved, so a validation failure stores no run.
     ///
-    /// Documented bound: the only MCP-reachable structural packages
-    /// are the `sky130_style`/`gf180_style` scaffolds, whose MOSFET
-    /// `w`/`l` definitions are unbounded numbers (`min`/`max` absent)
-    /// and whose resistor/capacitor devices carry no definitions, so
-    /// min/max *bounds* enforcement is unreachable via MCP until
-    /// pack-sourced packages land; what fires today is each
-    /// definition's type clause (for example a non-number `w`). No
-    /// new tool arguments are added by this threading.
+    /// Selection: neither new argument resolves the structural package
+    /// through the legacy `package` argument (default `sky130_style`,
+    /// validated against the spice resolver), exactly as before.
+    /// `devicePackage` alone resolves through the same spice resolver
+    /// ([`device_package`]); an unknown scaffold name is `-32602`
+    /// (`invalid 'devicePackage': unknown device package '<name>';
+    /// expected 'sky130_style' or 'gf180_style'`, mirroring
+    /// `modelPackage`'s wording) and it also names the binding package
+    /// of the schematic request, superseding `package` for this call.
+    /// `pdkRegistry` together with `devicePackage` instead discovers
+    /// the registry directory (a path relative to the active project,
+    /// validated like `netlist` before the `-32003`) with
+    /// [`icstudio_pdk::PdkPackRegistry::discover`], opens the named
+    /// pack, and converts it with
+    /// [`icstudio_pdk::PdkPack::to_device_package`] as the structural
+    /// package, superseding both scaffold selections for validation
+    /// while binding still resolves through the `package` scaffold (a
+    /// pack name is not a built-in binding name). `pdkRegistry`
+    /// without `devicePackage` is `-32602` naming the missing partner
+    /// (the `pdk.importSymbols` both-or-neither rule); a missing or
+    /// unreadable registry and an unknown pack are `-32001` with the
+    /// pack crate's wording verbatim, before any simulation. This
+    /// makes min/max *bounds* enforcement reachable via MCP: the
+    /// `sky130_style`/`gf180_style` scaffolds define unbounded `w`/`l`
+    /// numbers, but a pack may bound them.
     pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match optional_string(arguments, "name") {
             Ok(name) => name,
@@ -765,6 +782,70 @@ impl McpServer {
             && let Err(message) = validate_netlist_path(path)
         {
             return error_response(id, -32602, &message);
+        }
+        // The structural selection arguments, validated here -- before
+        // the active-project `-32003`, like `netlist` -- mirroring the
+        // `pdk.importSymbols` discipline: wrong-typed values name the
+        // argument, `pdkRegistry` must be a project-relative directory
+        // path, and the pair is both-or-neither in the registry
+        // direction (`pdkRegistry` requires `devicePackage`; a
+        // `devicePackage` alone is the scaffold selection below). A
+        // scaffold name given without a registry is also resolved here,
+        // so an unknown name is `-32602` naming `devicePackage` in the
+        // `modelPackage` wording; with a registry the name is a pack
+        // name and is only checked against the registry after the
+        // active-project check.
+        let device_package_arg = match optional_string(arguments, "devicePackage") {
+            Ok(name) => name,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'devicePackage': {message}; expected a string"),
+                );
+            }
+        };
+        if device_package_arg.as_deref() == Some("") {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'devicePackage': 'devicePackage' must not be empty",
+            );
+        }
+        let pdk_registry_arg = match optional_string(arguments, "pdkRegistry") {
+            Ok(path) => path,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'pdkRegistry': {message}; expected a string"),
+                );
+            }
+        };
+        if let Some(path) = &pdk_registry_arg
+            && let Err(message) = validate_pdk_registry_path(path)
+        {
+            return error_response(id, -32602, &message);
+        }
+        match (&pdk_registry_arg, &device_package_arg) {
+            (Some(_), None) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "invalid 'pdkRegistry': 'pdkRegistry' requires devicePackage",
+                );
+            }
+            (None, Some(name)) if device_package(name).is_none() => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "invalid 'devicePackage': unknown device package '{name}'; \
+                         expected 'sky130_style' or 'gf180_style'"
+                    ),
+                );
+            }
+            _ => {}
         }
         let verilog_a_paths = match optional_string_array(arguments, "verilogA") {
             Ok(paths) => paths,
@@ -827,7 +908,7 @@ impl McpServer {
             Ok(None) => "sky130_style".to_string(),
             Err(message) => return error_response(id, -32602, &message),
         };
-        let Some(structural_package) = device_package(&package_name) else {
+        if device_package(&package_name).is_none() {
             return error_response(
                 id,
                 -32602,
@@ -835,6 +916,26 @@ impl McpServer {
                     "unknown device package '{package_name}'; expected 'sky130_style' or 'gf180_style'"
                 ),
             );
+        }
+        // The scaffold the schematic request binds through: a
+        // `devicePackage` scaffold name supersedes `package` when no
+        // registry is involved; with a registry the pack validates but
+        // binding still resolves through `package` (a pack name is not
+        // a built-in binding name). The scaffold structural package
+        // itself is resolved now except in the registry case, which is
+        // deferred until after the active-project check below (it needs
+        // the active root); `None` marks exactly that deferred case.
+        let binding_package_name = match (&pdk_registry_arg, &device_package_arg) {
+            (Some(_), Some(_)) => package_name.clone(),
+            (_, Some(name)) => name.clone(),
+            _ => package_name.clone(),
+        };
+        let scaffold_structural_package = if pdk_registry_arg.is_some() {
+            None
+        } else if let Some(name) = &device_package_arg {
+            device_package(name)
+        } else {
+            device_package(&package_name)
         };
         let model_package_name = match optional_string(arguments, "modelPackage") {
             Ok(Some(package)) => package,
@@ -996,6 +1097,42 @@ impl McpServer {
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
+        // The final structural package (see the selection docs above):
+        // the scaffold resolved before the active-project check, or --
+        // in the deferred registry case -- the named pack under the
+        // project-relative registry directory, converted through
+        // `to_device_package`. Registry failures are `-32001` with the
+        // pack crate's wording verbatim, raised before any simulation
+        // (and before the companion files below are read), so nothing
+        // is persisted on failure.
+        let structural_package = if let Some(package) = scaffold_structural_package {
+            package
+        } else if let (Some(path), Some(name)) = (&pdk_registry_arg, &device_package_arg) {
+            let registry_root = active.join(Path::new(path));
+            let registry = match icstudio_pdk::PdkPackRegistry::discover(&registry_root) {
+                Ok(registry) => registry,
+                Err(error) => return error_response(id, -32001, &error.to_string()),
+            };
+            let pack = match registry.open(name) {
+                Ok(pack) => pack,
+                Err(error) => return error_response(id, -32001, &error.to_string()),
+            };
+            match pack.to_device_package() {
+                Ok(package) => package,
+                Err(error) => return error_response(id, -32001, &error.to_string()),
+            }
+        } else {
+            // Unreachable by construction: the scaffold selections
+            // above are all validated `Some`, and the only `None` case
+            // is the registry pair, which the branch above handles.
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{package_name}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
         // Companion files are read, parsed, and duplicate-checked before
         // any simulation (and before either netlist branch reads its
         // target), so a bad `verilogA` file never starts a run and
@@ -1110,18 +1247,17 @@ impl McpServer {
                 };
             // The netlist entry point binds only against the model
             // package, so check the flattened MOSFET models against the
-            // requested device package too, with the same messages the
-            // schematic-mode binding reports.
-            let (Some(models), Some(devices)) = (
-                device_model_package(&model_package_name),
-                device_package(&package_name),
-            ) else {
+            // resolved structural package too (a scaffold or the
+            // registry pack), with the same messages the schematic-mode
+            // binding reports.
+            let Some(models) = device_model_package(&model_package_name) else {
                 return error_response(
                     id,
                     -32602,
                     "unknown model or device package for overridden simulation",
                 );
             };
+            let devices = &structural_package;
             let Some(top_circuit) = flattened.circuits().get(flattened.top()) else {
                 return error_response(id, -32001, "netlist top circuit is missing");
             };
@@ -1129,7 +1265,7 @@ impl McpServer {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
                 }
-                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                if mosfet_model(devices, &instance.model_or_value).is_none() {
                     return error_response(
                         id,
                         -32001,
@@ -1181,7 +1317,7 @@ impl McpServer {
         let request = SimulationRequest {
             schematic_name: name,
             analysis,
-            device_package: package_name,
+            device_package: binding_package_name,
             model_package: model_package_name,
             persist,
             solver,
@@ -5248,6 +5384,45 @@ fn validate_verilog_a_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a `simulate` `pdkRegistry` argument: a non-empty directory
+/// path relative to the active project, with no `..` component escaping
+/// it. Mirrors [`validate_netlist_path`] (and `validate_pdk_registry_path`
+/// in `pdk.rs`, for `pdk.importSymbols`), naming this argument instead.
+fn validate_pdk_registry_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("pdkRegistry path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "pdkRegistry path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "pdkRegistry path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "pdkRegistry path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "pdkRegistry path '{value}' must name a directory under the active project"
+        ));
+    }
+    Ok(())
+}
+
 /// Loads every `verilogA` companion file under `active` into the
 /// X-spelling registry the spice binder consumes, keyed by module name.
 /// Mirrors the CLI `load_verilog_a_registry`: a missing/unreadable file,
@@ -7541,5 +7716,412 @@ mod parameter_def_patch_tests {
             .unwrap();
         validate_patched_instance_parameters(&in_bounds, &library, &bounded)
             .expect("in-bounds width passes");
+    }
+}
+
+/// `simulate` structural selection: `devicePackage` (scaffold alone, or
+/// a pack name with `pdkRegistry`) superseding the legacy `package`
+/// selection for validation, with the schema advertisement, the
+/// `-32602`-before-`-32003` argument discipline, byte-identical passing
+/// runs, and a bounded pack making min/max enforcement reachable in
+/// schematic mode. Mirrors the CLI `--device-package`/`--pdk-registry`
+/// tests and the `pdk.importSymbols` argument discipline.
+#[cfg(test)]
+mod simulate_device_package_tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_platform::json::JsonValue;
+    use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+    use crate::McpServer;
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn unique_temp(label: &str) -> PathBuf {
+        static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-mcp-simulate-device-package-{label}-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn serve(server: &McpServer, request: &str) -> JsonValue {
+        let mut output = Vec::new();
+        server
+            .serve(&mut Cursor::new(request.as_bytes()), &mut output)
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        icstudio_platform::json::parse(text.trim()).expect("response is JSON")
+    }
+
+    fn call(server: &McpServer, id: u64, tool: &str, arguments: &str) -> JsonValue {
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\
+             \"params\":{{\"name\":\"{tool}\",\"arguments\":{arguments}}}}}\n"
+        );
+        serve(server, &request)
+    }
+
+    fn structured(response: &JsonValue) -> &JsonValue {
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("successful result: {response:?}"))
+            .get("structuredContent")
+            .expect("structured content")
+    }
+
+    fn error_code(response: &JsonValue) -> i64 {
+        response
+            .get("error")
+            .expect("error response")
+            .get("code")
+            .and_then(JsonValue::as_i64)
+            .expect("integer code")
+    }
+
+    fn error_message(response: &JsonValue) -> &str {
+        response
+            .get("error")
+            .expect("error response")
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("error message")
+    }
+
+    /// Resistor-load NMOS stage whose `M1` width resolves from the
+    /// schematic parameter `pw` (mirrors the `fetdev` fixture of
+    /// `tests/mcp_device_package.rs`).
+    fn fetdev(pw_value: &str) -> Schematic {
+        Schematic::new("fetdev")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("g")
+            .unwrap()
+            .with_parameter("pw", pw_value)
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["vdd", "g", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "pw")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["g", "0"]), "1k").unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn fetdev_project(label: &str, pw_value: &str) -> PathBuf {
+        let root = unique_temp(label);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "simulate-device-package-demo",
+            icstudio_project::ObjectId::new(0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc),
+        )
+        .unwrap();
+        let saved = SchematicStore::save(&root, 0, &fetdev(pw_value)).unwrap();
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    /// Saves the bounded pack (`nmos.w` in `[100n, 10u]`) under
+    /// `<root>/pdk-registry/bounded_pack` and returns the registry
+    /// argument, relative to the active project as the tool requires.
+    fn save_bounded_pack(root: &std::path::Path) -> String {
+        let mut pack = icstudio_pdk::PdkPack::from_device_package(
+            &icstudio_pdk::DevicePackage::sky130_style(),
+        )
+        .expect("scaffold pack");
+        pack.name = "bounded_pack".to_string();
+        for device in &mut pack.devices {
+            if device.name == "nmos" {
+                for definition in &mut device.parameter_defs {
+                    if definition.name == "w" {
+                        definition.min = Some("100n".to_string());
+                        definition.max = Some("10u".to_string());
+                    }
+                }
+            }
+        }
+        pack.validate().expect("bounded pack is valid");
+        icstudio_pdk::PdkPack::save(&root.join("pdk-registry").join("bounded_pack"), &pack)
+            .expect("bounded pack saves");
+        "pdk-registry".to_string()
+    }
+
+    #[test]
+    fn tools_list_advertises_simulate_device_package_and_pdk_registry() {
+        let server = McpServer::new(unique_temp("tools-list"), None);
+        let response = serve(
+            &server,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+        );
+        let tools = response
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let simulate = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("simulate"))
+            .expect("simulate listed");
+        let properties = simulate
+            .get("inputSchema")
+            .unwrap()
+            .get("properties")
+            .unwrap();
+        for key in ["devicePackage", "pdkRegistry"] {
+            assert_eq!(
+                properties
+                    .get(key)
+                    .and_then(|property| property.get("type"))
+                    .and_then(JsonValue::as_str),
+                Some("string"),
+                "{key} advertised as a string property"
+            );
+        }
+        let description = simulate
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .expect("simulate description");
+        assert!(description.contains("devicePackage"), "{description}");
+        assert!(description.contains("pdkRegistry"), "{description}");
+    }
+
+    #[test]
+    fn simulate_device_package_arguments_are_32602_before_the_active_project_check() {
+        let unconfigured = McpServer::new(unique_temp("unconfigured"), None);
+        for arguments in [
+            // Unknown scaffold name alone.
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"acme\"}",
+            // Registry without the pack name it requires.
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"pdkRegistry\":\"pdk-registry\"}",
+            // Wrong-typed selection arguments (including null).
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":42}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":null}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":42}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":null}",
+            // Empty pack name and escaping/absolute registry paths.
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"../outside\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"/absolute/path\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\".\"}",
+        ] {
+            let response = call(&unconfigured, 1, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+        }
+
+        // The unknown-scaffold message names `devicePackage` in the
+        // `modelPackage` wording.
+        let response = call(
+            &unconfigured,
+            2,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"acme\"}",
+        );
+        let message = error_message(&response);
+        assert!(
+            message.contains(
+                "invalid 'devicePackage': unknown device package 'acme'; \
+                 expected 'sky130_style' or 'gf180_style'"
+            ),
+            "{message}"
+        );
+
+        // The registry-pairing message names the missing partner.
+        let response = call(
+            &unconfigured,
+            3,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"pdkRegistry\":\"pdk-registry\"}",
+        );
+        let message = error_message(&response);
+        assert!(
+            message.contains("pdkRegistry") && message.contains("requires devicePackage"),
+            "{message}"
+        );
+
+        // Well-formed selections without an active project are `-32003`:
+        // a scaffold name and the registry pair alike.
+        for arguments in [
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"gf180_style\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"pdk-registry\"}",
+        ] {
+            let response = call(&unconfigured, 4, "simulate", arguments);
+            assert_eq!(error_code(&response), -32003, "{arguments}: {response:?}");
+        }
+    }
+
+    #[test]
+    fn simulate_device_package_scaffold_selection_is_byte_identical_when_passing() {
+        let root = fetdev_project("identical", "2u");
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let run = |arguments: &str| {
+            let response = call(&server, 1, "simulate", arguments);
+            structured(&response).clone()
+        };
+        let absent = run("{\"name\":\"fetdev\",\"analysis\":\"op\"}");
+        assert!(
+            absent.get("runId").and_then(JsonValue::as_str).is_some(),
+            "run id present: {absent:?}"
+        );
+        // Explicit default scaffold through either spelling, and the
+        // other scaffold: validation-only, so the summary (run id
+        // included) is byte-identical to absent.
+        for arguments in [
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"sky130_style\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"gf180_style\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"package\":\"sky130_style\"}",
+        ] {
+            assert_eq!(run(arguments), absent, "{arguments}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_bounded_pack_rejects_out_of_bounds_width_in_schematic_mode() {
+        // `pw` defaults to a width far above the pack's 10u max: the
+        // unbounded scaffolds pass it, the bounded pack rejects it by
+        // name in schematic mode and persists nothing.
+        let root = fetdev_project("bounded", "999u");
+        let registry = save_bounded_pack(&root);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        let response = call(
+            &server,
+            1,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\"}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("analysis")
+                .and_then(JsonValue::as_str),
+            Some("op"),
+            "unbounded scaffold passes: {response:?}"
+        );
+
+        let bounded_arguments = format!(
+            "{{\"name\":\"fetdev\",\"analysis\":\"op\",\"persist\":true,\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+        );
+        let response = call(&server, 2, "simulate", &bounded_arguments);
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        let message = error_message(&response);
+        assert!(
+            message.contains(
+                "instance 'M1' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '999u'"
+            ),
+            "{message}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // Registry failures surface verbatim as `-32001` before any
+        // simulation: unknown pack, then missing registry.
+        let response = call(
+            &server,
+            3,
+            "simulate",
+            &format!(
+                "{{\"name\":\"fetdev\",\"analysis\":\"op\",\
+                 \"devicePackage\":\"nope\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        assert_eq!(
+            error_message(&response),
+            "PDK pack 'nope' is not registered"
+        );
+
+        let response = call(
+            &server,
+            4,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"no-such-registry\"}",
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        assert!(
+            error_message(&response).starts_with("cannot read PDK pack registry directory '"),
+            "{}",
+            error_message(&response)
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_bounded_pack_type_clause_and_in_bounds_width() {
+        let root = fetdev_project("bounded-type", "2u");
+        let registry = save_bounded_pack(&root);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Non-number width through the bounded pack (parameters branch):
+        // the type clause fires by name and nothing is persisted.
+        let response = call(
+            &server,
+            1,
+            "simulate",
+            &format!(
+                "{{\"name\":\"fetdev\",\"analysis\":\"op\",\"persist\":true,\
+                 \"parameters\":{{\"pw\":\"banana\"}},\
+                 \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        let message = error_message(&response);
+        assert!(message.contains("parameter 'w'"), "{message}");
+        assert!(message.contains("found 'banana'"), "{message}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        // In-bounds width through the bounded pack runs normally.
+        let response = call(
+            &server,
+            2,
+            "simulate",
+            &format!(
+                "{{\"name\":\"fetdev\",\"analysis\":\"op\",\
+                 \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        );
+        assert_eq!(
+            structured(&response)
+                .get("analysis")
+                .and_then(JsonValue::as_str),
+            Some("op"),
+            "{response:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

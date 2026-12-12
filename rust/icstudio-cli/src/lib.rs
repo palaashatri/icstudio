@@ -52,7 +52,7 @@ Commands:\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
-\x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
+\x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
@@ -857,23 +857,42 @@ fn commit_manager_mutation(
 /// node, which `sweptNode` names explicitly.
 ///
 /// `--package` selects the compact device-model package (default
-/// [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]); the structural device package is
-/// the shared default because the CLI has no separate option for it. That
-/// shared structural default is resolved once per command through
-/// [`icstudio_spice::device_package`] (see
-/// `default_structural_device_package`) and threaded, as `Some(...)`, into
-/// every schematic-derived validation entry: the stored-schematic request
-/// run, the DC/noise source-circuit load, the `--param` flattening and its
-/// netlist run, and (in the experiment arms) every measure flattening and
-/// measure/persist run. Validation is rejection-only -- the package is not
-/// folded into any run identity -- so a passing run's summary and run id are
-/// byte-identical to the legacy behaviour, while a primitive parameter that
-/// violates its device definition is a named error before any run exists
-/// (and nothing is persisted). The `--netlist` file arm is the documented
-/// bound: it selects no structural package today (it binds with the model
-/// package only, and no `--device-package` flag exists in this arm), so its
-/// execution entry receives `None` and its behaviour is exactly the legacy
-/// one until a structural-selection surface exists for netlist files.
+/// [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]) -- the *model* package,
+/// not to be confused with the structural selection below.
+/// `--device-package NAME` selects the structural [`DevicePackage`]
+/// (`icstudio_schematic::DevicePackage`) every simulate branch validates
+/// against, resolved once per command (see
+/// `selected_structural_device_package`) and threaded, as `Some(...)`,
+/// into every validation entry: the stored-schematic request run and its
+/// DC/noise source-circuit load, the `--param` flattening and its netlist
+/// run, and the `--netlist` file arm's source-circuit load and execution
+/// entry alike. Neither flag keeps the shared default scaffold
+/// (`sky130_style`, resolved through [`icstudio_spice::device_package`]);
+/// a scaffold name alone (`sky130_style`/`gf180_style`) selects that
+/// scaffold for both binding and validation, and an unknown name is the
+/// named `unknown device package '<name>'; expected 'sky130_style' or
+/// 'gf180_style'` failure before any simulation. `--pdk-registry DIR`
+/// together with `--device-package PACKNAME` instead discovers a PDK pack
+/// registry at `DIR` (resolved like the `pdk symbols` registry:
+/// [`resolve`] against `--project-root`) and opens the named pack as the
+/// structural package through
+/// [`icstudio_pdk::PdkPack::to_device_package`]; the registry flag
+/// without the device-package flag is a usage error
+/// (`simulate --pdk-registry requires --device-package`), and a
+/// missing/unreadable registry or an unknown pack surfaces the pack
+/// crate's wording verbatim before any simulation. A pack-sourced
+/// package validates only -- binding still resolves through the built-in
+/// default scaffold, whose name the spice entries accept -- so a bounded
+/// pack makes min/max enforcement reachable (a `w` outside the pack's
+/// bounds is rejected by name). Validation is rejection-only -- the
+/// package is not folded into any run identity -- so a passing run's
+/// summary and run id are byte-identical to the legacy behaviour
+/// (explicit `sky130_style` equals absent), while a primitive parameter
+/// that violates its device definition is a named error before any run
+/// exists (and nothing is persisted). The `experiment` arms are out of
+/// scope for this selection: they keep threading the shared default
+/// scaffold through their measure flattenings and runs, exactly as
+/// before.
 /// `--solver dense|sparse` selects the real linear solver (default dense) and
 /// `--adaptive` enables adaptive LTE step control for a transient analysis
 /// only; using it with any other analysis is a usage error. Both are part of
@@ -957,6 +976,19 @@ fn simulate_command(
         take_option(args, "--analysis")?.ok_or_else(|| usage("simulate requires --analysis"))?;
     let package = take_option(args, "--package")?
         .unwrap_or_else(|| icstudio_spice::DEFAULT_MODEL_PACKAGE.to_string());
+    // The structural selection, distinct from `--package` above (the
+    // model package): `--device-package NAME` alone names a built-in
+    // scaffold, and with `--pdk-registry DIR` it names a pack in that
+    // registry. The registry flag without the device-package flag is
+    // the `pdk symbols` both-or-neither usage error (decided here,
+    // before anything is read beyond the options above); resolving the
+    // name itself happens at `selected_structural_device_package`
+    // below, before any analysis construction or simulation.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage("simulate --pdk-registry requires --device-package"));
+    }
     let solver = match take_option(args, "--solver")? {
         Some(name) => icstudio_spice::SolverKind::parse(&name).ok_or_else(|| {
             usage(format!(
@@ -994,13 +1026,21 @@ fn simulate_command(
     // simulation, so a bad companion file never starts a run. Empty when
     // the flag is absent: every path below then keeps its legacy behaviour.
     let verilog_a_modules = load_verilog_a_registry(root, &path, &verilog_a_specs)?;
-    // The structural package for validation: the shared default resolved
-    // through the spice resolver (there is no --device-package flag in this
-    // arm; --package above is the model package only). Threaded into the
-    // schematic-derived paths below (source-circuit load/flattening and the
-    // execution entries); the --netlist file arm passes None instead (see
-    // the command docs -- documented bound).
-    let devices = default_structural_device_package()?;
+    // The structural package for validation, resolved once here (see
+    // the command docs): the shared default scaffold when neither flag
+    // is given, the named scaffold for `--device-package` alone, or the
+    // registry pack for the pair. `device_package_binding` is the
+    // built-in scaffold name the spice schematic entries bind through
+    // (the selected scaffold, or the default for a pack). Threaded into
+    // every simulate branch below (source-circuit loads, the `--param`
+    // flattening and its netlist run, the stored-schematic request run,
+    // and the `--netlist` execution entry); the experiment arms keep
+    // their own default resolution and are unaffected.
+    let (devices, device_package_binding) = selected_structural_device_package(
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     let mut dc_context: Option<DcContext> = None;
     let analysis = match analysis_name.as_str() {
         "op" => icstudio_spice::Analysis::Op,
@@ -1017,6 +1057,7 @@ fn simulate_command(
                 netlist_path.as_deref(),
                 netlist_arg.as_deref(),
                 &package,
+                &device_package_binding,
                 &devices,
                 &param_overrides,
                 &verilog_a_modules,
@@ -1058,6 +1099,7 @@ fn simulate_command(
                         netlist_path.as_deref(),
                         netlist_arg.as_deref(),
                         &package,
+                        &device_package_binding,
                         &devices,
                         &param_overrides,
                         &verilog_a_modules,
@@ -1093,8 +1135,8 @@ fn simulate_command(
             // point below. The overrides were already applied when the
             // DC/noise source circuit was resolved above, so every analysis
             // honours them identically. The flattening validates the
-            // resolved primitive parameters against `devices` (the shared
-            // structural default), and the same package threads into the
+            // resolved primitive parameters against `devices` (the
+            // selected structural package), and the same package threads into the
             // package-aware netlist entry below (the spice validation runs
             // before binding; a violation is a named error here and no run
             // is produced or persisted). The unified entry is the one the
@@ -1130,7 +1172,7 @@ fn simulate_command(
             let request = icstudio_spice::SimulationRequest {
                 schematic_name: name.clone(),
                 analysis,
-                device_package: icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
+                device_package: device_package_binding.clone(),
                 model_package: package,
                 persist,
                 solver,
@@ -1139,9 +1181,11 @@ fn simulate_command(
             }
             .with_temperature_k(temperature_k);
             // The request's named structural package still selects the
-            // binding package inside spice; `devices` (the same shared
-            // default, resolved above) additionally validates the stored
-            // schematic's resolved primitive parameters during loading.
+            // binding package inside spice (the selected scaffold, or
+            // the default scaffold for a pack-sourced selection);
+            // `devices` (the selected structural package, resolved
+            // above) additionally validates the stored schematic's
+            // resolved primitive parameters during loading.
             icstudio_spice::run_simulation_with_device_package(&path, &request, Some(&devices))
         }
         (None, Some(netlist_file), Some(display)) => {
@@ -1152,13 +1196,14 @@ fn simulate_command(
                 ))
             })?;
             let top = netlist.top().to_string();
-            // Documented bound: this arm selects no structural package (it
-            // binds with the model package only, and no --device-package
-            // flag exists here), so the package-aware entry receives None
-            // -- exactly the legacy behaviour -- until a structural
-            // selection surface exists for netlist files. The unified
-            // entry reproduces both former branches byte-identically (see
-            // the --param arm above).
+            // The selected structural package threads into the
+            // package-aware entry, whose validation runs before binding
+            // (a violation is a named error here and no run is produced
+            // or persisted); binding itself still uses the model package
+            // only. The unified entry reproduces both former branches
+            // byte-identically for a passing run (see the --param arm
+            // above): the validation package folds nothing into the run
+            // identity.
             icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                 &path,
                 &netlist,
@@ -1173,7 +1218,7 @@ fn simulate_command(
                 None,
                 0.0,
                 &verilog_a_modules,
-                None,
+                Some(&devices),
             )
         }
         _ => {
@@ -5953,24 +5998,25 @@ fn number_text(value: &JsonValue) -> Option<&str> {
     }
 }
 
-/// The structural device package every CLI simulation path validates
-/// against: the shared default, resolved through the spice resolver
-/// ([`icstudio_spice::device_package`]) rather than by constructing a
-/// package here.
+/// The shared default structural device package, resolved through the
+/// spice resolver ([`icstudio_spice::device_package`]) rather than by
+/// constructing a package here: the single hardcoded
+/// [`icstudio_spice::DEFAULT_DEVICE_PACKAGE`] (`sky130_style`).
 ///
-/// The CLI has no structural-selection flag today -- `--package` selects
-/// only the compact *model* package (`open_demo_level1`/`open_demo_bsim4`)
-/// -- so the structural selection is the single hardcoded
-/// [`icstudio_spice::DEFAULT_DEVICE_PACKAGE`] (`sky130_style`), exactly as
-/// the stored-schematic request's `device_package` field has always named
-/// it. The resolved package is passed as `Some(...)` to the package-aware
-/// spice/schematic entries (validation only: it is not folded into any run
-/// identity, so a passing run keeps its legacy run id and summary, and a
-/// violation is rejected by name before any run or persistence). The
-/// default scaffold's MOSFET `w`/`l` definitions are unbounded `number`
-/// definitions, so today validation through this CLI surface fires on the
-/// *type* (a finite SPICE number) only; min/max bound enforcement activates
-/// when a bounded structural package becomes selectable here.
+/// This is the selection the `experiment` arms and the `pdk symbols`
+/// scaffold fallback still use (both are out of scope for the
+/// `simulate` structural selection -- `--package` on every arm selects
+/// only the compact *model* package), and the selection
+/// [`selected_structural_device_package`] returns for a `simulate`
+/// invocation that names neither structural flag. The resolved package
+/// is passed as `Some(...)` to the package-aware spice/schematic entries
+/// (validation only: it is not folded into any run identity, so a
+/// passing run keeps its legacy run id and summary, and a violation is
+/// rejected by name before any run or persistence). The default
+/// scaffold's MOSFET `w`/`l` definitions are unbounded `number`
+/// definitions, so validation through this default fires on the *type*
+/// (a finite SPICE number) only; min/max bound enforcement activates
+/// when a bounded pack is selected for `simulate`.
 fn default_structural_device_package() -> Result<icstudio_schematic::DevicePackage, CliError> {
     icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE).ok_or_else(|| {
         CliError::Failure(format!(
@@ -5980,20 +6026,83 @@ fn default_structural_device_package() -> Result<icstudio_schematic::DevicePacka
     })
 }
 
+/// Resolves the structural selection of one `simulate` invocation --
+/// `--device-package NAME` with an optional `--pdk-registry DIR` --
+/// into the validation package and the binding scaffold name the spice
+/// schematic entries resolve through.
+///
+/// * Neither flag: the shared default scaffold (see
+///   [`default_structural_device_package`]) for both, byte-identical to
+///   the legacy behaviour.
+/// * `--device-package NAME` alone: the named built-in scaffold
+///   resolved through [`icstudio_spice::device_package`] for both; an
+///   unknown name is the named failure
+///   `unknown device package '<name>'; expected 'sky130_style' or
+///   'gf180_style'` (the simulate `--package` model-package wording,
+///   naming the device package), before any simulation.
+/// * `--pdk-registry DIR` with `--device-package PACKNAME`: the pack
+///   registry at `DIR` (resolved against `--project-root` through
+///   [`resolve`], like `pdk symbols`) is discovered with
+///   [`icstudio_pdk::PdkPackRegistry::discover`] and the named pack
+///   opened and converted with
+///   [`icstudio_pdk::PdkPack::to_device_package`] as the validation
+///   package; registry failures (missing/unreadable directory, unknown
+///   pack) surface with the PDK wording verbatim. Binding stays on the
+///   default scaffold, because a pack name is not a built-in name the
+///   spice binding resolver accepts.
+/// * `--pdk-registry` without `--device-package` is the usage error
+///   `simulate --pdk-registry requires --device-package` (the `pdk
+///   symbols` both-or-neither rule); `simulate_command` also refuses it
+///   at parse time, before anything is read.
+fn selected_structural_device_package(
+    root: &Path,
+    device_package: Option<&str>,
+    pdk_registry: Option<&str>,
+) -> Result<(icstudio_schematic::DevicePackage, String), CliError> {
+    match (device_package, pdk_registry) {
+        (None, Some(_)) => Err(usage("simulate --pdk-registry requires --device-package")),
+        (None, None) => Ok((
+            default_structural_device_package()?,
+            icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
+        )),
+        (Some(name), None) => {
+            let package = icstudio_spice::device_package(name).ok_or_else(|| {
+                CliError::Failure(format!(
+                    "unknown device package '{name}'; expected 'sky130_style' or 'gf180_style'"
+                ))
+            })?;
+            Ok((package, name.to_string()))
+        }
+        (Some(name), Some(dir)) => {
+            let dir = resolve(root, dir);
+            let registry = icstudio_pdk::PdkPackRegistry::discover(&dir)?;
+            let pack = registry.open(name)?;
+            Ok((
+                pack.to_device_package()?,
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
+            ))
+        }
+    }
+}
+
 /// Loads the stored schematic into its bound native circuit for the CLI,
 /// validating its resolved primitive parameters against `devices` (the
-/// shared structural default; see [`default_structural_device_package`])
-/// before binding.
+/// selected structural package; see
+/// [`selected_structural_device_package`]) before binding. Binding
+/// resolves through the built-in scaffold named by
+/// `device_package_binding` (the selected scaffold, or the default for
+/// a pack-sourced selection); `package` is the model package.
 fn load_circuit(
     path: &Path,
     schematic: &str,
     package: &str,
+    device_package_binding: &str,
     devices: &icstudio_schematic::DevicePackage,
 ) -> Result<icstudio_spice::Circuit, CliError> {
     icstudio_spice::load_circuit_with_device_package(
         path,
         schematic,
-        icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+        device_package_binding,
         package,
         Some(devices),
     )
@@ -6110,15 +6219,15 @@ fn parse_netlist_text(
 /// same X instances the execution run binds; an empty registry keeps the
 /// legacy `from_netlist_with_model_package` bind byte-for-byte.
 ///
-/// Structural validation threads through the schematic-derived binds:
-/// the plain stored-schematic bind validates against `devices` (the
-/// shared structural default) in [`load_circuit`], and the `--param`
-/// bind flattens through [`overridden_flattened`], which validates the
-/// same way, so a violation surfaces here -- before the execution run --
-/// through the same named error channel. The `--netlist` file bind is
-/// the documented bound: that arm selects no structural package (it
-/// binds with the model package only; see `simulate_command`), so it
-/// receives no `devices` validation here either.
+/// Structural validation threads through every bind: the plain
+/// stored-schematic bind validates against `devices` (the selected
+/// structural package) in [`load_circuit`], the `--param` bind flattens
+/// through [`overridden_flattened`], which validates the same way, and
+/// the `--netlist` file bind checks its top circuit against `devices`
+/// through [`validate_netlist_against_device_package`] before binding
+/// (the same words the execution entry reports), so a violation
+/// surfaces here -- before the execution run -- through the same named
+/// error channel.
 #[allow(clippy::too_many_arguments)]
 fn source_circuit(
     project: &Path,
@@ -6126,6 +6235,7 @@ fn source_circuit(
     netlist_path: Option<&Path>,
     netlist_display: Option<&str>,
     package: &str,
+    device_package_binding: &str,
     devices: &icstudio_schematic::DevicePackage,
     param_overrides: &[(String, String)],
     verilog_a_modules: &std::collections::BTreeMap<String, icstudio_spice::VerilogAModule>,
@@ -6138,7 +6248,7 @@ fn source_circuit(
                      use --netlist (or --schematic with --param)",
                 ));
             }
-            load_circuit(project, name, package, devices)
+            load_circuit(project, name, package, device_package_binding, devices)
         }
         (Some(name), None) => {
             let flattened = overridden_flattened(project, name, param_overrides, package, devices)?;
@@ -6159,6 +6269,7 @@ fn source_circuit(
                 .map(str::to_string)
                 .unwrap_or_else(|| file.display().to_string());
             let netlist = load_netlist_file(file, &display)?;
+            validate_netlist_against_device_package(&netlist, devices)?;
             let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
@@ -6175,6 +6286,60 @@ fn source_circuit(
             "simulate accepts either --schematic or --netlist, not both",
         )),
     }
+}
+
+/// Validates a `--netlist` file's top-circuit instance parameters
+/// against the selected structural package, for DC/noise source
+/// resolution.
+///
+/// This mirrors the spice netlist entry's validation exactly (the same
+/// selection rule -- a kind-compatible device named by the instance's
+/// model or value, parameters with a definition on that device -- and
+/// the same error words), so source resolution reports the bounds/type
+/// failure the execution entry would report, instead of the binder's
+/// wording for the same value. A missing top circuit is left for the
+/// binder to report, as in spice.
+fn validate_netlist_against_device_package(
+    netlist: &icstudio_netlist::Netlist,
+    devices: &icstudio_schematic::DevicePackage,
+) -> Result<(), CliError> {
+    let Some(top) = netlist.circuits().get(netlist.top()) else {
+        return Ok(());
+    };
+    for instance in top.instances().values() {
+        let Some(device) = devices.device(&instance.model_or_value) else {
+            continue;
+        };
+        if icstudio_schematic::schematic_kind_for_primitive_device(device.kind)
+            != Some(instance.kind)
+            || device.parameter_defs.is_empty()
+        {
+            continue;
+        }
+        for (name, value) in &instance.parameters {
+            let Some(def) = device
+                .parameter_defs
+                .iter()
+                .find(|definition| &definition.name == name)
+            else {
+                continue;
+            };
+            if let Err(expected) = def.check_value(value) {
+                if expected.starts_with("parameter definition '") {
+                    return Err(CliError::Failure(format!(
+                        "invalid parameters at primitive instance '{}' of '{}': {}",
+                        instance.name, device.name, expected
+                    )));
+                }
+                return Err(CliError::Failure(format!(
+                    "invalid parameters at primitive instance '{}' of '{}': \
+                     instance '{}' parameter '{name}': expected {expected}, found '{value}'",
+                    instance.name, device.name, instance.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parses `--param NAME=VALUE` specs into ordered overrides.
@@ -6271,8 +6436,8 @@ fn apply_parameter_overrides(
 /// is the stored project schematics with the named one replaced by its
 /// overridden copy, so only the target schematic's parameters change.
 /// Flattening itself validates the resolved primitive parameters against
-/// `devices` (the shared structural default; see
-/// [`default_structural_device_package`]) through
+/// `devices` (the selected structural package; see
+/// [`selected_structural_device_package`]) through
 /// [`icstudio_schematic::netlist_with_package`], so an override that
 /// drives a primitive parameter outside its device definition is rejected
 /// by name here, before any binding or run.
@@ -13046,6 +13211,8 @@ mod tests {
             "[--temperature-celsius CELSIUS]",
             "[--param NAME=VALUE]...",
             "[--verilog-a PATH]...",
+            "[--device-package NAME]",
+            "[--pdk-registry DIR]",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
             "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
@@ -13548,11 +13715,12 @@ mod tests {
 
     #[test]
     fn simulate_rejects_a_non_numeric_mosfet_width_through_structural_validation() {
-        // The reachable-bounds bound, stated plainly: the CLI's structural
+        // The default-selection bound, stated plainly: without
+        // `--device-package`/`--pdk-registry` the CLI's structural
         // selection is the hardcoded `sky130_style` scaffold, whose `w`/`l`
-        // definitions are unbounded numbers, and no CLI flag (or registry)
-        // selects a custom bounded package today. What validation can fire
-        // through this surface is therefore the definition *type*: the
+        // definitions are unbounded numbers. What validation can fire
+        // through this default selection is therefore the definition
+        // *type*: the
         // resolved width below (`nope`, via the `wv` parameter) is not a
         // finite SPICE number. The named netlister error (instance path,
         // device, parameter, expected form) proves the structural package
@@ -13634,6 +13802,365 @@ mod tests {
             Some("op")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A registry directory holding one hand-built pack, `bounded_pack`:
+    /// the `sky130_style` scaffold exported through
+    /// [`icstudio_pdk::PdkPack::from_device_package`] with the `nmos`
+    /// `w` definition bounded to `[100n, 10u]`, saved with
+    /// [`icstudio_pdk::PdkPack::save`].
+    fn bounded_pack_registry() -> PathBuf {
+        use icstudio_pdk::{DevicePackage, PdkPack};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let registry = std::env::temp_dir().join(format!(
+            "icstudio-cli-bounded-pack-registry-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&registry);
+        std::fs::create_dir_all(&registry).expect("create pack registry");
+        let mut pack =
+            PdkPack::from_device_package(&DevicePackage::sky130_style()).expect("scaffold pack");
+        pack.name = "bounded_pack".to_string();
+        for device in &mut pack.devices {
+            if device.name == "nmos" {
+                for definition in &mut device.parameter_defs {
+                    if definition.name == "w" {
+                        definition.min = Some("100n".to_string());
+                        definition.max = Some("10u".to_string());
+                    }
+                }
+            }
+        }
+        pack.validate().expect("bounded pack is valid");
+        PdkPack::save(&registry.join("bounded_pack"), &pack).expect("bounded pack saves");
+        registry
+    }
+
+    #[test]
+    fn simulate_device_package_explicit_default_is_byte_identical_and_gf180_runs() {
+        let root = simulate_project();
+        let path = root.to_string_lossy().to_string();
+        let registry = bounded_pack_registry();
+        let registry_arg = registry.to_string_lossy().to_string();
+
+        // Absent selection: the legacy default scaffold run.
+        let (status, absent, err) = run_capture(&simulate_op_args(&path, &[]));
+        assert_eq!(status, 0, "{err}");
+
+        // Explicit default scaffold: byte-identical output, run id
+        // included (the package is validation-only and never folds
+        // into run identity).
+        let (status, explicit, err) = run_capture(&simulate_op_args(
+            &path,
+            &["--device-package", "sky130_style"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit, absent);
+
+        // The other scaffold runs and carries a run id.
+        let (status, gf180, err) = run_capture(&simulate_op_args(
+            &path,
+            &["--device-package", "gf180_style"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&gf180);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("op")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("gf180 run id");
+        assert!(run_id.starts_with("divider-op-"), "{run_id}");
+
+        // Unknown scaffold name: the named unknown-device-package
+        // failure (the model-package wording, naming the device
+        // package), nothing written even with --persist.
+        let (status, out, err) = run_capture(&simulate_op_args(
+            &path,
+            &["--device-package", "acme", "--persist"],
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(
+            err,
+            "icstudio: unknown device package 'acme'; expected 'sky130_style' or 'gf180_style'\n"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // --pdk-registry without --device-package: the both-or-neither
+        // usage error, nothing written.
+        let (status, out, err) =
+            run_capture(&simulate_op_args(&path, &["--pdk-registry", &registry_arg]));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.starts_with("icstudio: simulate --pdk-registry requires --device-package\n"),
+            "{err}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(registry);
+    }
+
+    #[test]
+    fn simulate_bounded_pack_makes_min_max_bounds_reachable() {
+        let root = bad_width_inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let registry = bounded_pack_registry();
+        let registry_arg = registry.to_string_lossy().to_string();
+        let bounded = [
+            "--device-package",
+            "bounded_pack",
+            "--pdk-registry",
+            &registry_arg,
+        ];
+
+        // Control: the default scaffold's `w` definition is unbounded,
+        // so `999u` simulates normally without the selection flags.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--param",
+            "wv=999u",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("analysis")
+                .and_then(|value| value.as_str()),
+            Some("op")
+        );
+
+        // The same resolved width through the bounded pack: the max
+        // bound now fires by name (bounds reachable), with --persist
+        // storing nothing.
+        let mut args = vec![
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--param",
+            "wv=999u",
+            "--persist",
+        ];
+        args.extend(bounded.iter().copied());
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "instance 'MN' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '999u'"
+            ),
+            "{err}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // A non-number width through the bounded pack still fires the
+        // type clause by name.
+        let mut args = vec![
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--param",
+            "wv=banana",
+        ];
+        args.extend(bounded.iter().copied());
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'banana'"
+            ),
+            "{err}"
+        );
+
+        // Within bounds through the bounded pack: runs normally.
+        let mut args = vec![
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--param",
+            "wv=2u",
+        ];
+        args.extend(bounded.iter().copied());
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("analysis")
+                .and_then(|value| value.as_str()),
+            Some("op")
+        );
+
+        // Registry failures are the pack crate's wording verbatim,
+        // before any simulation: unknown pack, then missing registry.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--device-package",
+            "nope",
+            "--pdk-registry",
+            &registry_arg,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(err, "icstudio: PDK pack 'nope' is not registered\n");
+
+        let missing = registry.join("missing");
+        let missing_arg = missing.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--device-package",
+            "bounded_pack",
+            "--pdk-registry",
+            &missing_arg,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(&format!(
+                "cannot read PDK pack registry directory '{}'",
+                missing.display()
+            )),
+            "{err}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(registry);
+    }
+
+    #[test]
+    fn simulate_netlist_bounded_pack_validates_in_execution_and_source_load() {
+        let root = bad_width_inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let registry = bounded_pack_registry();
+        let registry_arg = registry.to_string_lossy().to_string();
+        std::fs::write(
+            root.join("fet.spice"),
+            "FetDev\n\
+             .subckt fetdev vdd g 0\n\
+             V1 vdd 0 1.8\n\
+             M1 vdd g 0 0 nmos w=999u l=0.15u\n\
+             R1 g 0 1k\n\
+             .ends fetdev\n",
+        )
+        .expect("write netlist");
+
+        // Control: unbounded default scaffold -- the op run succeeds.
+        let (status, _out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "fet.spice",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+
+        // Bounded pack through the netlist execution entry: the max
+        // bound fires by name and, with --persist, nothing is stored.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "fet.spice",
+            "--analysis",
+            "op",
+            "--device-package",
+            "bounded_pack",
+            "--pdk-registry",
+            &registry_arg,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "instance 'M1' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '999u'"
+            ),
+            "{err}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // DC source resolution loads the same netlist through the source
+        // circuit: the bounds failure surfaces there with the same
+        // words, before binding or execution.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "fet.spice",
+            "--analysis",
+            "dc",
+            "--source",
+            "V1",
+            "--start",
+            "0",
+            "--stop",
+            "1",
+            "--step",
+            "1",
+            "--device-package",
+            "bounded_pack",
+            "--pdk-registry",
+            &registry_arg,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "instance 'M1' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '999u'"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("invalid SPICE value"), "{err}");
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(registry);
     }
 
     #[test]
