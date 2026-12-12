@@ -2492,8 +2492,11 @@ impl Circuit {
     ///
     /// When `previous` is the last evaluated iterate, MOSFET terminal voltages
     /// are first passed through [`fetlim`], the standard SPICE per-iteration
-    /// clamp on gate-source and drain-source changes. The device and its
-    /// derivatives are then evaluated consistently at the limited bias.
+    /// clamp on gate-source and drain-source changes, and a diode junction
+    /// voltage is passed through [`pnjlim`] (see [`limited_diode_voltage`]),
+    /// the standard SPICE junction-voltage limiter. The device and its
+    /// derivatives are then evaluated consistently at the limited bias; the
+    /// Newton state itself is not clamped by either limiter.
     ///
     /// Verilog-A instances are limited the same way: `verilog_a_history`
     /// tracks the last evaluation point per element, and each terminal voltage
@@ -2527,7 +2530,22 @@ impl Circuit {
                     model,
                     ..
                 } => {
-                    let v = node_voltage(x, nodes, *anode) - node_voltage(x, nodes, *cathode);
+                    let v_raw = node_voltage(x, nodes, *anode) - node_voltage(x, nodes, *cathode);
+                    // pnjlim-style limiting against the last evaluated
+                    // iterate, mirroring fetlim's state threading above:
+                    // with no previous iterate (the first Newton pass and
+                    // the unlimited residual/KCL checks) the junction is
+                    // evaluated as-is. The companion below is built at the
+                    // limited voltage.
+                    let v = match previous {
+                        Some(old) => limited_diode_voltage(
+                            v_raw,
+                            node_voltage(old, nodes, *anode) - node_voltage(old, nodes, *cathode),
+                            model,
+                            self.effective_temperature_k(),
+                        ),
+                        None => v_raw,
+                    };
                     let (current, conductance) =
                         diode_current_at_temperature(v, model, self.effective_temperature_k());
                     let equivalent = current - conductance * v;
@@ -2872,6 +2890,81 @@ fn limited_mosfet_voltages(
     (source + vds, source + vgs, source, bulk)
 }
 
+/// Critical diode junction voltage `vt * ln(vt / (sqrt(2) * Is))`.
+///
+/// This is the one computation of the evaluator's exponential cap in
+/// [`diode_current_at_temperature`]; the limiter below uses the identical
+/// value (same `vt`, same temperature-adjusted saturation current), never
+/// a second constant.
+fn diode_critical_voltage(vt: f64, saturation_current: f64) -> f64 {
+    vt * (vt / (2.0_f64.sqrt() * saturation_current)).ln()
+}
+
+/// pnjlim-style diode junction-voltage limiting (the standard SPICE
+/// textbook algorithm, implemented here from that public description).
+///
+/// Given this iteration's junction voltage `vnew`, the previous
+/// evaluated iterate's `vold`, the emission-scaled thermal voltage
+/// `vt = N * Vt` and the critical voltage `vcrit` (see
+/// [`diode_critical_voltage`]), returns the voltage the diode evaluator
+/// may see this iteration:
+///
+/// - Forward excursion beyond the cap: when `vnew > vcrit` and the step
+///   is not small (`|vnew - vold| > 2 * vt`):
+///   - if `vold > 0`, the step is damped logarithmically,
+///     `vlim = vold + vt * ln(1 + (vnew - vold) / vt)`, when the argument
+///     is positive; otherwise (the iterate fell far back toward `vcrit`
+///     from a much larger `vold`) `vlim = vcrit`;
+///   - if `vold <= 0`, `vlim = vt * ln(vnew / vt)` (the `vnew <= 0`
+///     guard returns `vcrit`, reachable only for a non-positive `vcrit`,
+///     where the logarithm would be undefined).
+/// - Negative-side linear limiting: when `vnew <= vcrit`, both voltages
+///   are negative and the step is not small, `vlim = (vold + vnew) / 2`
+///   (a slope factor of one half), damping a reverse excursion the same
+///   linear way fetlim damps a MOSFET bias step.
+/// - Otherwise (below `vcrit` on the positive side, or a small step
+///   `|vnew - vold| <= 2 * vt` anywhere) `vlim = vnew` unchanged, so
+///   near a solution the iteration is exact Newton.
+///
+/// A non-positive `vt` (a degenerate, directly constructed model card)
+/// passes `vnew` through unchanged rather than dividing by zero; the
+/// evaluator's own behaviour for such a card is unchanged.
+fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
+    if vt <= 0.0 {
+        return vnew;
+    }
+    if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
+        if vold > 0.0 {
+            let arg = 1.0 + (vnew - vold) / vt;
+            if arg > 0.0 {
+                vold + vt * arg.ln()
+            } else {
+                vcrit
+            }
+        } else if vnew > 0.0 {
+            vt * (vnew / vt).ln()
+        } else {
+            vcrit
+        }
+    } else if vnew < 0.0 && vold < 0.0 && (vnew - vold).abs() > 2.0 * vt {
+        (vold + vnew) / 2.0
+    } else {
+        vnew
+    }
+}
+
+/// Applies [`pnjlim`] to a diode junction voltage for one Newton
+/// iteration, with `vt` and `vcrit` derived from `model` at
+/// `temperature_k` exactly as [`diode_current_at_temperature`] derives
+/// them (emission-scaled thermal voltage; temperature-adjusted
+/// saturation current through the card's `xti` law).
+fn limited_diode_voltage(vnew: f64, vold: f64, model: &DiodeModel, temperature_k: f64) -> f64 {
+    let vt = model.emission * model.thermal_voltage;
+    let saturation_current = model.saturation_current_at_temperature(temperature_k);
+    let vcrit = diode_critical_voltage(vt, saturation_current);
+    pnjlim(vnew, vold, vt, vcrit)
+}
+
 /// Real MNA system being stamped.
 ///
 /// The matrix is assembled sparsely; the Newton loop's [`SolverKind`] decides
@@ -3019,7 +3112,8 @@ pub(crate) fn diode_current_at_temperature(
     let saturation_current = model.saturation_current_at_temperature(temperature_k);
     let vt = model.emission * model.thermal_voltage;
     // The critical voltage bounds the exponential so Newton stays finite.
-    let vcrit = vt * (vt / (2.0_f64.sqrt() * saturation_current)).ln();
+    // Shared with the pnjlim limiter so both see the identical cap.
+    let vcrit = diode_critical_voltage(vt, saturation_current);
     let effective = v.min(vcrit);
     let x = (effective / vt).clamp(-100.0, vcrit / vt);
     let exponential = x.exp();
@@ -3458,7 +3552,9 @@ impl TransientSolution {
 
 #[cfg(test)]
 mod tests {
-    use super::{Circuit, Waveform};
+    use super::{
+        Circuit, DiodeModel, Waveform, diode_critical_voltage, limited_diode_voltage, pnjlim,
+    };
 
     fn pulse(period: f64) -> Waveform {
         Waveform::Pulse {
@@ -3630,5 +3726,113 @@ mod tests {
         assert_eq!(circuit.source_breakpoints_until(10.0), expected);
         assert_eq!(circuit.breakpoints_until(10.0), expected);
         assert!(circuit.source_breakpoints_until(f64::NAN).is_empty());
+    }
+
+    /// Hand-computed pnjlim branches. Unless stated otherwise the pure
+    /// limiter is exercised at `vt = 0.05` (so `2 * vt = 0.1`) and
+    /// `vcrit = 1.0`; every expected value below is the branch formula
+    /// evaluated by hand, not by calling the code under test.
+    #[test]
+    fn pnjlim_forward_log_branch_from_positive_vold() {
+        // vnew=2.6 > vcrit, vold=0.6 > 0, dv=2.0 > 0.1:
+        // arg = 1 + 2.0/0.05 = 41, vlim = 0.6 + 0.05*ln(41).
+        let vlim = pnjlim(2.6, 0.6, 0.05, 1.0);
+        assert!(
+            (vlim - 0.785_678_603_335_215_4).abs() <= 1e-12,
+            "log branch: {vlim}"
+        );
+    }
+
+    #[test]
+    fn pnjlim_forward_arg_nonpositive_falls_back_to_vcrit() {
+        // vnew=1.2 > vcrit, vold=2.0 > 0, dv=-0.8 (|dv| > 0.1):
+        // arg = 1 - 0.8/0.05 = -15 <= 0, so vlim = vcrit.
+        assert_eq!(pnjlim(1.2, 2.0, 0.05, 1.0), 1.0);
+    }
+
+    #[test]
+    fn pnjlim_forward_log_branch_from_nonpositive_vold() {
+        // vnew=2.0 > vcrit, dv > 0.1: vlim = vt*ln(vnew/vt)
+        // = 0.05*ln(40), independently of which non-positive vold
+        // (0 or negative) the iteration came from.
+        for vold in [0.0, -0.4] {
+            let vlim = pnjlim(2.0, vold, 0.05, 1.0);
+            assert!(
+                (vlim - 0.184_443_972_705_696_82).abs() <= 1e-12,
+                "vold {vold}: {vlim}"
+            );
+        }
+    }
+
+    #[test]
+    fn pnjlim_negative_side_linear_limiting_below_vcrit() {
+        // vnew=-0.8 <= vcrit, both negative, dv=-0.6 (|dv| > 0.1):
+        // vlim = (vold + vnew)/2 = (-0.2 - 0.8)/2.
+        assert_eq!(pnjlim(-0.8, -0.2, 0.05, 1.0), -0.5);
+    }
+
+    #[test]
+    fn pnjlim_below_vcrit_positive_step_passes_through() {
+        // vnew=0.8 <= vcrit on the positive side: no limiting, however
+        // large the step from vold=0.1.
+        assert_eq!(pnjlim(0.8, 0.1, 0.05, 1.0), 0.8);
+        // A downward crossing to a negative vnew with vold >= 0 is not
+        // the negative-negative branch either.
+        assert_eq!(pnjlim(-0.8, 0.3, 0.05, 1.0), -0.8);
+    }
+
+    #[test]
+    fn pnjlim_small_step_passes_through_everywhere() {
+        // |dv| <= 2*vt = 0.1: unchanged above vcrit...
+        assert_eq!(pnjlim(1.25, 1.20, 0.05, 1.0), 1.25);
+        // ...and on the negative side (no halving of a small step).
+        assert_eq!(pnjlim(-0.23, -0.20, 0.05, 1.0), -0.23);
+        // Exactly at the boundary |dv| = 2*vt the classic condition
+        // (strictly greater) leaves the iterate unchanged. Binary-exact
+        // numbers: vt=0.25, dv = 1.5 - 1.0 = 0.5 = 2*vt.
+        assert_eq!(pnjlim(1.5, 1.0, 0.25, 1.0), 1.5);
+    }
+
+    #[test]
+    fn pnjlim_scales_with_emission_scaling_of_vt() {
+        // N = 2 over Vt = 0.025852 gives vt = 0.051704; with
+        // Is = 1e-14, vcrit = vt*ln(vt/(sqrt(2)*Is)) = 1.4956621645...
+        let vt = 0.051_704;
+        let vcrit = diode_critical_voltage(vt, 1e-14);
+        assert!(
+            (vcrit - 1.495_662_164_508_124_5).abs() <= 1e-12,
+            "vcrit at N=2: {vcrit}"
+        );
+        // Log branch: vold=0.6, vnew=2.6 (>vcrit, dv=2.0 > 2*vt):
+        // vlim = 0.6 + vt*ln(1 + 2.0/vt).
+        let vlim = pnjlim(2.6, 0.6, vt, vcrit);
+        assert!(
+            (vlim - 0.790_316_777_841_116_4).abs() <= 1e-12,
+            "N=2 log branch: {vlim}"
+        );
+
+        // The model-facing wrapper derives the same vt/vcrit from an
+        // N=2 card (xti=0, so the temperature cannot move Is here).
+        let model = DiodeModel {
+            emission: 2.0,
+            ..DiodeModel::default()
+        };
+        let wrapped = limited_diode_voltage(2.6, 0.6, &model, 300.15);
+        assert!(
+            (wrapped - 0.790_316_777_841_116_4).abs() <= 1e-12,
+            "wrapped N=2 log branch: {wrapped}"
+        );
+        // vold <= 0 branch through the wrapper: vt*ln(3.0/vt).
+        let wrapped = limited_diode_voltage(3.0, -0.1, &model, 300.15);
+        assert!(
+            (wrapped - 0.209_961_279_427_633_8).abs() <= 1e-12,
+            "wrapped N=2 vold<=0 branch: {wrapped}"
+        );
+        // Default card: vcrit = 0.025852*ln(0.025852/(sqrt(2)*1e-14)).
+        let vcrit_default = diode_critical_voltage(0.025_852, 1e-14);
+        assert!(
+            (vcrit_default - 0.729_911_841_342_226_4).abs() <= 1e-12,
+            "vcrit default: {vcrit_default}"
+        );
     }
 }
