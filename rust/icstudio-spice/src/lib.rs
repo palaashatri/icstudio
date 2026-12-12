@@ -48,6 +48,7 @@ pub mod linalg;
 pub mod netlist;
 pub mod noise;
 pub mod oracle;
+pub mod pss;
 pub mod rf;
 pub mod simulate;
 pub mod verilog;
@@ -72,10 +73,11 @@ pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
+pub use pss::{PssOptions, PssSolution};
 pub use rf::Sparams;
 pub use simulate::{
     AdaptiveSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
-    MAX_SUMMARY_NODES, MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, SOLVER,
+    MAX_SUMMARY_NODES, MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, PssSummary, SOLVER,
     SOLVER_VERSION, SignalSummary, SimulationError, SimulationErrorKind, SimulationRequest,
     SimulationSummary, SweepSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
     adaptive_options_for_accuracy, build_run_manifest, device_model_package, device_package,
@@ -292,6 +294,72 @@ pub(crate) fn clamp_to_next_breakpoint(current: f64, target: f64, breakpoints: &
         Some(&bp) if bp < target => bp,
         _ => target,
     }
+}
+
+/// One precomputed integration step of a fixed-step window: its absolute
+/// target time, its (possibly breakpoint-shortened) size, and whether an
+/// output sample is emitted at its end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowStep {
+    pub(crate) target: f64,
+    pub(crate) time_step: f64,
+    pub(crate) emit: bool,
+}
+
+/// Which step solver [`Circuit::integrate_window`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowNumerics {
+    /// The historical fixed-transient path: the gmin-ladder robust step.
+    LegacyRobust,
+    /// A single direct Newton solve per step (the PSS period map).
+    Direct,
+}
+
+/// Outcome of [`Circuit::integrate_window`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowOutcome {
+    /// Final unknown vector.
+    pub(crate) x: Vec<f64>,
+    /// Committed Verilog-A dynamic state at the final point.
+    pub(crate) committed: Vec<Option<BTreeMap<veriloga::Position, f64>>>,
+    /// Total Newton iterations across every step.
+    pub(crate) iterations: usize,
+    /// Branch-current KCL term scales captured at the final step (empty on
+    /// the legacy-robust path, which does not need them).
+    pub(crate) branch_scales: Vec<f64>,
+}
+
+/// Precomputes the fixed-step schedule from `t_start` through every absolute
+/// output time in `output_times`, subdividing each output interval at source
+/// breakpoints. The step ending on an output time is flagged `emit`; the
+/// shortened breakpoint steps inside an interval are internal only, exactly
+/// as the fixed-step transient has always behaved.
+pub(crate) fn fixed_window_schedule(
+    t_start: f64,
+    output_times: &[f64],
+    breakpoints: &[f64],
+) -> Vec<WindowStep> {
+    let mut schedule = Vec::new();
+    let mut t_prev = t_start;
+    for &output_time in output_times {
+        while t_prev < output_time {
+            let target = clamp_to_next_breakpoint(t_prev, output_time, breakpoints);
+            let h = target - t_prev;
+            if h.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                // Unreachable through the strictly-greater search in
+                // `clamp_to_next_breakpoint`; guarded so a breakpoint at
+                // the current time can never spin a zero-length step.
+                break;
+            }
+            schedule.push(WindowStep {
+                target,
+                time_step: h,
+                emit: target == output_time,
+            });
+            t_prev = target;
+        }
+    }
+    schedule
 }
 
 impl Waveform {
@@ -1848,13 +1916,12 @@ impl Circuit {
         if steps == 0 || steps > 10_000_000 {
             return Err(invalid("transient step count is out of range"));
         }
-        let mut x_prev = self.operating_point()?.x();
+        let x_prev = self.operating_point()?.x();
         // Verilog-A dynamic-operator state at the operating point: ddt starts
         // from the operating-point charge, idt from zero.
         let initial = vec![None; self.elements.len()];
-        let mut committed = self.verilog_a_dynamics(&x_prev, &initial, None)?;
+        let committed = self.verilog_a_dynamics(&x_prev, &initial, None)?;
         let mut times = vec![0.0];
-        let mut iterations = 0usize;
         let mut traces: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for name in &self.node_names {
             traces.insert(name.clone(), vec![0.0]);
@@ -1864,43 +1931,144 @@ impl Circuit {
             traces.get_mut(name).unwrap()[0] = if index == 0 { 0.0 } else { x_prev[index - 1] };
         }
 
-        // Source breakpoints (PWL kinks, pulse edges) inside `(0, stop_time]`.
-        // Integration steps land exactly on the next breakpoint (strictly
-        // after the current time, and only when that shortens the step), so
-        // no step straddles a kink or an edge.
+        // Source breakpoints (PWL kinks, pulse edges) inside `(0, stop_time]`,
+        // subdivided into the precomputed schedule by
+        // `fixed_window_schedule`: integration steps land exactly on the next
+        // breakpoint (strictly after the current time, and only when that
+        // shortens the step), so no step straddles a kink or an edge, while
+        // samples are still emitted exactly at the fixed-step output points
+        // `output_time = step * time_step`, on the same axis as a run without
+        // breakpoints (behavior-preserving extraction into `integrate_window`).
         let breakpoints = self.source_breakpoints_until(stop_time);
-        let mut t_prev = 0.0f64;
-        for step in 1..=steps {
-            let output_time = step as f64 * time_step;
-            // Integrate up to this output point, subdividing at any source
-            // breakpoint inside the interval. The shortened steps are
-            // internal integration steps only: samples are still emitted
-            // exactly at the fixed-step output points
-            // `output_time = step * time_step`, on the same axis as a run
-            // without breakpoints.
-            while t_prev < output_time {
-                let target = clamp_to_next_breakpoint(t_prev, output_time, &breakpoints);
-                let h = target - t_prev;
-                if h.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    // Unreachable through the strictly-greater search in
-                    // `clamp_to_next_breakpoint`; guarded so a breakpoint
-                    // at the current time can never spin a zero-length step.
-                    break;
+        let output_times: Vec<f64> = (1..=steps).map(|step| step as f64 * time_step).collect();
+        let schedule = fixed_window_schedule(0.0, &output_times, &breakpoints);
+        let node_names = &self.node_names;
+        let outcome = self.integrate_window(
+            &x_prev,
+            &committed,
+            &schedule,
+            // Asymmetry (documented, deliberately not changed this slice):
+            // fixed-step transient numerics are pinned byte-identically, so
+            // this path passes the default accuracy and its robust step keeps
+            // hardcoding that default internally; a caller's accuracy mode
+            // does not reach fixed-step solves. PSS threads its caller's
+            // accuracy explicitly into its direct inner solves instead.
+            AccuracyMode::default(),
+            WindowNumerics::LegacyRobust,
+            |target, x| {
+                times.push(target);
+                for (index, name) in node_names.iter().enumerate() {
+                    let value = if index == 0 { 0.0 } else { x[index - 1] };
+                    traces.get_mut(name).unwrap().push(value);
                 }
-                let (solution, spent) =
-                    self.robust_transient_step(&x_prev, &committed, target, h)?;
-                iterations += spent;
-                x_prev = solution.x();
-                committed = self.verilog_a_dynamics(&x_prev, &committed, Some(h))?;
-                t_prev = target;
-            }
-            times.push(output_time);
-            for (index, name) in self.node_names.iter().enumerate() {
-                let value = if index == 0 { 0.0 } else { x_prev[index - 1] };
-                traces.get_mut(name).unwrap().push(value);
+            },
+        )?;
+        Ok((TransientSolution { times, traces }, outcome.iterations))
+    }
+
+    /// Integrates one precomputed fixed-step window: every step of
+    /// `schedule` in order, committing Verilog-A dynamic state after each
+    /// accepted step and calling `emit(target, x)` at the steps flagged for
+    /// emission (the output points; breakpoint-subdivision steps inside an
+    /// output interval are not emitted).
+    ///
+    /// Shared by the fixed-step transient ([`WindowNumerics::LegacyRobust`],
+    /// behavior-preserving: the gmin-ladder robust step, whose internal
+    /// accuracy stays the historical default regardless of the `accuracy`
+    /// argument) and by the PSS period map
+    /// ([`WindowNumerics::Direct`]: one direct Newton solve per step under
+    /// `accuracy`, no gmin ladder, so the map is a deterministic function of
+    /// its starting point). Returns the final unknown vector, the committed
+    /// Verilog-A state, the total Newton iterations, and the branch scales
+    /// captured at the final step (empty on the legacy path).
+    fn integrate_window<F>(
+        &self,
+        x_start: &[f64],
+        committed_start: &[Option<BTreeMap<veriloga::Position, f64>>],
+        schedule: &[WindowStep],
+        accuracy: AccuracyMode,
+        numerics: WindowNumerics,
+        mut emit: F,
+    ) -> Result<WindowOutcome, SimError>
+    where
+        F: FnMut(f64, &[f64]),
+    {
+        let mut x_prev = x_start.to_vec();
+        let mut committed = committed_start.to_vec();
+        let mut iterations = 0usize;
+        let mut branch_scales: Vec<f64> = Vec::new();
+        for step in schedule {
+            let (solution, spent, scales) = match numerics {
+                WindowNumerics::LegacyRobust => {
+                    let (solution, spent) = self.robust_transient_step(
+                        &x_prev,
+                        &committed,
+                        step.target,
+                        step.time_step,
+                    )?;
+                    (solution, spent, Vec::new())
+                }
+                WindowNumerics::Direct => self.direct_transient_step(
+                    &x_prev,
+                    &committed,
+                    step.target,
+                    step.time_step,
+                    accuracy,
+                )?,
+            };
+            iterations += spent;
+            branch_scales = scales;
+            x_prev = solution.x();
+            committed = self.verilog_a_dynamics(&x_prev, &committed, Some(step.time_step))?;
+            if step.emit {
+                emit(step.target, &x_prev);
             }
         }
-        Ok((TransientSolution { times, traces }, iterations))
+        Ok(WindowOutcome {
+            x: x_prev,
+            committed,
+            iterations,
+            branch_scales,
+        })
+    }
+
+    /// One transient step by a single direct Newton solve under `accuracy`
+    /// (no gmin ladder), for the PSS period map. A failure aborts the period
+    /// evaluation with a named error carrying the step's target time and
+    /// size, because a trajectory-dependent retry would make the shooting
+    /// map nonsmooth.
+    fn direct_transient_step(
+        &self,
+        previous: &[f64],
+        committed: &[Option<BTreeMap<veriloga::Position, f64>>],
+        time: f64,
+        time_step: f64,
+        accuracy: AccuracyMode,
+    ) -> Result<(Solution, usize, Vec<f64>), SimError> {
+        let transient = TransientState {
+            time_step,
+            committed,
+            previous,
+        };
+        let attempt = self.newton_with_accuracy(
+            previous.to_vec(),
+            Some(time),
+            1.0,
+            GMIN,
+            accuracy,
+            Some(&transient),
+            |system, iteration| {
+                self.stamp_transient_companions(system, previous, time_step, iteration)
+            },
+        );
+        let iterations = attempt.iterations;
+        let branch_scales = attempt.branch_scales;
+        match attempt.solution {
+            Ok(solution) => Ok((solution, iterations, branch_scales)),
+            Err(error) => Err(invalid(format!(
+                "PSS inner step failed at t = {time:e} s with step h = {time_step:e} s: {error}"
+            ))),
+        }
     }
 
     /// One transient step with the same continuation ladder as the DC
@@ -2083,6 +2251,7 @@ impl Circuit {
             return NewtonAttempt {
                 solution: Err(invalid("initial solution has the wrong size")),
                 iterations: 0,
+                branch_scales: Vec::new(),
             };
         }
         let mut x = initial;
@@ -2101,12 +2270,14 @@ impl Circuit {
                 return NewtonAttempt {
                     solution: Err(error),
                     iterations: iteration,
+                    branch_scales: Vec::new(),
                 };
             }
             if let Err(error) = extra(&mut system, iteration) {
                 return NewtonAttempt {
                     solution: Err(error),
                     iterations: iteration,
+                    branch_scales: Vec::new(),
                 };
             }
             // gmin: a shunt keeps floating nodes solvable, as in SPICE.
@@ -2119,6 +2290,7 @@ impl Circuit {
                     return NewtonAttempt {
                         solution: Err(SimError(message)),
                         iterations: iteration,
+                        branch_scales: Vec::new(),
                     };
                 }
             };
@@ -2179,6 +2351,7 @@ impl Circuit {
                 return NewtonAttempt {
                     solution: Ok(self.solution(x)),
                     iterations: iteration + 1,
+                    branch_scales,
                 };
             }
         }
@@ -2189,6 +2362,7 @@ impl Circuit {
                 settings.max_iterations
             ))),
             iterations: settings.max_iterations,
+            branch_scales: Vec::new(),
         }
     }
 
@@ -2708,9 +2882,16 @@ struct RealSystem {
 
 /// Outcome of one Newton solve: the accepted solution or the error, plus the
 /// number of iterations spent.
+///
+/// `branch_scales` is the KCL row term scale of every unknown captured at the
+/// converging iteration (zero for node voltages, the row scale for branch
+/// currents; see the scale computation in `newton_with_accuracy`). It is empty
+/// on failure. The PSS outer iteration threads the final step's scales into
+/// its branch tolerance; the legacy transient paths ignore the field.
 struct NewtonAttempt {
     solution: Result<Solution, SimError>,
     iterations: usize,
+    branch_scales: Vec<f64>,
 }
 
 impl RealSystem {

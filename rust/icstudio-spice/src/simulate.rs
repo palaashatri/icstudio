@@ -27,8 +27,9 @@ use icstudio_schematic::{
 };
 
 use crate::{
-    AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, SimError,
-    SolverKind, TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
+    AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, PssOptions,
+    SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
+    from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -73,6 +74,13 @@ pub enum Analysis {
         /// Last simulated time in seconds.
         stop_time: f64,
     },
+    /// Periodic steady state (driven shooting PSS) over one stimulus period.
+    Pss {
+        /// Stimulus period in seconds.
+        period: f64,
+        /// Fixed integration step in seconds within the period.
+        time_step: f64,
+    },
     /// Small-signal AC sweep, logarithmically spaced.
     Ac {
         /// First frequency in hertz.
@@ -105,6 +113,7 @@ impl Analysis {
             Analysis::Op => "op",
             Analysis::Dc { .. } => "dc",
             Analysis::Tran { .. } => "tran",
+            Analysis::Pss { .. } => "pss",
             Analysis::Ac { .. } => "ac",
             Analysis::Noise { .. } => "noise",
         }
@@ -132,6 +141,11 @@ impl Analysis {
                 "analysis: tran time-step={} stop-time={}\n",
                 canonical_number(*time_step),
                 canonical_number(*stop_time)
+            ),
+            Analysis::Pss { period, time_step } => format!(
+                "analysis: pss period={} time-step={}\n",
+                canonical_number(*period),
+                canonical_number(*time_step)
             ),
             Analysis::Ac {
                 start_frequency,
@@ -338,6 +352,11 @@ impl SimulationRequest {
                 stop_time,
             },
         )
+    }
+
+    /// A periodic-steady-state (driven shooting PSS) request.
+    pub fn pss(schematic_name: impl Into<String>, period: f64, time_step: f64) -> Self {
+        Self::new(schematic_name, Analysis::Pss { period, time_step })
     }
 
     /// A noise-sweep request with the default output node and input source.
@@ -633,6 +652,23 @@ pub struct AdaptiveSummary {
 }
 
 /// Bounded, deterministic simulation summary shared by every caller.
+/// Bounded PSS counters of a periodic-steady-state run.
+///
+/// Only the period and the shooting counters are carried: no per-evaluation
+/// data leaves the engine through a summary (the waveform itself is in the
+/// sweep summary and, when persisted, in the result set).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PssSummary {
+    /// Stimulus period in seconds.
+    pub period: f64,
+    /// Accepted shooting Newton updates (warmup Picard sweeps excluded).
+    pub shooting_iterations: usize,
+    /// Period-map evaluations spent.
+    pub period_evaluations: usize,
+    /// Final weighted residual ratio (at most one on convergence).
+    pub residual_ratio: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationSummary {
     analysis: String,
@@ -641,6 +677,7 @@ pub struct SimulationSummary {
     accuracy: AccuracyMode,
     solver: SolverKind,
     adaptive: Option<AdaptiveSummary>,
+    pss: Option<PssSummary>,
     iterations: usize,
     converged: bool,
     warning: Option<String>,
@@ -651,7 +688,7 @@ pub struct SimulationSummary {
 }
 
 impl SimulationSummary {
-    /// Analysis name (`op`, `dc`, `tran`, `ac`, or `noise`).
+    /// Analysis name (`op`, `dc`, `tran`, `pss`, `ac`, or `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -679,6 +716,11 @@ impl SimulationSummary {
     /// Adaptive LTE counters, for an adaptive transient run only.
     pub fn adaptive(&self) -> Option<&AdaptiveSummary> {
         self.adaptive.as_ref()
+    }
+
+    /// PSS shooting counters, for a periodic-steady-state run only.
+    pub fn pss(&self) -> Option<&PssSummary> {
+        self.pss.as_ref()
     }
 
     /// Newton iterations spent by the analysis (the operating-point solve for
@@ -790,10 +832,22 @@ impl SimulationSummary {
                     ),
                     None => String::new(),
                 };
+                // Emitted only for PSS runs, so every legacy summary JSON
+                // stays byte-identical.
+                let pss = match &self.pss {
+                    Some(pss) => format!(
+                        ",\"pss\":{{\"period\":{},\"shootingIterations\":{},\"periodEvaluations\":{},\"residualRatio\":{}}}",
+                        format_voltage(pss.period),
+                        pss.shooting_iterations,
+                        pss.period_evaluations,
+                        format_voltage(pss.residual_ratio)
+                    ),
+                    None => String::new(),
+                };
                 let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
                 format!(
                     "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
-\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{noise},\"signals\":[{}]{persisted}}}",
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{noise},\"signals\":[{}]{persisted}}}",
                     escape(&self.analysis),
                     escape(&self.run_id),
                     sweep.points,
@@ -1720,6 +1774,7 @@ fn run_bound(
         accuracy,
         solver,
         adaptive: None,
+        pss: None,
         iterations: 0,
         converged: true,
         warning: None,
@@ -1873,6 +1928,35 @@ fn run_bound(
                     circuit.transient_with_iterations(*time_step, *stop_time)?;
                 summary.iterations = iterations;
                 waveforms
+            };
+            summary.sweep = Some(transient_summary(&waveforms));
+            if persist {
+                stored = Some(waveforms.result_set(manifest.clone())?);
+            }
+        }
+        Analysis::Pss { period, time_step } => {
+            // Driven shooting PSS with the library defaults for the budgets
+            // and warmup; the run's accuracy mode threads into every inner
+            // solve. The solution converts to a transient-shaped waveform
+            // set over its phase-relative period axis, so the summary and
+            // the persisted result set (manifest analysis `pss`, via
+            // `analysis.name()`) share the tran path.
+            let options = PssOptions {
+                period: *period,
+                time_step: *time_step,
+                ..PssOptions::default()
+            };
+            let solution = circuit.periodic_steady_state(&options, accuracy)?;
+            summary.iterations = solution.newton_iterations;
+            summary.pss = Some(PssSummary {
+                period: solution.period,
+                shooting_iterations: solution.shooting_iterations,
+                period_evaluations: solution.period_evaluations,
+                residual_ratio: solution.residual_ratio,
+            });
+            let waveforms = TransientSolution {
+                times: solution.times,
+                traces: solution.traces,
             };
             summary.sweep = Some(transient_summary(&waveforms));
             if persist {
