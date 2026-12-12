@@ -159,25 +159,29 @@
 //! `gds_datatype` equal to the zero-based position in that order.
 //!
 //! An attached technology can also refine an existing router stack without
-//! replacing it: [`LefLibrary::preferred_directions_for_stack`] and
-//! [`LefLibrary::via_sizes_for_stack`] map each stack `(gds_layer,
+//! replacing it: [`LefLibrary::preferred_directions_for_stack`],
+//! [`LefLibrary::via_sizes_for_stack`],
+//! [`LefLibrary::widths_for_stack`] and
+//! [`LefLibrary::clearances_for_stack`] map each stack `(gds_layer,
 //! gds_datatype)` pair to a LEF layer by the same included-order numbering
 //! (MASTERSLICE layers excluded before indexing), requiring an exact pair
-//! match. Results are aligned with the stack (directions) and with its
-//! adjacent `windows(2)` pairs (via sizes), with `None` wherever no LEF
-//! evidence applies so the surface keeps its synthesized value. Direction
-//! evidence is only routed `DIRECTION HORIZONTAL`/`VERTICAL` (case-insensitive;
-//! absent, `ANY` and other tokens yield `None`) and is a soft preference
-//! only — the router penalizes moving against it, it does not forbid such
-//! moves. Via evidence is the first qualifying `VIA` in file order: one with
-//! a rect on each endpoint layer and a rect on a `CUT` layer, sized by the
-//! largest scaled `CUT`-rect extent. Spacing, width, grid and via cost are
-//! NOT derived from LEF for the router (it offers no honest source for the
-//! router's typed values); surfaces keep those as they synthesize them today
-//! in the router methods above. The only spacing/width derivation in this
-//! module is the explicit, opt-in [`LefLibrary::drc_deck_text`] base-rule
-//! generator documented below, which surfaces must call deliberately; it
-//! does not feed the router helpers. The exact-pair mapping reduces
+//! match. Results are aligned with the stack (directions, widths and
+//! clearances) and with its adjacent `windows(2)` pairs (via sizes), with
+//! `None` wherever no LEF evidence applies so the surface keeps its
+//! synthesized value. Direction evidence is only routed `DIRECTION
+//! HORIZONTAL`/`VERTICAL` (case-insensitive; absent, `ANY` and other tokens
+//! yield `None`) and is a soft preference only — the router penalizes moving
+//! against it, it does not forbid such moves. Via evidence is the first
+//! qualifying `VIA` in file order: one with a rect on each endpoint layer
+//! and a rect on a `CUT` layer, sized by the largest scaled `CUT`-rect
+//! extent. Width and clearance evidence is the routed layer's LEF `WIDTH`
+//! resp. `SPACING` minimum, scaled to DBU by a caller-supplied
+//! `dbu_per_micron` (see those methods for the minima assertion this
+//! entails); grid and via cost are still NOT derived from LEF for the
+//! router, and surfaces keep those as they synthesize them today. The
+//! explicit, opt-in [`LefLibrary::drc_deck_text`] base-rule generator
+//! documented below remains separate and does not feed the router helpers.
+//! The exact-pair mapping reduces
 //! mislabelling but cannot eliminate it: a coincidental
 //! foreign-layout pair such as `(1, 0)` can match a LEF layer it does not
 //! denote, so these overrides are truthful only under DEF-import provenance
@@ -249,12 +253,12 @@
 //! silent omission; a deck with zero surviving rules is likewise an error,
 //! never a header-only deck.
 //!
-//! Deriving these DRC base rules does not change the router position
-//! above: router spacing, width, grid and via-cost values are still NOT
-//! derived from LEF. This generator is a pure, explicit opt-in surface —
-//! no router helper or technology view calls it — and CLI/MCP surfaces
-//! must invoke it deliberately (a later slice) rather than receiving it
-//! automatically.
+//! Deriving these DRC base rules does not itself feed the router: this
+//! generator is a pure, explicit opt-in surface — no router helper or
+//! technology view calls it — and CLI/MCP surfaces must invoke it
+//! deliberately (a later slice) rather than receiving it automatically.
+//! (The separate router width/clearance helpers above read `WIDTH`/
+//! `SPACING` directly; grid and via-cost values remain NOT derived.)
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1510,7 +1514,7 @@ impl LefLibrary {
     /// endpoint, or with no qualifying via, are `None`, so the surface
     /// synthesizes the via size as it does today. This method does not derive
     /// spacing, width, grid or via cost from LEF; surfaces keep their typed
-    /// values for those.
+    /// values for those (width/clearance have their own helpers below).
     pub fn via_sizes_for_stack(&self, stack: &[(u16, u16)]) -> Vec<Option<i64>> {
         stack
             .windows(2)
@@ -1532,6 +1536,96 @@ impl LefLibrary {
                         })
                 })?;
                 self.via_cut_size_dbu(via)
+            })
+            .collect()
+    }
+
+    /// Per-layer wire-width overrides (DBU) for a router stack of
+    /// `(gds_layer, gds_datatype)` pairs, aligned positionally with `stack`
+    /// (duplicate pairs are resolved per position; an empty stack yields an
+    /// empty vector).
+    ///
+    /// Numbering and the exact-pair caveat are those of
+    /// [`Self::preferred_directions_for_stack`] (MASTERSLICE excluded before
+    /// indexing, exact pair match; see that method for the mislabelling
+    /// caveat, which applies identically here). The entry is `Some` only
+    /// for a pair mapping to a `ROUTING` layer with a present `WIDTH` that
+    /// scales (nearest DBU, as `scale_microns`, at the caller-supplied
+    /// `dbu_per_micron`) to a positive DBU value; unmapped pairs,
+    /// wrong-datatype pairs, CUT layers and absent fields are `None`, so
+    /// the surface keeps its global/synthesized width for those entries.
+    ///
+    /// Minima assertion: LEF `WIDTH` is a minimum (public LEF semantics,
+    /// the same assertion as [`Self::drc_deck_text`]); using it as the
+    /// emitted router wire width asserts that minimum is the intended
+    /// width for this layer, and the value retained here is only that base
+    /// minimum. A present field scaling to `0` (exactly zero or below half
+    /// a DBU), a negative (hand-built models only; the parser rejects
+    /// them), a non-finite or out-of-`i64` scaled value (unscalable, as in
+    /// [`Self::via_sizes_for_stack`]), or a non-positive `dbu_per_micron`
+    /// all yield `None` rather than an invalid or mis-scaled override.
+    pub fn widths_for_stack(&self, stack: &[(u16, u16)], dbu_per_micron: i64) -> Vec<Option<i64>> {
+        stack
+            .iter()
+            .map(|&pair| {
+                let layer = self.included_layer_for_gds_pair(pair)?;
+                if layer.layer_type != LefLayerType::Routing {
+                    return None;
+                }
+                scaled_positive_dbu(
+                    layer.width,
+                    dbu_per_micron,
+                    &format!("WIDTH of LEF layer '{}'", layer.name),
+                )
+            })
+            .collect()
+    }
+
+    /// Per-layer clearance overrides (DBU) for a router stack of
+    /// `(gds_layer, gds_datatype)` pairs, aligned positionally with `stack`
+    /// (duplicate pairs are resolved per position; an empty stack yields an
+    /// empty vector).
+    ///
+    /// Numbering and the exact-pair caveat are those of
+    /// [`Self::preferred_directions_for_stack`] (MASTERSLICE excluded before
+    /// indexing, exact pair match; see that method for the mislabelling
+    /// caveat, which applies identically here). The entry is `Some` only
+    /// for a pair mapping to a `ROUTING` layer with a present `SPACING`
+    /// that scales (nearest DBU, as `scale_microns`, at the
+    /// caller-supplied `dbu_per_micron`) to a positive DBU value;
+    /// unmapped pairs, wrong-datatype pairs, CUT layers and absent fields
+    /// are `None`, so the surface keeps its global/synthesized clearance
+    /// for those entries.
+    ///
+    /// Minima assertion: LEF `SPACING` is a same-layer minimum (public LEF
+    /// semantics, the same assertion as [`Self::drc_deck_text`]); using it
+    /// as the router's edge-to-edge track clearance asserts that base
+    /// minimum is the intended clearance, and the value retained here is
+    /// only that base minimum — spacing tables and conditional/contextual
+    /// spacing are not represented. A present field scaling to `0`
+    /// (exactly zero or below half a DBU) yields `None`, not `Some(0)`, so
+    /// the global fallback applies; likewise a negative (hand-built models
+    /// only; the parser rejects them), a non-finite or out-of-`i64` scaled
+    /// value (unscalable, as in [`Self::via_sizes_for_stack`]), or a
+    /// non-positive `dbu_per_micron` all yield `None` rather than an
+    /// invalid or mis-scaled override.
+    pub fn clearances_for_stack(
+        &self,
+        stack: &[(u16, u16)],
+        dbu_per_micron: i64,
+    ) -> Vec<Option<i64>> {
+        stack
+            .iter()
+            .map(|&pair| {
+                let layer = self.included_layer_for_gds_pair(pair)?;
+                if layer.layer_type != LefLayerType::Routing {
+                    return None;
+                }
+                scaled_positive_dbu(
+                    layer.spacing,
+                    dbu_per_micron,
+                    &format!("SPACING of LEF layer '{}'", layer.name),
+                )
             })
             .collect()
     }
@@ -2732,6 +2826,22 @@ fn is_usable_drc_deck_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// Scale an optional LEF `WIDTH`/`SPACING` field for the router stack
+/// helpers: `Some(scaled)` only when the field is present, `dbu_per_micron`
+/// is positive, scaling succeeds (overflow/non-finite failures are `None`,
+/// mirroring the via-size helper's `.ok()` precedent), and the result is
+/// strictly positive. Zero (including sub-half-DBU rounding), negative
+/// values (possible only in hand-built models; the parser rejects them)
+/// and absent fields are all `None`.
+fn scaled_positive_dbu(value: Option<f64>, dbu_per_micron: i64, context: &str) -> Option<i64> {
+    let value = value?;
+    if dbu_per_micron <= 0 {
+        return None;
+    }
+    let scaled = scale_microns(value, dbu_per_micron, context).ok()?;
+    (scaled > 0).then_some(scaled)
+}
+
 /// Scale one `WIDTH`/`SPACING` field for [`LefLibrary::drc_deck_text`].
 /// Negative fields are named errors (as the writers reject them); the
 /// `scale_microns` rounding then applies, so a positive sub-half-DBU value
@@ -3753,6 +3863,120 @@ END metal2
         assert_eq!(
             lef.via_sizes_for_stack(&[(1, 0)]),
             Vec::<Option<i64>>::new()
+        );
+        assert_eq!(lef.widths_for_stack(&[], 2000), Vec::<Option<i64>>::new());
+        assert_eq!(
+            lef.clearances_for_stack(&[], 2000),
+            Vec::<Option<i64>>::new()
+        );
+        assert_eq!(lef.widths_for_stack(&[(1, 0)], 2000), vec![Some(400)]);
+        assert_eq!(lef.clearances_for_stack(&[(1, 0)], 2000), vec![Some(400)]);
+    }
+
+    #[test]
+    fn lef_stack_widths_and_clearances_exact_scaled_routing_only() {
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        // metal1/metal2/metal3 declare WIDTH/SPACING 0.20 um; at the
+        // caller's 2000 DBU/um that is 400 DBU. metal4/metal5/metal6
+        // declare neither field, so they are None (surface fallback).
+        let stack = [(1, 0), (3, 2), (5, 4), (6, 5), (7, 6), (8, 7)];
+        assert_eq!(
+            lef.widths_for_stack(&stack, 2000),
+            vec![Some(400), Some(400), Some(400), None, None, None]
+        );
+        assert_eq!(
+            lef.clearances_for_stack(&stack, 2000),
+            vec![Some(400), Some(400), Some(400), None, None, None]
+        );
+        // Scaling uses the caller-supplied DBU/um, not the LEF UNITS value.
+        assert_eq!(
+            lef.widths_for_stack(&stack, 1000),
+            vec![Some(200), Some(200), Some(200), None, None, None]
+        );
+        assert_eq!(lef.clearances_for_stack(&[(5, 4)], 1000), vec![Some(200)]);
+        // Exact-pair match only: (1, 1)/(3, 0) have the wrong datatype;
+        // (2, 1) maps to the CUT layer via1, whose WIDTH/SPACING never
+        // qualify; the rest map to nothing.
+        let unmatched = [(1, 1), (3, 0), (2, 1), (99, 98), (0, 0)];
+        assert_eq!(
+            lef.widths_for_stack(&unmatched, 2000),
+            vec![None, None, None, None, None]
+        );
+        assert_eq!(
+            lef.clearances_for_stack(&unmatched, 2000),
+            vec![None, None, None, None, None]
+        );
+        // Duplicate pairs resolve positionally.
+        assert_eq!(
+            lef.widths_for_stack(&[(1, 0), (1, 0)], 2000),
+            vec![Some(400), Some(400)]
+        );
+    }
+
+    #[test]
+    fn lef_stack_widths_clearances_zero_omitted_overflow_and_bad_dbu_none() {
+        let lef = parse_lef(
+            "LAYER m1\n TYPE ROUTING ;\n WIDTH 0 ;\n SPACING 0 ;\nEND m1\n\
+             LAYER m2\n TYPE ROUTING ;\n WIDTH 0.0004 ;\n SPACING 0.0004 ;\nEND m2\n\
+             LAYER m3\n TYPE ROUTING ;\n WIDTH 0.25 ;\n SPACING 0.5 ;\nEND m3\n\
+             LAYER m4\n TYPE ROUTING ;\nEND m4\n",
+        )
+        .unwrap();
+        let stack = [(1, 0), (2, 1), (3, 2), (4, 3)];
+        // m1 is exactly zero and m2 rounds to zero at 1000 DBU/um
+        // (0.4 DBU): both are None, never Some(0). m4 omits the fields.
+        assert_eq!(
+            lef.widths_for_stack(&stack, 1000),
+            vec![None, None, Some(250), None]
+        );
+        assert_eq!(
+            lef.clearances_for_stack(&stack, 1000),
+            vec![None, None, Some(500), None]
+        );
+        // A non-positive caller DBU/um scales nothing (documented None).
+        assert_eq!(
+            lef.widths_for_stack(&stack, 0),
+            vec![None, None, None, None]
+        );
+        assert_eq!(
+            lef.clearances_for_stack(&stack, -1000),
+            vec![None, None, None, None]
+        );
+        // Unscalable (overflow) and negative hand-built fields are None,
+        // mirroring the via-size helper's precedent.
+        let mut bad = lef.clone();
+        bad.layers[2].width = Some(1e30);
+        bad.layers[2].spacing = Some(f64::INFINITY);
+        assert_eq!(bad.widths_for_stack(&stack, 1000)[2], None);
+        assert_eq!(bad.clearances_for_stack(&stack, 1000)[2], None);
+        bad.layers[2].width = Some(-1.0);
+        bad.layers[2].spacing = Some(-1.0);
+        assert_eq!(bad.widths_for_stack(&stack, 1000)[2], None);
+        assert_eq!(bad.clearances_for_stack(&stack, 1000)[2], None);
+    }
+
+    #[test]
+    fn lef_stack_widths_clearances_masterslice_does_not_shift_indices() {
+        // LEF_STACK_SAMPLE declares MASTERSLICE first, yet metal1 is (1, 0).
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        assert_eq!(lef.widths_for_stack(&[(1, 0)], 2000), vec![Some(400)]);
+
+        // MASTERSLICE between routing layers does not shift later indices:
+        // metal2 is (2, 1), not the (3, 2) it would have if OVERLAP counted.
+        let lef = parse_lef(
+            "LAYER metal1\n TYPE ROUTING ;\n WIDTH 0.10 ;\n SPACING 0.20 ;\nEND metal1\n\
+             LAYER OVERLAP\n TYPE MASTERSLICE ;\nEND OVERLAP\n\
+             LAYER metal2\n TYPE ROUTING ;\n WIDTH 0.30 ;\n SPACING 0.40 ;\nEND metal2\n",
+        )
+        .unwrap();
+        let stack = [(1, 0), (2, 1), (3, 2)];
+        assert_eq!(
+            lef.widths_for_stack(&stack, 1000),
+            vec![Some(100), Some(300), None]
+        );
+        assert_eq!(
+            lef.clearances_for_stack(&stack, 1000),
+            vec![Some(200), Some(400), None]
         );
     }
 

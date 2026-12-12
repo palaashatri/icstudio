@@ -13,12 +13,20 @@
 //!   [`RouterError::OffGrid`] names the offending point otherwise.
 //! - Moves are single-grid Manhattan steps, so every coordinate stays an
 //!   integer number of DBU.
-//! - A wire is the lattice centerline drawn with [`RouterOptions::width`].
-//!   Clearance is edge-to-edge: a wire edge must stay at least
-//!   [`RouterOptions::clearance`] DBU from any obstacle edge, so the
-//!   centerline keeps `clearance + ceil(width / 2)` DBU from solid obstacles.
-//!   The test is Euclidean on the centerline segment, which is exact for
-//!   axis-aligned wires except at diagonal corners where it is conservative.
+//! - A wire is the lattice centerline drawn with its layer's effective
+//!   width: [`RoutingLayer::width`] when set, else [`RouterOptions::width`].
+//!   Clearance is edge-to-edge: a wire edge must stay at least its layer's
+//!   effective clearance ([`RoutingLayer::clearance`] when set, else
+//!   [`RouterOptions::clearance`]) DBU from any obstacle edge, so the
+//!   centerline keeps `effective_clearance + ceil(effective_width / 2)` DBU
+//!   from solid obstacles on that layer. The test is Euclidean on the
+//!   centerline segment, which is exact for axis-aligned wires except at
+//!   diagonal corners where it is conservative. With no per-layer overrides
+//!   every layer's effective margin is the legacy global one, so geometry is
+//!   byte-identical to the pre-override router. Per-layer clearance applies
+//!   to this track-to-obstacle/step geometry only (including the terminal
+//!   check on the terminal layer); via sites keep using
+//!   [`ViaSpec::spacing`], which no override changes.
 //! - Obstacles are the cell shapes on each routing layer (any datatype) plus
 //!   the existing routing of other nets on that layer. Rectangles are exact;
 //!   path segments are expanded by half their width; polygons are
@@ -73,7 +81,9 @@
 //! rip-up iteration:
 //!
 //! 1. computes the failed net's *search region*: the bounding box of its
-//!    terminals expanded by `grid + (clearance + ceil(width / 2))`;
+//!    terminals expanded by `grid + max_layer_margin`, the largest effective
+//!    per-layer margin (`clearance + ceil(width / 2)` for that layer, which
+//!    is the global margin on every layer when no overrides are set);
 //! 2. picks the single lowest-priority (highest-index) routed net whose
 //!    emitted shapes' bounding boxes intersect that region;
 //! 3. rips it up, retries the failed net, then reroutes the ripped net.
@@ -122,6 +132,18 @@ pub struct RoutingLayer {
     pub datatype: u16,
     /// Direction that costs no preference penalty.
     pub preferred_direction: PreferredDirection,
+    /// Per-layer wire width in DBU for emitted track segments on this layer.
+    /// `None` uses [`RouterOptions::width`]. `Some` must be positive; an
+    /// override changes only the emitted [`Geometry::Path`] width and this
+    /// layer's centerline margin (`ceil(width / 2)`), never via squares,
+    /// which keep [`ViaSpec::size`].
+    pub width: Option<i64>,
+    /// Per-layer edge-to-edge clearance in DBU for track steps on this
+    /// layer (and for the terminal check when this is the terminal layer).
+    /// `None` uses [`RouterOptions::clearance`]. `Some` must be
+    /// non-negative. This applies to track-to-obstacle geometry only; via
+    /// sites keep using [`ViaSpec::spacing`] unchanged.
+    pub clearance: Option<i64>,
 }
 
 /// Via connecting two layers of the stack.
@@ -158,9 +180,11 @@ pub struct RouterOptions {
     pub via_cost: i64,
     /// Routing lattice pitch in database units. Must be positive.
     pub grid: i64,
-    /// Wire width in database units. Must be non-negative.
+    /// Wire width in database units for layers whose
+    /// [`RoutingLayer::width`] is `None`. Must be non-negative.
     pub width: i64,
-    /// Edge-to-edge clearance in database units. Must be non-negative.
+    /// Edge-to-edge clearance in database units for layers whose
+    /// [`RoutingLayer::clearance`] is `None`. Must be non-negative.
     pub clearance: i64,
     /// Extra A* cost, counted in grid steps, for every direction change.
     /// Must be non-negative.
@@ -172,8 +196,10 @@ pub struct RouterOptions {
 }
 
 impl RouterOptions {
-    /// Validate the options and return the centerline-to-obstacle margin
-    /// `clearance + ceil(width / 2)`.
+    /// Validate the global options and return the global
+    /// centerline-to-obstacle margin `clearance + ceil(width / 2)` (the
+    /// fallback every layer without overrides uses; see
+    /// [`Self::layer_margins`]).
     fn margin(&self) -> Result<i64, RouterError> {
         if self.grid <= 0 {
             return Err(RouterError::InvalidOptions(format!(
@@ -213,6 +239,8 @@ impl RouterOptions {
                 layer: self.layer,
                 datatype: self.datatype,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             }]
         } else {
             self.layers.clone()
@@ -223,6 +251,22 @@ impl RouterOptions {
                 return Err(RouterError::InvalidOptions(format!(
                     "duplicate routing layer {}",
                     entry.layer
+                )));
+            }
+            if let Some(width) = entry.width
+                && width <= 0
+            {
+                return Err(RouterError::InvalidOptions(format!(
+                    "layer {} width must be positive, found {}",
+                    entry.layer, width
+                )));
+            }
+            if let Some(clearance) = entry.clearance
+                && clearance < 0
+            {
+                return Err(RouterError::InvalidOptions(format!(
+                    "layer {} clearance must be non-negative, found {}",
+                    entry.layer, clearance
                 )));
             }
         }
@@ -271,6 +315,28 @@ impl RouterOptions {
             }
         }
         Ok(stack)
+    }
+
+    /// Effective centerline-to-obstacle margin per stack layer, aligned
+    /// positionally with `stack`: each layer's effective clearance plus
+    /// `ceil(effective_width / 2)`, where a `None` override falls back to
+    /// the global [`Self::width`]/[`Self::clearance`]. With `None`
+    /// everywhere every entry equals [`Self::margin`]. A combination that
+    /// overflows `i64` is a named error for that layer.
+    fn layer_margins(&self, stack: &[RoutingLayer]) -> Result<Vec<i64>, RouterError> {
+        stack
+            .iter()
+            .map(|layer| {
+                let clearance = layer.clearance.unwrap_or(self.clearance);
+                let width = layer.width.unwrap_or(self.width);
+                clearance.checked_add(half_width(width)).ok_or_else(|| {
+                    RouterError::InvalidOptions(format!(
+                        "layer {} clearance + ceil(width / 2) overflows i64",
+                        layer.layer
+                    ))
+                })
+            })
+            .collect()
     }
 }
 
@@ -390,8 +456,9 @@ pub fn route_net(
     options: &RouterOptions,
     existing: &[Geometry],
 ) -> Result<RouteResult, RouterError> {
-    let margin = options.margin()?;
+    let _global_margin = options.margin()?;
     let stack = options.stack()?;
+    let margins = options.layer_margins(&stack)?;
     let mut extra: BTreeMap<u16, Vec<Rect>> = BTreeMap::new();
     if let Some(first) = stack.first() {
         for geometry in existing {
@@ -401,7 +468,7 @@ pub fn route_net(
                 .extend(geometry_rects(geometry));
         }
     }
-    route_one(cell, terminals, options, &stack, margin, &extra)
+    route_one(cell, terminals, options, &stack, &margins, &extra)
 }
 
 /// Route a batch of nets with rip-up and reroute.
@@ -425,10 +492,14 @@ pub fn route_nets(
     if nets.is_empty() {
         return outcome;
     }
-    let resolved = options
-        .margin()
-        .and_then(|margin| options.stack().map(|stack| (margin, stack)));
-    let (margin, stack) = match resolved {
+    let resolved = options.margin().and_then(|margin| {
+        options.stack().and_then(|stack| {
+            options
+                .layer_margins(&stack)
+                .map(|margins| (margin, stack, margins))
+        })
+    });
+    let (margin, stack, margins) = match resolved {
         Ok(value) => value,
         Err(reason) => {
             outcome.unrouted = (0..nets.len())
@@ -440,12 +511,15 @@ pub fn route_nets(
             return outcome;
         }
     };
+    // Rip-up victim search expands by the largest per-layer margin (the
+    // global margin when no overrides are set).
+    let search_margin = margins.iter().copied().max().unwrap_or(margin);
 
     let mut router = BatchRouter {
         cell,
         options,
         stack: &stack,
-        margin,
+        margins: &margins,
         routes: BTreeMap::new(),
         unrouted: BTreeMap::new(),
     };
@@ -464,7 +538,7 @@ pub fn route_nets(
         let Some(failed) = failed else {
             break;
         };
-        let region = search_region(&nets[failed], margin, options.grid);
+        let region = search_region(&nets[failed], search_margin, options.grid);
         let victim = router
             .routes
             .iter()
@@ -531,7 +605,7 @@ struct BatchRouter<'a> {
     cell: &'a LayoutCell,
     options: &'a RouterOptions,
     stack: &'a [RoutingLayer],
-    margin: i64,
+    margins: &'a [i64],
     routes: BTreeMap<usize, RouteResult>,
     unrouted: BTreeMap<usize, RouterError>,
 }
@@ -546,7 +620,7 @@ impl BatchRouter<'_> {
             terminals,
             self.options,
             self.stack,
-            self.margin,
+            self.margins,
             &extra,
         ) {
             Ok(route) => {
@@ -575,8 +649,9 @@ impl BatchRouter<'_> {
     }
 }
 
-/// Bounding box of the net's terminals expanded by the wire margin and one
-/// grid step, used to choose rip-up victims.
+/// Bounding box of the net's terminals expanded by `margin` (the largest
+/// effective per-layer margin) and one grid step, used to choose rip-up
+/// victims.
 fn search_region(terminals: &[(i64, i64)], margin: i64, grid: i64) -> Rect {
     let Some(first) = terminals.first() else {
         return Rect {
@@ -618,13 +693,14 @@ fn rects_overlap(a: &Rect, b: &Rect) -> bool {
     a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
 }
 
-/// Route one net on the given layer stack.
+/// Route one net on the given layer stack. `margins` is aligned positionally
+/// with `stack` (see [`RouterOptions::layer_margins`]).
 fn route_one(
     cell: &LayoutCell,
     terminals: &[(i64, i64)],
     options: &RouterOptions,
     stack: &[RoutingLayer],
-    margin: i64,
+    margins: &[i64],
     extra: &BTreeMap<u16, Vec<Rect>>,
 ) -> Result<RouteResult, RouterError> {
     if terminals.len() < 2 {
@@ -654,10 +730,13 @@ fn route_one(
         .expect("the effective stack always has at least one layer")
         .layer;
     if let Some(rects) = obstacles.get(&terminal_layer) {
+        // The terminal layer is stack index 0, so its margin is margins[0];
+        // a per-layer clearance/width on that layer governs this check.
+        let terminal_margin = margins[0];
         for &terminal in terminals {
             if rects
                 .iter()
-                .any(|rect| segment_too_close(terminal, terminal, rect, margin))
+                .any(|rect| segment_too_close(terminal, terminal, rect, terminal_margin))
             {
                 return Err(RouterError::BlockedTerminal { terminal });
             }
@@ -672,7 +751,7 @@ fn route_one(
         layers: stack,
         vias: &options.vias,
         obstacles: &obstacles,
-        margin,
+        margins,
         directional_preference: stack.len() > 1,
     };
     let mut tree: BTreeSet<LayeredPoint> = BTreeSet::new();
@@ -740,12 +819,14 @@ impl RouteAccumulator {
     }
 
     /// Split a layered lattice walk into maximal straight wire runs (one per
-    /// layer and direction) and via squares.
+    /// layer and direction) and via squares. `global_width` is the fallback
+    /// for layers without a [`RoutingLayer::width`] override; via squares
+    /// always use [`ViaSpec::size`].
     fn push_leg(
         &mut self,
         points: &[LayeredPoint],
         layers: &[RoutingLayer],
-        width: i64,
+        global_width: i64,
         vias: &[ViaSpec],
     ) {
         if points.len() < 2 {
@@ -757,7 +838,7 @@ impl RouteAccumulator {
             let (a, b) = (pair[0], pair[1]);
             if a.2 != b.2 {
                 if index > run_start {
-                    self.push_wire(&points[run_start..=index], layers, width);
+                    self.push_wire(&points[run_start..=index], layers, global_width);
                 }
                 let entered = layers[b.2];
                 let via_size = vias
@@ -777,7 +858,7 @@ impl RouteAccumulator {
                 if let Some(previous) = previous
                     && previous != direction
                 {
-                    self.push_wire(&points[run_start..=index], layers, width);
+                    self.push_wire(&points[run_start..=index], layers, global_width);
                     self.bends += 1;
                     run_start = index;
                 }
@@ -786,18 +867,21 @@ impl RouteAccumulator {
             }
         }
         if run_start < points.len() - 1 {
-            self.push_wire(&points[run_start..], layers, width);
+            self.push_wire(&points[run_start..], layers, global_width);
         }
     }
 
-    /// One straight wire run from the first to the last point of `points`.
-    fn push_wire(&mut self, points: &[LayeredPoint], layers: &[RoutingLayer], width: i64) {
+    /// One straight wire run from the first to the last point of `points`,
+    /// drawn with the run layer's effective width (its
+    /// [`RoutingLayer::width`] override, else `global_width`).
+    fn push_wire(&mut self, points: &[LayeredPoint], layers: &[RoutingLayer], global_width: i64) {
         if points.len() < 2 {
             return;
         }
         let first = points[0];
         let last = points[points.len() - 1];
         let layer = layers[first.2];
+        let width = layer.width.unwrap_or(global_width);
         self.segments.push(LayoutShape {
             layer: layer.layer,
             datatype: layer.datatype,
@@ -1018,7 +1102,8 @@ impl Frontier {
     }
 }
 
-/// One A* configuration shared by all legs of a net.
+/// One A* configuration shared by all legs of a net. `margins` is aligned
+/// positionally with `layers`.
 struct Search<'a> {
     grid: i64,
     bend_penalty: i64,
@@ -1027,7 +1112,7 @@ struct Search<'a> {
     layers: &'a [RoutingLayer],
     vias: &'a [ViaSpec],
     obstacles: &'a BTreeMap<u16, Vec<Rect>>,
-    margin: i64,
+    margins: &'a [i64],
     directional_preference: bool,
 }
 
@@ -1124,16 +1209,20 @@ impl Search<'_> {
     }
 
     fn blocked(&self, layer: usize, from: (i64, i64), to: (i64, i64)) -> bool {
+        // A step stays on `layer`, so that layer's effective margin (its
+        // clearance/width overrides, else the globals) governs it.
+        let margin = self.margins[layer];
         let layer = self.layers[layer].layer;
         self.obstacles.get(&layer).is_some_and(|rects| {
             rects
                 .iter()
-                .any(|rect| segment_too_close(from, to, rect, self.margin))
+                .any(|rect| segment_too_close(from, to, rect, margin))
         })
     }
 
     /// Whether the via square at `point` keeps `via`'s spacing on both
-    /// connected layers.
+    /// connected layers. Per-layer width/clearance overrides do not apply
+    /// here: `via.spacing` remains the only via-site clearance.
     fn via_clear(&self, point: (i64, i64), from: usize, to: usize, via: ViaSpec) -> bool {
         let square = via_rect(point, via.size);
         [from, to].iter().all(|&index| {
@@ -1240,11 +1329,15 @@ mod tests {
                 layer: 1,
                 datatype: 0,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 2,
                 datatype: 0,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
         ];
         options.vias = vec![ViaSpec {
@@ -1693,6 +1786,8 @@ mod tests {
             layer: 1,
             datatype: 0,
             preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: None,
         }];
         assert_eq!(
             route_nets(&cell, &nets, &legacy),
@@ -1729,16 +1824,22 @@ mod tests {
                 layer: 1,
                 datatype: 10,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 2,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 3,
                 datatype: 30,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
         ];
         // Distinct sizes per pair, so the emitted squares identify the
@@ -1855,5 +1956,172 @@ mod tests {
             matches!(&error, RouterError::InvalidOptions(message) if message.contains("via must connect two different layers, found 1 twice")),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn per_layer_widths_emit_on_their_own_layers_via_unchanged() {
+        let mut options = two_layer_options();
+        // Global width is 4 (from `options()`); layers override it to 30/10.
+        options.layers[0].width = Some(30);
+        options.layers[1].width = Some(10);
+        let nets = vec![vec![(-1000, 0), (1000, 0)], vec![(50, -50), (50, 50)]];
+        let batch = route_nets(&empty_cell("EMPTY"), &nets, &options);
+        assert!(batch.unrouted.is_empty(), "{:?}", batch.unrouted);
+        assert_eq!(batch.routes.len(), 2);
+
+        // Every emitted path carries its own layer's width, never the
+        // global 4, and both layers are exercised.
+        let mut path_widths: BTreeSet<(u16, i64)> = BTreeSet::new();
+        for route in batch.routes.values() {
+            for shape in &route.segments {
+                if let Geometry::Path { width, .. } = &shape.geometry {
+                    path_widths.insert((shape.layer, *width));
+                }
+            }
+        }
+        assert_eq!(path_widths, BTreeSet::from([(1, 30), (2, 10)]));
+
+        // The horizontal net stays on layer 1 at width 30; the vertical net
+        // crosses on layer 2 at width 10 with the 20-DBU via squares
+        // (ViaSpec::size) untouched by the width overrides.
+        let horizontal = &batch.routes[&0];
+        assert_eq!(horizontal.vias, 0);
+        let vertical = &batch.routes[&1];
+        assert_eq!(vertical.vias, 2);
+        assert_eq!(vertical.length, 100);
+        assert_eq!(via_centers(vertical, 20), vec![(50, -50), (50, 50)]);
+        for rect in via_rects(vertical) {
+            assert_eq!(rect.max_x - rect.min_x, 20, "via {rect:?}");
+            assert_eq!(rect.max_y - rect.min_y, 20, "via {rect:?}");
+        }
+    }
+
+    #[test]
+    fn per_layer_clearance_on_terminal_layer_governs_terminal_and_steps() {
+        // The obstacle sits 10 DBU above the direct line and above the
+        // start terminal: inside the global margin (clearance 12 + half
+        // width 2 = 14) but outside the per-layer margin (2 + 2 = 4).
+        let obstacle = Rect::new(0, 10, 20, 50).unwrap();
+        let cell = LayoutCell {
+            name: "OFFSET".to_string(),
+            shapes: vec![rectangle(1, obstacle)],
+            instances: Vec::new(),
+        };
+        let mut layered = options();
+        layered.clearance = 12;
+        layered.layers = vec![RoutingLayer {
+            layer: 1,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: Some(2),
+        }];
+        let result = route_net(&cell, &[(0, 0), (100, 0)], &layered, &[]).unwrap();
+        assert_eq!(
+            result.segments,
+            vec![LayoutShape {
+                layer: 1,
+                datatype: 0,
+                geometry: Geometry::Path {
+                    points: vec![(0, 0), (100, 0)],
+                    width: 4,
+                },
+            }]
+        );
+        assert_eq!(result.length, 100);
+        assert!(!segment_too_close((0, 0), (100, 0), &obstacle, 4));
+        // The same direct segment violates the global margin.
+        assert!(segment_too_close((0, 0), (100, 0), &obstacle, 14));
+
+        // Without the override the terminal itself is blocked: the
+        // terminal check uses the terminal layer's effective margin.
+        let mut control = layered.clone();
+        control.layers[0].clearance = None;
+        assert_eq!(
+            route_net(&cell, &[(0, 0), (100, 0)], &control, &[]).unwrap_err(),
+            RouterError::BlockedTerminal { terminal: (0, 0) }
+        );
+    }
+
+    #[test]
+    fn per_layer_clearance_on_upper_layer_governs_its_steps() {
+        // On layer 2, 10 DBU east of the vertical crossing line x = 50:
+        // inside the global margin (14) but outside layer 2's per-layer
+        // margin (clearance 2 + half width 2 = 4).
+        let obstacle = Rect::new(60, -10, 100, 10).unwrap();
+        let cell = LayoutCell {
+            name: "UPPER_OBSTACLE".to_string(),
+            shapes: vec![rectangle(2, obstacle)],
+            instances: Vec::new(),
+        };
+        let nets = vec![vec![(-1000, 0), (1000, 0)], vec![(50, -50), (50, 50)]];
+
+        let mut layered = two_layer_options();
+        layered.clearance = 12;
+        layered.layers[1].clearance = Some(2);
+        let batch = route_nets(&cell, &nets, &layered);
+        assert!(batch.unrouted.is_empty(), "{:?}", batch.unrouted);
+        let vertical = &batch.routes[&1];
+        assert_eq!(vertical.length, 100);
+        assert_eq!(via_centers(vertical, 20), vec![(50, -50), (50, 50)]);
+        assert!(
+            vertical.segments.iter().any(|shape| {
+                shape.layer == 2
+                    && matches!(&shape.geometry, Geometry::Path { points, .. } if points == &vec![(50, -50), (50, 50)])
+            }),
+            "{vertical:?}"
+        );
+        assert!(!segment_too_close((50, -50), (50, 50), &obstacle, 4));
+        assert!(segment_too_close((50, -50), (50, 50), &obstacle, 14));
+
+        // Without the override the straight crossing is blocked on layer 2
+        // and the vertical net detours (one grid step west): 100 + 2 * 10.
+        let mut control = two_layer_options();
+        control.clearance = 12;
+        let batch = route_nets(&cell, &nets, &control);
+        assert!(batch.unrouted.is_empty(), "{:?}", batch.unrouted);
+        assert_eq!(batch.routes[&1].length, 120);
+    }
+
+    #[test]
+    fn per_layer_width_and_clearance_are_validated() {
+        let cases: Vec<(u16, Option<i64>, Option<i64>, &str)> = vec![
+            (1, Some(0), None, "layer 1 width must be positive, found 0"),
+            (
+                1,
+                Some(-7),
+                None,
+                "layer 1 width must be positive, found -7",
+            ),
+            (
+                1,
+                None,
+                Some(-1),
+                "layer 1 clearance must be non-negative, found -1",
+            ),
+            (
+                2,
+                None,
+                Some(i64::MAX),
+                "layer 2 clearance + ceil(width / 2) overflows i64",
+            ),
+        ];
+        for (layer, width, clearance, message) in cases {
+            let mut bad = two_layer_options();
+            for entry in bad.layers.iter_mut().filter(|entry| entry.layer == layer) {
+                entry.width = width;
+                entry.clearance = clearance;
+            }
+            let error = route_net(&empty_cell("EMPTY"), &[(0, 0), (10, 0)], &bad, &[]).unwrap_err();
+            assert_eq!(
+                error,
+                RouterError::InvalidOptions(message.to_string()),
+                "layer {layer} width {width:?} clearance {clearance:?}"
+            );
+            // The batch router reports the same named error per net.
+            let batch = route_nets(&empty_cell("EMPTY"), &[vec![(0, 0), (10, 0)]], &bad);
+            assert_eq!(batch.unrouted.len(), 1);
+            assert_eq!(batch.unrouted[0].reason, error);
+        }
     }
 }
