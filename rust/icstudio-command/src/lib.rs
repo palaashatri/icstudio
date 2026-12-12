@@ -3,6 +3,13 @@
 //! Rust port of `dev.icstudio.command` (`ProjectCommand`, `AddLibrary`, `AddCell`,
 //! `AddView`, `CommandBus`, `Journal`, `TransactionalProjectService`, `CommitFailpoint`)
 //! per ADR-0002, matching `schemas/project-v1.txt` persistence protocol.
+//! Manager operations additionally publish a companion manager-journal
+//! intent record (`revision-<20-digit>.mgrready`, see [`ManagerIntent`])
+//! carrying the post-commit registry after-images, so crash recovery
+//! rolls library/cell/view manager operations forward (or aborts the
+//! intent) deterministically from journal state alone. The companion
+//! file is additive: snapshot `.ready` records keep their existing
+//! format, and readers that only know `.ready`/`.tmp` ignore it.
 //! No `unsafe`. Conformance-first vs Java + `oracle`.
 
 use std::io;
@@ -377,12 +384,39 @@ impl CommandBus {
 }
 
 /// `CommitFailpoint`. Test-only interruption points.
+///
+/// `AfterJournalReady` is honoured by both commit paths. The
+/// remaining variants are honoured by
+/// [`TransactionalProjectService::commit_manager_operation_with_failpoint`]
+/// only, at the manager-commit write boundaries between the manager
+/// intent publication and the journal retirement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CommitFailpoint {
     #[default]
     None,
-    /// `AFTER_JOURNAL_READY`.
+    /// `AFTER_JOURNAL_READY`: after the snapshot journal record is
+    /// published (`.ready` renamed into place), before the snapshot
+    /// file is saved.
     AfterJournalReady,
+    /// Manager path only: after the manager intent record is
+    /// published (`.mgrready` renamed into place), before the
+    /// snapshot journal record is published. Recovery aborts the
+    /// intent (the snapshot never committed), so the operation is
+    /// fully absent after recovery.
+    AfterManagerIntentReady,
+    /// Manager path only: after the snapshot file has been saved,
+    /// before any registry fix-up is persisted. Recovery rolls the
+    /// registries forward from the intent record.
+    AfterSnapshotSave,
+    /// Manager path only: after the view-links registry save has
+    /// been attempted, before the library-technology save. Recovery
+    /// rolls both registries forward from the intent record.
+    AfterViewLinksSave,
+    /// Manager path only: after the library-technology registry
+    /// save has been attempted, before the journal records are
+    /// retired. Recovery re-applies the intent after-images
+    /// (idempotent) and retires the records.
+    AfterLibraryTechnologiesSave,
 }
 
 /// `Journal`. Write-ahead snapshot journal compatible with the M1 persistence protocol.
@@ -422,10 +456,67 @@ impl Journal {
         }
     }
 
-    /// `Journal.recover`. Removes incomplete `.tmp`; replays `.ready` newer than snapshot; removes `.ready`.
+    /// Publishes a manager intent record: write+fsync
+    /// `revision-NNNN.mgrready.tmp`, atomic rename to
+    /// `revision-NNNN.mgrready`. The intent is the commit record for
+    /// the registry after-images of one manager operation; it is
+    /// published before the snapshot journal record so recovery can
+    /// order roll-forward against snapshot state (see
+    /// [`Journal::recover`]).
+    pub fn publish_manager_intent(&self, intent: &ManagerIntent) -> io::Result<PathBuf> {
+        let stem = format!("revision-{}", padded_revision(intent.revision));
+        let directory = journal_path(&self.root);
+        let temporary = directory.join(format!("{stem}.mgrready.tmp"));
+        let ready = directory.join(format!("{stem}.mgrready"));
+
+        write_synced(&temporary, &intent.encode())?;
+        replace_atomic(&temporary, &ready)?;
+        Ok(ready)
+    }
+
+    /// Retires a manager intent record (missing file is success,
+    /// mirroring [`Journal::retire`]).
+    pub fn retire_manager_intent(&self, revision: Revision) -> io::Result<()> {
+        match std::fs::remove_file(self.manager_intent_path(revision)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `Journal.recover`. Removes incomplete `.tmp`; replays `.ready`
+    /// newer than snapshot; rolls manager intents forward or aborts
+    /// them; removes the journal records it consumed.
     ///
     /// Runs under the same commit lock as [`TransactionalProjectService::commit`],
     /// so recovery never races an in-flight commit.
+    ///
+    /// Manager intents (`.mgrready`, see [`ManagerIntent`]) are
+    /// replayed in revision order after the snapshot replay:
+    ///
+    /// * an intent whose revision is *newer* than the snapshot after
+    ///   replay is aborted (removed without touching the registries):
+    ///   the manager writer publishes the intent before the snapshot
+    ///   journal record, so this is exactly a crash between intent
+    ///   publication and snapshot commitment, and the registries on
+    ///   disk are still the pre-operation ones;
+    /// * an intent whose revision is not newer than the snapshot is
+    ///   rolled forward by saving its registry after-images
+    ///   (complete file contents, saved atomically), then removed.
+    ///   Re-applying the same after-images is idempotent, so a crash
+    ///   during recovery itself simply replays again next time.
+    ///
+    /// If a registry save fails during roll-forward (for example an
+    /// obstructed temp path), that intent is *deferred*: it stays on
+    /// disk, the snapshot remains authoritative, and `recover`
+    /// still succeeds. The next recovery attempt — on open, or the
+    /// recovery gate at the start of
+    /// [`TransactionalProjectService::commit_manager_operation`] —
+    /// retries it; manager commits refuse to proceed while an
+    /// intent is deferred. An undecodable intent file (impossible
+    /// from a synced atomic publish; only external corruption) is
+    /// removed without applying it, mirroring the existing handling
+    /// of undecodable `.ready` records.
     pub fn recover(root: &Path) -> io::Result<()> {
         let normalized = normalize_abs(root);
         let directory = journal_path(&normalized);
@@ -434,46 +525,276 @@ impl Journal {
             CommandError::Io(io_error) => io_error,
             other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
         })?;
-
-        // delete incomplete temporaries
-        for entry in list_dir(&directory)? {
-            if entry.extension().is_some_and(|e| e == "tmp") {
-                let _ = std::fs::remove_file(entry);
-            }
-        }
-
-        // collect .ready, sort by revision (unsigned)
-        let mut ready: Vec<Project> = Vec::new();
-        for entry in list_dir(&directory)? {
-            if entry.extension().is_some_and(|e| e == "ready") {
-                let text = std::fs::read_to_string(&entry)?;
-                if let Ok(project) = icstudio_project::ProjectCodec::decode(&text) {
-                    ready.push(project);
-                }
-            }
-        }
-        ready.sort_by_key(|p| p.revision);
-
-        if !ready.is_empty() {
-            let mut store = ProjectStore::open(&normalized).map_err(project_store_io)?;
-            for candidate in ready {
-                if candidate.revision > store.project().revision {
-                    store.save(candidate).map_err(project_store_io)?;
-                }
-            }
-        }
-
-        for entry in list_dir(&directory)? {
-            if entry.extension().is_some_and(|e| e == "ready") {
-                let _ = std::fs::remove_file(entry);
-            }
-        }
+        recover_locked(&normalized)?;
         Ok(())
     }
 
     fn ready_path(&self, revision: Revision) -> PathBuf {
         journal_path(&self.root).join(format!("revision-{}.ready", padded_revision(revision)))
     }
+
+    fn manager_intent_path(&self, revision: Revision) -> PathBuf {
+        journal_path(&self.root).join(format!("revision-{}.mgrready", padded_revision(revision)))
+    }
+}
+
+/// Companion write-ahead record for one manager operation: the
+/// complete post-operation contents of each registry the operation
+/// changed (`view-links.json`, `library-technology.json`), plus the
+/// revision the operation commits at.
+///
+/// Published as `.icstudio/journal/revision-<20-digit>.mgrready`
+/// (write+fsync temp, atomic rename) *before* the snapshot journal
+/// record of the same revision, and retired only after both the
+/// snapshot and the registries are durable. Recovery
+/// ([`Journal::recover`]) therefore decides from journal state
+/// alone: intent revision newer than the recovered snapshot means
+/// the snapshot never committed, so the intent is aborted and the
+/// operation is fully absent; otherwise the after-images are saved
+/// (idempotently) and the operation is fully applied. A field is
+/// `None` when the operation did not change that registry; the
+/// record is only published when at least one field is `Some`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerIntent {
+    /// Revision the manager operation commits at (also the
+    /// snapshot journal record's revision).
+    pub revision: Revision,
+    /// Complete new contents of `view-links.json`
+    /// ([`ViewLinks::to_json`]), or `None` if unchanged.
+    pub view_links: Option<String>,
+    /// Complete new contents of `library-technology.json`
+    /// ([`LibraryTechnologies::to_json`]), or `None` if unchanged.
+    pub library_technologies: Option<String>,
+}
+
+impl ManagerIntent {
+    /// Deterministic text encoding (LF lines; registry JSON payloads
+    /// are byte-length-prefixed so embedded newlines are safe):
+    ///
+    /// ```text
+    /// ICSTUDIO_MANAGER_JOURNAL\t1
+    /// revision\t<revision decimal>
+    /// view-links\t<0|1>
+    /// library-technologies\t<0|1>
+    /// view-links-bytes\t<n>      (only when present; then n bytes + LF)
+    /// library-technologies-bytes\t<n> (only when present; then n bytes + LF)
+    /// ```
+    pub fn encode(&self) -> String {
+        let mut out = String::from("ICSTUDIO_MANAGER_JOURNAL\t1\n");
+        out.push_str(&format!(
+            "revision\t{}\n",
+            self.revision.to_unsigned_string()
+        ));
+        out.push_str(&format!(
+            "view-links\t{}\n",
+            usize::from(self.view_links.is_some())
+        ));
+        out.push_str(&format!(
+            "library-technologies\t{}\n",
+            usize::from(self.library_technologies.is_some())
+        ));
+        if let Some(text) = &self.view_links {
+            out.push_str(&format!("view-links-bytes\t{}\n", text.len()));
+            out.push_str(text);
+            out.push('\n');
+        }
+        if let Some(text) = &self.library_technologies {
+            out.push_str(&format!("library-technologies-bytes\t{}\n", text.len()));
+            out.push_str(text);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Strict inverse of [`ManagerIntent::encode`]: exact magic,
+    /// fields in order, byte lengths must match the payloads, and
+    /// no trailing bytes beyond the final LF.
+    pub fn decode(text: &str) -> Result<Self, String> {
+        let bytes = text.as_bytes();
+        let mut cursor = 0usize;
+        let line = |cursor: &mut usize| -> Result<String, String> {
+            let end = bytes[*cursor..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|offset| *cursor + offset)
+                .ok_or_else(|| "manager journal: unterminated line".to_string())?;
+            let line = std::str::from_utf8(&bytes[*cursor..end])
+                .map_err(|_| "manager journal: invalid UTF-8".to_string())?
+                .to_string();
+            *cursor = end + 1;
+            Ok(line)
+        };
+        if line(&mut cursor)? != "ICSTUDIO_MANAGER_JOURNAL\t1" {
+            return Err("manager journal: unsupported header".to_string());
+        }
+        let revision_field = line(&mut cursor)?;
+        let revision = revision_field
+            .strip_prefix("revision\t")
+            .ok_or_else(|| "manager journal: missing revision field".to_string())?;
+        let revision = Revision::parse_unsigned(revision)
+            .map_err(|error| format!("manager journal: {error}"))?;
+        let flag = |name: &str, cursor: &mut usize| -> Result<bool, String> {
+            let text = line(cursor)?;
+            match text.strip_prefix(&format!("{name}\t")) {
+                Some("0") => Ok(false),
+                Some("1") => Ok(true),
+                _ => Err(format!("manager journal: invalid '{name}' field")),
+            }
+        };
+        let has_view_links = flag("view-links", &mut cursor)?;
+        let has_library_technologies = flag("library-technologies", &mut cursor)?;
+        let payload = |name: &str, cursor: &mut usize| -> Result<Option<String>, String> {
+            let header = line(cursor)?;
+            let length: usize = header
+                .strip_prefix(&format!("{name}-bytes\t"))
+                .ok_or_else(|| format!("manager journal: missing '{name}' payload"))?
+                .parse()
+                .map_err(|_| format!("manager journal: invalid '{name}' length"))?;
+            let end = cursor
+                .checked_add(length)
+                .filter(|end| *end < bytes.len() && bytes[*end] == b'\n')
+                .ok_or_else(|| format!("manager journal: truncated '{name}' payload"))?;
+            let payload = std::str::from_utf8(&bytes[*cursor..end])
+                .map_err(|_| format!("manager journal: invalid '{name}' payload"))?
+                .to_string();
+            *cursor = end + 1;
+            Ok(Some(payload))
+        };
+        let view_links = if has_view_links {
+            payload("view-links", &mut cursor)?
+        } else {
+            None
+        };
+        let library_technologies = if has_library_technologies {
+            payload("library-technologies", &mut cursor)?
+        } else {
+            None
+        };
+        if cursor != bytes.len() {
+            return Err("manager journal: trailing bytes".to_string());
+        }
+        Ok(ManagerIntent {
+            revision,
+            view_links,
+            library_technologies,
+        })
+    }
+}
+
+/// Journal recovery with the commit lock already held (by
+/// [`Journal::recover`] or a commit path). Returns `true` when at
+/// least one manager intent could not be applied and was deferred
+/// (left on disk for a later attempt); see [`Journal::recover`] for
+/// the full semantics.
+fn recover_locked(root: &Path) -> io::Result<bool> {
+    let directory = journal_path(root);
+
+    // delete incomplete temporaries
+    for entry in list_dir(&directory)? {
+        if entry.extension().is_some_and(|e| e == "tmp") {
+            let _ = std::fs::remove_file(entry);
+        }
+    }
+
+    // collect .ready, sort by revision (unsigned)
+    let mut ready: Vec<Project> = Vec::new();
+    for entry in list_dir(&directory)? {
+        if entry.extension().is_some_and(|e| e == "ready") {
+            let text = std::fs::read_to_string(&entry)?;
+            if let Ok(project) = icstudio_project::ProjectCodec::decode(&text) {
+                ready.push(project);
+            }
+        }
+    }
+    ready.sort_by_key(|p| p.revision);
+
+    if !ready.is_empty() {
+        let mut store = ProjectStore::open(root).map_err(project_store_io)?;
+        for candidate in ready {
+            if candidate.revision > store.project().revision {
+                store.save(candidate).map_err(project_store_io)?;
+            }
+        }
+    }
+
+    for entry in list_dir(&directory)? {
+        if entry.extension().is_some_and(|e| e == "ready") {
+            let _ = std::fs::remove_file(entry);
+        }
+    }
+
+    // Manager intents, in revision order.
+    let mut intents: Vec<(Revision, PathBuf, ManagerIntent)> = Vec::new();
+    for entry in list_dir(&directory)? {
+        if entry.extension().is_some_and(|e| e == "mgrready") {
+            let text = std::fs::read_to_string(&entry)?;
+            match ManagerIntent::decode(&text) {
+                Ok(intent) => intents.push((intent.revision, entry, intent)),
+                // Undecodable intent: remove without applying,
+                // mirroring undecodable `.ready` handling above.
+                Err(_) => {
+                    let _ = std::fs::remove_file(entry);
+                }
+            }
+        }
+    }
+    if intents.is_empty() {
+        return Ok(false);
+    }
+    intents.sort_by_key(|(revision, _, _)| *revision);
+
+    let store = ProjectStore::open(root).map_err(project_store_io)?;
+    let snapshot_revision = store.project().revision;
+    let mut deferred = false;
+    for (revision, path, intent) in intents {
+        if revision > snapshot_revision {
+            // The snapshot journal never published (or never
+            // saved) this revision: the writer crashed between
+            // intent publication and snapshot commitment, before
+            // any registry save. Abort the intent; the operation
+            // is fully absent.
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        let view_links = intent
+            .view_links
+            .as_deref()
+            .map(ViewLinks::from_json)
+            .transpose()
+            .ok()
+            .flatten();
+        let library_technologies = intent
+            .library_technologies
+            .as_deref()
+            .map(LibraryTechnologies::from_json)
+            .transpose()
+            .ok()
+            .flatten();
+        let corrupt = (intent.view_links.is_some() && view_links.is_none())
+            || (intent.library_technologies.is_some() && library_technologies.is_none());
+        if corrupt {
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        let mut apply_failed = false;
+        if let Some(links) = &view_links
+            && links.save_to(root).is_err()
+        {
+            apply_failed = true;
+        }
+        if let Some(registry) = &library_technologies
+            && registry.save_to(root).is_err()
+        {
+            apply_failed = true;
+        }
+        if apply_failed {
+            // Defer: keep the intent for the next recovery attempt.
+            deferred = true;
+            continue;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(deferred)
 }
 
 /// `TransactionalProjectService`. Revision-safe transactional façade shared by UI/CLI/MCP.
@@ -600,6 +921,7 @@ impl TransactionalProjectService {
     /// Orchestration, under the same exclusive commit lock as
     /// [`TransactionalProjectService::commit`].
     ///
+    /// Step 0 (recovery gate, see below) runs first under the lock.
     /// Step 1 loads both registries first. A malformed registry (or a
     /// filesystem read failure) is a named
     /// [`CommandError::ViewLinks`] / [`CommandError::LibraryTechnologies`]
@@ -618,8 +940,16 @@ impl TransactionalProjectService {
     /// error: no journal record, snapshot, or registry file has been
     /// touched yet.
     ///
-    /// Step 3 journal-publishes and saves the snapshot, exactly as
-    /// `commit` does. The revision increments exactly once.
+    /// Step 3 cross-file journalling: if either registry changed,
+    /// a manager intent record ([`ManagerIntent`]: the revision
+    /// plus each changed registry's complete post-operation
+    /// contents) is published first (`.mgrready`); then the
+    /// snapshot journal record is published and the snapshot
+    /// saved, exactly as `commit` does. The revision increments
+    /// exactly once. The intent is the commit record for the
+    /// registries: before it publishes, the operation is fully
+    /// absent; once the snapshot journal publishes, recovery can
+    /// roll the whole operation forward from journal state alone.
     ///
     /// Step 4 atomically saves each registry whose fix-up changed it
     /// (the already-validated clones are persisted as-is; the
@@ -643,36 +973,92 @@ impl TransactionalProjectService {
     /// which names the committed revision. Both registries are
     /// attempted so one failure does not block the other's fix-up.
     ///
-    /// Step 5 retires the journal record. On a step-4 failure the
-    /// journal record is deliberately left in place: the next
-    /// `Journal::recover` sees its revision is not newer than the
-    /// snapshot, removes it, and changes nothing.
+    /// Step 5 retires the snapshot journal record, then the
+    /// manager intent record. On a step-4 failure both records are
+    /// deliberately left in place (see the crash-window rules
+    /// below).
     ///
-    /// Crash window (documented, honest partial state): a crash
-    /// between steps 3 and 4 leaves the snapshot authoritative and
-    /// one or both registries stale (entries for names the snapshot
-    /// no longer has are ignored at resolve time). The fix-up verbs
-    /// are idempotent and self-healing — a copy onto an identical
-    /// destination is skipped, a rename/drop with no source entries
-    /// affects nothing — so replaying the fix-up path with the
-    /// original operation's names converges the registries, and a
-    /// later manager operation touching those keys operates on the
-    /// converged state without duplicating or resurrecting entries.
-    /// Cell fix-ups converge exactly like the library ones: a
-    /// replayed `copy_cell` onto a destination cell already holding
-    /// the identical technology is skipped, and a replayed
-    /// `rename_cell` / `drop_cell` with no source cell entry affects
-    /// nothing. View fix-ups converge idempotently like the others:
-    /// a replayed `copy_view` onto a destination view already
-    /// holding the identical link is skipped, and a replayed
-    /// `rename_view` / `drop_view` with no source view link affects
-    /// nothing.
+    /// Recovery gate: immediately after acquiring the lock and
+    /// before step 1, any pending journal state is recovered
+    /// ([`Journal::recover`] semantics, lock already held). If a
+    /// manager intent still cannot be applied (its registry save
+    /// keeps failing), the commit is refused with a
+    /// [`CommandError::Io`] error before any write, rather than
+    /// computing new after-images on top of registries an earlier
+    /// committed operation has not finished updating.
+    ///
+    /// Crash window (cross-file journalling): the durable files
+    /// are `project.icst`, `view-links.json`,
+    /// `library-technology.json`, the snapshot journal record
+    /// (`.ready`) and the manager intent (`.mgrready`). Recovery
+    /// on open — and the recovery gate above — leaves the
+    /// operation in exactly one of two states, never partial:
+    ///
+    /// * crash before the intent publishes (or only a `.tmp` was
+    ///   left): snapshot and registries are still the old
+    ///   revision; recovery removes temporaries. Fully absent.
+    /// * crash after the intent publishes but before the snapshot
+    ///   journal publishes: the intent's revision is newer than
+    ///   the snapshot, so recovery aborts (removes) the intent
+    ///   without touching the registries. Fully absent.
+    /// * crash after the snapshot journal publishes (including
+    ///   between the step-4 registry saves, or after both saves
+    ///   but before step 5): recovery replays the snapshot record
+    ///   if needed, then saves the intent's registry after-images
+    ///   and retires both records. Fully applied.
+    ///
+    /// A step-4 save failure (non-crash) takes the third path on
+    /// the next recovery: the error names the committed revision,
+    /// the snapshot is authoritative, and the intent rolls the
+    /// registries forward at the next open / manager commit. If
+    /// the registry save keeps failing, recovery *defers* the
+    /// intent (open still succeeds; see [`Journal::recover`]) and
+    /// manager commits refuse until it clears; the snapshot stays
+    /// authoritative throughout, with stale registry entries
+    /// ignored at resolve time. As a backstop the fix-up verbs
+    /// remain idempotent (a copy onto an identical destination is
+    /// skipped; a rename/drop with no source entries affects
+    /// nothing), so manual replay still converges.
+    ///
+    /// Scope of the guarantee: the intent covers the two registry
+    /// files this path writes. Direct single-file registry writes
+    /// elsewhere (link/unlink/technology assignment in the CLI,
+    /// MCP, and GUI crates) are atomic per file but do not publish
+    /// intents; a direct write interleaved with a *deferred*
+    /// intent can be overwritten when the intent later applies.
+    /// The plain snapshot-only [`TransactionalProjectService::commit`]
+    /// path likewise publishes no intent (it writes no registries);
+    /// a pending intent from an earlier manager operation still
+    /// applies at the next recovery, comparing revisions only.
     pub fn commit_manager_operation(
         &mut self,
         expected_revision: Revision,
         request_id: &str,
         actor: &str,
         operation: &ManagerOperation,
+    ) -> Result<Revision, CommandError> {
+        self.commit_manager_operation_with_failpoint(
+            expected_revision,
+            request_id,
+            actor,
+            operation,
+            CommitFailpoint::None,
+        )
+    }
+
+    /// [`TransactionalProjectService::commit_manager_operation`] with
+    /// a [`CommitFailpoint`] test hook. Production callers use
+    /// `commit_manager_operation` (failpoint `None`); the failpoint
+    /// variants interrupt between the individual durable writes so
+    /// crash-recovery tests can assert fully-applied / fully-absent
+    /// outcomes at every boundary.
+    pub fn commit_manager_operation_with_failpoint(
+        &mut self,
+        expected_revision: Revision,
+        request_id: &str,
+        actor: &str,
+        operation: &ManagerOperation,
+        failpoint: CommitFailpoint,
     ) -> Result<Revision, CommandError> {
         require_non_blank("request_id", request_id)?;
         require_non_blank("actor", actor)?;
@@ -681,6 +1067,22 @@ impl TransactionalProjectService {
         // when there is no project at all (mirrors `commit`).
         ProjectStore::open(&self.root).map_err(CommandError::Store)?;
         let _lock = project_commit_lock(&self.root)?;
+
+        // Step 0 (recovery gate): complete any journaled state a
+        // crashed or failed earlier commit left behind BEFORE
+        // loading the registries, so this operation's after-images
+        // are computed on converged registries. A deferred intent
+        // (registry save still failing) refuses the commit before
+        // any write; the snapshot/registries on disk are unchanged
+        // by this attempt beyond what recovery itself applied.
+        if recover_locked(&self.root).map_err(CommandError::Io)? {
+            return Err(CommandError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manager journal recovery pending: a previous manager \
+                 operation's registry fix-ups could not be applied; \
+                 fix the registry write failure and retry",
+            )));
+        }
 
         // Step 1: registries first, before any write. A missing file
         // loads as empty; a malformed file is a named error.
@@ -720,46 +1122,85 @@ impl TransactionalProjectService {
             .apply_library_technologies_fixup(&mut fixed_library_technologies)
             .map_err(CommandError::LibraryTechnologies)?;
 
-        // Step 3: journal publish + snapshot save (existing mechanics).
+        // Step 3: cross-file journalling, then snapshot journal +
+        // snapshot save (existing mechanics). Changed detection is
+        // clone != original (see the method docs). The intent is
+        // published only when at least one registry changed, and
+        // always before the snapshot journal record.
+        let view_links_changed = fixed_view_links != view_links;
+        let library_technologies_changed = fixed_library_technologies != library_technologies;
+        let intent = if view_links_changed || library_technologies_changed {
+            Some(ManagerIntent {
+                revision: next.revision,
+                view_links: view_links_changed.then(|| fixed_view_links.to_json()),
+                library_technologies: library_technologies_changed
+                    .then(|| fixed_library_technologies.to_json()),
+            })
+        } else {
+            None
+        };
+        if let Some(intent) = &intent {
+            self.journal
+                .publish_manager_intent(intent)
+                .map_err(CommandError::Io)?;
+        }
+        if failpoint == CommitFailpoint::AfterManagerIntentReady {
+            return Err(CommandError::InjectedTermination);
+        }
         self.journal.publish(&next).map_err(CommandError::Io)?;
+        if failpoint == CommitFailpoint::AfterJournalReady {
+            return Err(CommandError::InjectedTermination);
+        }
         store.save(next.clone()).map_err(CommandError::Store)?;
         // The snapshot is committed and authoritative from here on,
         // even if a registry save below fails: reflect it in memory
         // before attempting the fix-up persistence.
         self.project = next.clone();
+        if failpoint == CommitFailpoint::AfterSnapshotSave {
+            return Err(CommandError::InjectedTermination);
+        }
 
         // Step 4: persist each changed registry from the validated
-        // clones. Changed detection is clone != original (see the
-        // method docs): a cell verb returning 1 changes the entries,
-        // one returning 0 leaves them equal and is not re-saved.
-        // Attempt both, collecting failures, so one failed
+        // clones. Attempt both, collecting failures, so one failed
         // save does not block the other's fix-up.
         let mut fixup_failures: Vec<String> = Vec::new();
-        if fixed_view_links != view_links
-            && let Err(error) = fixed_view_links.save_to(&self.root)
-        {
+        if view_links_changed && let Err(error) = fixed_view_links.save_to(&self.root) {
             fixup_failures.push(format!("view-links: {error}"));
         }
-        if fixed_library_technologies != library_technologies
+        if failpoint == CommitFailpoint::AfterViewLinksSave {
+            return Err(CommandError::InjectedTermination);
+        }
+        if library_technologies_changed
             && let Err(error) = fixed_library_technologies.save_to(&self.root)
         {
             fixup_failures.push(format!("library-technology: {error}"));
         }
+        if failpoint == CommitFailpoint::AfterLibraryTechnologiesSave {
+            return Err(CommandError::InjectedTermination);
+        }
         if !fixup_failures.is_empty() {
-            // Post-commit partial state: the journal record is left
-            // for `Journal::recover` to clean up (its revision is not
-            // newer than the snapshot, so recovery changes nothing).
-            // The fix-ups are idempotent, so replaying them converges.
+            // Post-commit: the snapshot journal record and the
+            // manager intent are left in place; recovery (next
+            // open, or the recovery gate of the next manager
+            // commit) rolls the registries forward from the intent.
             return Err(CommandError::ManagerOperationCommittedButFixupsFailed {
                 revision: next.revision,
                 message: fixup_failures.join("; "),
             });
         }
 
-        // Step 5: retire the journal.
+        // Step 5: retire the journal records, snapshot first, then
+        // the intent (a crash between them leaves an intent whose
+        // revision equals the snapshot's, which recovery re-applies
+        // idempotently).
         self.journal
             .retire(next.revision)
             .map_err(CommandError::Io)?;
+        if intent.is_some() {
+            self.journal
+                .retire_manager_intent(next.revision)
+                .map_err(CommandError::Io)?;
+        }
         Ok(next.revision)
     }
 }
@@ -790,13 +1231,17 @@ pub enum CommandError {
     /// A manager operation's snapshot committed at `revision`, but
     /// persisting one or both registry fix-ups failed afterwards.
     ///
-    /// This is an honest partial state: the snapshot at `revision`
-    /// is authoritative and durable, `self.project` already reflects
-    /// it, and the journal record was left for recovery to clean up.
-    /// The fix-ups are idempotent, so replaying the fix-up path (or a
-    /// later manager operation touching the same keys) converges the
-    /// registries. `message` names each registry whose save failed
-    /// and its underlying error.
+    /// The snapshot at `revision` is authoritative and durable,
+    /// `self.project` already reflects it, and the snapshot journal
+    /// record plus the manager intent record were left in place:
+    /// recovery (next open, or the recovery gate of the next
+    /// manager commit) rolls the registries forward from the
+    /// intent's after-images. If a registry save keeps failing,
+    /// recovery defers the intent and manager commits refuse until
+    /// it clears (see [`Journal::recover`]); the fix-ups are also
+    /// idempotent, so manual replay converges as a backstop.
+    /// `message` names each registry whose save failed and its
+    /// underlying error.
     ManagerOperationCommittedButFixupsFailed {
         revision: Revision,
         message: String,
@@ -841,7 +1286,8 @@ impl std::fmt::Display for CommandError {
             CommandError::ManagerOperationCommittedButFixupsFailed { revision, message } => write!(
                 f,
                 "manager operation committed at revision {} but registry fix-ups failed: {}; \
-                 snapshot is authoritative and fix-ups are idempotent (replay converges)",
+                 snapshot is authoritative; the manager intent rolls the registries \
+                 forward on next recovery",
                 revision.to_unsigned_string(),
                 message
             ),
@@ -944,6 +1390,22 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 ///   lock. The compare and the remove are not atomic together, so
 ///   a steal landing exactly between them can still lose the new
 ///   lock; that microsecond window is the documented bound.
+/// * Live-holder and manager-journal interaction (residual race,
+///   stated plainly): a holder that is merely *slow* — paused,
+///   stopped, or descheduled — for more than 30 s looks stale by
+///   mtime and can be stolen from, exactly like a crashed one; the
+///   protocol cannot distinguish the two, and there is no fencing
+///   token revalidation before writes. Manager commits mitigate
+///   the common case only: a stealer runs journal recovery
+///   immediately after acquiring (rolling forward or aborting any
+///   pending manager intent) before loading registries, so the
+///   stealer never builds new after-images on a crashed
+///   predecessor's half-applied state. A displaced live holder
+///   that resumes afterwards is NOT fenced: it may still write
+///   its (now stale-based) snapshot and registries over the
+///   stealer's. No lock-safety claim beyond the bounds above is
+///   made; eliminating this race needs an OS-held lock (for
+///   example `flock`), which `std`-only code cannot provide.
 pub fn project_commit_lock(root: &Path) -> Result<ProjectCommitLock, CommandError> {
     commit_lock_with_timeouts(&normalize_abs(root), LOCK_TIMEOUT, LOCK_TIMEOUT)
         .map_err(CommandError::Io)
@@ -1401,5 +1863,48 @@ mod tests {
         assert!(path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manager_intent_round_trips_payloads_with_newlines() {
+        let intent = ManagerIntent {
+            revision: Revision(42),
+            view_links: Some("{\n  \"schemaVersion\": 1,\n  \"links\": []\n}".to_string()),
+            library_technologies: None,
+        };
+        assert_eq!(ManagerIntent::decode(&intent.encode()).unwrap(), intent);
+
+        let both = ManagerIntent {
+            revision: Revision(0),
+            view_links: None,
+            library_technologies: Some("line1\nline2\n".to_string()),
+        };
+        assert_eq!(ManagerIntent::decode(&both.encode()).unwrap(), both);
+
+        let neither = ManagerIntent {
+            revision: Revision(7),
+            view_links: None,
+            library_technologies: None,
+        };
+        assert_eq!(ManagerIntent::decode(&neither.encode()).unwrap(), neither);
+    }
+
+    #[test]
+    fn manager_intent_decode_rejects_corruption() {
+        let intent = ManagerIntent {
+            revision: Revision(3),
+            view_links: Some("{}".to_string()),
+            library_technologies: Some("[]".to_string()),
+        };
+        let encoded = intent.encode();
+        // Truncated payload.
+        assert!(ManagerIntent::decode(&encoded[..encoded.len() - 3]).is_err());
+        // Trailing bytes.
+        assert!(ManagerIntent::decode(&format!("{encoded}x")).is_err());
+        // Wrong magic.
+        assert!(ManagerIntent::decode("garbage\n").is_err());
+        // Length lies about the payload size.
+        let lying = encoded.replacen("view-links-bytes\t2", "view-links-bytes\t9", 1);
+        assert!(ManagerIntent::decode(&lying).is_err());
     }
 }
