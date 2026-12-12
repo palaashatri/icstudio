@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,62 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then `persist`.
+//! then the DC quad, then `persist`.
+//!
+//! A spec of any kind may also carry the all-or-none optional keys
+//! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
+//! named independent source from `dcStart` to `dcStop` in `dcStep`
+//! increments, threaded into every measure evaluation by the surfaces
+//! as a DC-sweep run whose measure value is the measure node's trace
+//! value at the final sweep sample. The four keys must be given
+//! together: any one present without all four is refused at save (and
+//! at read) before any DC value is examined with `'dcSource' requires
+//! 'dcStart'; dcSource, dcStart, dcStop and dcStep must be given
+//! together` -- naming the first present key and the first missing
+//! key in `dcSource`, `dcStart`, `dcStop`, `dcStep` order (a present
+//! `null` counts as present for the pairing) -- mirroring the PSS/HB
+//! pair wordings. The DC quad is mutually exclusive with either PSS
+//! pair and with the HB pair: after the HB pair above has been
+//! validated, a spec carrying any DC key together with any of
+//! `pssPeriod`/`pssTimeStep` (driven wording first), then any of
+//! `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, is refused at save (and at read) with
+//! `'pssPeriod'/'dcSource' are mutually exclusive;
+//! pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not
+//! be given together` (or the autonomous / HB analog naming
+//! `pssAutoPeriod`/`pssAutoTimeStep` or `hbPeriod`/`hbHarmonics`),
+//! before the DC quad's own pairing or values are examined and before
+//! `persist`. When all four keys are present and no mutual exclusion
+//! fires, `dcSource` must be a string (`'dcSource' must be a string`)
+//! and non-empty (`'dcSource' must be a non-empty string`, the
+//! `supplySource` precedent: `is_empty`, no trimming); `dcStart` and
+//! `dcStop` must be finite numbers (`'<key>' must be a finite number`);
+//! and `dcStep` must be finite and positive (`'dcStep' must be
+//! positive, found '<text>'`). The progression and point-count bounds
+//! mirror the core DC sweep (`Circuit::dc_sweep_with_accuracy` in
+//! `icstudio-spice`): with the positive step this validator requires,
+//! `dcStop` must not be less than `dcStart` (the core refuses a step
+//! that does not progress from start to stop; equal start/stop is the
+//! core's single-point sweep and stays valid here, while the core's
+//! descending sweeps with a negative step are excluded by the
+//! positive-`dcStep` rule), refused with `'dcStop' must be greater
+//! than or equal to 'dcStart' for a positive 'dcStep', found
+//! dcStart '<text>' and dcStop '<text>'`; and the sweep point count,
+//! counted with the core's accumulation-and-clamp loop, must not
+//! exceed the core's 10000-point safety limit, refused with
+//! `'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000
+//! points, found dcStart '<text>', dcStop '<text>', dcStep '<text>'`.
+//! All four DC keys absent stays valid everywhere (byte-identical
+//! legacy specs). The check applies on every kind (corners,
+//! montecarlo, optimize, sensitivity, and yield), at the same point
+//! in each branch's ordering after the HB pair and before `persist`:
+//! temperature, then `modelPackage`, then supply, then device-package
+//! pair, then the driven PSS pair, then the autonomous PSS pair, then
+//! the HB pair, then the DC quad, then `persist`. Precedence pinned
+//! by the ordering: the driven/autonomous mutual exclusion wins over
+//! the PSS/HB mutual exclusion, which wins over the DC mutual
+//! exclusion, which wins over the DC pairing, which wins over the DC
+//! values, which win over `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -247,7 +302,11 @@
 //! exclusive with the driven pair, and a paired optional
 //! `hbPeriod`/`hbHarmonics` on every kind (finite positive period,
 //! integer harmonics in `1..=10`), mutually exclusive with either
-//! PSS pair). Full
+//! PSS pair, and an all-or-none optional
+//! `dcSource`/`dcStart`/`dcStop`/`dcStep` quad on every kind
+//! (non-empty string source, finite start/stop, finite positive step,
+//! stop not less than start, at most the core's 10000 sweep points),
+//! mutually exclusive with either PSS pair and with the HB pair). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -270,7 +329,10 @@
 //! `pssAutoPeriod`/`pssAutoTimeStep` handling (also on every kind,
 //! mutually exclusive with the driven pair), and the validated paired
 //! `hbPeriod`/`hbHarmonics` handling (also on every kind, mutually
-//! exclusive with either PSS pair).
+//! exclusive with either PSS pair), and the validated all-or-none
+//! `dcSource`/`dcStart`/`dcStop`/`dcStep` handling (also on every
+//! kind, mutually exclusive with either PSS pair and with the HB
+//! pair).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1560,6 +1622,156 @@ fn experiment_validate_optional_hb_pair(spec: &JsonValue) -> Result<(), String> 
     }
 }
 
+/// All-or-none optional `dcSource`/`dcStart`/`dcStop`/`dcStep` quad on
+/// every kind, mutually exclusive with either PSS pair and with the HB
+/// pair: all four absent is valid (the legacy non-DC measure,
+/// byte-identical specs when both PSS pairs and the HB pair are also
+/// absent); any DC key present alongside any driven key, then any
+/// autonomous key, then any HB key is refused by name before the DC
+/// quad's own pairing or values are examined --
+/// `'pssPeriod'/'dcSource' are mutually exclusive;
+/// pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not
+/// be given together` (or the autonomous / HB analog). Every kind
+/// branch calls this immediately after
+/// [`experiment_validate_optional_hb_pair`], so the driven pair, the
+/// driven/autonomous mutual exclusion, the autonomous pair, the
+/// PSS/HB mutual exclusion, and the HB pair (pairing and values) all
+/// win over the DC mutual exclusion, and the DC mutual exclusion wins
+/// over the DC quad's pairing/value errors and over `persist`.
+/// Any DC key present without all four is refused by name before any
+/// DC value is examined, naming the first present key and the first
+/// missing key in `dcSource`, `dcStart`, `dcStop`, `dcStep` order --
+/// `'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and
+/// dcStep must be given together`, mirroring
+/// [`experiment_validate_optional_pss_pair`]'s pairing. When all four
+/// keys are present, `dcSource` must be a string
+/// ([`experiment_string_value`]'s `'dcSource' must be a string`) and
+/// non-empty (`'dcSource' must be a non-empty string`, the
+/// [`experiment_validate_optional_supply_pair`] precedent: `is_empty`
+/// only, no trimming); `dcStart` and `dcStop` must be finite numbers
+/// ([`experiment_number_value`]'s `'<key>' must be a finite number`);
+/// and `dcStep` must be finite and positive (`'dcStep' must be
+/// positive, found '<text>'`). The progression and point-count bounds
+/// mirror the core DC sweep (`Circuit::dc_sweep_with_accuracy` in
+/// `icstudio-spice`) as pure functions of the four values: with the
+/// positive step required here, the core's
+/// step-progresses-from-start-to-stop rule is `dcStop >= dcStart`
+/// (equal start/stop is the core's single-point sweep and stays
+/// valid; the core's descending sweeps with a negative step are
+/// excluded by the positive-`dcStep` rule), refused with
+/// `'dcStop' must be greater than or equal to 'dcStart' for a
+/// positive 'dcStep', found dcStart '<text>' and dcStop '<text>'`,
+/// naming the stored number texts; and the sweep point count,
+/// counted with the core's own accumulation-and-clamp loop so
+/// floating-point accumulation matches the core exactly, must not
+/// exceed the core's 10000-point safety limit, refused with
+/// `'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000
+/// points, found dcStart '<text>', dcStop '<text>', dcStep '<text>'`.
+/// A present `null` counts as present for the mutual exclusion and
+/// the pairing and is then wrong-typed.
+fn experiment_validate_optional_dc_quad(spec: &JsonValue) -> Result<(), String> {
+    let source = spec.get("dcSource");
+    let start = spec.get("dcStart");
+    let stop = spec.get("dcStop");
+    let step = spec.get("dcStep");
+    let dc_present = source.is_some() || start.is_some() || stop.is_some() || step.is_some();
+    if dc_present {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err("'pssPeriod'/'dcSource' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not be \
+                 given together"
+                .to_string());
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err("'pssAutoPeriod'/'dcSource' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and dcSource/dcStart/dcStop/dcStep must \
+                 not be given together"
+                .to_string());
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err("'hbPeriod'/'dcSource' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be \
+                 given together"
+                .to_string());
+        }
+    }
+    let keys = [
+        ("dcSource", source),
+        ("dcStart", start),
+        ("dcStop", stop),
+        ("dcStep", step),
+    ];
+    if !dc_present {
+        return Ok(());
+    }
+    if keys.iter().any(|(_, value)| value.is_none()) {
+        let present = keys
+            .iter()
+            .find(|(_, value)| value.is_some())
+            .map(|(name, _)| *name)
+            .expect("a DC key is present");
+        let missing = keys
+            .iter()
+            .find(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .expect("a DC key is missing");
+        return Err(format!(
+            "'{present}' requires '{missing}'; dcSource, dcStart, dcStop and dcStep must be \
+             given together"
+        ));
+    }
+    let (source, start, stop, step) = (
+        source.expect("all DC keys present"),
+        start.expect("all DC keys present"),
+        stop.expect("all DC keys present"),
+        step.expect("all DC keys present"),
+    );
+    let name = experiment_string_value(source, "dcSource")?;
+    if name.is_empty() {
+        return Err("'dcSource' must be a non-empty string".to_string());
+    }
+    let start_text = experiment_number_value(start, "dcStart")?;
+    let stop_text = experiment_number_value(stop, "dcStop")?;
+    let step_text = experiment_number_value(step, "dcStep")?;
+    // `experiment_number_value` already proved each text is a finite
+    // number; the progression, positivity, and point-count bounds are
+    // this quad's own (mirroring the core DC sweep, see above).
+    let parsed = |text: &str| text.parse::<f64>().unwrap_or(f64::NAN);
+    let (start_value, stop_value, step_value) =
+        (parsed(start_text), parsed(stop_text), parsed(step_text));
+    if !step_value.is_finite() || step_value <= 0.0 {
+        return Err(format!("'dcStep' must be positive, found '{step_text}'"));
+    }
+    if !start_value.is_finite() || !stop_value.is_finite() || stop_value < start_value {
+        return Err(format!(
+            "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+             'dcStep', found dcStart '{start_text}' and dcStop '{stop_text}'"
+        ));
+    }
+    // Count points with the core sweep's own accumulation-and-clamp
+    // loop (`Circuit::dc_sweep_with_accuracy`), stopping at the core
+    // safety limit, so the count matches the core exactly.
+    let mut points = 0usize;
+    let mut value = start_value;
+    loop {
+        points += 1;
+        if points > 10_000 {
+            return Err(format!(
+                "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, \
+                 found dcStart '{start_text}', dcStop '{stop_text}', dcStep '{step_text}'"
+            ));
+        }
+        if value >= stop_value {
+            break;
+        }
+        value += step_value;
+        if value > stop_value {
+            value = stop_value;
+        }
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1701,6 +1913,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
+            experiment_validate_optional_dc_quad(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1717,6 +1930,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
+            experiment_validate_optional_dc_quad(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1774,6 +1988,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
+            experiment_validate_optional_dc_quad(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1794,6 +2009,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
+            experiment_validate_optional_dc_quad(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -4539,6 +4755,482 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dc_quad_is_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        const QUAD: &str = r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#;
+        const MUTUAL_DRIVEN_DC: &str = "'pssPeriod'/'dcSource' are mutually exclusive; \
+             pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not be \
+             given together";
+        const MUTUAL_AUTO_DC: &str = "'pssAutoPeriod'/'dcSource' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and dcSource/dcStart/dcStop/dcStep must \
+             not be given together";
+        const MUTUAL_HB_DC: &str = "'hbPeriod'/'dcSource' are mutually exclusive; \
+             hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be \
+             given together";
+        const MUTUAL_DRIVEN_AUTO: &str = "'pssPeriod'/'pssAutoPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together";
+        const MUTUAL_DRIVEN_HB: &str = "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+             given together";
+        const MUTUAL_AUTO_HB: &str = "'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+             given together";
+
+        // Absent and the valid quad round-trip save/open on every kind
+        // with their exact stored texts preserved, `dcSource` included.
+        let root = temporary("dc-quad-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [("absent", ""), ("quad", QUAD)] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-dc-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                if suffix == "quad" {
+                    let text =
+                        std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap())
+                            .unwrap();
+                    assert!(text.contains("\"dcSource\":\"V_V1\""), "{kind}: {text}");
+                    assert!(text.contains("\"dcStart\":0"), "{kind}: {text}");
+                    assert!(text.contains("\"dcStop\":1.8"), "{kind}: {text}");
+                    assert!(text.contains("\"dcStep\":0.3"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Equal start/stop is the core's single-point sweep: valid.
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0.5,"dcStop":0.5,"dcStep":0.1}"#,
+        )
+        .unwrap();
+        assert!(experiment_validate_spec("corners", &spec).is_ok());
+
+        // Any one present without all four (a present `null` counts as
+        // present) is the named pairing refusal, naming the first
+        // present and first missing keys, on every kind, at validation
+        // and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","dcSource":"V_V1""#,
+                    "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcSource":null"#,
+                    "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcStart":0"#,
+                    "'dcStart' requires 'dcSource'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcStop":1.8"#,
+                    "'dcStop' requires 'dcSource'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcStep":0.3"#,
+                    "'dcStep' requires 'dcSource'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8"#,
+                    "'dcSource' requires 'dcStep'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStep":0.3"#,
+                    "'dcSource' requires 'dcStop'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStop":1.8,"dcStep":0.3"#,
+                    "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+                (
+                    r#","dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcStart' requires 'dcSource'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("dc-quad-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Wrong-typed, non-finite, empty-source, and non-positive-step
+        // values are the named refusals on every kind, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","dcSource":42,"dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcSource' must be a string",
+                ),
+                (
+                    r#","dcSource":null,"dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcSource' must be a string",
+                ),
+                (
+                    r#","dcSource":true,"dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcSource' must be a string",
+                ),
+                (
+                    r#","dcSource":"","dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcSource' must be a non-empty string",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":"0","dcStop":1.8,"dcStep":0.3"#,
+                    "'dcStart' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":null,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcStart' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":true,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcStart' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":1e999,"dcStop":1.8,"dcStep":0.3"#,
+                    "'dcStart' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":"1.8","dcStep":0.3"#,
+                    "'dcStop' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":null,"dcStep":0.3"#,
+                    "'dcStop' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1e999,"dcStep":0.3"#,
+                    "'dcStop' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":"0.3""#,
+                    "'dcStep' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":null"#,
+                    "'dcStep' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":1e999"#,
+                    "'dcStep' must be a finite number",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0"#,
+                    "'dcStep' must be positive, found '0'",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":-0"#,
+                    "'dcStep' must be positive, found '-0'",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":-0.3"#,
+                    "'dcStep' must be positive, found '-0.3'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("dc-quad-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Progression (positive step, stop below start) and the core
+        // 10000-point cap are the named refusals on every kind.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","dcSource":"V_V1","dcStart":1.8,"dcStop":0,"dcStep":0.3"#,
+                    "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+                     'dcStep', found dcStart '1.8' and dcStop '0'",
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1,"dcStep":0.0001"#,
+                    "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, \
+                     found dcStart '0', dcStop '1', dcStep '0.0001'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("dc-quad-bounds");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The valid quad together with either PSS pair or the HB pair
+        // is the named DC mutual-exclusion refusal on every kind,
+        // driven wording first, then autonomous, then HB.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    MUTUAL_DRIVEN_DC,
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    MUTUAL_AUTO_DC,
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#,
+                    MUTUAL_HB_DC,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("dc-quad-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): supply wins first; driven and
+        // autonomous pairing/values win over the DC mutual exclusion;
+        // the driven/autonomous mutual exclusion wins over the
+        // PSS/HB mutual exclusion, which wins over the DC mutual
+        // exclusion; the DC mutual exclusion wins over DC pairing and
+        // `persist`; DC pairing wins over DC values and `persist`; HB
+        // values win over the DC mutual exclusion.
+        let ordering: &[(&str, &str)] = &[
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3}"#,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3}"#,
+                MUTUAL_DRIVEN_AUTO,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3}"#,
+                MUTUAL_DRIVEN_HB,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbPeriod":1.25e-3,"hbHarmonics":5,"dcSource":"V_V1"}"#,
+                MUTUAL_AUTO_HB,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":11,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"dcSource":"V_V1"}"#,
+                MUTUAL_DRIVEN_DC,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"dcStep":0.3}"#,
+                MUTUAL_AUTO_DC,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":5,"dcStart":0}"#,
+                MUTUAL_HB_DC,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","persist":"yes"}"#,
+                "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0,"persist":"yes"}"#,
+                "'dcStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"persist":"yes"}"#,
+                "'persist' must be a boolean",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"persist":"yes"}"#,
+                MUTUAL_DRIVEN_DC,
+            ),
+        ];
+        for (text, needle) in ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind; absent and valid quad specs (exact text
+        // preserved) open.
+        let root = temporary("dc-quad-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-dc-{kind}"), "".to_string()),
+                (format!("good-dc-{kind}"), QUAD.to_string()),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "only-source",
+                    r#","dcSource":"V_V1""#.to_string(),
+                    "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together"
+                        .to_string(),
+                ),
+                (
+                    "missing-step",
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8"#.to_string(),
+                    "'dcSource' requires 'dcStep'; dcSource, dcStart, dcStop and dcStep \
+                     must be given together"
+                        .to_string(),
+                ),
+                (
+                    "zero-step",
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0"#.to_string(),
+                    "'dcStep' must be positive, found '0'".to_string(),
+                ),
+                (
+                    "bad-source-number",
+                    r#","dcSource":42,"dcStart":0,"dcStop":1.8,"dcStep":0.3"#.to_string(),
+                    "'dcSource' must be a string".to_string(),
+                ),
+                (
+                    "descending",
+                    r#","dcSource":"V_V1","dcStart":1.8,"dcStop":0,"dcStep":0.3"#.to_string(),
+                    "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+                     'dcStep', found dcStart '1.8' and dcStop '0'"
+                        .to_string(),
+                ),
+                (
+                    "driven-and-dc",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#
+                        .to_string(),
+                    MUTUAL_DRIVEN_DC.to_string(),
+                ),
+                (
+                    "auto-and-dc",
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#
+                        .to_string(),
+                    MUTUAL_AUTO_DC.to_string(),
+                ),
+                (
+                    "hb-and-dc",
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3"#
+                        .to_string(),
+                    MUTUAL_HB_DC.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-dc-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),

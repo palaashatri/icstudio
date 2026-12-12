@@ -1104,6 +1104,76 @@ pub fn hb_endpoint_node_voltage(
     Ok(endpoint)
 }
 
+/// The DC endpoint voltage of `node`: its trace value at the final sweep
+/// sample (`dcStop`, or the clamped last sample of the core sweep).
+///
+/// This mirrors [`hb_endpoint_node_voltage`], adapted to the actual DC
+/// summary shape: a DC summary carries no
+/// [`SweepSummary`] (`sweep` is `None`); instead its [`DcSummary`] carries
+/// one [`SignalSummary`] per non-ground node *except* the swept source's
+/// positive node (`outputs`, built by the DC arm of `run_bound` from the
+/// per-node sweep), and the swept node's own trace is summarized by
+/// `minimum`/`maximum`/`final_value`, whose last-point value is
+/// [`DcSummary::final_value`]. The endpoint is therefore the named
+/// node's [`SignalSummary::last`] (which the bounded preview also ends
+/// on), or `final_value` for the swept node itself. Both are the trace
+/// value at the last sweep point.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no DC sweep traces (a non-DC run: no DC
+///   block, as for an operating-point summary; OP, transient, PSS, and
+///   HB summaries all land here, never falling back to the operating
+///   point voltages, a PSS/HB sweep, or the swept stimulus summary for
+///   a non-swept node);
+/// - `node` is absent from the DC traces (including a non-swept node
+///   dropped because the circuit has more than
+///   [`MAX_SUMMARY_SIGNALS`] output nodes, in which case `outputs` is
+///   complete-or-absent and empty);
+/// - the node's trace is empty;
+/// - the endpoint value itself is non-finite.
+pub fn dc_endpoint_node_voltage(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    let Some(dc) = summary.dc.as_ref() else {
+        return Err(SimulationError::runtime(format!(
+            "summary has no DC sweep traces for analysis '{}'; \
+             dc endpoint node voltage requires a DC run summary",
+            summary.analysis
+        )));
+    };
+    let endpoint = if node == dc.swept_node {
+        if dc.points == 0 {
+            return Err(SimulationError::runtime(format!(
+                "DC sweep trace for node '{node}' is empty"
+            )));
+        }
+        dc.final_value
+    } else {
+        let signal = dc
+            .outputs
+            .iter()
+            .find(|signal| signal.name == node)
+            .ok_or_else(|| {
+                SimulationError::runtime(format!("unknown node '{node}' in DC sweep traces"))
+            })?;
+        if signal.samples == 0 || signal.preview.is_empty() {
+            return Err(SimulationError::runtime(format!(
+                "DC sweep trace for node '{node}' is empty"
+            )));
+        }
+        signal.last
+    };
+    if !endpoint.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "DC endpoint voltage for node '{node}' is a non-finite value {endpoint}"
+        )));
+    }
+    Ok(endpoint)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -3910,6 +3980,185 @@ mod tests {
         assert_eq!(
             error.message(),
             "HB endpoint voltage for node 'out' is a non-finite value NaN"
+        );
+    }
+
+    fn dc_endpoint_test_summary(
+        outputs: Vec<SignalSummary>,
+        points: usize,
+        final_value: f64,
+    ) -> SimulationSummary {
+        let mut summary = endpoint_test_summary("dc", None, None);
+        summary.dc = Some(DcSummary {
+            points,
+            source: "V1".to_string(),
+            swept_node: "in".to_string(),
+            minimum: 0.0,
+            maximum: final_value,
+            final_value,
+            outputs,
+        });
+        summary
+    }
+
+    #[test]
+    fn dc_endpoint_is_the_last_trace_point_via_run_bound() {
+        // A resistor divider swept at V1: `out` is `Vin / 2` (up to the
+        // 1e-12 S gmin shunt), so at `dcStop = 2` the analytic endpoint
+        // is 1 and the swept node `in` ends at 2. The summary goes
+        // through the DC arm of `run_bound`, whose shape is a DcSummary
+        // with `outputs` and no SweepSummary at all.
+        let root = package_unique_temp();
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("V1", input, ground, 0.0);
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.resistor("R2", output, ground, 1_000.0);
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Dc {
+                source: "V1".to_string(),
+                start: 0.0,
+                stop: 2.0,
+                step: 0.5,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("dc summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "dc");
+        assert!(summary.sweep().is_none(), "DC summaries carry no sweep");
+        assert!(summary.pss().is_none());
+        assert!(summary.hb().is_none());
+        let dc = summary.dc().expect("dc block");
+        assert_eq!(dc.points, 5);
+        assert_eq!(dc.source, "V1");
+        assert_eq!(dc.swept_node, "in");
+
+        let endpoint = dc_endpoint_node_voltage(&summary, "out").unwrap();
+        let signal = dc
+            .outputs
+            .iter()
+            .find(|signal| signal.name == "out")
+            .expect("out output");
+        assert_eq!(endpoint, signal.last);
+        assert_eq!(endpoint, signal.preview.last().unwrap().1);
+        assert!(
+            (endpoint - 1.0).abs() <= 1e-7,
+            "analytic endpoint at dcStop {endpoint}"
+        );
+
+        // The swept node is not in `outputs`; its endpoint is the DC
+        // block's final (last sweep sample) value.
+        assert!(
+            dc.outputs.iter().all(|signal| signal.name != "in"),
+            "swept node must not be duplicated in outputs"
+        );
+        let swept_endpoint = dc_endpoint_node_voltage(&summary, "in").unwrap();
+        assert_eq!(swept_endpoint, dc.final_value);
+        assert!(
+            (swept_endpoint - 2.0).abs() <= 1e-7,
+            "swept endpoint at dcStop {swept_endpoint}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dc_endpoint_names_missing_sweep_missing_node_empty_and_non_finite() {
+        // An operating-point summary has node voltages but no DC block:
+        // the named no-DC-sweep error, never a fallback to the OP voltage.
+        let op = endpoint_test_summary("op", None, None);
+        let error = dc_endpoint_node_voltage(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "summary has no DC sweep traces for analysis 'op'; \
+             dc endpoint node voltage requires a DC run summary"
+        );
+
+        // A sweep summary without a DC block (tran / PSS / HB shapes) is
+        // not a DC run either, however similar its traces look.
+        let times = vec![0.0, 1.0];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let error = dc_endpoint_node_voltage(&tran, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no DC sweep traces for analysis 'tran'; \
+             dc endpoint node voltage requires a DC run summary"
+        );
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let error = dc_endpoint_node_voltage(&pss, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no DC sweep traces for analysis 'pss'; \
+             dc endpoint node voltage requires a DC run summary"
+        );
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let error = dc_endpoint_node_voltage(&hb, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no DC sweep traces for analysis 'hb'; \
+             dc endpoint node voltage requires a DC run summary"
+        );
+
+        // Missing node in an otherwise valid DC summary.
+        let valid = dc_endpoint_test_summary(
+            vec![signal_summary(
+                "out",
+                "V",
+                &[0.0, 1.0, 2.0],
+                &[0.0, 0.5, 1.0],
+            )],
+            3,
+            2.0,
+        );
+        assert_eq!(dc_endpoint_node_voltage(&valid, "out").unwrap(), 1.0);
+        assert_eq!(dc_endpoint_node_voltage(&valid, "in").unwrap(), 2.0);
+        let error = dc_endpoint_node_voltage(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), "unknown node 'nope' in DC sweep traces");
+
+        // Empty trace for the named (non-swept) node.
+        let empty = dc_endpoint_test_summary(vec![signal_summary("out", "V", &[], &[])], 0, 0.0);
+        let error = dc_endpoint_node_voltage(&empty, "out").unwrap_err();
+        assert_eq!(error.message(), "DC sweep trace for node 'out' is empty");
+
+        // Empty DC sweep for the swept node.
+        let empty_swept = dc_endpoint_test_summary(Vec::new(), 0, 0.0);
+        let error = dc_endpoint_node_voltage(&empty_swept, "in").unwrap_err();
+        assert_eq!(error.message(), "DC sweep trace for node 'in' is empty");
+
+        // A non-finite endpoint is a named error, never a silent NaN:
+        // for an output node and for the swept node alike.
+        let failed = dc_endpoint_test_summary(
+            vec![signal_summary("out", "V", &[0.0, 1.0], &[0.0, f64::NAN])],
+            2,
+            1.0,
+        );
+        let error = dc_endpoint_node_voltage(&failed, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "DC endpoint voltage for node 'out' is a non-finite value NaN"
+        );
+        let failed_swept = dc_endpoint_test_summary(Vec::new(), 2, f64::NAN);
+        let error = dc_endpoint_node_voltage(&failed_swept, "in").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "DC endpoint voltage for node 'in' is a non-finite value NaN"
         );
     }
 
