@@ -1437,6 +1437,19 @@ const TRAN_TIME_STEP: f64 = 1e-11;
 const TRAN_STOP_TIME: f64 = 1e-9;
 
 /// Analysis chosen in the inspector Simulation section.
+///
+/// The third chip, `Pss`, is a driven periodic-steady-state (shooting PSS)
+/// run: the stimulus repeats every typed period and the engine finds the
+/// periodic steady state over one period (see the `icstudio-spice` PSS
+/// module docs for the bounded scope and the named rejections it raises:
+/// autonomous circuits with no periodic source, damped sines, PWL and
+/// single-shot pulse sources, Verilog-A elements, and a user period that
+/// is not an integer multiple of every source fundamental or of the typed
+/// time step). PSS has no sane default period or time step in this panel,
+/// so its two fields start blank and a blank or invalid field is a named
+/// error on Simulate (the temperature-field precedent; see
+/// [`parse_simulate_pss_period`]). Like Op, PSS clears adaptive step
+/// control (see [`SimulationControls::set_analysis`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -1445,18 +1458,25 @@ enum SimulationAnalysisChoice {
     /// Fixed-step transient at [`TRAN_TIME_STEP`] to [`TRAN_STOP_TIME`],
     /// optionally with adaptive LTE step control.
     Tran,
+    /// Driven periodic steady state at the typed period/time step (see
+    /// the type docs).
+    Pss,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 2] =
-        [SimulationAnalysisChoice::Op, SimulationAnalysisChoice::Tran];
+    const ALL: [SimulationAnalysisChoice; 3] = [
+        SimulationAnalysisChoice::Op,
+        SimulationAnalysisChoice::Tran,
+        SimulationAnalysisChoice::Pss,
+    ];
 
     /// Visible chip text.
     fn label(self) -> &'static str {
         match self {
             SimulationAnalysisChoice::Op => "Op",
             SimulationAnalysisChoice::Tran => "Tran",
+            SimulationAnalysisChoice::Pss => "Pss",
         }
     }
 
@@ -1465,6 +1485,7 @@ impl SimulationAnalysisChoice {
         match self {
             SimulationAnalysisChoice::Op => "inspector-simulate-analysis-op",
             SimulationAnalysisChoice::Tran => "inspector-simulate-analysis-tran",
+            SimulationAnalysisChoice::Pss => "inspector-simulate-analysis-pss",
         }
     }
 
@@ -1472,6 +1493,12 @@ impl SimulationAnalysisChoice {
     /// control applies to).
     fn is_tran(self) -> bool {
         matches!(self, SimulationAnalysisChoice::Tran)
+    }
+
+    /// Whether this is the periodic-steady-state analysis (the one whose
+    /// period/time-step fields the Simulation section shows).
+    fn is_pss(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Pss)
     }
 }
 
@@ -1561,10 +1588,15 @@ impl SimulationModelPackageChoice {
 /// The default is the historical workbench behaviour: operating point,
 /// dense solver, fixed step, `open_demo_level1` model package. Adaptive
 /// step control is only ever effective for a transient analysis:
-/// selecting Op clears it, toggling it under Op is a no-op, and
-/// [`Self::request`] never builds an adaptive Op request, so an adaptive
-/// flag can never be silently applied to (or rejected by) the shared
-/// runner from this state.
+/// selecting Op or Pss clears it, toggling it under Op/Pss is a no-op,
+/// and [`Self::request`]/[`Self::pss_request`] never build an adaptive
+/// non-Tran request, so an adaptive flag can never be silently applied
+/// to (or rejected by) the shared runner from this state. The PSS
+/// period/time step are not state here either: like the temperature,
+/// they are Simulation-section form text parsed on every Simulate click
+/// (see [`parse_simulate_pss_period`]) and threaded into
+/// [`Self::pss_request`]; experiment arms are operating-point only and
+/// never read them.
 ///
 /// The model package ([`SimulationModelPackageChoice`]) is a closed
 /// two-chip list (`open_demo_level1` default, `open_demo_bsim4`): at the
@@ -1644,9 +1676,10 @@ impl SimulationControls {
     /// Solvers in chip order.
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
-    /// Selects an analysis. Switching to Op clears adaptive step control:
-    /// it is disabled (with a hint) there, never carried silently into an
-    /// operating-point request.
+    /// Selects an analysis. Switching to a non-Tran analysis (Op or Pss)
+    /// clears adaptive step control: it is disabled (with a hint) there,
+    /// never carried silently into an operating-point or steady-state
+    /// request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
         self.analysis = analysis;
         if !analysis.is_tran() {
@@ -1686,6 +1719,19 @@ impl SimulationControls {
         self.adaptive && self.adaptive_available()
     }
 
+    /// Applies this canvas's shared solver/adaptive/model-package choices
+    /// to a built [`SimulationRequest`]: the one `with_*` chain every
+    /// Simulate arm (plain and `--param` override alike) goes through, so
+    /// the PSS arm below differs from Op/Tran only in its analysis
+    /// construction. Adaptive is gated by [`Self::adaptive_enabled`]
+    /// (Tran only), so a PSS request built here never carries it.
+    fn with_shared_choices(&self, request: SimulationRequest) -> SimulationRequest {
+        request
+            .with_model_package(self.model_package.name())
+            .with_solver(self.solver)
+            .with_adaptive(self.adaptive_enabled())
+    }
+
     /// The shared [`SimulationRequest`] for a stored schematic, through the
     /// same defaults every surface uses plus the chosen solver/adaptive
     /// and model package. At the Level1 default the package applied here
@@ -1695,17 +1741,47 @@ impl SimulationControls {
     /// the `--param` override runner, which derives its model package
     /// from the passed request -- so the selected package governs the
     /// measurement and any persisted re-run alike.
+    ///
+    /// PSS is not built here: its period/time step are click-time form
+    /// text (the temperature precedent -- blank means a named error, no
+    /// silent default), threaded by the Simulate handler through
+    /// [`Self::pss_request`] after parsing. The PSS arm below therefore
+    /// carries non-finite period/step placeholders: it exists only so
+    /// this builder stays total for analysis-independent reads (the
+    /// device-package lookup in `session_structural_device_package`,
+    /// which never runs the request), and a run built this way is
+    /// rejected by name by the spice PSS validator (non-finite period)
+    /// rather than silently simulating at a default. The handler never
+    /// runs a Pss request built here.
     fn request(&self, schematic_name: &str) -> SimulationRequest {
         let request = match self.analysis {
             SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
             SimulationAnalysisChoice::Tran => {
                 SimulationRequest::tran(schematic_name, TRAN_TIME_STEP, TRAN_STOP_TIME)
             }
+            SimulationAnalysisChoice::Pss => {
+                SimulationRequest::pss(schematic_name, f64::NAN, f64::NAN)
+            }
         };
-        request
-            .with_model_package(self.model_package.name())
-            .with_solver(self.solver)
-            .with_adaptive(self.adaptive_enabled())
+        self.with_shared_choices(request)
+    }
+
+    /// The shared PSS [`SimulationRequest`] for a stored schematic at the
+    /// already-parsed `period`/`time_step` (seconds; the handler parses
+    /// and validates the two fields before calling, see
+    /// [`parse_simulate_pss_period`] -- the values threaded here are
+    /// finite and positive), through the same `with_*` setters as the
+    /// Op/Tran arms ([`Self::with_shared_choices`]): the selected model
+    /// package and solver apply, adaptive stays cleared (PSS is not
+    /// Tran). The temperature hook is applied by the handler on top,
+    /// exactly as for Op/Tran. Both Simulate paths consume this request:
+    /// the plain `run_simulation` path and the `--param` override runner,
+    /// which re-runs the overridden netlist with the passed request's
+    /// analysis verbatim (`run_simulation_with_parameter_overrides` hands
+    /// `request.analysis` to the spice netlist runner), so a PSS run with
+    /// parameter overrides simulates the PSS analysis it names.
+    fn pss_request(&self, schematic_name: &str, period: f64, time_step: f64) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::pss(schematic_name, period, time_step))
     }
 
     /// Inspector text naming the transient defaults in use.
@@ -1925,6 +2001,64 @@ fn parse_simulate_temperature_celsius(text: &str) -> Result<Option<f64>, String>
         ));
     }
     Ok(Some(kelvin))
+}
+
+/// Parses one PSS seconds field of the Simulation section
+/// (`inspector-simulate-pss-period-input` /
+/// `inspector-simulate-pss-time-step-input`, seconds): a finite,
+/// positive number.
+///
+/// Unlike the temperature field there is no absent value: PSS has no
+/// sane default period or time step, so both fields are prefilled blank
+/// by the temperature precedent's inverse -- blank is a named error on
+/// Simulate, never a silent default (see [`SimulationAnalysisChoice`]).
+/// A blank field, non-numeric text, a non-finite value such as
+/// `inf`/`NaN`, or a value at or below zero is a named error echoing
+/// the field and the found text, reported before anything is simulated
+/// (see [`Workbench::simulate_open_schematic`]). `field` is the short
+/// field name the error names (`period` / `time-step`).
+///
+/// The integer-multiple relations (the user period must be a common
+/// multiple of every periodic source fundamental and of the time step)
+/// are the spice runner's to name: a well-formed pair that violates one
+/// runs and fails with the runner's named PSS rejection in the same
+/// error slot, as do the bounded-scope rejections (no periodic source,
+/// damped sine, PWL, single-shot pulse, Verilog-A). See the
+/// `icstudio-spice` PSS module docs.
+fn parse_simulate_pss_seconds(field: &str, text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "simulate PSS {field} is required (blank field): enter a finite \
+             positive number of seconds, found ''"
+        ));
+    }
+    let seconds: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate PSS {field} must be a finite positive number of \
+             seconds, found '{trimmed}'"
+        )
+    })?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(format!(
+            "simulate PSS {field} must be a finite positive number of \
+             seconds, found '{trimmed}'"
+        ));
+    }
+    Ok(seconds)
+}
+
+/// Parses the PSS period field (`inspector-simulate-pss-period-input`,
+/// seconds): see [`parse_simulate_pss_seconds`] for the grammar and the
+/// blank-is-an-error rule.
+fn parse_simulate_pss_period(text: &str) -> Result<f64, String> {
+    parse_simulate_pss_seconds("period", text)
+}
+
+/// Parses the PSS time-step field (`inspector-simulate-pss-time-step-input`,
+/// seconds): see [`parse_simulate_pss_seconds`].
+fn parse_simulate_pss_time_step(text: &str) -> Result<f64, String> {
+    parse_simulate_pss_seconds("time-step", text)
 }
 
 /// Parses the temperature field for a corners sweep: the
@@ -4205,6 +4339,18 @@ fn console_params_with_argv(params_json: &str, argv: &[String]) -> String {
 /// handler itself already read or parsed. Ephemeral sessions
 /// never reach this helper -- the handler's no-session exit
 /// records no argv at all.
+///
+/// PSS entries go through [`simulate_replay_argv_with_pss`] instead
+/// (this wrapper passes blank PSS texts, so its PSS arm is never
+/// taken): the handler reaches argv construction only after a
+/// successful PSS parse, carrying `--analysis pss --period <exact
+/// typed text> --time-step <exact typed text>` (the trimmed field
+/// texts, the temperature precedent). A PSS parse failure exits
+/// before argv construction and records none (phase-2 honest rule).
+/// Test-only: production goes through the `_with_pss` form, which
+/// this delegates to with blank PSS texts (the pre-PSS call shape the
+/// replay-argv test pins).
+#[cfg(test)]
 fn simulate_replay_argv(
     root: &Path,
     schematic: &str,
@@ -4212,6 +4358,37 @@ fn simulate_replay_argv(
     overrides: &BTreeMap<String, String>,
     temperature_k: Option<f64>,
     temperature_text: &str,
+) -> Vec<String> {
+    simulate_replay_argv_with_pss(
+        root,
+        schematic,
+        controls,
+        overrides,
+        temperature_k,
+        temperature_text,
+        "",
+        "",
+    )
+}
+
+/// [`simulate_replay_argv`] with the PSS period/time-step field texts:
+/// under a PSS selection the argv carries `--analysis pss --period
+/// <exact typed text> --time-step <exact typed text>` (the validated
+/// trimmed texts, verbatim like the temperature element); Op/Tran
+/// arms are byte-identical to [`simulate_replay_argv`]. Only the
+/// Simulate handler calls this with non-blank PSS texts, and only
+/// after [`parse_simulate_pss_period`] /
+/// [`parse_simulate_pss_time_step`] accepted them.
+#[allow(clippy::too_many_arguments)]
+fn simulate_replay_argv_with_pss(
+    root: &Path,
+    schematic: &str,
+    controls: &SimulationControls,
+    overrides: &BTreeMap<String, String>,
+    temperature_k: Option<f64>,
+    temperature_text: &str,
+    pss_period_text: &str,
+    pss_time_step_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -4229,6 +4406,13 @@ fn simulate_replay_argv(
             argv.push(format!("{TRAN_STOP_TIME:e}"));
             argv.push("--time-step".to_string());
             argv.push(format!("{TRAN_TIME_STEP:e}"));
+        }
+        SimulationAnalysisChoice::Pss => {
+            argv.push("pss".to_string());
+            argv.push("--period".to_string());
+            argv.push(pss_period_text.trim().to_string());
+            argv.push("--time-step".to_string());
+            argv.push(pss_time_step_text.trim().to_string());
         }
     }
     argv.push("--package".to_string());
@@ -8321,6 +8505,20 @@ struct SchematicForm {
     /// legacy behaviour -- see [`parse_simulate_temperature_celsius`]),
     /// so it is deliberately *not* prefilled with 27.
     simulate_temperature: Entity<InputState>,
+    /// Run-only PSS period in seconds (`inspector-simulate-pss-period-input`),
+    /// rendered only when the PSS analysis chip is selected and read by
+    /// every Simulate run under that selection (never by the experiment
+    /// arms, which are operating-point only), and never applied to the
+    /// schematic. Prefilled blank by the temperature precedent's inverse:
+    /// PSS has no sane default period, so a blank field is the named
+    /// blank-field error on Simulate, never a silent default (see
+    /// [`parse_simulate_pss_period`]).
+    simulate_pss_period: Entity<InputState>,
+    /// Run-only PSS fixed time step in seconds
+    /// (`inspector-simulate-pss-time-step-input`): rendered and read
+    /// exactly like [`Self::simulate_pss_period`] (see
+    /// [`parse_simulate_pss_time_step`]).
+    simulate_pss_time_step: Entity<InputState>,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -16168,8 +16366,9 @@ impl Workbench {
             .unwrap_or_default()
     }
 
-    /// Selects the analysis of the Simulation section (Op, or Tran at the
-    /// documented defaults). Selecting Op clears adaptive step control.
+    /// Selects the analysis of the Simulation section (Op, Tran at the
+    /// documented defaults, or PSS at the typed period/time step).
+    /// Selecting a non-Tran analysis clears adaptive step control.
     fn set_simulation_analysis(&mut self, analysis: SimulationAnalysisChoice) {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.simulation_controls.set_analysis(analysis);
@@ -16926,34 +17125,78 @@ impl Workbench {
     /// temperature moves voltages through the button; with Level1
     /// selected it is identity-only.
     ///
+    /// Run-only PSS period/time step (the Simulation section's
+    /// `inspector-simulate-pss-period-input` /
+    /// `inspector-simulate-pss-time-step-input` fields, seconds; shown
+    /// only under the PSS chip): parsed after the temperature, before
+    /// anything runs and before any replay argv is constructed -- a
+    /// blank, non-numeric, non-finite, or non-positive field lands in
+    /// `last_error` naming the field and the found text and nothing is
+    /// simulated, leaving the previous summary and pin annotations
+    /// untouched, exactly like a malformed params/temperature field.
+    /// Under Op/Tran the fields are neither shown nor parsed. A valid
+    /// pair builds the request through
+    /// [`SimulationControls::pss_request`] (the same package/solver/
+    /// adaptive-cleared setters as Op/Tran, temperature applied on top)
+    /// in both modes: the `--param` override runner re-runs the
+    /// overridden netlist with the request's analysis verbatim, so PSS
+    /// with overrides simulates the PSS analysis it names. A
+    /// well-formed pair the spice engine refuses (period not an integer
+    /// multiple of a source fundamental or of the time step, no
+    /// periodic source, damped/PWL/single-shot/Verilog-A sources) lands
+    /// in the same slot as the runner's named PSS error, previous
+    /// readout kept. A PSS summary carries no operating-point node
+    /// voltages, so (like Tran) it leaves existing pin annotations
+    /// untouched; the inspector's PSS row shows its shooting counters.
+    ///
     /// Ephemeral schematics are unchanged: the GUI Simulate action never
     /// supported them (there is no Simulate button or Simulation section
     /// for a read-only/ephemeral canvas, and this action has always
     /// required an editable store-backed session), so they still report
     /// `no editable schematic is open` and overrides are not applied.
     fn simulate_open_schematic(&mut self, cx: &mut Context<Self>) {
-        let Some((root, name, controls, session_schematic, params_text, temperature_text)) =
-            self.schematic.as_ref().and_then(|canvas| {
-                let session = canvas.session.as_ref()?;
-                let params_text = session
-                    .form
-                    .as_ref()
-                    .map(|form| form.simulate_params.read(cx).value().to_string())
-                    .unwrap_or_default();
-                let temperature_text = session
-                    .form
-                    .as_ref()
-                    .map(|form| form.simulate_temperature.read(cx).value().to_string())
-                    .unwrap_or_default();
-                Some((
-                    session.root.clone(),
-                    session.name.clone(),
-                    canvas.simulation_controls,
-                    session.schematic.clone(),
-                    params_text,
-                    temperature_text,
-                ))
-            })
+        let Some((
+            root,
+            name,
+            controls,
+            session_schematic,
+            params_text,
+            temperature_text,
+            pss_period_text,
+            pss_time_step_text,
+        )) = self.schematic.as_ref().and_then(|canvas| {
+            let session = canvas.session.as_ref()?;
+            let params_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_params.read(cx).value().to_string())
+                .unwrap_or_default();
+            let temperature_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_temperature.read(cx).value().to_string())
+                .unwrap_or_default();
+            let pss_period_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_pss_period.read(cx).value().to_string())
+                .unwrap_or_default();
+            let pss_time_step_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_pss_time_step.read(cx).value().to_string())
+                .unwrap_or_default();
+            Some((
+                session.root.clone(),
+                session.name.clone(),
+                canvas.simulation_controls,
+                session.schematic.clone(),
+                params_text,
+                temperature_text,
+                pss_period_text,
+                pss_time_step_text,
+            ))
+        })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
             // Session-log hook (every exit of this handler records
@@ -16962,11 +17205,19 @@ impl Workbench {
             self.record_console_action("simulate", "{}", "error", "no editable schematic is open");
             return;
         };
-        let console_params = console_params_json(&[
+        // The PSS field texts ride the recorded params only under the
+        // PSS chip: Op/Tran entries stay byte-identical to the
+        // pre-PSS params.
+        let mut console_param_pairs: Vec<(&str, &str)> = vec![
             ("schematic", &name),
             ("params", &params_text),
             ("temperature", &temperature_text),
-        ]);
+        ];
+        if controls.analysis.is_pss() {
+            console_param_pairs.push(("pssPeriod", &pss_period_text));
+            console_param_pairs.push(("pssTimeStep", &pss_time_step_text));
+        }
+        let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
             Ok(overrides) => overrides,
             Err(error) => {
@@ -16987,27 +17238,59 @@ impl Workbench {
                 return;
             }
         };
-        // Console phase 2: from here on both inputs are parsed, so
+        // PSS period/time step parse after the temperature (the field
+        // order in the handler, though the three never interact), and
+        // only under the PSS chip: a blank/invalid field names itself
+        // in the same error slot and nothing is simulated, in either
+        // mode. Under Op/Tran the hidden fields are not parsed at all.
+        let pss_period_step = if controls.analysis.is_pss() {
+            let period = match parse_simulate_pss_period(&pss_period_text) {
+                Ok(period) => period,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let time_step = match parse_simulate_pss_time_step(&pss_time_step_text) {
+                Ok(time_step) => time_step,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            Some((period, time_step))
+        } else {
+            None
+        };
+        // Console phase 2: from here on every input is parsed, so
         // the CLI argv is honestly constructible from values this
-        // handler already holds (see `simulate_replay_argv`) and
-        // both remaining exits record it. The two parse-failure
+        // handler already holds (see `simulate_replay_argv_with_pss`)
+        // and both remaining exits record it. The parse-failure
         // exits above deliberately record the plain params: an
-        // unparsed params/temperature field has no honest argv
+        // unparsed params/temperature/PSS field has no honest argv
         // (omitting the bad field would replay a different run
         // than the one attempted). The no-session exit above
         // records `{}` -- ephemeral sessions are never replayable.
         let console_params = console_params_with_argv(
             &console_params,
-            &simulate_replay_argv(
+            &simulate_replay_argv_with_pss(
                 &root,
                 &name,
                 &controls,
                 &overrides,
                 temperature_k,
                 &temperature_text,
+                &pss_period_text,
+                &pss_time_step_text,
             ),
         );
-        let request = controls.request(&name).with_temperature_k(temperature_k);
+        let request = match pss_period_step {
+            Some((period, time_step)) => controls.pss_request(&name, period, time_step),
+            None => controls.request(&name),
+        }
+        .with_temperature_k(temperature_k);
         let result = if overrides.is_empty() {
             icstudio_spice::run_simulation(&root, &request)
                 .map_err(|error| error.message().to_string())
@@ -19513,6 +19796,14 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The PSS period/time-step fields start blank: PSS has no
+            // sane default period or step, so a blank field is the
+            // named blank-field error on Simulate under the PSS chip,
+            // never a silent default (see `parse_simulate_pss_period`).
+            // They are not saved-setup fields, so a queued experiment
+            // load never names them.
+            simulate_pss_period: cx.new(|cx| InputState::new(window, cx)),
+            simulate_pss_time_step: cx.new(|cx| InputState::new(window, cx)),
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -41818,6 +42109,34 @@ fn simulation_section(
                     &form.corners_values,
                 ),
             ]));
+            // PSS period/time-step fields (only under the PSS chip):
+            // their own micro-row directly below the first field row.
+            // Joining that row was measured against the 288 px
+            // inspector in the supply-pair precedent above: six
+            // equal-share fields exceed their min-content widths and
+            // the later inputs fall outside the inspector, so two
+            // fields alone is the minimum placement that stays in view
+            // (the two-field supply micro-row below). The row renders
+            // only when PSS is selected, so the Op/Tran panel height --
+            // and every fold-sensitive test above the Simulate button
+            // -- is byte-identical; the PSS tests use the taller window
+            // helper (`open_tall_workbench`), assertions unchanged.
+            // Blank = named error on Simulate (no silent default; see
+            // `parse_simulate_pss_period`).
+            if controls.analysis.is_pss() {
+                simulation = simulation.child(field_row([
+                    text_field(
+                        "inspector-simulate-pss-period-input",
+                        "pss period (s)",
+                        &form.simulate_pss_period,
+                    ),
+                    text_field(
+                        "inspector-simulate-pss-time-step-input",
+                        "pss time-step (s)",
+                        &form.simulate_pss_time_step,
+                    ),
+                ]));
+            }
             simulation = simulation.child(
                 div()
                     .flex()
@@ -42649,6 +42968,15 @@ fn simulation_section(
                 format!(
                     "adaptive: accepted {}, rejected {}",
                     adaptive.accepted, adaptive.rejected
+                ),
+            ));
+        }
+        if let Some(pss) = summary.pss() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-pss",
+                format!(
+                    "pss: period {:e} s, shooting {}, evaluations {}, residual {:e}",
+                    pss.period, pss.shooting_iterations, pss.period_evaluations, pss.residual_ratio
                 ),
             ));
         }
@@ -50642,6 +50970,495 @@ mod tests {
             );
             assert!(window.try_find("inspector-simulate-adaptive").is_none());
             assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+    }
+
+    /// Sine-driven RC low-pass for PSS: a unit sine (`sine:0,1,1k,0,0`
+    /// via the `waveform` instance parameter, the GUI waveform-spice
+    /// precedent) through `rval` (declared parameter, 1k) into 1uF:
+    /// tau = 1 ms, stimulus period 1 ms (1 kHz), so omega*tau = 2*pi
+    /// and the exact driven steady state of `out` is
+    /// `sin(omega*t - phi)/sqrt(1+(omega*tau)^2)` with
+    /// `phi = atan(omega*tau)` (see the PSS tests below).
+    fn pss_rc_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("rcsine")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .expect("V1")
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .expect("V1 waveform"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .expect("C1"),
+            )
+            .expect("add C1")
+    }
+
+    /// Temp project holding the stored sine-RC schematic, opened in a
+    /// tall workbench: the PSS fields' micro-row renders only under the
+    /// PSS chip and pushes the Simulate button below the default
+    /// window's fold, so the PSS click tests use the taller window
+    /// helper (assertions unchanged).
+    fn pss_rc_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &pss_rc_fixture()).expect("save rcsine");
+        let workbench = Workbench::open_schematic(root.path(), "rcsine").expect("open rcsine");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    #[test]
+    fn simulate_pss_seconds_fields_parse_blank_invalid_and_valid() {
+        // Valid: finite positive seconds, surrounding whitespace trimmed.
+        assert_eq!(parse_simulate_pss_period("1e-3").expect("period"), 1e-3);
+        assert_eq!(
+            parse_simulate_pss_time_step(" 2e-6\t").expect("time step"),
+            2e-6
+        );
+        // Blank is the named required error (no silent default).
+        for (field, parse) in [
+            (
+                "period",
+                parse_simulate_pss_period as fn(&str) -> Result<f64, String>,
+            ),
+            (
+                "time-step",
+                parse_simulate_pss_time_step as fn(&str) -> Result<f64, String>,
+            ),
+        ] {
+            let error = parse("  ").expect_err("blank field");
+            assert!(
+                error.contains(&format!("simulate PSS {field} is required"))
+                    && error.contains("blank"),
+                "{field}: {error}"
+            );
+            // Non-numeric, non-finite, and non-positive all name the
+            // field and echo the found text.
+            for text in ["abc", "0", "-1e-3", "inf", "NaN"] {
+                let error = parse(text).expect_err("invalid seconds");
+                assert!(
+                    error.contains(&format!("simulate PSS {field}"))
+                        && error.contains(&format!("'{text}'")),
+                    "{field} {text}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simulation_controls_pss_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then PSS selected: cleared (the
+        // non-Tran clearing precedent), and the PSS request carries the
+        // same package/solver setters as Op/Tran with adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Pss);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        let request = controls.pss_request("rcsine", 1e-3, 2e-6);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Pss {
+                period: 1e-3,
+                time_step: 2e-6,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        // Solver/package choices thread identically on the PSS arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.pss_request("rcsine", 1e-3, 2e-6);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+    }
+
+    #[test]
+    fn simulate_pss_replay_argv_carries_exact_period_and_step_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pss);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the temperature
+        // element), period/step immediately after `--analysis pss`.
+        let argv = simulate_replay_argv_with_pss(
+            Path::new("/tmp/proj"),
+            "rcsine",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            " 1e-3 ",
+            "2e-6",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcsine",
+                "--analysis",
+                "pss",
+                "--period",
+                "1e-3",
+                "--time-step",
+                "2e-6",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+            ]
+        );
+    }
+
+    /// PSS through the `--param` override runner: at `rval=2k` the RC
+    /// tau doubles to 2 ms (omega*tau = 4*pi), so the overridden PSS
+    /// run's `out` amplitude follows the 2 ms analytic steady state --
+    /// proving the runner re-runs the overridden netlist with the
+    /// request's PSS analysis (a Tran/Op fallthrough would carry a
+    /// different analysis and amplitude).
+    #[test]
+    fn simulate_pss_with_parameter_overrides_runs_pss_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-pss-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pss_rc_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save rcsine");
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pss);
+        let request = controls.pss_request("rcsine", 1e-3, 2e-6);
+        let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
+            .into_iter()
+            .collect();
+        let summary = run_simulation_with_parameter_overrides(
+            root.path(),
+            "rcsine",
+            &fixture,
+            &overrides,
+            &request,
+        )
+        .expect("pss override run");
+        assert_eq!(summary.analysis(), "pss");
+        assert!(summary.pss().is_some());
+        // tau = 2k * 1u = 2 ms; omega = 2*pi*1k; |H| = 1/sqrt(1+(omega*tau)^2).
+        // Same BE band as the through-button test below (500 steps/period).
+        let omega_tau = 2.0 * std::f64::consts::PI * 2.0;
+        let amplitude = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+        let out = summary
+            .sweep()
+            .expect("pss sweep")
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out")
+            .expect("out signal");
+        println!(
+            "pss-override: out max {} vs analytic amplitude {amplitude:e}",
+            out.maximum
+        );
+        assert!(
+            (out.maximum - amplitude).abs() <= 1e-2,
+            "max {} vs analytic {amplitude}",
+            out.maximum
+        );
+        assert!(
+            (out.minimum + amplitude).abs() <= 1e-2,
+            "min {} vs analytic {}",
+            out.minimum,
+            -amplitude
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pss_on_sine_rc_matches_the_analytic_steady_state(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "simulate-pss-rc-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No PSS fields under the default Op selection.
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-period-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none()
+            );
+
+            // Baseline Tran run (adaptive on), for the run-id comparison.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: rcsine-tran-"), "{tran_run}");
+
+            // Selecting PSS clears adaptive (non-Tran precedent), shows
+            // the two fields, and hides the Tran defaults row.
+            window.click("inspector-simulate-analysis-pss", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pss").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            assert!(window.find("inspector-simulate-pss-period-input").visible());
+            assert!(
+                window
+                    .find("inspector-simulate-pss-time-step-input")
+                    .visible()
+            );
+
+            // 1 ms period (the 1 kHz fundamental), 500 steps per period.
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss run label")
+                .to_string();
+            assert!(run.starts_with("run: rcsine-pss-"), "{run}");
+            assert_ne!(run, tran_run, "pss identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: pss")
+            );
+            let pss_row = window
+                .find("inspector-simulate-pss")
+                .value()
+                .expect("pss readout row")
+                .to_string();
+            assert!(pss_row.starts_with("pss: period 1e-3 s,"), "{pss_row}");
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+
+            // Analytic steady state, derived in-test: tau = 1k*1u = 1 ms,
+            // omega = 2*pi*1k, omega*tau = 2*pi; out(tau) over one period
+            // is sin(omega*tau - phi)/sqrt(1+(omega*tau)^2),
+            // phi = atan(omega*tau). Tolerance: backward Euler is first
+            // order; N = 500 steps/period gives h/tau = 2e-3, so the
+            // global error is a few times h/tau of the unit swing --
+            // the asserted 1e-2 band is that derived bound (the spice
+            // analytic test asserts the same band at h/tau = 3.1e-3).
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pss summary");
+            assert_eq!(summary.analysis(), "pss");
+            let counters = summary.pss().expect("pss counters");
+            assert!((counters.period - 1e-3).abs() <= 1e-12, "{counters:?}");
+            assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+            let omega = 2.0 * std::f64::consts::PI * 1e3;
+            let omega_tau = omega * 1e-3;
+            let amplitude = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+            let exact = |tau: f64| (omega * tau - omega_tau.atan()).sin() * amplitude;
+            let out = summary
+                .sweep()
+                .expect("pss sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out")
+                .expect("out signal");
+            let mut worst = 0.0f64;
+            for (tau, value) in &out.preview {
+                worst = worst.max((value - exact(*tau)).abs());
+            }
+            println!("gui pss-rc: worst |vout - analytic| = {worst:e} (band 1e-2)");
+            assert!(worst <= 1e-2, "worst preview error {worst}");
+            assert!(
+                (out.maximum - amplitude).abs() <= 1e-2,
+                "max {}",
+                out.maximum
+            );
+            assert!(
+                (out.minimum + amplitude).abs() <= 1e-2,
+                "min {}",
+                out.minimum
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pss_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pss_rc_workbench(cx, "simulate-pss-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcsine-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pss", cx);
+
+            // Blank period: named blank-field error, nothing simulated.
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "blank period must keep the previous readout"
+            );
+
+            // Invalid period text: named, echoing the typed text.
+            let period_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pss_period.clone())
+                .expect("pss period field");
+            set_input_value(window, cx, &period_state, "abc");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period") && error.contains("'abc'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "invalid period must keep the previous readout"
+            );
+
+            // Valid period, blank time step: the step names itself.
+            set_input_value(window, cx, &period_state, "1e-3");
+            let step_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pss_time_step.clone())
+                .expect("pss time-step field");
+            set_input_value(window, cx, &step_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank time-step error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS time-step is required"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run),
+                "blank time-step must keep the previous readout"
+            );
         })
         .unwrap();
     }
