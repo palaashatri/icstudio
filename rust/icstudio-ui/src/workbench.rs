@@ -19,9 +19,9 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
-    Window, canvas as paint_canvas, div, point, quad, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, Render, Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt, Toggled, Window, canvas as paint_canvas, div, point, quad, size,
 };
 use icstudio_command::{
     AddCell, ManagerOperation, TransactionalProjectService, project_commit_lock,
@@ -43487,6 +43487,73 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
     list
 }
 
+/// Paints one non-axis-aligned device-symbol segment inside an instance
+/// card, in the same card-local coordinates, stroke colour and
+/// hairline width as the axis-aligned `Line` branch of
+/// [`device_symbol_shape`].
+///
+/// The arbitrary-segment primitive is gpui's canvas path stroke —
+/// `paint_canvas` (the same element [`engineering_grid`] paints its
+/// rules through) plus `PathBuilder::stroke` and
+/// `Window::paint_path` (the idiom gpui-base's plot line paints
+/// arbitrary polylines with) — building one straight stroke from the
+/// segment's first endpoint to its second, so the painted centreline
+/// is exactly `from..to`. The wrapper div carries the same element
+/// id/`test_support` and the segment's bounding box as the
+/// axis-aligned branch's div; it is transparent, and the stroke is
+/// the only paint.
+#[inline(never)]
+fn device_symbol_diagonal_segment(
+    instance: &SceneInstance,
+    index: usize,
+    from: ScenePoint,
+    to: ScenePoint,
+    rect: crate::schematic_scene::Rect,
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    let from_x = from.x - rect.x;
+    let from_y = from.y - rect.y;
+    let to_x = to.x - rect.x;
+    let to_y = to.y - rect.y;
+    let min_x = from_x.min(to_x);
+    let min_y = from_y.min(to_y);
+    let width = (to_x - from_x).abs().max(space.hairline);
+    let height = (to_y - from_y).abs().max(space.hairline);
+    let start = (from_x - min_x, from_y - min_y);
+    let end = (to_x - min_x, to_y - min_y);
+    let stroke = palette.wire;
+    div()
+        .id(format!("schematic-symbol-{}-{index}", instance.name()))
+        .test_support()
+        .absolute()
+        .left(gpui_kit::px(min_x))
+        .top(gpui_kit::px(min_y))
+        .w(gpui_kit::px(width))
+        .h(gpui_kit::px(height))
+        .child(
+            paint_canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    let mut builder = PathBuilder::stroke(gpui_kit::px(space.hairline));
+                    builder.move_to(point(
+                        bounds.origin.x + gpui_kit::px(start.0),
+                        bounds.origin.y + gpui_kit::px(start.1),
+                    ));
+                    builder.line_to(point(
+                        bounds.origin.x + gpui_kit::px(end.0),
+                        bounds.origin.y + gpui_kit::px(end.1),
+                    ));
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, ink(stroke));
+                    }
+                },
+            )
+            .absolute()
+            .top(gpui_kit::px(space.zero))
+            .left(gpui_kit::px(space.zero))
+            .size_full(),
+        )
+}
+
 /// One device-symbol primitive inside an instance card, positioned in
 /// card-local coordinates (the card sits at the instance rectangle origin).
 fn device_symbol_shape(
@@ -43498,6 +43565,13 @@ fn device_symbol_shape(
     let stroke = palette.wire;
     match shape {
         DeviceShape::Line { from, to } => {
+            // A stored diagonal segment (a hardcoded glyph's lines
+            // are axis-aligned by construction) paints as a true
+            // diagonal stroke, not as the vertical div the
+            // axis-aligned branch below would make of it.
+            if from.x != to.x && from.y != to.y {
+                return device_symbol_diagonal_segment(instance, index, from, to, rect);
+            }
             let (x, y, width, height) = if from.y == to.y {
                 (
                     from.x.min(to.x),
@@ -82241,6 +82315,46 @@ END LIBRARY
         SchematicStore::save(root.path(), 0, &top).expect("save top");
     }
 
+    /// Stored `invcell` symbol whose graphics are an outline rect
+    /// plus the diagonal line (0,0)-(100,100), bound to a schematic
+    /// whose X1 is a subcircuit instance of it at `orientation`
+    /// (the draw-list diagonal fixture, through the store).
+    fn save_bound_diagonal_invcell(root: &TempRoot, orientation: Orientation) {
+        let symbol = Symbol::new("invcell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: false,
+            })
+            .expect("rect")
+            .with_shape(SymbolShape::Line {
+                a: (0, 0),
+                b: (100, 100),
+            })
+            .expect("diagonal");
+        SymbolStore::save(root.path(), 0, &symbol).expect("save symbol");
+        let top = Schematic::new("topdiag")
+            .expect("top")
+            .with_instance(
+                Instance::subcircuit("X1", "invcell", vec!["a".to_string(), "y".to_string()])
+                    .expect("X1"),
+            )
+            .expect("add X1")
+            .with_orientation("X1", orientation)
+            .expect("orient X1");
+        SchematicStore::save(root.path(), 0, &top).expect("save top");
+    }
+
     fn bound_scene_instance(workbench: &Workbench, name: &str) -> SceneInstance {
         workbench
             .schematic
@@ -82363,6 +82477,80 @@ END LIBRARY
             assert!(window.find("schematic-symbol-X1-0").visible());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn diagonal_stored_symbol_paints_as_a_segment_on_the_schematic_canvas(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Keep the roots alive until every window has rendered: the
+        // workbenches read their stores on open, and a dropped root
+        // would remove the tempdir under a still-open window.
+        let mut roots = Vec::new();
+        for orientation in [Orientation::R0, Orientation::R90] {
+            let root = TempRoot::new();
+            save_bound_diagonal_invcell(&root, orientation);
+            let workbench = Workbench::open_schematic(root.path(), "topdiag").expect("open top");
+            let instance = bound_scene_instance(&workbench, "X1");
+            assert!(instance.uses_stored_symbol(), "{orientation}");
+            let rect = instance.rect();
+            let shapes = instance.symbol_shapes();
+            let (index, from, to) = shapes
+                .iter()
+                .enumerate()
+                .find_map(|(index, shape)| match shape {
+                    DeviceShape::Line { from, to } if from.x != to.x && from.y != to.y => {
+                        Some((index, *from, *to))
+                    }
+                    _ => None,
+                })
+                .expect("diagonal stored segment");
+            let (anchor_left, anchor_top) = match shapes[0] {
+                DeviceShape::Rect { rect: outline, .. } => (outline.x - rect.x, outline.y - rect.y),
+                ref other => panic!("shape 0 is the bound rect, got {other:?}"),
+            };
+            let expected_left = from.x.min(to.x) - rect.x;
+            let expected_top = from.y.min(to.y) - rect.y;
+            let expected_width = (to.x - from.x).abs().max(space.hairline);
+            let expected_height = (to.y - from.y).abs().max(space.hairline);
+            roots.push(root);
+            let (window, _content) = open_workbench(cx, workbench);
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(window.find("schematic-instance-X1").visible());
+                // The painted element is the segment's bounding box
+                // at the segment's minimum corner (relative to the
+                // shape-0 rect element, which removes the card
+                // border from both origins), never the same-x
+                // hairline-wide vertical div the axis-aligned
+                // branch would have made of this segment.
+                let anchor = window.find("schematic-symbol-X1-0").bounds();
+                let segment_id = format!("schematic-symbol-X1-{index}");
+                let element = window.find(segment_id);
+                assert!(element.visible());
+                let segment = element.bounds();
+                assert_eq!(
+                    segment.origin.x,
+                    anchor.origin.x + px(expected_left - anchor_left)
+                );
+                assert_eq!(
+                    segment.origin.y,
+                    anchor.origin.y + px(expected_top - anchor_top)
+                );
+                assert_eq!(
+                    f32::from(segment.size.width),
+                    expected_width,
+                    "{orientation}"
+                );
+                assert_eq!(
+                    f32::from(segment.size.height),
+                    expected_height,
+                    "{orientation}"
+                );
+                assert_ne!(segment.size.width, px(space.hairline), "{orientation}");
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
