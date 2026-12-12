@@ -99,6 +99,7 @@ Commands:\n\
 \x20 technology attached --path PATH\n\
 \x20 technology attach --path PATH --name NAME\n\
 \x20 technology detach --path PATH\n\
+\x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
 \x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -236,6 +237,12 @@ impl From<icstudio_pex::PexError> for CliError {
     }
 }
 
+impl From<icstudio_pdk::PdkError> for CliError {
+    fn from(error: icstudio_pdk::PdkError) -> Self {
+        CliError::Failure(error.0)
+    }
+}
+
 /// Runs one command. Returns the process exit status; never exits the process.
 pub fn run(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match execute(arguments, out, err) {
@@ -324,6 +331,7 @@ fn execute(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
         "layout" => layout_command(&root, &mut args, out),
         "lef" => lef_command(&root, &mut args, out),
         "technology" => technology_command(&root, &mut args, out),
+        "pdk" => pdk_command(&root, &mut args, out),
         "results" => results_command(&root, &mut args, out),
         "tapeout" => tapeout_command(&root, &mut args, out),
         "tapeout.package" => {
@@ -10556,6 +10564,119 @@ fn technology_command(
     }
 }
 
+/// `pdk symbols --path PATH [--pdk-registry DIR --pack NAME]`.
+///
+/// Imports generated device symbols into the project symbol store at
+/// `PATH` (`<path>/.icstudio/symbols/<name>.icsym`) through
+/// [`icstudio_schematic::import_device_symbols`]. This is artifact-only:
+/// it writes only those `.icsym` files and creates no view link (or any
+/// other project record), mirroring `symbol generate`.
+///
+/// Device source selection is both-or-neither -- exactly one of the two
+/// registry options without the other is a usage error naming the missing
+/// option, decided before anything is read or written:
+///
+/// - `--pack NAME` without `--pdk-registry DIR` is
+///   `pdk symbols --pack requires --pdk-registry`.
+/// - `--pdk-registry DIR` without `--pack NAME` is
+///   `pdk symbols --pdk-registry requires --pack` (importing from every
+///   pack discovered in a registry would be too broad to be implicit).
+/// - Neither option selects the built-in scaffold fallback: the
+///   `sky130_style` structural scaffold devices, exported through
+///   [`icstudio_pdk::PdkPack::from_device_package`] over the shared
+///   default structural package (see
+///   [`default_structural_device_package`]), so the command needs zero
+///   external data and is demoable today. Bound: both built-in scaffolds
+///   are `qualified = false` demo data (clean-room structural devices,
+///   not a qualified Sky130 PDK); real packs are external data resolved
+///   through a registry.
+/// - Both options select one pack: the registry directory is resolved
+///   like the other CLI inputs (`resolve(root, DIR)`), discovered with
+///   [`icstudio_pdk::PdkPackRegistry::discover`] and opened with
+///   [`icstudio_pdk::PdkPackRegistry::open`]. Registry failures surface
+///   with the PDK wording verbatim as a named failure and nothing is
+///   written: a missing/unreadable registry directory is the pack
+///   crate's `cannot read PDK pack registry directory '<dir>': ...`, and
+///   an unknown pack is `PDK pack '<name>' is not registered`.
+///
+/// The import itself is the core function's: every device is
+/// pre-checked (generation, file-name safety, duplicate names) and
+/// every already-stored generated symbol is compared against the store
+/// before anything is written, so a conflict
+/// (`device symbols conflict with existing symbols in store: ...`) or a
+/// generation failure surfaces verbatim and writes nothing; identical
+/// existing symbols are skipped by the core. New symbols are saved at
+/// revision 1.
+///
+/// Success prints one JSON line `{"imported":[...],"skipped":[...]}`.
+/// `imported` is the core function's return verbatim (newly imported
+/// device names in input order). `skipped` is computed here as the
+/// input device names -- in input order -- that are not in the
+/// `imported` set, which under the core semantics is exactly the
+/// identical-existing symbols that were skipped.
+fn pdk_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("pdk requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("pdk requires --path"))?;
+    match subcommand.as_str() {
+        "symbols" => {
+            let registry_dir = take_option(args, "--pdk-registry")?;
+            let pack_name = take_option(args, "--pack")?;
+            require_empty(args)?;
+            let devices: Vec<icstudio_pdk::PrimitiveDevice> = match (registry_dir, pack_name) {
+                (None, Some(_)) => {
+                    return Err(usage("pdk symbols --pack requires --pdk-registry"));
+                }
+                (Some(_), None) => {
+                    return Err(usage("pdk symbols --pdk-registry requires --pack"));
+                }
+                (None, None) => {
+                    // Built-in scaffold fallback (see the command docs):
+                    // the shared default `sky130_style` structural
+                    // package exported as a pack, zero external data.
+                    let scaffold = default_structural_device_package()?;
+                    icstudio_pdk::PdkPack::from_device_package(&scaffold)?.devices
+                }
+                (Some(dir), Some(name)) => {
+                    let dir = resolve(root, &dir);
+                    let registry = icstudio_pdk::PdkPackRegistry::discover(&dir)?;
+                    registry.open(&name)?.devices
+                }
+            };
+            let input_names: Vec<String> =
+                devices.iter().map(|device| device.name.clone()).collect();
+            let imported = icstudio_schematic::import_device_symbols(&devices, &path)?;
+            // `skipped` is the input names (input order) minus the
+            // imported set -- the identical-existing symbols the core
+            // skipped (see the command docs).
+            let skipped: Vec<&String> = input_names
+                .iter()
+                .filter(|name| !imported.iter().any(|candidate| candidate == *name))
+                .collect();
+            let imported_json = imported
+                .iter()
+                .map(|name| json_string(name))
+                .collect::<Vec<_>>();
+            let skipped_json = skipped
+                .iter()
+                .map(|name| json_string(name))
+                .collect::<Vec<_>>();
+            writeln!(
+                out,
+                "{{\"imported\":[{}],\"skipped\":[{}]}}",
+                imported_json.join(","),
+                skipped_json.join(",")
+            )?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown pdk command '{other}'"))),
+    }
+}
+
 /// The stored-technology name recorded as attached in the workspace
 /// session of `project`, read from `<project>/.icstudio/workspace.json`
 /// (the GUI workbench's `workspace_path` convention).
@@ -12905,6 +13026,7 @@ mod tests {
             "layout",
             "lef",
             "technology",
+            "pdk",
             "results",
             "help",
         ] {
@@ -12988,6 +13110,7 @@ mod tests {
             "technology attached --path PATH",
             "technology attach --path PATH --name NAME",
             "technology detach --path PATH",
+            "pdk symbols --path PATH [--pdk-registry DIR --pack NAME]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }

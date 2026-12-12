@@ -3554,6 +3554,7 @@ dependencies = [
  "icstudio-experiment",
  "icstudio-lvs",
  "icstudio-netlist",
+ "icstudio-pdk",
  "icstudio-pex",
  "icstudio-platform",
  "icstudio-project",
