@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,34 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then `persist`.
+//!
+//! A spec of any kind may also carry the paired optional keys
+//! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
+//! periodic-steady-state initial period guess and integration step in
+//! seconds, threaded into every measure evaluation by the surfaces as
+//! an autonomous shooting PSS run whose measure value is the measure
+//! node's trace value at the end of the solved period. The two keys
+//! must be given together, with the same pairing-before-values
+//! wordings as the driven pair naming the autonomous keys
+//! (`'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and
+//! pssAutoTimeStep must be given together`, or the mirrored wording),
+//! and when both are present each must be a finite, positive number
+//! (`'<key>' must be a finite number` / `'<key>' must be positive,
+//! found '<text>'`). The autonomous pair is mutually exclusive with
+//! the driven pair: after the driven pair above has been validated,
+//! a spec carrying a valid driven pair together with any autonomous
+//! key is refused at save (and at read) with
+//! `'pssPeriod'/'pssAutoPeriod' are mutually exclusive;
+//! pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not
+//! be given together`, before the autonomous pair's own pairing or
+//! values are examined and before `persist`. Both pairs absent stays
+//! valid everywhere (byte-identical legacy specs). The check applies
+//! on every kind (corners, montecarlo, optimize, sensitivity, and
+//! yield), at the same point in each branch's ordering after the
+//! driven PSS pair and before `persist`: temperature, then
+//! `modelPackage`, then supply, then device-package pair, then the
+//! driven PSS pair, then the autonomous PSS pair, then `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -177,8 +204,11 @@
 //! package on every kind, a paired optional
 //! `supplySource`/`supplyVolts` on every kind, an optional
 //! non-empty `devicePackage` with an optional non-empty
-//! `pdkRegistry` requiring it on every kind, and a paired optional
-//! positive finite `pssPeriod`/`pssTimeStep` on every kind). Full
+//! `pdkRegistry` requiring it on every kind, a paired optional
+//! positive finite `pssPeriod`/`pssTimeStep` on every kind, and a
+//! paired optional positive finite
+//! `pssAutoPeriod`/`pssAutoTimeStep` on every kind, mutually
+//! exclusive with the driven pair). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -197,7 +227,9 @@
 //! handling (also on every kind), the validated
 //! `devicePackage`/`pdkRegistry` selection (also on every kind), and
 //! the validated paired `pssPeriod`/`pssTimeStep` handling (also on
-//! every kind).
+//! every kind), and the validated paired
+//! `pssAutoPeriod`/`pssAutoTimeStep` handling (also on every kind,
+//! mutually exclusive with the driven pair).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1314,7 +1346,7 @@ fn experiment_validate_optional_device_package_pair(spec: &JsonValue) -> Result<
 /// and is then wrong-typed. Every kind branch calls this after the
 /// device-package pair and before `persist`: temperature, then
 /// `modelPackage`, then supply, then device-package pair, then the
-/// PSS pair, then `persist`.
+/// PSS pair, then the autonomous PSS pair, then `persist`.
 fn experiment_validate_optional_pss_pair(spec: &JsonValue) -> Result<(), String> {
     match (spec.get("pssPeriod"), spec.get("pssTimeStep")) {
         (None, None) => Ok(()),
@@ -1333,6 +1365,63 @@ fn experiment_validate_optional_pss_pair(spec: &JsonValue) -> Result<(), String>
                 let text = experiment_number_value(value, label)?;
                 // `experiment_number_value` already proved the text is a
                 // finite number; the positivity bound is this pair's own.
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(format!("'{label}' must be positive, found '{text}'"));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Paired optional `pssAutoPeriod`/`pssAutoTimeStep` on every kind,
+/// mutually exclusive with the driven pair: both absent is valid (the
+/// legacy non-PSS measure, byte-identical specs when the driven pair
+/// is also absent); any autonomous key present alongside a driven
+/// key is refused by name before the autonomous pair's own pairing
+/// or values are examined -- `'pssPeriod'/'pssAutoPeriod' are mutually
+/// exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep
+/// must not be given together`. Every kind branch calls this
+/// immediately after [`experiment_validate_optional_pss_pair`], so the
+/// driven pair's pairing and value errors win over the mutual
+/// exclusion, and the mutual exclusion wins over the autonomous
+/// pair's pairing/value errors and over `persist`. Exactly one
+/// autonomous key present (with no driven key) is refused by name
+/// before either autonomous value is examined --
+/// `'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and
+/// pssAutoTimeStep must be given together`, or the mirrored wording --
+/// mirroring [`experiment_validate_optional_pss_pair`]'s pairing.
+/// When both autonomous keys are present, each must be a finite
+/// number ([`experiment_number_value`]'s `'<key>' must be a finite
+/// number`) and positive (`'<key>' must be positive, found '<text>'`,
+/// naming the stored number text). A present `null` counts as present
+/// for the pairing and the mutual exclusion and is then wrong-typed.
+fn experiment_validate_optional_pss_auto_pair(spec: &JsonValue) -> Result<(), String> {
+    let driven_present = spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some();
+    let auto_period = spec.get("pssAutoPeriod");
+    let auto_time_step = spec.get("pssAutoTimeStep");
+    if driven_present && (auto_period.is_some() || auto_time_step.is_some()) {
+        return Err("'pssPeriod'/'pssAutoPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together"
+            .to_string());
+    }
+    match (auto_period, auto_time_step) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(
+            "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+             pssAutoTimeStep must be given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+             pssAutoTimeStep must be given together"
+                .to_string(),
+        ),
+        (Some(period), Some(time_step)) => {
+            for (value, label) in [(period, "pssAutoPeriod"), (time_step, "pssAutoTimeStep")] {
+                let text = experiment_number_value(value, label)?;
                 let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
                 if !seconds.is_finite() || seconds <= 0.0 {
                     return Err(format!("'{label}' must be positive, found '{text}'"));
@@ -1482,6 +1571,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
+            experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1496,6 +1586,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
+            experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1551,6 +1642,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
+            experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1569,6 +1661,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
+            experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -3620,6 +3713,276 @@ mod tests {
             ] {
                 let name = format!("{case}-{kind}");
                 let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pss_auto_period_and_time_step_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        const MUTUAL: &str = "'pssPeriod'/'pssAutoPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together";
+
+        // Absent and the valid autonomous pair round-trip save/open on
+        // every kind with their exact number texts preserved.
+        let root = temporary("pss-auto-pair-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [
+                ("absent", ""),
+                ("pair", r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11"#),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-auto-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                if suffix == "pair" {
+                    let text =
+                        std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap())
+                            .unwrap();
+                    assert!(text.contains("\"pssAutoPeriod\":8e-9"), "{kind}: {text}");
+                    assert!(text.contains("\"pssAutoTimeStep\":4e-11"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Exactly one autonomous key present (a present `null` counts
+        // as present) is the named pairing refusal on every kind,
+        // storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssAutoPeriod":8e-9"#,
+                    "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together",
+                ),
+                (
+                    r#","pssAutoPeriod":null"#,
+                    "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together",
+                ),
+                (
+                    r#","pssAutoTimeStep":4e-11"#,
+                    "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together",
+                ),
+                (
+                    r#","pssAutoTimeStep":null"#,
+                    "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pss-auto-pair-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Non-positive and wrong-typed/non-finite autonomous values
+        // are the named refusals on every kind, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssAutoPeriod":0,"pssAutoTimeStep":4e-11"#,
+                    "'pssAutoPeriod' must be positive, found '0'",
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":-4e-11"#,
+                    "'pssAutoTimeStep' must be positive, found '-4e-11'",
+                ),
+                (
+                    r#","pssAutoPeriod":"8e-9","pssAutoTimeStep":4e-11"#,
+                    "'pssAutoPeriod' must be a finite number",
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":1e999"#,
+                    "'pssAutoTimeStep' must be a finite number",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pss-auto-pair-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Both pairs present (each fully given and valid) is the named
+        // mutual-exclusion refusal on every kind, storing nothing.
+        for (kind, template) in templates {
+            let extra = r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11"#;
+            let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+            assert_eq!(
+                experiment_validate_spec(kind, &spec).unwrap_err(),
+                MUTUAL,
+                "{kind}"
+            );
+            let directory = temporary("pss-auto-pair-both");
+            let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+            assert_eq!(error.to_string(), MUTUAL, "{kind}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{kind}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // Ordering: the driven pair is validated first (its pairing
+        // and value errors win over the mutual exclusion), the mutual
+        // exclusion then wins over the autonomous pairing and over a
+        // wrong-typed `persist`, and a bad autonomous pair wins over
+        // `persist`; an unpaired supply still wins over everything PSS.
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'pssPeriod' must be positive, found '0'"
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            MUTUAL
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"persist":"yes"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            MUTUAL
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":0,"pssAutoTimeStep":4e-11,"persist":"yes"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'pssAutoPeriod' must be positive, found '0'"
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","pssAutoPeriod":8e-9}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+        );
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind; a valid autonomous pair opens.
+        let root = temporary("pss-auto-pair-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            let name = format!("good-auto-{kind}");
+            let spec_text = template.replace(
+                "__EXTRA__",
+                r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11"#,
+            );
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+            )
+            .unwrap();
+            let opened = ExperimentStore::open(&root, &name).unwrap();
+            assert_eq!(opened.kind, *kind, "{name}");
+            for (case, extra, needle) in [
+                (
+                    "both-pairs",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11"#.to_string(),
+                    MUTUAL.to_string(),
+                ),
+                (
+                    "only-auto-period",
+                    r#","pssAutoPeriod":8e-9"#.to_string(),
+                    "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ),
+                (
+                    "zero-auto-step",
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":0"#.to_string(),
+                    "'pssAutoTimeStep' must be positive, found '0'".to_string(),
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),
                     format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),

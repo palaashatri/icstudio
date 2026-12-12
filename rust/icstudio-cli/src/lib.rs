@@ -56,11 +56,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1569,7 +1569,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -1710,9 +1710,18 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// gains trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
-/// PSS member. Scope bound: driven PSS only -- the period is the
-/// caller's supplied stimulus period, and autonomous (solved-period)
-/// PSS measure mode is deferred (no `pss-auto` experiment arm).
+/// PSS member. Alternatively, the paired `--pss-auto-period S
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
+/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// `--persist` re-run passes `Analysis::PssAutonomous` with the
+/// initial period guess and the step count derived by the shared
+/// `simulate pss-auto` helper, the same endpoint extraction reads the
+/// measure, the pair folds into the persisted run identity (manifest
+/// analysis `pss-auto`), autonomous core rejections (periodic source,
+/// flat or singular shooting, budget) surface through this arm's
+/// usual per-evaluation failure routing verbatim, and the descriptor
+/// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
+/// members appended LAST in the driven pair's position.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -2304,34 +2313,94 @@ fn append_supply_to_history_descriptor(
     }
 }
 
-/// The paired `--pss-period S --pss-time-step S` driven-PSS measure mode
-/// of an `experiment` arm (`command` names it, e.g. `experiment corners`):
-/// the supplied stimulus period and fixed integration step in seconds, or
-/// `None` when the pair is absent (the legacy operating-point measure on
+/// The PSS measure mode of an `experiment` arm: either the driven
+/// pair (`--pss-period S --pss-time-step S`, the supplied stimulus
+/// period and fixed integration step) or the autonomous pair
+/// (`--pss-auto-period S --pss-auto-time-step S`, the initial period
+/// guess, the integration step that derives the fixed step count,
+/// and that derived count). The two pairs are mutually exclusive
+/// (see [`optional_pss`]); absent both is the legacy operating point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExperimentPssMeasure {
+    Driven {
+        period: f64,
+        time_step: f64,
+    },
+    Autonomous {
+        initial_period: f64,
+        time_step: f64,
+        steps_per_period: u32,
+    },
+}
+
+/// The PSS measure mode of an `experiment` arm (`command` names it,
+/// e.g. `experiment corners`): the paired driven
+/// `--pss-period S --pss-time-step S`, the paired autonomous
+/// `--pss-auto-period S --pss-auto-time-step S`, or `None` when
+/// neither pair is present (the legacy operating-point measure on
 /// every arm).
 ///
-/// Both flags are required together: presence is checked before either
-/// value is inspected (mirroring [`optional_supply`] and the saved-spec
-/// validator's pairing check), so exactly one present is a named usage
-/// error echoing the missing partner (`--pss-period requires
-/// --pss-time-step; ...`, or the mirrored wording). A present pair must
-/// carry finite, strictly positive seconds values -- the
-/// `required_positive_number` discipline the `simulate --analysis pss`
-/// arm enforces (a missing value is the shared `--pss-period requires a
-/// value` error from `take_option`; an unparseable text names the flag
-/// and echoes the input; a non-finite or `<= 0` text likewise). Every
-/// rejection is reported before any schematic load or simulation.
+/// Mutual exclusion is decided first, by flag presence alone: any
+/// driven flag present together with any autonomous flag is the
+/// named usage error `{command} --pss-period/--pss-auto-period are
+/// mutually exclusive; --pss-period/--pss-time-step and
+/// --pss-auto-period/--pss-auto-time-step must not be given
+/// together`, before either pair's pairing, values, or the
+/// autonomous ratio are inspected (and before `take_option` can
+/// report a missing flag value) -- so a mixed invocation is refused
+/// as mixed even when one of its values is also invalid. This
+/// presence-before-values precedence is the direct-arm rule; the
+/// saved-spec validator applies its own documented ordering at
+/// save/open (driven pair first, then the mutual exclusion), and
+/// saved-spec synthesis mirrors the validator.
+///
+/// Within the one pair present, both flags are required together:
+/// presence is checked before either value is inspected (mirroring
+/// [`optional_supply`] and the saved-spec validator's pairing
+/// check), so exactly one present is a named usage error echoing the
+/// missing partner (`--pss-period requires --pss-time-step; ...`,
+/// the mirrored wording, and the autonomous analogues). A present
+/// pair must carry finite, strictly positive seconds values -- the
+/// `required_positive_number` discipline the `simulate --analysis
+/// pss`/`pss-auto` arms enforce (a missing value is the shared
+/// `--pss-period requires a value` error from `take_option`; an
+/// unparseable text names the flag and echoes the input; a
+/// non-finite or `<= 0` text likewise). The autonomous pair's step
+/// count is then derived by the shared
+/// [`pss_autonomous_steps_per_period_named`] helper (raw ratio must
+/// be finite and `>= 2`, `round(period / time_step)` steps) -- the
+/// same rounding the `simulate --analysis pss-auto` arm uses, never
+/// a second copy. Every rejection is reported before any schematic
+/// load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
-/// usage error wins when several flags are wrong at once): the pair is
-/// parsed after the temperature, model-package, supply, and
+/// usage error wins when several flags are wrong at once): the pairs
+/// are parsed after the temperature, model-package, supply, and
 /// device-package options -- i.e. after `optional_supply` and after the
 /// `--pdk-registry requires --device-package` check -- and before
 /// `--persist` is taken and `require_empty` runs. Absent is exactly the
 /// legacy behaviour byte-for-byte (see [`experiment_measure_analysis`]).
-fn optional_pss(args: &mut Vec<String>, command: &str) -> Result<Option<(f64, f64)>, CliError> {
+fn optional_pss(
+    args: &mut Vec<String>,
+    command: &str,
+) -> Result<Option<ExperimentPssMeasure>, CliError> {
+    let driven_present = args
+        .iter()
+        .any(|arg| arg == "--pss-period" || arg == "--pss-time-step");
+    let autonomous_present = args
+        .iter()
+        .any(|arg| arg == "--pss-auto-period" || arg == "--pss-auto-time-step");
+    if driven_present && autonomous_present {
+        return Err(usage(format!(
+            "{command} --pss-period/--pss-auto-period are mutually exclusive; \
+             --pss-period/--pss-time-step and --pss-auto-period/--pss-auto-time-step \
+             must not be given together"
+        )));
+    }
     let period_text = take_option(args, "--pss-period")?;
     let time_step_text = take_option(args, "--pss-time-step")?;
+    let auto_period_text = take_option(args, "--pss-auto-period")?;
+    let auto_time_step_text = take_option(args, "--pss-auto-time-step")?;
     let positive_seconds = |flag: &str, text: &str| -> Result<f64, CliError> {
         let value = text
             .parse::<f64>()
@@ -2349,37 +2418,87 @@ fn optional_pss(args: &mut Vec<String>, command: &str) -> Result<Option<(f64, f6
         Ok(value)
     };
     match (&period_text, &time_step_text) {
+        (Some(period_text), Some(time_step_text)) => {
+            return Ok(Some(ExperimentPssMeasure::Driven {
+                period: positive_seconds("--pss-period", period_text)?,
+                time_step: positive_seconds("--pss-time-step", time_step_text)?,
+            }));
+        }
+        (Some(_), None) => {
+            return Err(usage(format!(
+                "{command} --pss-period requires --pss-time-step; \
+                 --pss-period and --pss-time-step must be given together"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(usage(format!(
+                "{command} --pss-time-step requires --pss-period; \
+                 --pss-period and --pss-time-step must be given together"
+            )));
+        }
+        (None, None) => {}
+    }
+    match (&auto_period_text, &auto_time_step_text) {
         (None, None) => Ok(None),
         (Some(_), None) => Err(usage(format!(
-            "{command} --pss-period requires --pss-time-step; \
-             --pss-period and --pss-time-step must be given together"
+            "{command} --pss-auto-period requires --pss-auto-time-step; \
+             --pss-auto-period and --pss-auto-time-step must be given together"
         ))),
         (None, Some(_)) => Err(usage(format!(
-            "{command} --pss-time-step requires --pss-period; \
-             --pss-period and --pss-time-step must be given together"
+            "{command} --pss-auto-time-step requires --pss-auto-period; \
+             --pss-auto-period and --pss-auto-time-step must be given together"
         ))),
-        (Some(period_text), Some(time_step_text)) => Ok(Some((
-            positive_seconds("--pss-period", period_text)?,
-            positive_seconds("--pss-time-step", time_step_text)?,
-        ))),
+        (Some(period_text), Some(time_step_text)) => {
+            let initial_period = positive_seconds("--pss-auto-period", period_text)?;
+            let time_step = positive_seconds("--pss-auto-time-step", time_step_text)?;
+            let steps_per_period = pss_autonomous_steps_per_period_named(
+                initial_period,
+                time_step,
+                command,
+                "--pss-auto-period",
+                "--pss-auto-time-step",
+            )?;
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                initial_period,
+                time_step,
+                steps_per_period,
+            }))
+        }
     }
 }
 
 /// The spice analysis every measure (and `--persist` re-run) of an
 /// `experiment` arm runs under: the supplied driven PSS when the
 /// `--pss-period`/`--pss-time-step` pair is present
-/// ([`Analysis::Pss`](icstudio_spice::Analysis::Pss)), else the legacy
-/// operating point. Threaded identically into the first measure run and
-/// any persisted re-run, so a persisted PSS run's manifest analysis is
-/// `pss` and its run id folds the period/time-step line.
+/// ([`Analysis::Pss`](icstudio_spice::Analysis::Pss)), the autonomous
+/// PSS when the `--pss-auto-period`/`--pss-auto-time-step` pair is
+/// present ([`Analysis::PssAutonomous`](icstudio_spice::Analysis::PssAutonomous),
+/// initial period guess plus the shared helper's derived step
+/// count), else the legacy operating point. Threaded identically
+/// into the first measure run and any persisted re-run, so a
+/// persisted driven run's manifest analysis is `pss` and a persisted
+/// autonomous run's is `pss-auto`, and each run id folds its pair's
+/// line.
 ///
-/// Scope bound: this is DRIVEN periodic steady state only -- the period
-/// and step are the caller's supplied stimulus period/step; there is no
-/// autonomous (free-running, solved-period) PSS measure mode on any
-/// experiment arm (`pss-auto` remains a `simulate`-only analysis).
-fn experiment_measure_analysis(pss: Option<(f64, f64)>) -> icstudio_spice::Analysis {
+/// Scope bound: driven PSS takes the caller's supplied stimulus
+/// period/step verbatim; autonomous PSS solves for the period from
+/// the initial guess (the spice layer's phase condition and budgets
+/// apply unchanged, and its core rejections -- a periodic source,
+/// a flat or singular shooting system, budget exhaustion -- surface
+/// through each arm's usual failure routing verbatim).
+fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_spice::Analysis {
     match pss {
-        Some((period, time_step)) => icstudio_spice::Analysis::Pss { period, time_step },
+        Some(ExperimentPssMeasure::Driven { period, time_step }) => {
+            icstudio_spice::Analysis::Pss { period, time_step }
+        }
+        Some(ExperimentPssMeasure::Autonomous {
+            initial_period,
+            steps_per_period,
+            ..
+        }) => icstudio_spice::Analysis::PssAutonomous {
+            initial_period,
+            steps_per_period,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -2387,15 +2506,17 @@ fn experiment_measure_analysis(pss: Option<(f64, f64)>) -> icstudio_spice::Analy
 /// The measured voltage of one experiment-arm run summary: under the
 /// operating point, the node voltage exactly as the legacy arms read it
 /// (finite check and the unknown-node error naming the available
-/// operating-point nodes included); under driven PSS, the endpoint
-/// (tau = T, last-sample) node voltage through
-/// [`icstudio_spice::pss_endpoint_node_voltage`], whose named failures
-/// (no PSS sweep traces, an absent/empty trace, a non-finite endpoint)
-/// propagate as this measure's error string. Callers route that error
-/// exactly as they routed the operating-point extraction failure before
-/// (per-corner, per-sample, `failedMeasures`, objective, or the
-/// whole-command sensitivity failure), so PSS changes the measured
-/// value, never the failure shape.
+/// operating-point nodes included); under PSS (driven or autonomous,
+/// both carried by `pss_measure`), the endpoint (tau = T,
+/// last-sample; the solved period for autonomous runs) node voltage
+/// through [`icstudio_spice::pss_endpoint_node_voltage`], whose named
+/// failures (no PSS sweep traces, an absent/empty trace, a
+/// non-finite endpoint) propagate as this measure's error string.
+/// Callers route that error exactly as they routed the
+/// operating-point extraction failure before (per-corner,
+/// per-sample, `failedMeasures`, objective, or the whole-command
+/// sensitivity failure), so PSS changes the measured value, never
+/// the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
     pss_measure: bool,
@@ -2430,31 +2551,51 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the paired driven-PSS extension to an experiment history
-/// descriptor: byte-for-byte the incoming descriptor when no
-/// `--pss-period`/`--pss-time-step` pair was given, so existing history
-/// hashes keep their continuity. When the pair was present the
-/// descriptor gains `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` (the
-/// shared [`json_number`] spellings), appended LAST -- after the supply
-/// pair when present, and after `"modelPackage"` / `"temperatureCelsius"`
-/// otherwise -- keyed on flag presence (the pair's values are always
-/// positive, so presence and value coincide in effect). The structural
-/// `devicePackage` selection is validation-only and never appears in a
-/// descriptor, so the PSS pair is the last member whenever present; the
-/// printed output gains no PSS member.
-fn append_pss_to_history_descriptor(descriptor: String, pss: Option<(f64, f64)>) -> String {
-    match pss {
-        None => descriptor,
-        Some((period, time_step)) => {
-            let base = descriptor
-                .strip_suffix('}')
-                .expect("experiment history descriptor is a JSON object");
-            format!(
-                "{base},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
-                json_number(period),
-                json_number(time_step)
-            )
-        }
+/// Appends the PSS extension to an experiment history descriptor:
+/// byte-for-byte the incoming descriptor when no PSS pair was given,
+/// so existing history hashes keep their continuity. When the driven
+/// pair was present the descriptor gains
+/// `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` (the shared
+/// [`json_number`] spellings), appended LAST -- after the supply
+/// pair when present, and after `"modelPackage"` /
+/// `"temperatureCelsius"` otherwise -- keyed on flag presence (the
+/// pair's values are always positive, so presence and value coincide
+/// in effect). When the autonomous pair was present it gains
+/// `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP` appended
+/// LAST in the driven pair's position (the derived step count is not
+/// recorded: the descriptor depends on the parsed period/step
+/// values, exactly as the driven pair's do). The structural
+/// `devicePackage` selection is validation-only and never appears in
+/// a descriptor, so a PSS pair is the last member whenever present;
+/// the printed output gains no PSS member.
+fn append_pss_to_history_descriptor(
+    descriptor: String,
+    pss: Option<ExperimentPssMeasure>,
+) -> String {
+    let (period, time_step, autonomous) = match pss {
+        None => return descriptor,
+        Some(ExperimentPssMeasure::Driven { period, time_step }) => (period, time_step, false),
+        Some(ExperimentPssMeasure::Autonomous {
+            initial_period,
+            time_step,
+            ..
+        }) => (initial_period, time_step, true),
+    };
+    let base = descriptor
+        .strip_suffix('}')
+        .expect("experiment history descriptor is a JSON object");
+    if autonomous {
+        format!(
+            "{base},\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
+            json_number(period),
+            json_number(time_step)
+        )
+    } else {
+        format!(
+            "{base},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+            json_number(period),
+            json_number(time_step)
+        )
     }
 }
 
@@ -2592,7 +2733,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -2694,9 +2835,18 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// gains trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
-/// PSS member. Scope bound: driven PSS only -- the period is the
-/// caller's supplied stimulus period, and autonomous (solved-period)
-/// PSS measure mode is deferred (no `pss-auto` experiment arm).
+/// PSS member. Alternatively, the paired `--pss-auto-period S
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
+/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// `--persist` re-run passes `Analysis::PssAutonomous` with the
+/// initial period guess and the step count derived by the shared
+/// `simulate pss-auto` helper, the same endpoint extraction reads the
+/// measure, the pair folds into the persisted run identity (manifest
+/// analysis `pss-auto`), autonomous core rejections (periodic source,
+/// flat or singular shooting, budget) surface through this arm's
+/// usual per-evaluation failure routing verbatim, and the descriptor
+/// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
+/// members appended LAST in the driven pair's position.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -3262,7 +3412,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -3372,9 +3522,18 @@ fn experiment_montecarlo_json(
 /// `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members appended LAST
 /// (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
-/// PSS member. Scope bound: driven PSS only -- the period is the
-/// caller's supplied stimulus period, and autonomous (solved-period)
-/// PSS measure mode is deferred (no `pss-auto` experiment arm).
+/// PSS member. Alternatively, the paired `--pss-auto-period S
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
+/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// `--persist` re-run passes `Analysis::PssAutonomous` with the
+/// initial period guess and the step count derived by the shared
+/// `simulate pss-auto` helper, the same endpoint extraction reads the
+/// measure, the pair folds into the persisted run identity (manifest
+/// analysis `pss-auto`), autonomous core rejections (periodic source,
+/// flat or singular shooting, budget) surface through this arm's
+/// usual per-evaluation failure routing verbatim, and the descriptor
+/// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
+/// members appended LAST in the driven pair's position.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -3929,7 +4088,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -4042,9 +4201,18 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
-/// PSS member. Scope bound: driven PSS only -- the period is the
-/// caller's supplied stimulus period, and autonomous (solved-period)
-/// PSS measure mode is deferred (no `pss-auto` experiment arm).
+/// PSS member. Alternatively, the paired `--pss-auto-period S
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
+/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// `--persist` re-run passes `Analysis::PssAutonomous` with the
+/// initial period guess and the step count derived by the shared
+/// `simulate pss-auto` helper, the same endpoint extraction reads the
+/// measure, the pair folds into the persisted run identity (manifest
+/// analysis `pss-auto`), autonomous core rejections (periodic source,
+/// flat or singular shooting, budget) surface through this arm's
+/// usual per-evaluation failure routing verbatim, and the descriptor
+/// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
+/// members appended LAST in the driven pair's position.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -4695,7 +4863,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -4812,9 +4980,18 @@ fn experiment_optimize_json(
 /// trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
-/// PSS member. Scope bound: driven PSS only -- the period is the
-/// caller's supplied stimulus period, and autonomous (solved-period)
-/// PSS measure mode is deferred (no `pss-auto` experiment arm).
+/// PSS member. Alternatively, the paired `--pss-auto-period S
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
+/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// `--persist` re-run passes `Analysis::PssAutonomous` with the
+/// initial period guess and the step count derived by the shared
+/// `simulate pss-auto` helper, the same endpoint extraction reads the
+/// measure, the pair folds into the persisted run identity (manifest
+/// analysis `pss-auto`), autonomous core rejections (periodic source,
+/// flat or singular shooting, budget) surface through this arm's
+/// usual per-evaluation failure routing verbatim, and the descriptor
+/// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
+/// members appended LAST in the driven pair's position.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -5561,7 +5738,7 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// arm accepts identically to absent), in the same field ordering as
 /// the store validator (temperature, then `modelPackage`, then the
 /// supply pair, then the device-package pair, then the PSS pair, then
-/// `persist`); absent
+/// the autonomous PSS pair, then `persist`); absent
 /// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
@@ -5586,7 +5763,17 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// [`experiment_setup_pss_arg`]), so a saved run measures the PSS
 /// endpoint and hashes exactly as the direct arm at the same pair does;
 /// absent synthesizes neither flag and keeps the legacy
-/// operating-point measure. A spec of any kind with
+/// operating-point measure. A spec of any kind with the paired
+/// `"pssAutoPeriod"`/`"pssAutoTimeStep"` likewise synthesizes both
+/// `--pss-auto-period` and `--pss-auto-time-step` with the exact
+/// stored texts, immediately after the driven-PSS synthesis position
+/// and before `--persist` (see [`experiment_setup_pss_auto_arg`] and
+/// [`experiment_setup_pss_args`]), so a saved run measures the
+/// autonomous endpoint and hashes exactly as the direct arm at the
+/// same pair does; the two pairs together are refused by name at
+/// synthesis with the validator's mutual-exclusion wording, and an
+/// unpaired autonomous key is refused by name at synthesis too.
+/// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
 /// run(s) and stores runs exactly as the direct `--persist` arm does);
@@ -5782,6 +5969,81 @@ fn experiment_setup_pss_arg(spec: &JsonValue) -> Result<Option<(String, String)>
     }
 }
 
+/// The stored paired autonomous-PSS measure selection of a saved
+/// experiment spec, when present: the stored `pssAutoPeriod` and
+/// `pssAutoTimeStep` number texts verbatim (so a saved run measures
+/// and hashes exactly as the direct
+/// `--pss-auto-period`/`--pss-auto-time-step` arm at the same pair
+/// does). Both absent is `None` (no flags synthesized). Exactly one
+/// present is refused by name before either value is inspected,
+/// mirroring the saved-spec validator's pairing wording
+/// (`'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and
+/// pssAutoTimeStep must be given together`, or the mirrored form); a
+/// wrong-typed/non-finite value is [`experiment_number_value`]'s
+/// `'<key>' must be a finite number`, and a non-positive one
+/// `'<key>' must be positive, found '<text>'` -- the validator's own
+/// wording. The store validator applies the same named refusals at
+/// save and at open on every kind, so this is the same refusal if a
+/// spec ever reaches synthesis unvalidated; the CLI never drops
+/// either key.
+fn experiment_setup_pss_auto_arg(spec: &JsonValue) -> Result<Option<(String, String)>, String> {
+    match (spec.get("pssAutoPeriod"), spec.get("pssAutoTimeStep")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+             pssAutoTimeStep must be given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+             pssAutoTimeStep must be given together"
+                .to_string(),
+        ),
+        (Some(period), Some(time_step)) => {
+            let mut texts = Vec::with_capacity(2);
+            for (value, label) in [(period, "pssAutoPeriod"), (time_step, "pssAutoTimeStep")] {
+                let text = experiment_number_value(value, label)?;
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(format!("'{label}' must be positive, found '{text}'"));
+                }
+                texts.push(text.to_string());
+            }
+            Ok(Some((texts[0].clone(), texts[1].clone())))
+        }
+    }
+}
+
+/// Both stored PSS measure selections of a saved experiment spec,
+/// with their mutual exclusion, in the store validator's ordering:
+/// the driven pair is synthesized (pairing and values) first, then a
+/// valid driven pair together with any autonomous key is refused by
+/// name with the validator's mutual-exclusion wording
+/// (`'pssPeriod'/'pssAutoPeriod' are mutually exclusive;
+/// pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not
+/// be given together`), then the autonomous pair is synthesized.
+/// Absent both pairs is `(None, None)` (no flags, the legacy
+/// operating-point measure). The store validator applies the same
+/// named refusals at save and at open on every kind, so this is the
+/// same refusal if a spec ever reaches synthesis unvalidated.
+/// The driven and autonomous stored PSS selections of a saved spec,
+/// in synthesis order (see [`experiment_setup_pss_args`]).
+type ExperimentSetupPssPair = (Option<(String, String)>, Option<(String, String)>);
+
+fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupPssPair, String> {
+    let driven = experiment_setup_pss_arg(spec)?;
+    if driven.is_some()
+        && (spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some())
+    {
+        return Err("'pssPeriod'/'pssAutoPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together"
+            .to_string());
+    }
+    let autonomous = experiment_setup_pss_auto_arg(spec)?;
+    Ok((driven, autonomous))
+}
+
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -5869,11 +6131,19 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired driven-PSS measure: both flags are synthesized
-            // (exact stored texts) only when the spec carries the pair.
-            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+            // Paired PSS measure (driven or autonomous, mutually
+            // exclusive): both flags of the present pair are
+            // synthesized (exact stored texts) only when the spec
+            // carries the pair, after the device-package synthesis
+            // and before `--persist`.
+            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
+            }
+            if let Some((period, time_step)) = pss_autonomous {
+                experiment_push_arg(&mut argv, "--pss-auto-period", period);
+                experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -5917,11 +6187,19 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired driven-PSS measure: both flags are synthesized
-            // (exact stored texts) only when the spec carries the pair.
-            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+            // Paired PSS measure (driven or autonomous, mutually
+            // exclusive): both flags of the present pair are
+            // synthesized (exact stored texts) only when the spec
+            // carries the pair, after the device-package synthesis
+            // and before `--persist`.
+            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
+            }
+            if let Some((period, time_step)) = pss_autonomous {
+                experiment_push_arg(&mut argv, "--pss-auto-period", period);
+                experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -6013,11 +6291,19 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired driven-PSS measure: both flags are synthesized
-            // (exact stored texts) only when the spec carries the pair.
-            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+            // Paired PSS measure (driven or autonomous, mutually
+            // exclusive): both flags of the present pair are
+            // synthesized (exact stored texts) only when the spec
+            // carries the pair, after the device-package synthesis
+            // and before `--persist`.
+            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
+            }
+            if let Some((period, time_step)) = pss_autonomous {
+                experiment_push_arg(&mut argv, "--pss-auto-period", period);
+                experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -6065,11 +6351,19 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired driven-PSS measure: both flags are synthesized
-            // (exact stored texts) only when the spec carries the pair.
-            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+            // Paired PSS measure (driven or autonomous, mutually
+            // exclusive): both flags of the present pair are
+            // synthesized (exact stored texts) only when the spec
+            // carries the pair, after the device-package synthesis
+            // and before `--persist`.
+            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
+            }
+            if let Some((period, time_step)) = pss_autonomous {
+                experiment_push_arg(&mut argv, "--pss-auto-period", period);
+                experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -13909,16 +14203,41 @@ fn required_positive_number(args: &mut Vec<String>, name: &str) -> Result<f64, C
 /// `period`/`time_step` themselves have already passed
 /// [`required_positive_number`], so each is finite and positive.
 fn pss_autonomous_steps_per_period(period: f64, time_step: f64) -> Result<u32, CliError> {
+    pss_autonomous_steps_per_period_named(
+        period,
+        time_step,
+        "simulate --analysis pss-auto",
+        "--period",
+        "--time-step",
+    )
+}
+
+/// The shared rounding/validation core behind
+/// [`pss_autonomous_steps_per_period`], named for a surface whose
+/// period/step flags differ from `simulate`'s: the experiment arms'
+/// autonomous PSS measure mode passes its command as `subject` and
+/// `--pss-auto-period`/`--pss-auto-time-step` as the flag names, so
+/// its ratio/budget rejections name the flags the caller actually
+/// gave while the rounding rule itself (raw ratio finite and `>= 2`,
+/// `round` half away from zero, count fitting in `u32`) is this one
+/// implementation, shared with `simulate --analysis pss-auto`.
+fn pss_autonomous_steps_per_period_named(
+    period: f64,
+    time_step: f64,
+    subject: &str,
+    period_flag: &str,
+    time_step_flag: &str,
+) -> Result<u32, CliError> {
     let ratio = period / time_step;
     if !ratio.is_finite() || ratio < 2.0 {
         return Err(usage(format!(
-            "simulate --analysis pss-auto requires a finite --period/--time-step ratio >= 2 (at least 2 steps per period), found --period '{period}' and --time-step '{time_step}' (ratio {ratio})"
+            "{subject} requires a finite {period_flag}/{time_step_flag} ratio >= 2 (at least 2 steps per period), found {period_flag} '{period}' and {time_step_flag} '{time_step}' (ratio {ratio})"
         )));
     }
     let rounded = ratio.round();
     if rounded > f64::from(u32::MAX) {
         return Err(usage(format!(
-            "simulate --analysis pss-auto requires --period/--time-step of at most {} steps per period, found --period '{period}' and --time-step '{time_step}' (ratio {ratio})",
+            "{subject} requires {period_flag}/{time_step_flag} of at most {} steps per period, found {period_flag} '{period}' and {time_step_flag} '{time_step}' (ratio {ratio})",
             u32::MAX
         )));
     }
@@ -14141,11 +14460,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -15483,6 +15802,19 @@ mod tests {
     /// kick is a single-shot pulse finished before the shooting window,
     /// which the core autonomous entry allows.
     fn pss_auto_ring_project() -> PathBuf {
+        pss_auto_ring_project_with_load_parameter(false)
+    }
+
+    /// Like [`pss_auto_ring_project`], but the three 10 pF loads are the
+    /// declared schematic parameter `load` (default `10p`), so the
+    /// experiment arms can sweep/vary it. At the default the circuit --
+    /// and every run identity derived from its flattened netlist -- is
+    /// the plain ring's.
+    fn pss_auto_ring_experiment_project() -> PathBuf {
+        pss_auto_ring_project_with_load_parameter(true)
+    }
+
+    fn pss_auto_ring_project_with_load_parameter(with_load_parameter: bool) -> PathBuf {
         use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
         static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -15506,6 +15838,9 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+        if with_load_parameter {
+            schematic = schematic.with_parameter("load", "10p").unwrap();
+        }
         let nodes = ["n1", "n2", "n3"];
         for index in 0..3 {
             let input = nodes[index];
@@ -15544,7 +15879,7 @@ mod tests {
                         format!("CL{index}"),
                         DeviceKind::Capacitor,
                         nets(&[output, "0"]),
-                        "10p",
+                        if with_load_parameter { "load" } else { "10p" },
                     )
                     .unwrap(),
                 )
@@ -17882,6 +18217,19 @@ mod tests {
     fn extended_pss_descriptor(descriptor: &str, period: &str, time_step: &str) -> String {
         format!(
             "{},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            period,
+            time_step
+        )
+    }
+
+    /// The expected autonomous-PSS-extended history descriptor for a
+    /// descriptor and the initial-period/time-step texts, built the
+    /// documented way (append last, in the driven pair's position)
+    /// rather than through the production helper.
+    fn extended_pss_auto_descriptor(descriptor: &str, period: &str, time_step: &str) -> String {
+        format!(
+            "{},\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
             descriptor.strip_suffix('}').expect("descriptor object"),
             period,
             time_step
@@ -24389,7 +24737,13 @@ mod tests {
             legacy
         );
         assert_eq!(
-            append_pss_to_history_descriptor(legacy.clone(), Some((1e-3, 5e-6))),
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Driven {
+                    period: 1e-3,
+                    time_step: 5e-6,
+                }),
+            ),
             pss_desc
         );
         let missing_legacy =
@@ -24400,6 +24754,403 @@ mod tests {
             &root,
             &[legacy, pss_desc.clone(), pss_desc, missing_pss_desc],
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_and_montecarlo_pss_auto_measure_ring_endpoint() {
+        let root = pss_auto_ring_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // Crossing estimate computed in-test (see
+        // `pss_auto_ring_crossing_estimate`); 200 steps per period at
+        // the estimate is the simulate pss-auto fixture's resolution.
+        let estimated = pss_auto_ring_crossing_estimate(&root);
+        let time_step = estimated / 200.0;
+        let period_text = format!("{estimated:e}");
+        let time_step_text = format!("{time_step:e}");
+        let auto_flags = [
+            "--pss-auto-period",
+            period_text.as_str(),
+            "--pss-auto-time-step",
+            time_step_text.as_str(),
+        ];
+
+        // Corners over the ring's declared `load` parameter (the
+        // single default value, so the circuit is the simulate
+        // fixture's ring). OP measures the symmetric metastable
+        // operating point; autonomous PSS measures the endpoint
+        // (tau = solved T) of the converged periodic orbit. The
+        // endpoint's absolute value is set by the solver's internal
+        // phase condition, so -- honestly, there being no closed
+        // form for it -- the assertions are: finite, inside a
+        // generous physical band around the 1.8 V rail, and clearly
+        // different from the OP value (the orbit's endpoint is a
+        // phase-conditioned point on the oscillation, not the
+        // metastable DC point). The solved period itself is
+        // asserted against the crossing estimate (20% band, the
+        // simulate test's backward-Euler derivation) on the
+        // persisted run below.
+        let base = experiment_corners_args(&path, "ring", "load", "10p", "n1");
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let op_value = corners_values(&op_out)[0];
+        assert!(op_value.is_finite(), "OP corner {op_value}");
+
+        let mut auto_args = base.clone();
+        auto_args.extend(auto_flags.iter().copied());
+        let (status, auto_out, err) = run_capture(&auto_args);
+        assert_eq!(status, 0, "{err}");
+        let auto_parsed = summary(&auto_out);
+        assert_eq!(
+            auto_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{auto_out}"
+        );
+        for key in [
+            "pssPeriod",
+            "pssTimeStep",
+            "pssAutoPeriod",
+            "pssAutoTimeStep",
+        ] {
+            assert!(
+                auto_parsed.get(key).is_none(),
+                "corners output gained '{key}': {auto_out}"
+            );
+        }
+        let auto_value = corners_values(&auto_out)[0];
+        assert!(auto_value.is_finite(), "PSS-auto corner {auto_value}");
+        assert!(
+            (-0.5..2.3).contains(&auto_value),
+            "endpoint {auto_value} outside a generous band around the 1.8 V rail"
+        );
+        assert!(
+            (auto_value - op_value).abs() > 0.1,
+            "PSS-auto endpoint {auto_value} must differ from the OP value {op_value}"
+        );
+
+        // Persisted autonomous corners store `pss-auto` runs whose
+        // trace axis ends at the *solved* period.
+        let mut persist_args = auto_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), vec![auto_value]);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 1, "{persist_out}");
+        let run_id = persisted[0].as_str().expect("persisted run id");
+        assert!(run_id.starts_with("ring-pss-auto-"), "{run_id}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_id))
+                .expect("persisted pss-auto manifest");
+        assert_eq!(stored.manifest().analysis, "pss-auto");
+        assert_eq!(stored.manifest().run_id, run_id);
+        // The persisted trace runs over exactly one solved period, so
+        // its axis ends at the solved period (and its last n1 sample
+        // is the endpoint value the corner measured).
+        let signal = stored.signals().get("n1").expect("n1 signal");
+        let solved_period = *signal.axis.last().expect("signal axis");
+        assert!(
+            ((solved_period - estimated) / estimated).abs() < 0.2,
+            "solved period {solved_period} vs crossing estimate {estimated}"
+        );
+        assert!(
+            (signal.values.last().copied().unwrap_or(f64::NAN) - auto_value).abs() < 1e-9,
+            "persisted endpoint {:?} vs measured {auto_value}",
+            signal.values.last()
+        );
+
+        // Montecarlo spot check: narrow uniform draws around the
+        // default load measure autonomous endpoints per sample. The
+        // OP value does not depend on the capacitive load (every OP
+        // sample is the same metastable voltage), but an autonomous
+        // endpoint is a phase-conditioned point on the periodic
+        // orbit and may sit near that voltage for some draws, so the
+        // per-sample assertions are finite/band only; that the
+        // samples really ran autonomous PSS is proven on the
+        // persisted traces below (solved-period axis, full-swing
+        // oscillation, first/last-sample periodicity, and the last
+        // sample reproducing the measured endpoint).
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "ring",
+            "n1",
+            "42",
+            "2",
+            &["load=uniform(9.5e-12,1.05e-11)"],
+        );
+        let (status, mc_op_out, err) = run_capture(&mc_base);
+        assert_eq!(status, 0, "{err}");
+        let mc_op_values: Vec<f64> = summary(&mc_op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+            .iter()
+            .map(|sample| {
+                sample
+                    .get("value")
+                    .and_then(|value| value.as_f64())
+                    .expect("OP sample value")
+            })
+            .collect();
+        let mut mc_auto_args = mc_base.clone();
+        mc_auto_args.extend(auto_flags.iter().copied());
+        mc_auto_args.push("--persist");
+        let (status, mc_auto_out, err) = run_capture(&mc_auto_args);
+        assert_eq!(status, 0, "{err}");
+        let mc_auto_parsed = summary(&mc_auto_out);
+        assert_eq!(
+            mc_auto_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{mc_auto_out}"
+        );
+        // Every OP sample is the same load-independent metastable
+        // voltage (within solver tolerance).
+        assert!(
+            mc_op_values
+                .iter()
+                .all(|value| (value - mc_op_values[0]).abs() < 1e-3),
+            "OP samples {mc_op_values:?}"
+        );
+        let mut mc_auto_values = Vec::new();
+        for sample in mc_auto_parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("PSS-auto samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null),
+                "{sample:?}"
+            );
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("PSS-auto value");
+            assert!(value.is_finite(), "PSS-auto sample {value}");
+            assert!(
+                (-0.5..2.3).contains(&value),
+                "endpoint {value} outside a generous band around the 1.8 V rail"
+            );
+            mc_auto_values.push(value);
+        }
+        // The persisted first sample proves the autonomous run: a
+        // `pss-auto` manifest, a trace axis ending at the solved
+        // period (20% band around the crossing estimate), a
+        // full-swing oscillation, and first/last samples equal to
+        // solver tolerance whose last reproduces the measured
+        // endpoint (the persist re-run is the identical config).
+        let mc_persisted = mc_auto_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(mc_persisted.len(), 2, "{mc_auto_out}");
+        let mc_first_id = mc_persisted[0].as_str().expect("persisted run id");
+        assert!(mc_first_id.starts_with("ring-pss-auto-"), "{mc_first_id}");
+        let mc_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(mc_first_id))
+                .expect("persisted mc pss-auto manifest");
+        assert_eq!(mc_stored.manifest().analysis, "pss-auto");
+        let mc_signal = mc_stored.signals().get("n1").expect("n1 signal");
+        let mc_solved_period = *mc_signal.axis.last().expect("signal axis");
+        assert!(
+            ((mc_solved_period - estimated) / estimated).abs() < 0.2,
+            "solved period {mc_solved_period} vs crossing estimate {estimated}"
+        );
+        let mc_min = mc_signal
+            .values
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let mc_max = mc_signal
+            .values
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            mc_min < 0.2 && mc_max > 1.6,
+            "persisted trace must oscillate full-swing, got [{mc_min}, {mc_max}]"
+        );
+        let mc_first = mc_signal.values.first().copied().unwrap_or(f64::NAN);
+        let mc_last = mc_signal.values.last().copied().unwrap_or(f64::NAN);
+        assert!(
+            (mc_first - mc_last).abs() < 1e-6,
+            "periodic endpoint {mc_last} vs first sample {mc_first}"
+        );
+        assert!(
+            (mc_last - mc_auto_values[0]).abs() < 1e-9,
+            "persisted endpoint {mc_last} vs measured {}",
+            mc_auto_values[0]
+        );
+
+        // History descriptors: OP is legacy byte-for-byte; every
+        // autonomous run appends the auto pair last.
+        let values = vec!["10p".to_string()];
+        let legacy = experiment_history_corners_descriptor("ring", "load", &values, "n1");
+        let auto_desc =
+            extended_pss_auto_descriptor(&legacy, &json_number(estimated), &json_number(time_step));
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "ring",
+            "n1",
+            42,
+            2,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "load".to_string(),
+                low: 9.5e-12,
+                high: 1.05e-11,
+            }],
+        );
+        let mc_auto_desc = extended_pss_auto_descriptor(
+            &mc_legacy,
+            &json_number(estimated),
+            &json_number(time_step),
+        );
+        assert_history_hashes(
+            &root,
+            &[
+                legacy,
+                auto_desc.clone(),
+                auto_desc,
+                mc_legacy,
+                mc_auto_desc,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pss_auto_rejects_mixed_unpaired_and_invalid_before_any_run() {
+        let root = pss_auto_ring_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "ring", "load", "10p", "n1");
+        let driven = ["--pss-period", "1e-3", "--pss-time-step", "5e-6"];
+        let autonomous = ["--pss-auto-period", "8e-9", "--pss-auto-time-step", "4e-11"];
+        let mutual = "experiment corners \
+                      --pss-period/--pss-auto-period are mutually exclusive";
+
+        // Both pairs present is the mutual-exclusion usage error.
+        let mut args = base.clone();
+        args.extend(driven.iter().copied());
+        args.extend(autonomous.iter().copied());
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(mutual), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Presence decides before values: a mixed invocation is
+        // refused as mixed even when the driven period is also
+        // unparseable, and even when each side contributes only one
+        // flag of its pair.
+        let mut args = base.clone();
+        args.extend(["--pss-period", "abc"]);
+        args.extend(autonomous.iter().copied());
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(mutual), "{err}");
+        let mut args = base.clone();
+        args.extend(["--pss-period", "1e-3", "--pss-auto-time-step", "4e-11"]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(mutual), "{err}");
+
+        // Unpaired autonomous flags name the missing partner.
+        for (extra, needle) in [
+            (
+                vec!["--pss-auto-period", "8e-9"],
+                "--pss-auto-period requires --pss-auto-time-step",
+            ),
+            (
+                vec!["--pss-auto-time-step", "4e-11"],
+                "--pss-auto-time-step requires --pss-auto-period",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}: {out}");
+            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{needle}: {err}");
+        }
+
+        // Invalid autonomous values and a sub-minimum step ratio are
+        // named usage errors echoing the offending flag/input.
+        for (extra, needle) in [
+            (
+                vec!["--pss-auto-period", "abc", "--pss-auto-time-step", "4e-11"],
+                "--pss-auto-period requires a number, found 'abc'",
+            ),
+            (
+                vec!["--pss-auto-period", "8e-9", "--pss-auto-time-step", "abc"],
+                "--pss-auto-time-step requires a number, found 'abc'",
+            ),
+            (
+                vec!["--pss-auto-period", "0", "--pss-auto-time-step", "4e-11"],
+                "--pss-auto-period must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pss-auto-period",
+                    "8e-9",
+                    "--pss-auto-time-step",
+                    "-4e-11",
+                ],
+                "--pss-auto-time-step must be finite and positive (seconds), found '-4e-11'",
+            ),
+            (
+                vec!["--pss-auto-period", "inf", "--pss-auto-time-step", "4e-11"],
+                "--pss-auto-period requires a finite number, found 'inf'",
+            ),
+            (
+                vec!["--pss-auto-period", "8e-9", "--pss-auto-time-step", "1e-8"],
+                "experiment corners requires a finite \
+                 --pss-auto-period/--pss-auto-time-step ratio >= 2",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}: {out}");
+            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{needle}: {err}");
+        }
+
+        // The shared parser names the montecarlo arm on its own
+        // mutual-exclusion refusal too.
+        let mut mc_args = experiment_montecarlo_args(
+            &path,
+            "ring",
+            "n1",
+            "42",
+            "2",
+            &["load=uniform(9.5e-12,1.05e-11)"],
+        );
+        mc_args.extend(driven.iter().copied());
+        mc_args.extend(autonomous.iter().copied());
+        let (status, out, err) = run_capture(&mc_args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "experiment montecarlo \
+                 --pss-period/--pss-auto-period are mutually exclusive"
+            ),
+            "{err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -24993,6 +25744,202 @@ mod tests {
         }
         // Only the three successful runs recorded history.
         assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pss_auto_runs_like_direct_and_refuses_mixed() {
+        let root = pss_auto_ring_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let estimated = pss_auto_ring_crossing_estimate(&root);
+        let time_step = estimated / 200.0;
+        let period_text = format!("{estimated:e}");
+        let time_step_text = format!("{time_step:e}");
+        // The exact stored number texts are preserved by the
+        // canonical store and synthesized verbatim, so the saved run
+        // is the direct autonomous arm's twin (parsed values
+        // identical, hence byte-identical output).
+        let spec_text = format!(
+            r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssAutoPeriod":{period_text},"pssAutoTimeStep":{time_step_text},"persist":true}}"#
+        );
+        let spec = experiment_setup_spec_file(&root, "corners-pss-auto-spec.json", &spec_text);
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pss-auto-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text = std::fs::read_to_string(experiment_setup_stored_file(
+            &root,
+            "corners-pss-auto-setup",
+        ))
+        .expect("stored setup text");
+        assert!(
+            stored_text.contains(&format!("\"pssAutoPeriod\":{period_text}")),
+            "stored text lost the exact period spelling: {stored_text}"
+        );
+        assert!(
+            stored_text.contains(&format!("\"pssAutoTimeStep\":{time_step_text}")),
+            "stored text lost the exact time-step spelling: {stored_text}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pss-auto-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "ring", "load", "10p", "n1");
+        let estimated_text = format!("{estimated}");
+        let time_step_decimal_text = format!("{time_step}");
+        direct_args.extend([
+            "--pss-auto-period",
+            estimated_text.as_str(),
+            "--pss-auto-time-step",
+            time_step_decimal_text.as_str(),
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 1, "{saved_out}");
+        let run_id = persisted[0].as_str().expect("persisted run id");
+        assert!(run_id.starts_with("ring-pss-auto-"), "{run_id}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_id))
+                .expect("persisted pss-auto manifest");
+        assert_eq!(stored.manifest().analysis, "pss-auto");
+
+        let values = vec!["10p".to_string()];
+        let legacy = experiment_history_corners_descriptor("ring", "load", &values, "n1");
+        let auto_desc =
+            extended_pss_auto_descriptor(&legacy, &json_number(estimated), &json_number(time_step));
+        assert_history_hashes(&root, &[auto_desc.clone(), auto_desc]);
+
+        // Synthesis-level refusals and placement, exercised on specs
+        // that never reach the store validator: a valid autonomous
+        // pair synthesizes both flags with the exact stored texts
+        // before `--persist`; both pairs and an unpaired autonomous
+        // key are refused by name.
+        let argv_spec = |text: &str| StoredExperiment {
+            name: "corners-pss-auto-setup".to_string(),
+            kind: "corners".to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        let valid_text = format!(
+            r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssAutoPeriod":{period_text},"pssAutoTimeStep":{time_step_text},"persist":true}}"#
+        );
+        let argv = experiment_setup_argv(&root, "corners-pss-auto-setup", &argv_spec(&valid_text))
+            .expect("valid autonomous spec synthesizes");
+        let auto_index = argv
+            .iter()
+            .position(|arg| arg == "--pss-auto-period")
+            .expect("synthesized --pss-auto-period");
+        assert_eq!(argv[auto_index + 1], period_text);
+        assert_eq!(argv[auto_index + 2], "--pss-auto-time-step");
+        assert_eq!(argv[auto_index + 3], time_step_text);
+        let persist_index = argv
+            .iter()
+            .position(|arg| arg == "--persist")
+            .expect("synthesized --persist");
+        assert!(auto_index < persist_index, "{argv:?}");
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        let both_text = format!(
+            r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssPeriod":1e-3,"pssTimeStep":5e-6,"pssAutoPeriod":{period_text},"pssAutoTimeStep":{time_step_text}}}"#
+        );
+        let message = failure_text(
+            experiment_setup_argv(&root, "corners-pss-auto-setup", &argv_spec(&both_text))
+                .unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "'pssPeriod'/'pssAutoPeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+                 given together"
+            ),
+            "{message}"
+        );
+        let unpaired_text = format!(
+            r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssAutoPeriod":{period_text}}}"#
+        );
+        let message = failure_text(
+            experiment_setup_argv(&root, "corners-pss-auto-setup", &argv_spec(&unpaired_text))
+                .unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                 pssAutoTimeStep must be given together"
+            ),
+            "{message}"
+        );
+
+        // At the CLI surface the same bad specs are never silently
+        // dropped: either the store validator refuses the save
+        // (naming the key, storing nothing) or -- if the save
+        // somehow succeeds -- `experiment run` refuses at synthesis
+        // (naming the key) and prints nothing.
+        for (setup, file, text, needle) in [
+            (
+                "corners-pss-auto-both",
+                "corners-pss-auto-both.json",
+                format!(
+                    r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssPeriod":1e-3,"pssTimeStep":5e-6,"pssAutoPeriod":{period_text},"pssAutoTimeStep":{time_step_text}}}"#
+                ),
+                "'pssPeriod'/'pssAutoPeriod' are mutually exclusive",
+            ),
+            (
+                "corners-pss-auto-unpaired",
+                "corners-pss-auto-unpaired.json",
+                format!(
+                    r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssAutoPeriod":{period_text}}}"#
+                ),
+                "'pssAutoPeriod' requires 'pssAutoTimeStep'",
+            ),
+            (
+                "corners-pss-auto-zero",
+                "corners-pss-auto-zero.json",
+                format!(
+                    r#"{{"schematic":"ring","param":"load","values":["10p"],"measure":"n1","pssAutoPeriod":0,"pssAutoTimeStep":{time_step_text}}}"#
+                ),
+                "'pssAutoPeriod' must be positive",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, &text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+                assert!(
+                    !experiment_setup_stored_file(&root, setup).exists(),
+                    "{setup} stored despite the refusal"
+                );
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the two successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
