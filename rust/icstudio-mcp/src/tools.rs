@@ -29,9 +29,10 @@ use icstudio_schematic::{
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
-    SimulationErrorKind, SimulationRequest, SolverKind, Sparams, VerilogAModule,
+    SimulationErrorKind, SimulationRequest, SimulationSummary, SolverKind, Sparams, VerilogAModule,
     device_model_package, device_package, load_circuit, mosfet_model, parse_spice_value,
-    parse_verilog_a, run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    parse_verilog_a, pss_endpoint_node_voltage,
+    run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
 };
 
@@ -1511,6 +1512,20 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
+    /// specification ([`optional_pss_period`]): exactly one present is
+    /// `-32602` naming the missing partner (checked before the
+    /// active-project check, and before either value is inspected,
+    /// mirroring the supply pair), and each must be a finite positive
+    /// number of seconds (a wrong-typed, non-finite, or non-positive
+    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
+    /// validation). Present, every measure/persist evaluation runs
+    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
+    /// Verilog-A, and package composition unchanged, and the measure is
+    /// the endpoint (tau = T) node voltage via
+    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// with failures routed through this arm's existing failure shapes.
+    /// Absent, every run is the legacy operating point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -1611,10 +1626,13 @@ impl McpServer {
     /// when present (see [`with_optional_model_package`]);
     /// absent/explicit `open_demo_level1` leaves the descriptor
     /// byte-identical. A present supply pair appends
-    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical. A recording failure is silent best-effort and never
+    /// descriptor byte-identical. A present PSS pair appends
+    /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
+    /// supply fields when present (see [`with_optional_pss_descriptor`]);
+    /// absent leaves the descriptor byte-identical. A recording failure is silent best-effort and never
     /// fails the call (this gateway has no stderr-warning convention, so
     /// — unlike the CLI — nothing is surfaced and the output shape is
     /// unchanged).
@@ -1681,6 +1699,19 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional paired driven-PSS parameters, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be finite positive numbers
+        // of seconds (see `optional_pss_period`). Absent keeps the
+        // legacy operating-point measure byte-identically; present,
+        // every measure/persist evaluation runs driven PSS and the
+        // measure is the endpoint (tau = T) node voltage (see
+        // `experiment_analysis`/`experiment_measure_voltage`).
+        let pss = match optional_pss_period(arguments) {
+            Ok(pss) => pss,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analysis = experiment_analysis(pss);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -1894,7 +1925,7 @@ impl McpServer {
                             &flattened,
                             &schematic_name,
                             &models,
-                            &Analysis::Op,
+                            &analysis,
                             AccuracyMode::Moderate,
                             false,
                             SolverKind::Dense,
@@ -1906,27 +1937,7 @@ impl McpServer {
                             Some(&devices),
                         )
                         .map_err(|error| error.message().to_string())?;
-                    match run_summary
-                        .node_voltages()
-                        .iter()
-                        .find(|(node, _)| node == &measure)
-                    {
-                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                        Some((_, voltage)) => Err(format!(
-                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                             '{schematic_name}'"
-                        )),
-                        None => Err(format!(
-                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                            bounded_names(
-                                &run_summary
-                                    .node_voltages()
-                                    .iter()
-                                    .map(|(node, _)| node.clone())
-                                    .collect::<Vec<_>>()
-                            )
-                        )),
-                    }
+                    experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)
                 })();
                 match measured {
                     Ok(voltage) if persist => {
@@ -1944,7 +1955,7 @@ impl McpServer {
                                 &flattened,
                                 &schematic_name,
                                 &models,
-                                &Analysis::Op,
+                                &analysis,
                                 AccuracyMode::Moderate,
                                 true,
                                 SolverKind::Dense,
@@ -2006,20 +2017,23 @@ impl McpServer {
         // absent; when present, one trailing field is appended after
         // `measure`, `,"temperatureCelsius":<value>` in the shared
         // history number spelling, before the closing brace.
-        let corners_descriptor = with_optional_supply_descriptor(
-            with_optional_model_package(
-                with_optional_temperature_celsius(
-                    experiment_history_corners_descriptor(
-                        &schematic_name,
-                        &parameter,
-                        &values,
-                        &measure,
+        let corners_descriptor = with_optional_pss_descriptor(
+            with_optional_supply_descriptor(
+                with_optional_model_package(
+                    with_optional_temperature_celsius(
+                        experiment_history_corners_descriptor(
+                            &schematic_name,
+                            &parameter,
+                            &values,
+                            &measure,
+                        ),
+                        temperature_celsius_argument,
                     ),
-                    temperature_celsius_argument,
+                    &model_package_name,
                 ),
-                &model_package_name,
+                supply.as_ref(),
             ),
-            supply.as_ref(),
+            pss,
         );
         record_experiment_history(
             active,
@@ -2070,6 +2084,20 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
+    /// specification ([`optional_pss_period`]): exactly one present is
+    /// `-32602` naming the missing partner (checked before the
+    /// active-project check, and before either value is inspected,
+    /// mirroring the supply pair), and each must be a finite positive
+    /// number of seconds (a wrong-typed, non-finite, or non-positive
+    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
+    /// validation). Present, every measure/persist evaluation runs
+    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
+    /// Verilog-A, and package composition unchanged, and the measure is
+    /// the endpoint (tau = T) node voltage via
+    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// with failures routed through this arm's existing failure shapes.
+    /// Absent, every run is the legacy operating point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -2176,10 +2204,13 @@ impl McpServer {
     /// [`with_optional_model_package`]); absent/explicit
     /// `open_demo_level1` leaves the descriptor byte-identical. A
     /// present supply pair appends
-    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical.
+    /// descriptor byte-identical. A present PSS pair appends
+    /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
+    /// supply fields when present (see [`with_optional_pss_descriptor`]);
+    /// absent leaves the descriptor byte-identical.
     pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_montecarlo_tool_with_setup(id, arguments, None)
     }
@@ -2246,6 +2277,19 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional paired driven-PSS parameters, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be finite positive numbers
+        // of seconds (see `optional_pss_period`). Absent keeps the
+        // legacy operating-point measure byte-identically; present,
+        // every measure/persist evaluation runs driven PSS and the
+        // measure is the endpoint (tau = T) node voltage (see
+        // `experiment_analysis`/`experiment_measure_voltage`).
+        let pss = match optional_pss_period(arguments) {
+            Ok(pss) => pss,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analysis = experiment_analysis(pss);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -2321,21 +2365,24 @@ impl McpServer {
         }
         // Canonical descriptor for the history `inputHash`, built
         // before the variations move into the Monte Carlo run.
-        let descriptor = with_optional_supply_descriptor(
-            with_optional_model_package(
-                with_optional_temperature_celsius(
-                    experiment_history_montecarlo_descriptor(
-                        &schematic_name,
-                        &measure,
-                        seed,
-                        samples_count,
-                        &experiment_history_variations(&variations),
+        let descriptor = with_optional_pss_descriptor(
+            with_optional_supply_descriptor(
+                with_optional_model_package(
+                    with_optional_temperature_celsius(
+                        experiment_history_montecarlo_descriptor(
+                            &schematic_name,
+                            &measure,
+                            seed,
+                            samples_count,
+                            &experiment_history_variations(&variations),
+                        ),
+                        temperature_celsius_argument,
                     ),
-                    temperature_celsius_argument,
+                    &model_package_name,
                 ),
-                &model_package_name,
+                supply.as_ref(),
             ),
-            supply.as_ref(),
+            pss,
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -2428,7 +2475,7 @@ impl McpServer {
                             &flattened,
                             &schematic_name,
                             &models,
-                            &Analysis::Op,
+                            &analysis,
                             AccuracyMode::Moderate,
                             false,
                             SolverKind::Dense,
@@ -2440,27 +2487,7 @@ impl McpServer {
                             Some(&devices),
                         )
                         .map_err(|error| error.message().to_string())?;
-                    match run_summary
-                        .node_voltages()
-                        .iter()
-                        .find(|(node, _)| node == &measure)
-                    {
-                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                        Some((_, voltage)) => Err(format!(
-                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                         '{schematic_name}'"
-                        )),
-                        None => Err(format!(
-                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                            bounded_names(
-                                &run_summary
-                                    .node_voltages()
-                                    .iter()
-                                    .map(|(node, _)| node.clone())
-                                    .collect::<Vec<_>>()
-                            )
-                        )),
-                    }
+                    experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)
                 })();
                 match measured {
                     Ok(voltage) if persist => {
@@ -2475,7 +2502,7 @@ impl McpServer {
                                 &flattened,
                                 &schematic_name,
                                 &models,
-                                &Analysis::Op,
+                                &analysis,
                                 AccuracyMode::Moderate,
                                 true,
                                 SolverKind::Dense,
@@ -2610,6 +2637,20 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
+    /// specification ([`optional_pss_period`]): exactly one present is
+    /// `-32602` naming the missing partner (checked before the
+    /// active-project check, and before either value is inspected,
+    /// mirroring the supply pair), and each must be a finite positive
+    /// number of seconds (a wrong-typed, non-finite, or non-positive
+    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
+    /// validation). Present, every measure/persist evaluation runs
+    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
+    /// Verilog-A, and package composition unchanged, and the measure is
+    /// the endpoint (tau = T) node voltage via
+    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// with failures routed through this arm's existing failure shapes.
+    /// Absent, every run is the legacy operating point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -2740,10 +2781,13 @@ impl McpServer {
     /// [`with_optional_model_package`]); absent/explicit
     /// `open_demo_level1` leaves the descriptor byte-identical. A
     /// present supply pair appends
-    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical.
+    /// descriptor byte-identical. A present PSS pair appends
+    /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
+    /// supply fields when present (see [`with_optional_pss_descriptor`]);
+    /// absent leaves the descriptor byte-identical.
     /// Numbers are rendered
     /// exactly as `experiment.corners` renders them
     /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
@@ -2818,6 +2862,19 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional paired driven-PSS parameters, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be finite positive numbers
+        // of seconds (see `optional_pss_period`). Absent keeps the
+        // legacy operating-point measure byte-identically; present,
+        // every measure/persist evaluation runs driven PSS and the
+        // measure is the endpoint (tau = T) node voltage (see
+        // `experiment_analysis`/`experiment_measure_voltage`).
+        let pss = match optional_pss_period(arguments) {
+            Ok(pss) => pss,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analysis = experiment_analysis(pss);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -2893,23 +2950,26 @@ impl McpServer {
         }
         // Canonical descriptor for the history `inputHash`, built
         // before the variations move into the Monte Carlo run.
-        let descriptor = with_optional_supply_descriptor(
-            with_optional_model_package(
-                with_optional_temperature_celsius(
-                    experiment_history_yield_descriptor(
-                        &schematic_name,
-                        &measure,
-                        seed,
-                        samples_count,
-                        &experiment_history_variations(&variations),
-                        spec_low,
-                        spec_high,
+        let descriptor = with_optional_pss_descriptor(
+            with_optional_supply_descriptor(
+                with_optional_model_package(
+                    with_optional_temperature_celsius(
+                        experiment_history_yield_descriptor(
+                            &schematic_name,
+                            &measure,
+                            seed,
+                            samples_count,
+                            &experiment_history_variations(&variations),
+                            spec_low,
+                            spec_high,
+                        ),
+                        temperature_celsius_argument,
                     ),
-                    temperature_celsius_argument,
+                    &model_package_name,
                 ),
-                &model_package_name,
+                supply.as_ref(),
             ),
-            supply.as_ref(),
+            pss,
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -3002,7 +3062,7 @@ impl McpServer {
                             &flattened,
                             &schematic_name,
                             &models,
-                            &Analysis::Op,
+                            &analysis,
                             AccuracyMode::Moderate,
                             false,
                             SolverKind::Dense,
@@ -3014,27 +3074,7 @@ impl McpServer {
                             Some(&devices),
                         )
                         .map_err(|error| error.message().to_string())?;
-                    match run_summary
-                        .node_voltages()
-                        .iter()
-                        .find(|(node, _)| node == &measure)
-                    {
-                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                        Some((_, voltage)) => Err(format!(
-                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                     '{schematic_name}'"
-                        )),
-                        None => Err(format!(
-                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                            bounded_names(
-                                &run_summary
-                                    .node_voltages()
-                                    .iter()
-                                    .map(|(node, _)| node.clone())
-                                    .collect::<Vec<_>>()
-                            )
-                        )),
-                    }
+                    experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)
                 })();
                 match measured {
                     Ok(voltage) if persist => {
@@ -3049,7 +3089,7 @@ impl McpServer {
                                 &flattened,
                                 &schematic_name,
                                 &models,
-                                &Analysis::Op,
+                                &analysis,
                                 AccuracyMode::Moderate,
                                 true,
                                 SolverKind::Dense,
@@ -3170,6 +3210,20 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
+    /// specification ([`optional_pss_period`]): exactly one present is
+    /// `-32602` naming the missing partner (checked before the
+    /// active-project check, and before either value is inspected,
+    /// mirroring the supply pair), and each must be a finite positive
+    /// number of seconds (a wrong-typed, non-finite, or non-positive
+    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
+    /// validation). Present, every measure/persist evaluation runs
+    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
+    /// Verilog-A, and package composition unchanged, and the measure is
+    /// the endpoint (tau = T) node voltage via
+    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// with failures routed through this arm's existing failure shapes.
+    /// Absent, every run is the legacy operating point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -3309,10 +3363,13 @@ impl McpServer {
     /// [`with_optional_model_package`]); absent/explicit
     /// `open_demo_level1` leaves the descriptor byte-identical. A
     /// present supply pair appends
-    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical.
+    /// descriptor byte-identical. A present PSS pair appends
+    /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
+    /// supply fields when present (see [`with_optional_pss_descriptor`]);
+    /// absent leaves the descriptor byte-identical.
     pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_optimize_tool_with_setup(id, arguments, None)
     }
@@ -3385,6 +3442,19 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional paired driven-PSS parameters, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be finite positive numbers
+        // of seconds (see `optional_pss_period`). Absent keeps the
+        // legacy operating-point measure byte-identically; present,
+        // every measure/persist evaluation runs driven PSS and the
+        // measure is the endpoint (tau = T) node voltage (see
+        // `experiment_analysis`/`experiment_measure_voltage`).
+        let pss = match optional_pss_period(arguments) {
+            Ok(pss) => pss,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analysis = experiment_analysis(pss);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -3468,22 +3538,25 @@ impl McpServer {
         // Canonical descriptor for the history `inputHash`: the
         // parameter specs (sorted by the shared builder) plus the
         // target and tuning values actually run.
-        let descriptor = with_optional_supply_descriptor(
-            with_optional_model_package(
-                with_optional_temperature_celsius(
-                    experiment_history_optimize_descriptor(
-                        &schematic_name,
-                        &measure,
-                        target,
-                        &descriptor_specs,
-                        max_iterations,
-                        tolerance,
+        let descriptor = with_optional_pss_descriptor(
+            with_optional_supply_descriptor(
+                with_optional_model_package(
+                    with_optional_temperature_celsius(
+                        experiment_history_optimize_descriptor(
+                            &schematic_name,
+                            &measure,
+                            target,
+                            &descriptor_specs,
+                            max_iterations,
+                            tolerance,
+                        ),
+                        temperature_celsius_argument,
                     ),
-                    temperature_celsius_argument,
+                    &model_package_name,
                 ),
-                &model_package_name,
+                supply.as_ref(),
             ),
-            supply.as_ref(),
+            pss,
         );
         let declared: Vec<String> = stored.parameters().keys().cloned().collect();
         for name in actual_bounds.keys() {
@@ -3600,7 +3673,7 @@ impl McpServer {
                 &flattened,
                 &schematic_name,
                 &models,
-                &Analysis::Op,
+                &analysis,
                 AccuracyMode::Moderate,
                 persist_run,
                 SolverKind::Dense,
@@ -3612,32 +3685,7 @@ impl McpServer {
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-            let voltage = match run_summary
-                .node_voltages()
-                .iter()
-                .find(|(node, _)| node == &measure)
-            {
-                Some((_, voltage)) if voltage.is_finite() => *voltage,
-                Some((_, voltage)) => {
-                    return Err(format!(
-                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                             '{schematic_name}'"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
-                             available: {}",
-                        bounded_names(
-                            &run_summary
-                                .node_voltages()
-                                .iter()
-                                .map(|(node, _)| node.clone())
-                                .collect::<Vec<_>>()
-                        )
-                    ));
-                }
-            };
+            let voltage = experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)?;
             let error = voltage - target;
             // Only the post-minimization re-run passes `persist_run=true`;
             // minimization evaluations return no run id here. A persisted
@@ -3781,6 +3829,20 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
+    /// specification ([`optional_pss_period`]): exactly one present is
+    /// `-32602` naming the missing partner (checked before the
+    /// active-project check, and before either value is inspected,
+    /// mirroring the supply pair), and each must be a finite positive
+    /// number of seconds (a wrong-typed, non-finite, or non-positive
+    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
+    /// validation). Present, every measure/persist evaluation runs
+    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
+    /// Verilog-A, and package composition unchanged, and the measure is
+    /// the endpoint (tau = T) node voltage via
+    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// with failures routed through this arm's existing failure shapes.
+    /// Absent, every run is the legacy operating point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -3897,10 +3959,13 @@ impl McpServer {
     /// [`with_optional_model_package`]); absent/explicit
     /// `open_demo_level1` leaves the descriptor byte-identical. A
     /// present supply pair appends
-    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical.
+    /// descriptor byte-identical. A present PSS pair appends
+    /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
+    /// supply fields when present (see [`with_optional_pss_descriptor`]);
+    /// absent leaves the descriptor byte-identical.
     /// Numbers are rendered exactly as `experiment.corners` renders
     /// them ([`experiment_corner_number`]).
     pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -3965,6 +4030,19 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional paired driven-PSS parameters, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be finite positive numbers
+        // of seconds (see `optional_pss_period`). Absent keeps the
+        // legacy operating-point measure byte-identically; present,
+        // every measure/persist evaluation runs driven PSS and the
+        // measure is the endpoint (tau = T) node voltage (see
+        // `experiment_analysis`/`experiment_measure_voltage`).
+        let pss = match optional_pss_period(arguments) {
+            Ok(pss) => pss,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analysis = experiment_analysis(pss);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -4188,7 +4266,7 @@ impl McpServer {
                 &flattened,
                 &schematic_name,
                 &models,
-                &Analysis::Op,
+                &analysis,
                 AccuracyMode::Moderate,
                 persist_run,
                 SolverKind::Dense,
@@ -4200,32 +4278,7 @@ impl McpServer {
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-            let voltage = match run_summary
-                .node_voltages()
-                .iter()
-                .find(|(node, _)| node == &measure)
-            {
-                Some((_, voltage)) if voltage.is_finite() => *voltage,
-                Some((_, voltage)) => {
-                    return Err(format!(
-                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                         '{schematic_name}'"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
-                         available: {}",
-                        bounded_names(
-                            &run_summary
-                                .node_voltages()
-                                .iter()
-                                .map(|(node, _)| node.clone())
-                                .collect::<Vec<_>>()
-                        )
-                    ));
-                }
-            };
+            let voltage = experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)?;
             // Only the post-gradient nominal re-run passes
             // `persist_run=true`; the nominal probe and the perturbed
             // evaluations return no run id here. A persisted run that
@@ -4380,20 +4433,23 @@ impl McpServer {
                     "{{\"nominal\":{}}}",
                     experiment_corner_number(nominal_output)
                 )),
-                input_hash: experiment_history_input_hash(&with_optional_supply_descriptor(
-                    with_optional_model_package(
-                        with_optional_temperature_celsius(
-                            experiment_history_sensitivity_descriptor(
-                                &schematic_name,
-                                &measure,
-                                &nominal_parameters,
-                                step_scale,
+                input_hash: experiment_history_input_hash(&with_optional_pss_descriptor(
+                    with_optional_supply_descriptor(
+                        with_optional_model_package(
+                            with_optional_temperature_celsius(
+                                experiment_history_sensitivity_descriptor(
+                                    &schematic_name,
+                                    &measure,
+                                    &nominal_parameters,
+                                    step_scale,
+                                ),
+                                temperature_celsius_argument,
                             ),
-                            temperature_celsius_argument,
+                            &model_package_name,
                         ),
-                        &model_package_name,
+                        supply.as_ref(),
                     ),
-                    supply.as_ref(),
+                    pss,
                 )),
             },
         );
@@ -6206,6 +6262,114 @@ fn with_optional_supply_descriptor(descriptor: String, supply: Option<&(String, 
             extended
         }
         None => descriptor,
+    }
+}
+
+/// Reads the paired optional `pssPeriod`/`pssTimeStep` arguments of the
+/// `experiment.*` tools: driven periodic-steady-state measurement
+/// parameters in seconds. Absent pair is `None` (the legacy operating-point
+/// measure, byte-identical behaviour and run identity). Exactly one
+/// present is refused naming the missing partner, and that presence
+/// pairing is checked before either value -- mirroring
+/// [`optional_supply`]. When both are present, each must be a finite
+/// positive number ([`required_positive_finite_number`]: wrong-typed
+/// including a present `null`, non-finite such as `1e999`, or at/below
+/// zero is `-32602` naming the field, mirroring `simulate`'s PSS
+/// validation just landed). Callers validate this before the
+/// active-project check, exactly like `temperatureCelsius`.
+fn optional_pss_period(object: &JsonValue) -> Result<Option<(f64, f64)>, String> {
+    match (object.get("pssPeriod"), object.get("pssTimeStep")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(_), Some(_)) => Ok(Some((
+            required_positive_finite_number(object, "pssPeriod")?,
+            required_positive_finite_number(object, "pssTimeStep")?,
+        ))),
+    }
+}
+
+/// The analysis every `experiment.*` measure/persist evaluation runs
+/// under: the legacy operating point when no PSS pair was given, else
+/// driven PSS over one stimulus `period` on the fixed `time_step` grid.
+/// Temperature/supply/verilog-A/package composition is unchanged by the
+/// switch (the same wrapper call arguments thread through either way).
+fn experiment_analysis(pss: Option<(f64, f64)>) -> Analysis {
+    match pss {
+        Some((period, time_step)) => Analysis::Pss { period, time_step },
+        None => Analysis::Op,
+    }
+}
+
+/// Appends `,"pssPeriod":<value>,"pssTimeStep":<value>` as the last
+/// fields of a history descriptor, but only when the PSS pair was
+/// present: absent leaves the legacy descriptor byte-identical. Both
+/// values use the shared [`experiment_history_number`] spelling.
+/// Callers apply this after [`with_optional_supply_descriptor`], so the
+/// pair lands last, after `supplySource`/`supplyVolts` when present.
+fn with_optional_pss_descriptor(descriptor: String, pss: Option<(f64, f64)>) -> String {
+    match pss {
+        Some((period, time_step)) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+                experiment_history_number(period),
+                experiment_history_number(time_step)
+            ));
+            extended
+        }
+        None => descriptor,
+    }
+}
+
+/// Extracts the measured node voltage from one experiment measure run:
+/// the operating-point node voltage when no PSS pair was given (the
+/// legacy extraction, including its non-finite and unknown-node wording
+/// -- `available` lists the summary's node voltages), else the PSS
+/// endpoint voltage at tau = T via
+/// [`pss_endpoint_node_voltage`] (its named runtime errors surface
+/// verbatim, so each arm's existing per-slot/objective/whole-call
+/// failure routing carries them unchanged).
+fn experiment_measure_voltage(
+    run_summary: &SimulationSummary,
+    measure: &str,
+    schematic_name: &str,
+    pss: Option<(f64, f64)>,
+) -> Result<f64, String> {
+    if pss.is_some() {
+        return pss_endpoint_node_voltage(run_summary, measure)
+            .map_err(|error| error.message().to_string());
+    }
+    match run_summary
+        .node_voltages()
+        .iter()
+        .find(|(node, _)| node == measure)
+    {
+        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+        Some((_, voltage)) => Err(format!(
+            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+             '{schematic_name}'"
+        )),
+        None => Err(format!(
+            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+            bounded_names(
+                &run_summary
+                    .node_voltages()
+                    .iter()
+                    .map(|(node, _)| node.clone())
+                    .collect::<Vec<_>>()
+            )
+        )),
     }
 }
 

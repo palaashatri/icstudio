@@ -454,6 +454,11 @@ impl McpServer {
     /// `pdkRegistry`) likewise passes through in its stored text when
     /// present (absent stays absent) on every kind, so a saved run
     /// validates exactly like the direct call at the same selection.
+    /// A spec's paired `pssPeriod`/`pssTimeStep` likewise passes
+    /// through in its stored source text when present (absent stays
+    /// absent) on every kind, so a saved PSS run measures the endpoint
+    /// voltage, persists, and records history exactly like the direct
+    /// PSS call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -710,6 +715,53 @@ fn experiment_optional_device_package(
     }
 }
 
+/// The `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
+/// stored source text>` fragment for a stored spec, when the pair is
+/// present (absent stays absent); every kind's synthesis passes them
+/// through. Exactly one present (a present `null` counts as present)
+/// is an invalid-spec synthesis failure naming the missing partner,
+/// checked before either value, mirroring the validator; when both
+/// are present, a wrong-typed/non-finite value or a non-positive
+/// value is likewise an invalid-spec synthesis failure naming the
+/// argument (in integrated flows the store's open-time shallow
+/// validation reports it first, as a corrupt file).
+fn experiment_optional_pss(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match (spec.get("pssPeriod"), spec.get("pssTimeStep")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        )),
+        (None, Some(_)) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        )),
+        (Some(period), Some(time_step)) => {
+            let period_text = experiment_number_value(period, "pssPeriod")?;
+            let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
+            if !period_value.is_finite() || period_value <= 0.0 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pssPeriod' must be positive, found '{period_text}'"
+                )));
+            }
+            let time_step_text = experiment_number_value(time_step, "pssTimeStep")?;
+            let time_step_value: f64 = time_step_text.parse().unwrap_or(f64::NAN);
+            if !time_step_value.is_finite() || time_step_value <= 0.0 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pssTimeStep' must be positive, found '{time_step_text}'"
+                )));
+            }
+            Ok(Some(format!(
+                ",\"pssPeriod\":{period_text},\"pssTimeStep\":{time_step_text}"
+            )))
+        }
+    }
+}
+
 /// Converts a validated stored spec into the argument object of the
 /// corresponding one-shot experiment tool, mirroring the CLI's
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
@@ -740,7 +792,13 @@ fn experiment_optional_device_package(
 /// stays absent); a `pdkRegistry` alone, or a wrong-typed/empty
 /// value, is an invalid-spec synthesis failure (in practice the
 /// store's open-time validation reports it first, as a corrupt
-/// stored file).
+/// stored file). Every kind's paired `pssPeriod`/`pssTimeStep`
+/// likewise passes through in its exact stored source text when
+/// present (absent stays absent, after `devicePackage` and before
+/// `persist`); exactly one present, or a wrong-typed/non-finite or
+/// non-positive value, is an invalid-spec synthesis failure (in
+/// practice the store's open-time validation reports it first, as a
+/// corrupt stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -784,6 +842,13 @@ fn experiment_run_arguments(
             }
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
+            }
+            // A stored PSS pair passes through in its exact stored
+            // source text when present (absent stays absent); the
+            // dispatched handler re-validates it (`-32602` naming the
+            // argument or the missing partner).
+            if let Some(pss) = experiment_optional_pss(spec)? {
+                text.push_str(&pss);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -834,6 +899,13 @@ fn experiment_run_arguments(
             }
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
+            }
+            // A stored PSS pair passes through in its exact stored
+            // source text when present (absent stays absent); the
+            // dispatched handler re-validates it (`-32602` naming the
+            // argument or the missing partner).
+            if let Some(pss) = experiment_optional_pss(spec)? {
+                text.push_str(&pss);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -898,6 +970,13 @@ fn experiment_run_arguments(
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
             }
+            // A stored PSS pair passes through in its exact stored
+            // source text when present (absent stays absent); the
+            // dispatched handler re-validates it (`-32602` naming the
+            // argument or the missing partner).
+            if let Some(pss) = experiment_optional_pss(spec)? {
+                text.push_str(&pss);
+            }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
             {
@@ -936,6 +1015,13 @@ fn experiment_run_arguments(
             }
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
+            }
+            // A stored PSS pair passes through in its exact stored
+            // source text when present (absent stays absent); the
+            // dispatched handler re-validates it (`-32602` naming the
+            // argument or the missing partner).
+            if let Some(pss) = experiment_optional_pss(spec)? {
+                text.push_str(&pss);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
