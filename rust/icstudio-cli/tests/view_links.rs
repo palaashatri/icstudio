@@ -455,3 +455,94 @@ fn unknown_view_and_unknown_target_are_errors_and_store_nothing() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Contention: `link-view` acquires the public project commit lock
+/// (`icstudio_command::project_commit_lock`) after validation and
+/// holds it across the authoritative view-links load-modify-save,
+/// so it stays pending in lock acquisition while another holder
+/// owns the lock and then completes with the correct stored link
+/// once the holder releases. Channel-synchronized exactly like
+/// `attach_library_technology_waits_for_commit_lock` in
+/// `project_manager.rs` (including why the 30 s lock-timeout path
+/// is not exercised from the CLI: the injectable-timeout seam in
+/// `icstudio-command` is private).
+#[test]
+fn link_view_waits_for_commit_lock() {
+    let root = project_with_hierarchy("link-lock-contention");
+    let path = root.to_string_lossy().to_string();
+
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_root = root.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard =
+            icstudio_command::project_commit_lock(&holder_root).expect("holder acquires lock");
+        acquired_tx.send(()).expect("signal acquired");
+        let _ = release_rx.recv();
+    });
+    acquired_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("holder acquired the commit lock");
+
+    let linker_path = path.clone();
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<(i32, String, String)>();
+    let linker = std::thread::spawn(move || {
+        let arguments: Vec<String> = [
+            "project",
+            "link-view",
+            "--path",
+            linker_path.as_str(),
+            "--library",
+            "analog",
+            "--cell",
+            "inv",
+            "--view",
+            "schematic",
+            "--kind",
+            "schematic",
+            "--name",
+            "inv_sch",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let status = icstudio_cli::run(&arguments, &mut out, &mut err);
+        let _ = result_tx.send((
+            status,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        ));
+    });
+
+    // While the holder owns the lock the linker must stay pending
+    // in its lock acquisition (bounded wait; released well within
+    // the lock's 30 s stale-steal threshold).
+    assert!(
+        matches!(
+            result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "link-view completed while the commit lock was held"
+    );
+
+    release_tx.send(()).expect("release holder");
+    let (status, out, err) = result_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("link-view completes after the holder releases");
+    assert_eq!(status, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert!(out.contains("\"name\":\"inv_sch\""), "{out}");
+    let stored = ViewLinks::load(&root).unwrap();
+    assert_eq!(
+        stored
+            .get("analog", "inv", "schematic")
+            .map(|link| link.name.as_str()),
+        Some("inv_sch")
+    );
+    holder.join().expect("holder thread");
+    linker.join().expect("linker thread");
+
+    let _ = std::fs::remove_dir_all(root);
+}

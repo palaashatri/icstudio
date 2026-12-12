@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use icstudio_command::{
     AddCell, AddLibrary, AddView, CommandError, ManagerOperation, ProjectCommand,
-    TransactionalProjectService,
+    TransactionalProjectService, project_commit_lock,
 };
 use icstudio_platform::{
     DependencyLicences, ProgrammeEvidence, check_dependency_licences, generate_sbom,
@@ -606,6 +606,17 @@ fn project_command(
             if !icstudio_project::TechnologyStore::list(&path)?.contains(&name) {
                 return Err(CliError::Failure(format!("unknown technology '{name}'")));
             }
+            // Commit-lock adoption (after validation, before
+            // load-modify-save, minimizing hold time): the snapshot
+            // and technology-store reads above stay outside the lock
+            // so a named validation failure surfaces immediately,
+            // even while another writer holds the lock. The guard is
+            // held across the whole load-modify-save below, so a
+            // concurrent CLI/GUI/MCP writer of the same registry
+            // cannot be lost to a stale load; acquisition
+            // timeout/IO failures surface verbatim through
+            // `From<CommandError>` (`CommandError::Io`).
+            let _lock = project_commit_lock(&path)?;
             let mut registry = LibraryTechnologies::load(&path)?;
             match &cell {
                 Some(cell) => registry.set_cell(&library, cell, &name)?,
@@ -637,6 +648,11 @@ fn project_command(
             // cleared, so an absent or already detached registry file
             // is left byte-identical.
             require_known_library_and_cell(&path, &library, cell.as_deref())?;
+            // Commit-lock adoption, as in `attach-library-technology`:
+            // after the snapshot validation above, before the
+            // registry load, held across load-modify-save (the save
+            // itself still happens only when an entry was cleared).
+            let _lock = project_commit_lock(&path)?;
             let mut registry = LibraryTechnologies::load(&path)?;
             let cleared = match &cell {
                 Some(cell) => registry.clear_cell(&library, cell)?,
@@ -716,11 +732,38 @@ fn project_command(
                     "unknown link kind '{kind_text}'; expected 'schematic', 'layout', or 'symbol'"
                 ))
             })?;
+            // Validation before the commit lock (after-validation /
+            // before-load-modify-save ordering, minimizing hold
+            // time): the snapshot, hierarchy/name, and target-store
+            // reads happen on a throwaway copy of the stored links,
+            // so a named validation failure surfaces immediately --
+            // even while another writer holds the lock -- and nothing
+            // is persisted. The link is only persisted once the
+            // target is known to exist, so a failed target check
+            // leaves the stored links untouched.
+            let snapshot = icstudio_project::ProjectStore::open_snapshot(&path)?;
+            let mut validation_links = ViewLinks::load(&path)?;
+            validation_links.link(
+                &snapshot,
+                &library,
+                &cell,
+                &view,
+                ViewLink {
+                    kind,
+                    name: name.clone(),
+                },
+            )?;
+            verify_link_target(&path, kind, &name)?;
+            // Commit-lock adoption: the guard serializes the
+            // authoritative load-modify-save below against concurrent
+            // CLI/GUI/MCP view-links writers, so no writer's link is
+            // lost to another's stale load. The snapshot, hierarchy,
+            // and target are re-validated under the lock against
+            // fresh state; acquisition timeout/IO failures surface
+            // verbatim through `From<CommandError>`.
+            let _lock = project_commit_lock(&path)?;
             let snapshot = icstudio_project::ProjectStore::open_snapshot(&path)?;
             let mut links = ViewLinks::load(&path)?;
-            // Hierarchy and name validation happen here; the link is only
-            // persisted once the target is known to exist, so a failed
-            // target check leaves the stored links untouched.
             links.link(
                 &snapshot,
                 &library,
@@ -749,6 +792,14 @@ fn project_command(
             let view = take_option(args, "--view")?
                 .ok_or_else(|| usage("project unlink-view requires --view"))?;
             require_empty(args)?;
+            // Name/existence validation on a throwaway copy first
+            // (the `link-view` ordering: validation before the lock,
+            // so the named `no view link for ...` failure surfaces
+            // immediately and nothing is written), then the commit
+            // lock is held across the authoritative load-modify-save.
+            let mut validation_links = ViewLinks::load(&path)?;
+            validation_links.unlink(&library, &cell, &view)?;
+            let _lock = project_commit_lock(&path)?;
             let mut links = ViewLinks::load(&path)?;
             let removed = links.unlink(&library, &cell, &view)?;
             ViewLinks::save(&path, &links)?;
@@ -10679,7 +10730,15 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// order- and format-insensitive: it parses one JSON value and
 /// looks members up by key (`schemaVersion`, `current`, `saved`,
 /// `displayResourcesPath`, `routerOptions`,
-/// `attachedTechnology`), ignoring unknown keys.
+/// `attachedTechnology`), ignoring unknown keys. Commit-lock
+/// bound: these workspace-session writers are deliberately NOT
+/// adopted under [`project_commit_lock`] in this slice --
+/// `workspace.json` is last-writer-wins session state (the
+/// existing bound for session-file writers), so concurrent
+/// session writers can still lose updates there; only the
+/// registry/view-links writers in `project_command`
+/// (`attach-library-technology`, `detach-library-technology`,
+/// `link-view`, `unlink-view`) serialize on the commit lock.
 fn technology_command(
     root: &Path,
     args: &mut Vec<String>,

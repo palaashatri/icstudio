@@ -1654,3 +1654,95 @@ fn view_operations_unknown_names_are_named_and_write_nothing() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Contention: `attach-library-technology` acquires the public
+/// project commit lock (`icstudio_command::project_commit_lock`)
+/// after validation and holds it across its registry
+/// load-modify-save, so it stays pending in lock acquisition while
+/// another holder owns the lock and then completes with the correct
+/// registry once the holder releases. Synchronization is
+/// channel-based (the holder signals acquisition; the attacher's
+/// result is awaited with a timeout asserting it remains pending
+/// while held), so the only timing assumption is that a
+/// lock-respecting attacher cannot finish within the pending
+/// window; the holder is released well within the lock's 30 s
+/// stale-steal threshold.
+///
+/// The lock-timeout path is deliberately not tested here: the
+/// public helper's 30 s poll timeout is a production constant and
+/// the injectable-timeout seam (`commit_lock_with_timeouts` in
+/// `icstudio-command`) is private, so exercising the timeout from
+/// the CLI would require waiting out the full 30 s (or faking a
+/// lock file). The timeout error itself is covered by the
+/// `icstudio-command` crate's own seam tests.
+#[test]
+fn attach_library_technology_waits_for_commit_lock() {
+    let (root, _revision) = project_with_hierarchy("attach-lock-contention");
+    let path = root.to_string_lossy().to_string();
+    store_technology(&root, "tech1");
+
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_root = root.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard =
+            icstudio_command::project_commit_lock(&holder_root).expect("holder acquires lock");
+        acquired_tx.send(()).expect("signal acquired");
+        let _ = release_rx.recv();
+    });
+    acquired_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("holder acquired the commit lock");
+
+    let attacher_path = path.clone();
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<(i32, String, String)>();
+    let attacher = std::thread::spawn(move || {
+        let arguments: Vec<String> = [
+            "project",
+            "attach-library-technology",
+            "--path",
+            attacher_path.as_str(),
+            "--library",
+            "analog",
+            "--name",
+            "tech1",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let status = icstudio_cli::run(&arguments, &mut out, &mut err);
+        let _ = result_tx.send((
+            status,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        ));
+    });
+
+    // While the holder owns the lock the attacher must stay pending
+    // in its lock acquisition (bounded wait).
+    assert!(
+        matches!(
+            result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "attach-library-technology completed while the commit lock was held"
+    );
+
+    release_tx.send(()).expect("release holder");
+    let (status, out, err) = result_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("attach completes after the holder releases");
+    assert_eq!(status, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(field(&parse(&out), "technology"), Some("tech1"), "{out}");
+    assert_eq!(
+        LibraryTechnologies::load(&root).unwrap().get("analog"),
+        Some("tech1")
+    );
+    holder.join().expect("holder thread");
+    attacher.join().expect("attacher thread");
+
+    let _ = std::fs::remove_dir_all(root);
+}
