@@ -158,6 +158,28 @@
 //! included layer gets `gds_layer = 1`, the next `2`, and so on, with
 //! `gds_datatype` equal to the zero-based position in that order.
 //!
+//! An attached technology can also refine an existing router stack without
+//! replacing it: [`LefLibrary::preferred_directions_for_stack`] and
+//! [`LefLibrary::via_sizes_for_stack`] map each stack `(gds_layer,
+//! gds_datatype)` pair to a LEF layer by the same included-order numbering
+//! (MASTERSLICE layers excluded before indexing), requiring an exact pair
+//! match. Results are aligned with the stack (directions) and with its
+//! adjacent `windows(2)` pairs (via sizes), with `None` wherever no LEF
+//! evidence applies so the surface keeps its synthesized value. Direction
+//! evidence is only routed `DIRECTION HORIZONTAL`/`VERTICAL` (case-insensitive;
+//! absent, `ANY` and other tokens yield `None`) and is a soft preference
+//! only — the router penalizes moving against it, it does not forbid such
+//! moves. Via evidence is the first qualifying `VIA` in file order: one with
+//! a rect on each endpoint layer and a rect on a `CUT` layer, sized by the
+//! largest scaled `CUT`-rect extent. Spacing, width, grid and via cost are
+//! NOT derived from LEF (it offers no honest source for the router's typed
+//! values); surfaces keep those as they synthesize them today. The exact-pair
+//! mapping reduces mislabelling but cannot eliminate it: a coincidental
+//! foreign-layout pair such as `(1, 0)` can match a LEF layer it does not
+//! denote, so these overrides are truthful only under DEF-import provenance
+//! (the layout's numbering came from this LEF) or an asserted LEF-order
+//! numbering — see the method documentation.
+//!
 //! [`DefDesign::to_layout`] creates one [`LayoutCell`] per LEF macro holding
 //! its OBS rectangles, a top cell named after the DEF design holding the
 //! component instances and the routed-net [`Geometry::Path`] shapes, and
@@ -182,6 +204,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::layout::{Geometry, Instance, Layout, LayoutCell, LayoutShape, Rect, Transform};
+use crate::router::PreferredDirection;
 
 /// DBU/micron assumed when a file declares no `UNITS` value.
 pub const DEFAULT_DBU_PER_MICRON: i64 = 1000;
@@ -1336,6 +1359,156 @@ impl LefLibrary {
             dbu_per_micron,
             layers,
         }
+    }
+
+    /// Map one LEF `DIRECTION` value to a router preference: `HORIZONTAL`
+    /// (trimmed, case-insensitive) to [`PreferredDirection::Horizontal`] and
+    /// `VERTICAL` to [`PreferredDirection::Vertical`]. Absent values, `ANY`
+    /// and every other token yield `None`, leaving the surface's alternation
+    /// in place.
+    fn preferred_direction_from_lef_direction(
+        direction: Option<&str>,
+    ) -> Option<PreferredDirection> {
+        let direction = direction?.trim();
+        if direction.eq_ignore_ascii_case("HORIZONTAL") {
+            Some(PreferredDirection::Horizontal)
+        } else if direction.eq_ignore_ascii_case("VERTICAL") {
+            Some(PreferredDirection::Vertical)
+        } else {
+            None
+        }
+    }
+
+    /// The included LEF layer numbered `(gds_layer, gds_datatype)` under the
+    /// [`Self::to_technology`] convention, or `None` when no included layer
+    /// has exactly that pair. Layers are iterated directly (identical
+    /// MASTERSLICE skip) rather than routed through [`Technology`], which
+    /// drops direction and width.
+    fn included_layer_for_gds_pair(&self, pair: (u16, u16)) -> Option<&LefLayer> {
+        let mut index = 0usize;
+        for layer in &self.layers {
+            if layer.layer_type == LefLayerType::Masterslice {
+                continue;
+            }
+            if index + 1 == usize::from(pair.0) && index == usize::from(pair.1) {
+                return Some(layer);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Preferred-direction overrides for a router stack of
+    /// `(gds_layer, gds_datatype)` pairs, aligned positionally with `stack`
+    /// (duplicate pairs are resolved per position).
+    ///
+    /// Numbering reuses [`Self::to_technology`]: MASTERSLICE layers are
+    /// excluded before indexing, so included index `i` denotes the pair
+    /// `(i + 1, i)`, and a layout pair maps to a LEF layer only on an exact
+    /// match of both numbers. The entry is `Some` only for a pair mapping to
+    /// a `ROUTING` layer whose `DIRECTION` is `HORIZONTAL` or `VERTICAL`
+    /// (see `preferred_direction_from_lef_direction`); unmapped pairs,
+    /// wrong-datatype pairs, CUT layers and absent/`ANY`/unrecognized
+    /// directions are `None`, so the surface keeps its existing alternation
+    /// for those entries. A `Some` value is a soft preference only: the
+    /// router penalizes (does not forbid) moves against it.
+    ///
+    /// Exact-pair matching reduces but cannot eliminate mislabelling: a
+    /// foreign layout's coincidental pair (for example `(1, 0)`) can denote a
+    /// different metal. These overrides are truthful only under DEF-import
+    /// provenance (the layout numbering came from this LEF) or an asserted
+    /// LEF-order numbering. Spacing, width, grid and via cost are not derived
+    /// here; no field of this method returns them.
+    pub fn preferred_directions_for_stack(
+        &self,
+        stack: &[(u16, u16)],
+    ) -> Vec<Option<PreferredDirection>> {
+        stack
+            .iter()
+            .map(|&pair| {
+                let layer = self.included_layer_for_gds_pair(pair)?;
+                if layer.layer_type != LefLayerType::Routing {
+                    return None;
+                }
+                Self::preferred_direction_from_lef_direction(layer.direction.as_deref())
+            })
+            .collect()
+    }
+
+    /// CUT-derived via-size overrides (DBU) for adjacent pairs of a router
+    /// stack of `(gds_layer, gds_datatype)` pairs, aligned positionally with
+    /// `stack.windows(2)`: the result has `stack.len().saturating_sub(1)`
+    /// entries, so an empty or single-entry stack yields an empty vector.
+    ///
+    /// Endpoints are mapped by the [`Self::to_technology`] numbering (exact
+    /// pair match, MASTERSLICE excluded before indexing; see
+    /// [`Self::preferred_directions_for_stack`] for the mislabelling caveat,
+    /// which applies identically here) and both must map to `ROUTING`
+    /// layers. A [`LefVia`] then qualifies for the pair when its rects include
+    /// at least one rect on each endpoint's LEF layer name and at least one
+    /// rect on a `CUT`-type layer. The first qualifying via in LEF file order
+    /// wins; its size is the largest scaled extent over its CUT rects —
+    /// `max(x_extent, y_extent)` per rect with extents normalized
+    /// (`min <= max`), scaled from micrometres by the LEF `dbu_per_micron`
+    /// (falling back to [`DEFAULT_DBU_PER_MICRON`] when non-positive) with
+    /// the same rounding as `scale_microns`. Pairs with an unmapped or CUT
+    /// endpoint, or with no qualifying via, are `None`, so the surface
+    /// synthesizes the via size as it does today. This method does not derive
+    /// spacing, width, grid or via cost from LEF; surfaces keep their typed
+    /// values for those.
+    pub fn via_sizes_for_stack(&self, stack: &[(u16, u16)]) -> Vec<Option<i64>> {
+        stack
+            .windows(2)
+            .map(|window| {
+                let from = self.included_layer_for_gds_pair(window[0])?;
+                if from.layer_type != LefLayerType::Routing {
+                    return None;
+                }
+                let to = self.included_layer_for_gds_pair(window[1])?;
+                if to.layer_type != LefLayerType::Routing {
+                    return None;
+                }
+                let via = self.vias.iter().find(|via| {
+                    via.rects.iter().any(|rect| rect.layer == from.name)
+                        && via.rects.iter().any(|rect| rect.layer == to.name)
+                        && via.rects.iter().any(|rect| {
+                            self.layer_by_name(&rect.layer)
+                                .is_some_and(|layer| layer.layer_type == LefLayerType::Cut)
+                        })
+                })?;
+                self.via_cut_size_dbu(via)
+            })
+            .collect()
+    }
+
+    /// Largest scaled CUT-rect extent of `via` in DBU, or `None` when the via
+    /// has no CUT rect or an extent cannot be scaled into range.
+    fn via_cut_size_dbu(&self, via: &LefVia) -> Option<i64> {
+        let dbu_per_micron = if self.dbu_per_micron > 0 {
+            self.dbu_per_micron
+        } else {
+            DEFAULT_DBU_PER_MICRON
+        };
+        let mut largest: Option<i64> = None;
+        for rect in &via.rects {
+            let is_cut = self
+                .layer_by_name(&rect.layer)
+                .is_some_and(|layer| layer.layer_type == LefLayerType::Cut);
+            if !is_cut {
+                continue;
+            }
+            let (x1, y1, x2, y2) = rect.rect;
+            let x_extent = x1.max(x2) - x1.min(x2);
+            let y_extent = y1.max(y2) - y1.min(y2);
+            let scaled = scale_microns(
+                x_extent.max(y_extent),
+                dbu_per_micron,
+                &format!("CUT rect of LEF VIA '{}'", via.name),
+            )
+            .ok()?;
+            largest = Some(largest.map_or(scaled, |current| current.max(scaled)));
+        }
+        largest
     }
 
     fn layer_by_name(&self, name: &str) -> Option<&LefLayer> {
@@ -2879,6 +3052,86 @@ END BUFX2
 END LIBRARY
 "#;
 
+    /// Stack fixture: MASTERSLICE first (excluded before indexing), then
+    /// metal/via interleaved in file order. Included pairs are therefore
+    /// metal1 `(1, 0)`, via1 `(2, 1)`, metal2 `(3, 2)`, via2 `(4, 3)`,
+    /// metal3 `(5, 4)`, metal4 `(6, 5)`, metal5 `(7, 6)`, metal6 `(8, 7)`.
+    /// Directions deliberately break H/V alternation: metal1 is vertical,
+    /// metal2 (lowercase) and metal3 are both horizontal, metal4 is `ANY`,
+    /// metal5 an unrecognized token and metal6 declares none.
+    const LEF_STACK_SAMPLE: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION horizontal ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END metal2
+LAYER via2
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via2
+LAYER metal3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END metal3
+LAYER metal4
+  TYPE ROUTING ;
+  DIRECTION ANY ;
+END metal4
+LAYER metal5
+  TYPE ROUTING ;
+  DIRECTION DIAGONAL ;
+END metal5
+LAYER metal6
+  TYPE ROUTING ;
+END metal6
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.20 -0.20 0.20 0.20 ;
+  LAYER via1 ;
+  RECT 0.10 -0.10 -0.10 0.05 ;
+  LAYER metal2 ;
+  RECT -0.20 -0.20 0.20 0.20 ;
+END VIA12
+VIA VIA12B
+  LAYER metal1 ;
+  RECT -0.20 -0.20 0.20 0.20 ;
+  LAYER via1 ;
+  RECT -0.15 -0.15 0.15 0.15 ;
+  LAYER metal2 ;
+  RECT -0.20 -0.20 0.20 0.20 ;
+END VIA12B
+VIA VIA23
+  LAYER metal2 ;
+  RECT -0.20 -0.20 0.20 0.20 ;
+  LAYER via2 ;
+  RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER metal3 ;
+  RECT -0.20 -0.20 0.20 0.20 ;
+END VIA23
+END LIBRARY
+"#;
+
     const DEF_SAMPLE: &str = r#"VERSION 5.8 ;
 DIVIDERCHAR "/" ;
 BUSBITCHARS "[]" ;
@@ -2977,6 +3230,214 @@ END DESIGN
         assert_eq!(via1.purpose, "cut");
         assert_eq!(via1.gds_layer, 3);
         assert_eq!(via1.gds_datatype, 2);
+    }
+
+    #[test]
+    fn lef_preferred_direction_helper_cases_and_rejections() {
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(Some("HORIZONTAL")),
+            Some(PreferredDirection::Horizontal)
+        );
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(Some(" vertical ")),
+            Some(PreferredDirection::Vertical)
+        );
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(Some("horizontal")),
+            Some(PreferredDirection::Horizontal)
+        );
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(Some("ANY")),
+            None
+        );
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(Some("DIAGONAL")),
+            None
+        );
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(Some("")),
+            None
+        );
+        assert_eq!(
+            LefLibrary::preferred_direction_from_lef_direction(None),
+            None
+        );
+    }
+
+    #[test]
+    fn lef_stack_directions_exact_pair_routing_only_and_positional() {
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        // metal1 vertical, metal2/metal3 both horizontal (lowercase in the
+        // file for metal2), metal4 ANY, metal5 unrecognized, metal6 absent:
+        // every `None` leaves the surface alternation in place.
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[(1, 0), (3, 2), (5, 4), (6, 5), (7, 6), (8, 7)]),
+            vec![
+                Some(PreferredDirection::Vertical),
+                Some(PreferredDirection::Horizontal),
+                Some(PreferredDirection::Horizontal),
+                None,
+                None,
+                None,
+            ]
+        );
+        // Exact-pair match only: (1, 1) and (3, 0) have a mapped layer number
+        // but the wrong datatype; (2, 1) maps to the CUT layer via1; the
+        // rest map to nothing.
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[(1, 1), (3, 0), (2, 1), (99, 98), (0, 0)]),
+            vec![None, None, None, None, None]
+        );
+        // Duplicate pairs resolve positionally.
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[(1, 0), (1, 0), (3, 2)]),
+            vec![
+                Some(PreferredDirection::Vertical),
+                Some(PreferredDirection::Vertical),
+                Some(PreferredDirection::Horizontal),
+            ]
+        );
+    }
+
+    #[test]
+    fn lef_stack_directions_masterslice_does_not_shift_indices() {
+        // LEF_STACK_SAMPLE declares MASTERSLICE first, yet metal1 is (1, 0).
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[(1, 0)]),
+            vec![Some(PreferredDirection::Vertical)]
+        );
+
+        // MASTERSLICE between routing layers does not shift later indices:
+        // metal2 is (2, 1), not the (3, 2) it would have if OVERLAP counted.
+        let lef = parse_lef(
+            "LAYER metal1\n TYPE ROUTING ;\n DIRECTION HORIZONTAL ;\nEND metal1\n\
+             LAYER OVERLAP\n TYPE MASTERSLICE ;\nEND OVERLAP\n\
+             LAYER metal2\n TYPE ROUTING ;\n DIRECTION VERTICAL ;\nEND metal2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[(1, 0), (2, 1), (3, 2)]),
+            vec![
+                Some(PreferredDirection::Horizontal),
+                Some(PreferredDirection::Vertical),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn lef_stack_via_sizes_first_qualifying_cut_extent_scaled() {
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        assert_eq!(lef.dbu_per_micron, 2000);
+        // VIA12 CUT rect (0.10,-0.10)-(-0.10,0.05): normalized extents
+        // 0.20 x 0.15 um, max 0.20 um at 2000 DBU/um = 400 DBU. The later
+        // VIA12B (600 DBU) also qualifies for metal1-metal2 but first wins.
+        // VIA23 CUT rect is 0.10 x 0.10 um = 200 DBU.
+        assert_eq!(
+            lef.via_sizes_for_stack(&[(1, 0), (3, 2), (5, 4)]),
+            vec![Some(400), Some(200)]
+        );
+        // Non-positive DBU falls back to DEFAULT_DBU_PER_MICRON (1000).
+        let mut fallback = lef.clone();
+        fallback.dbu_per_micron = 0;
+        assert_eq!(
+            fallback.via_sizes_for_stack(&[(1, 0), (3, 2), (5, 4)]),
+            vec![Some(200), Some(100)]
+        );
+        // No via covers metal3-metal4.
+        assert_eq!(lef.via_sizes_for_stack(&[(5, 4), (6, 5)]), vec![None]);
+        // CUT endpoint (2, 1) is via1, and unmapped/wrong-datatype endpoints
+        // never qualify, even where a VIA has rects on the named layers.
+        assert_eq!(
+            lef.via_sizes_for_stack(&[(1, 0), (2, 1), (3, 2)]),
+            vec![None, None]
+        );
+        assert_eq!(lef.via_sizes_for_stack(&[(1, 0), (99, 98)]), vec![None]);
+        assert_eq!(lef.via_sizes_for_stack(&[(1, 0), (3, 0)]), vec![None]);
+    }
+
+    #[test]
+    fn lef_stack_via_without_cut_rect_does_not_qualify() {
+        // V12 has rects on both endpoints but none on the CUT layer; VONLY
+        // has a CUT rect but no metal2 rect. Neither qualifies for m1-m2.
+        let lef = parse_lef(
+            "UNITS\n DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER m1\n TYPE ROUTING ;\nEND m1\n\
+             LAYER cut1\n TYPE CUT ;\nEND cut1\n\
+             LAYER m2\n TYPE ROUTING ;\nEND m2\n\
+             VIA V12\n\
+              LAYER m1 ;\n RECT 0 0 1 1 ;\n\
+              LAYER m2 ;\n RECT 0 0 1 1 ;\n END V12\n\
+             VIA VONLY\n\
+              LAYER m1 ;\n RECT 0 0 1 1 ;\n\
+              LAYER cut1 ;\n RECT 0 0 1 1 ;\n END VONLY\n",
+        )
+        .unwrap();
+        assert_eq!(lef.via_sizes_for_stack(&[(1, 0), (3, 2)]), vec![None]);
+    }
+
+    #[test]
+    fn lef_stack_helpers_empty_and_single_alignment() {
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[]),
+            Vec::<Option<PreferredDirection>>::new()
+        );
+        assert_eq!(
+            lef.preferred_directions_for_stack(&[(1, 0)]),
+            vec![Some(PreferredDirection::Vertical)]
+        );
+        assert_eq!(lef.via_sizes_for_stack(&[]), Vec::<Option<i64>>::new());
+        assert_eq!(
+            lef.via_sizes_for_stack(&[(1, 0)]),
+            Vec::<Option<i64>>::new()
+        );
+    }
+
+    #[test]
+    fn lef_stack_overrides_survive_technology_store_round_trip() {
+        use crate::tech_store::TechnologyStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-lefdef-stack-overrides-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let lef = parse_lef(LEF_STACK_SAMPLE).unwrap();
+        TechnologyStore::save_new(&root, "stacktech", &lef).unwrap();
+        // Stored bytes are the canonical re-emission, which keeps DIRECTION
+        // tokens (including lowercase) and VIA rects.
+        let stored_text =
+            std::fs::read_to_string(TechnologyStore::path(&root, "stacktech").unwrap()).unwrap();
+        assert!(
+            stored_text.contains("DIRECTION VERTICAL ;"),
+            "{stored_text}"
+        );
+        assert!(
+            stored_text.contains("DIRECTION horizontal ;"),
+            "{stored_text}"
+        );
+        assert!(stored_text.contains("VIA VIA12\n"), "{stored_text}");
+
+        let reloaded = TechnologyStore::open(&root, "stacktech").unwrap();
+        assert_eq!(reloaded, lef);
+        assert_eq!(
+            reloaded.preferred_directions_for_stack(&[(1, 0), (3, 2), (5, 4), (6, 5)]),
+            vec![
+                Some(PreferredDirection::Vertical),
+                Some(PreferredDirection::Horizontal),
+                Some(PreferredDirection::Horizontal),
+                None,
+            ]
+        );
+        assert_eq!(
+            reloaded.via_sizes_for_stack(&[(1, 0), (3, 2), (5, 4)]),
+            vec![Some(400), Some(200)]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
