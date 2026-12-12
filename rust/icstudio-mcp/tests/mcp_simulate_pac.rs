@@ -489,28 +489,28 @@ fn pac_validation_is_32602_before_the_active_project_check() {
             "{\"name\":\"rcpac\",\"analysis\":\"tran\",\"timeStep\":1e-6,\
              \"stopTime\":1e-3,\"period\":1e-3}"
                 .to_string(),
-            vec!["'period' is only supported for pss, pss-auto, hb, and pac"],
+            vec!["'period' is only supported for pss, pss-auto, hb, pac, and pxf"],
             vec![],
         ),
         (
             "{\"name\":\"rcpac\",\"analysis\":\"tran\",\"timeStep\":1e-6,\
              \"stopTime\":1e-3,\"harmonics\":3}"
                 .to_string(),
-            vec!["'harmonics' is only supported for hb and pac"],
+            vec!["'harmonics' is only supported for hb, pac, and pxf"],
             vec![],
         ),
         (
             "{\"name\":\"rcpac\",\"analysis\":\"pss\",\"period\":1e-3,\
              \"timeStep\":1e-6,\"harmonics\":3}"
                 .to_string(),
-            vec!["'harmonics' is only supported for hb and pac"],
+            vec!["'harmonics' is only supported for hb, pac, and pxf"],
             vec![],
         ),
         (
             "{\"name\":\"rcpac\",\"analysis\":\"ac\",\"startFrequency\":300,\
              \"stopFrequency\":1700,\"points\":2,\"period\":1e-3}"
                 .to_string(),
-            vec!["'period' is only supported for pss, pss-auto, hb, and pac"],
+            vec!["'period' is only supported for pss, pss-auto, hb, pac, and pxf"],
             vec![],
         ),
         // Order pin: period is validated before harmonics.
@@ -593,7 +593,7 @@ fn simulate_tools_list_advertises_pac_additively() {
     assert_eq!(
         analyses,
         [
-            "op", "dc", "tran", "pss", "pss-auto", "hb", "pac", "ac", "noise"
+            "op", "dc", "tran", "pss", "pss-auto", "hb", "pac", "pxf", "ac", "noise"
         ]
     );
     for (field, ty) in [

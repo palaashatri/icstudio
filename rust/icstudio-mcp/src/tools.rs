@@ -76,9 +76,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Maximum parameters measured by one `experiment.sensitivity` call.
 const MAX_EXPERIMENT_SENSITIVITY_PARAMETERS: usize = 64;
-/// Maximum retained harmonics of one `simulate` `hb`/`pac` call
-/// (the core harmonic-balance/PAC cap; at least one harmonic is
-/// required).
+/// Maximum retained harmonics of one `simulate` `hb`/`pac`/`pxf`
+/// call (the core harmonic-balance/PAC/PXF cap; at least one
+/// harmonic is required).
 const MAX_HB_HARMONICS: i64 = 10;
 
 impl McpServer {
@@ -791,6 +791,49 @@ impl McpServer {
     /// `experiment.*` tools gain no `pac` arguments in this slice
     /// (documented deferred, as for `hb`).
     ///
+    /// The `pxf` analysis is bounded periodic transfer functions:
+    /// the PAC sideband block system solved in turn for each named
+    /// probe source about the single-tone HB trajectory at the LO
+    /// period (see the `icstudio-spice` `pac` module): `period`,
+    /// `harmonics`, `startFrequency`/`stopFrequency`, and `points`
+    /// validate exactly as for `pac` (through the same helpers,
+    /// every refusal `-32602` naming the field — `period` before
+    /// `harmonics` before `inputSources` before `startFrequency`
+    /// before `stopFrequency` before `points` — checked before the
+    /// active-project `-32003`). Unlike `pac` there is no default
+    /// probe: `inputSources` is required and must be a non-empty
+    /// array of non-blank source-name strings (missing, empty,
+    /// non-array, a non-string element, and a blank element are all
+    /// `-32602` naming `inputSources`, an element refusal naming
+    /// its `inputSources[index]`; see
+    /// [`required_pxf_input_sources`]), mirroring the `verilogA`
+    /// array discipline. Duplicate probes, an over-cap probe count
+    /// (more than 8), an unknown source, the graded work cap, and
+    /// DC-crossing refusals are deliberately NOT pre-checked here:
+    /// they surface as named runtime `-32001` errors from the core
+    /// PXF validation / bound-circuit resolution (the `pac`
+    /// points-cap precedent, where MCP passes the value through to
+    /// the runtime cap). Stray-argument discipline mirrors `pac`,
+    /// with the family lists extended to `pxf`: a `period` present
+    /// with a legacy analysis is `-32602` naming `period` (now
+    /// listing `pxf` among the analyses that take it), and a
+    /// `harmonics` present with any known analysis other than
+    /// `hb`/`pac`/`pxf` is `-32602` naming `harmonics`. The existing
+    /// adaptive guard rejects `pxf` with `adaptive` as `-32602`
+    /// ("adaptive is only supported for tran analysis"), before the
+    /// `-32003`, exactly as for `pac`. Accuracy, solver,
+    /// temperature, `verilogA`, and package arguments compose
+    /// exactly as for `pac` on every branch (schematic,
+    /// `parameters`-override flattened, and `netlist`), because all
+    /// branches share the one analysis value; a `pxf` summary
+    /// carries the `pxf` counters block plus the first probe's
+    /// `k = 0` sweep preview, and a persisted run carries the full
+    /// `{probe}|<node>|sb{k:+}|mag|` signals for every probe. Cost
+    /// is `probes * points` dense LU solves about one shared HB
+    /// trajectory (no multi-RHS reuse). The `experiment.*` tools
+    /// gain no `pxf` arguments in this slice (documented deferred,
+    /// as for `pac`).
+    ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
     /// `simulate --param` discipline: it is a named `-32602` refusal with
@@ -1051,21 +1094,21 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // `period` belongs to `pss`, `pss-auto`, `hb`, and `pac`
-        // alone, and `harmonics` to `hb` and `pac` alone: present
-        // with a known analysis that does not take them, either is
-        // refused by name here (before the `-32003`), mirroring the
-        // CLI's refusal of a leftover `--period` (stray arguments
-        // are rejected, never silently ignored). An unknown
-        // analysis name falls through to the unsupported-analysis
-        // refusal below.
+        // `period` belongs to `pss`, `pss-auto`, `hb`, `pac`, and
+        // `pxf` alone, and `harmonics` to `hb`, `pac`, and `pxf`
+        // alone: present with a known analysis that does not take
+        // them, either is refused by name here (before the
+        // `-32003`), mirroring the CLI's refusal of a leftover
+        // `--period` (stray arguments are rejected, never silently
+        // ignored). An unknown analysis name falls through to the
+        // unsupported-analysis refusal below.
         if matches!(analysis.as_str(), "op" | "dc" | "tran" | "ac" | "noise")
             && arguments.get("period").is_some()
         {
             return error_response(
                 id,
                 -32602,
-                "invalid 'period': 'period' is only supported for pss, pss-auto, hb, and pac analysis",
+                "invalid 'period': 'period' is only supported for pss, pss-auto, hb, pac, and pxf analysis",
             );
         }
         if matches!(
@@ -1076,7 +1119,7 @@ impl McpServer {
             return error_response(
                 id,
                 -32602,
-                "invalid 'harmonics': 'harmonics' is only supported for hb and pac analysis",
+                "invalid 'harmonics': 'harmonics' is only supported for hb, pac, and pxf analysis",
             );
         }
         let package_name = match optional_string(arguments, "package") {
@@ -1301,6 +1344,47 @@ impl McpServer {
                     points,
                 }
             }
+            "pxf" => {
+                let period = match required_positive_finite_number(arguments, "period") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let harmonics = match required_hb_harmonics(arguments) {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                // Required with no default, unlike `pac`'s optional
+                // `inputSource`: shape only here (non-empty array of
+                // non-blank strings); duplicate / over-cap / unknown
+                // probes are core runtime refusals (see the doc
+                // above).
+                let input_sources = match required_pxf_input_sources(arguments) {
+                    Ok(sources) => sources,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let start_frequency =
+                    match required_positive_finite_number(arguments, "startFrequency") {
+                        Ok(value) => value,
+                        Err(message) => return error_response(id, -32602, &message),
+                    };
+                let stop_frequency =
+                    match required_positive_finite_number(arguments, "stopFrequency") {
+                        Ok(value) => value,
+                        Err(message) => return error_response(id, -32602, &message),
+                    };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                }
+            }
             "ac" => {
                 let start_frequency = match required_number(arguments, "startFrequency") {
                     Ok(value) => value,
@@ -1354,7 +1438,7 @@ impl McpServer {
                     id,
                     -32602,
                     &format!(
-                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', or 'pac'"
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', 'pac', or 'pxf'"
                     ),
                 );
             }
@@ -1609,8 +1693,9 @@ impl McpServer {
         }
         // Schematic branch: `pss-auto` builds through the
         // `SimulationRequest::pss_autonomous` builder, `hb` through
-        // `SimulationRequest::hb`, and `pac` through
-        // `SimulationRequest::pac` (then the same
+        // `SimulationRequest::hb`, `pac` through
+        // `SimulationRequest::pac`, and `pxf` through
+        // `SimulationRequest::pxf` (then the same
         // package/model/persist/solver/adaptive/temperature plumbing
         // as every other analysis); the netlist and parameters
         // branches above already consumed the same `analysis` value
@@ -1645,6 +1730,28 @@ impl McpServer {
                 period,
                 harmonics,
                 input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            )
+            .with_device_package(binding_package_name)
+            .with_model_package(model_package_name)
+            .with_persist(persist)
+            .with_solver(solver)
+            .with_adaptive(adaptive)
+            .with_temperature_k(temperature_k),
+            Analysis::Pxf {
+                period,
+                harmonics,
+                input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+            } => SimulationRequest::pxf(
+                name,
+                period,
+                harmonics,
+                input_sources,
                 start_frequency,
                 stop_frequency,
                 points,
@@ -8406,7 +8513,7 @@ fn required_finite_number(object: &JsonValue, key: &str) -> Result<f64, String> 
     }
 }
 
-/// Reads the required `hb`/`pac` retained-harmonic count (`harmonics`):
+/// Reads the required `hb`/`pac`/`pxf` retained-harmonic count (`harmonics`):
 /// an integer in `1..=[`MAX_HB_HARMONICS`]` (the core HB cap), naming
 /// `harmonics` on every refusal -- missing, wrong-typed (including
 /// `null`, a boolean, or a string such as `"5"`), non-integer (such
@@ -8418,7 +8525,7 @@ fn required_hb_harmonics(object: &JsonValue) -> Result<usize, String> {
 }
 
 /// Reads the retained-harmonic count named by `key` (`harmonics` for
-/// the `simulate` `hb`/`pac` arms, `hbHarmonics` for the `experiment.*` HB
+/// the `simulate` `hb`/`pac`/`pxf` arms, `hbHarmonics` for the `experiment.*` HB
 /// pair): an integer in `1..=[`MAX_HB_HARMONICS`]` (the core HB cap),
 /// naming `key` on every refusal -- missing, wrong-typed (including
 /// `null`, a boolean, or a string such as `"5"`), non-integer (such
@@ -8455,6 +8562,60 @@ fn required_bounded_integer_for(
         },
         None => Err(format!("missing JSON integer field '{key}'")),
     }
+}
+
+/// Reads the required PXF probe list (`inputSources` for the
+/// `simulate` `pxf` arm): a non-empty array of source-name strings,
+/// naming `inputSources` on every refusal — missing, wrong-typed
+/// (including `null`), empty, a non-string element (naming
+/// `inputSources[index]`), or a blank (empty-after-trim) element
+/// (naming its index) — so the refusal is `-32602` before the
+/// active-project check, like [`required_positive_finite_number`].
+/// There is no default probe in PXF (unlike `pac`'s optional
+/// `inputSource`), so a missing or empty list is refused here
+/// rather than passed to the core. Duplicate, over-cap (more than
+/// 8), and unknown names are deliberately NOT checked here: they
+/// surface as named runtime errors from the core PXF validation /
+/// bound-circuit resolution (the `pac` points-cap precedent).
+/// Mirrors the `verilogA` array discipline
+/// ([`optional_string_array`] / [`string_array`]).
+fn required_pxf_input_sources(object: &JsonValue) -> Result<Vec<String>, String> {
+    let key = "inputSources";
+    let member = object.get(key).ok_or_else(|| {
+        format!(
+            "invalid '{key}': missing JSON array field '{key}'; expected an array \
+             of source name strings"
+        )
+    })?;
+    let items = member.as_array().ok_or_else(|| {
+        format!(
+            "invalid '{key}': JSON value is not an array; expected an array of \
+             source name strings"
+        )
+    })?;
+    if items.is_empty() {
+        return Err(format!(
+            "invalid '{key}': '{key}' must name at least one independent source \
+             element (there is no default probe in pxf analysis)"
+        ));
+    }
+    let mut sources = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let source = item.as_str().ok_or_else(|| {
+            format!(
+                "invalid '{key}': {key}[{index}] is not a string; expected an \
+                 array of source name strings"
+            )
+        })?;
+        if source.trim().is_empty() {
+            return Err(format!(
+                "invalid '{key}[{index}]': '{key}[{index}]' must not be blank; \
+                 name an independent source element to drive with a unit phasor"
+            ));
+        }
+        sources.push(source.to_string());
+    }
+    Ok(sources)
 }
 
 pub(crate) fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, String> {
