@@ -48,12 +48,13 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   pss: --period S --time-step S\n\
 \x20   pss-auto: --period S --time-step S\n\
 \x20   hb: --period S --harmonics N\n\
+\x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME]\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1040,7 +1041,7 @@ fn commit_manager_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac ...`
 ///
 /// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
 /// netlist file, for example the PEX back-annotated `backannotated.spice`) is
@@ -1121,6 +1122,8 @@ fn commit_manager_mutation(
 /// `--stop-time/--time-step` (tran), `--period/--time-step` (pss and
 /// pss-auto; for pss-auto `--period` is the initial period guess),
 /// `--period/--harmonics` (hb),
+/// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
+/// (pac; `--input-source` optional, see the PAC paragraph below),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1240,6 +1243,66 @@ fn commit_manager_mutation(
 /// HB is `simulate`-only in this slice: the `experiment` arms gain no
 /// `--hb-*` flags, and HB measure experiments are deferred to a later
 /// slice (the core summary carries no measure results).
+///
+/// PAC (`--analysis pac`) is bounded periodic AC: the circuit is
+/// linearized about the single-tone HB trajectory at `--period`
+/// (exactly as `hb`, retaining `--harmonics` harmonics `H` in
+/// `1..=10`) and solved for the small-signal sideband response at
+/// `f_in + k*f0`, `k = -H..=H`, at each of `--points` log-spaced
+/// `--start-frequency`..`--stop-frequency` input frequencies, driven
+/// with a unit phasor in the `k = 0` block at `--input-source`.
+/// `--period` and `--start-frequency`/`--stop-frequency` take
+/// `required_positive_number` validation (missing, unparseable,
+/// non-finite, or `<= 0` values are named usage errors echoing the
+/// flag and input, before any schematic is loaded or run starts);
+/// `--harmonics` takes the shared HB `required_harmonics` (an
+/// integer in `1..=10`); `--points` takes the shared `required_usize`
+/// parser the `ac` arm uses (a non-negative integer). Ordering
+/// (`start <= stop`), the points/work caps, and DC-crossing
+/// rejections below are core validation, surfaced as named runtime
+/// errors: this surface pre-validates only the flag shapes above,
+/// exactly as the `hb`/`ac` arms do, and does not duplicate the core
+/// bounds. `--input-source` names an independent source element by
+/// schematic instance name or flattened/netlisted name, resolved
+/// against the loaded source circuit exactly as noise's
+/// `--input-source` is; when it is omitted the empty name is passed
+/// to the core builder and the core resolves it to the first
+/// independent source, so omission and explicitly naming that first
+/// source produce the same analysis and run. Passing `--period`,
+/// `--harmonics`, `--start-frequency`, `--stop-frequency`, or
+/// `--points` with another analysis that does not consume the flag
+/// leaves it unconsumed, so `require_empty` rejects it as an
+/// unexpected argument. A stored-schematic PAC run is built through
+/// `SimulationRequest::pac(...)` chained with the same setters as
+/// driven `pss` (model and structural device packages, persist,
+/// solver, adaptive flag, temperature); the `--param` flattened and
+/// `--netlist` paths thread `Analysis::Pac` through the unified
+/// netlist entry at the same hardcoded `Moderate` accuracy every CLI
+/// branch uses. `--adaptive` with `pac` is rejected by the existing
+/// tran-only guard (`adaptive is only supported for tran analysis`)
+/// before any run. There is no accuracy knob on this surface: the
+/// core defaults apply, its `pac` summary block is emitted only for
+/// PAC runs, the CLI prints the shared summary JSON unchanged
+/// (summary-only readout, as for `hb` -- no extra readout line), and
+/// a persisted PAC run's manifest is `analysis == "pac"`, with the
+/// full sideband magnitudes persisted as `<node>|sb{k:+d}|mag|`
+/// signals over the input-frequency axis. Bounded scope: the
+/// sine-only LO rule is inherited from HB -- every periodic source
+/// must be an undamped sine at frequency `1/period`, and the core
+/// rejects each unsupported shape by name at run time (pulse, PWL
+/// and damped-sine sources, an AC-phasor-only source as the LO or
+/// as the probe element, a circuit with no periodic source --
+/// autonomous circuits belong to `pss-auto` -- and Verilog-A
+/// elements); `H <= 10` at this surface and the core block cap
+/// `(2H + 1) * n <= 900`, at most 64 input-frequency points, and the
+/// core's graded work cap on `points * ((2H + 1) * n)^3` are enforced
+/// by core validation with named refusals; an input frequency within
+/// relative tolerance `1e-9` of a DC crossing `f_in + k*f0 = 0` for
+/// some `|k| <= H` is rejected by name (a sideband would sit exactly
+/// at DC); and the sideband tail ratio is reported, not gated. PAC
+/// is `simulate`-only in this slice: the `experiment` arms gain no
+/// `--pac-*` flags, and PAC measure experiments are deferred to a
+/// later slice.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1448,6 +1511,47 @@ fn simulate_command(
             period: required_positive_number(args, "--period")?,
             harmonics: required_harmonics(args, "--harmonics")?,
         },
+        "pac" => {
+            // PAC: the `hb` period/harmonics flag shapes, the
+            // positive-frequency shape, and the `ac` points parser.
+            // A provided `--input-source` resolves against the loaded
+            // source circuit exactly as noise's does (schematic
+            // instance name or flattened/netlisted name); when it is
+            // omitted the empty name goes to the builder and the core
+            // resolves it to the first independent source (see the
+            // command docs). Ordering, points/work caps, and
+            // DC-crossing checks stay in core validation.
+            let period = required_positive_number(args, "--period")?;
+            let harmonics = required_harmonics(args, "--harmonics")?;
+            let start_frequency = required_positive_number(args, "--start-frequency")?;
+            let stop_frequency = required_positive_number(args, "--stop-frequency")?;
+            let points = required_usize(args, "--points")?;
+            let input_source = match take_option(args, "--input-source")? {
+                Some(requested) => {
+                    let circuit = source_circuit(
+                        &path,
+                        schematic.as_deref(),
+                        netlist_path.as_deref(),
+                        netlist_arg.as_deref(),
+                        &package,
+                        &device_package_binding,
+                        &devices,
+                        &param_overrides,
+                        &verilog_a_modules,
+                    )?;
+                    resolve_independent_source(&circuit, &requested)?.0
+                }
+                None => String::new(),
+            };
+            icstudio_spice::Analysis::Pac {
+                period,
+                harmonics,
+                input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            }
+        }
         "ac" => icstudio_spice::Analysis::Ac {
             start_frequency: required_number(args, "--start-frequency")?,
             stop_frequency: required_number(args, "--stop-frequency")?,
@@ -1482,7 +1586,7 @@ fn simulate_command(
         }
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', or 'hb'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', or 'pac'"
             )));
         }
     };
@@ -1534,8 +1638,9 @@ fn simulate_command(
         }
         (Some(name), None, None) => {
             // PSS goes through the `SimulationRequest::pss` builder,
-            // PSS-AUTO through `SimulationRequest::pss_autonomous`, and
-            // HB through `SimulationRequest::hb`, each
+            // PSS-AUTO through `SimulationRequest::pss_autonomous`,
+            // HB through `SimulationRequest::hb`, and PAC through
+            // `SimulationRequest::pac`, each
             // with the same chaining setters applied afterwards (the
             // builders' defaults are overwritten by every field the
             // struct-literal arm sets, so the request -- and its run id
@@ -1577,6 +1682,28 @@ fn simulate_command(
                         .with_adaptive(adaptive)
                         .with_temperature_k(temperature_k)
                 }
+                icstudio_spice::Analysis::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                } => icstudio_spice::SimulationRequest::pac(
+                    name.clone(),
+                    period,
+                    harmonics,
+                    input_source,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                )
+                .with_device_package(device_package_binding.clone())
+                .with_model_package(package)
+                .with_persist(persist)
+                .with_solver(solver)
+                .with_adaptive(adaptive)
+                .with_temperature_k(temperature_k),
                 other => icstudio_spice::SimulationRequest {
                     schematic_name: name.clone(),
                     analysis: other,
@@ -17801,10 +17928,11 @@ mod tests {
         }
         // The simulate entry documents its analyses, DC source and transfer curve.
         for text in [
-            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb",
+            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac",
             "pss: --period S --time-step S",
             "pss-auto: --period S --time-step S",
             "hb: --period S --harmonics N",
+            "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME]",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -21052,6 +21180,709 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("unexpected arguments"), "{err}");
         assert!(err.contains("--harmonics"), "{err}");
+
+        // No rejected invocation started a run: nothing was persisted.
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The `pss_rc_project` RC sine fixture plus a distinct,
+    /// zero-valued current-source probe `IPROBE` at the output node:
+    /// the PAC drive source, separate from the 1 kHz sine LO `V1`, so
+    /// a PAC run drives only the probe with its unit phasor while the
+    /// LO establishes the (linear) HB trajectory.
+    fn pac_rc_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pac-rc-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pac-rc-demo",
+            icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rcpac")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "IPROBE",
+                    DeviceKind::CurrentSource,
+                    nets(&["out", "0"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    #[test]
+    fn simulate_pac_rc_probe_matches_ac_analytic_and_zero_sidebands() {
+        // LTI RC fixture with a distinct current probe: the PAC
+        // `k = 0` block must reproduce the plain AC response to the
+        // unit-phasor probe current, and every `k != 0` sideband must
+        // vanish (a linear circuit has no frequency conversion: its
+        // conversion matrices are zero at every `q != 0`, so the
+        // sideband blocks are decoupled with zero right-hand sides).
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "IPROBE",
+            // Input frequencies 1200/1800 Hz: clear of the DC
+            // crossings at `f0 = 1000` (k = -1) and `2*f0` (k = -2).
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ];
+        let mut persist_args: Vec<&str> = base.to_vec();
+        persist_args.push("--persist");
+        let (status, out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pac")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert!(run_id.starts_with("rcpac-pac-"), "{run_id}");
+        assert_eq!(
+            parsed
+                .get("accuracy")
+                .and_then(|value| value.get("mode"))
+                .and_then(|value| value.as_str()),
+            Some("moderate")
+        );
+        // The PAC-only summary block: present, and only here. The
+        // resolved probe is the flattened `I_IPROBE` (the schematic
+        // instance name `IPROBE` resolved like noise's input source),
+        // `samplesPerPeriod` is the core-derived `3 * (2H + 1) = 15`,
+        // both residual ratios are gated at most one, and the tail
+        // ratios are reported finites (not gated -- see the docs).
+        let pac = parsed.get("pac").expect("pac block");
+        assert_eq!(
+            pac.get("harmonics").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            pac.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(15)
+        );
+        assert_eq!(
+            pac.get("inputSource").and_then(|value| value.as_str()),
+            Some("I_IPROBE")
+        );
+        let period = pac
+            .get("period")
+            .and_then(|value| value.as_f64())
+            .expect("pac period");
+        assert!((period - 1e-3).abs() <= 1e-9, "period {period}");
+        for field in ["residualRatio", "hbResidualRatio"] {
+            let ratio = pac
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            assert!((0.0..=1.0 + 1e-6).contains(&ratio), "{field} {ratio}");
+        }
+        for field in ["tailRatio", "hbTailRatio"] {
+            let ratio = pac
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            assert!(
+                ratio.is_finite() && ratio >= 0.0,
+                "{field} {ratio} (reported, not gated)"
+            );
+        }
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+
+        // Analytic k = 0 magnitude: the unit probe current injects
+        // at `out` (1 A phasor) with `in` held at AC ground by the
+        // ideal LO voltage source, so `out` sees R1 (1 k) in parallel
+        // with C1 (1 uF) to ground and
+        // `|V(out)| = 1 / |1/R + j*w*C|` at each input frequency.
+        //
+        // Band derivation: the persisted values are exact f64 from a
+        // direct LU solve of a linear block system (the HB trajectory
+        // cannot enter: a linear circuit's device conversion terms
+        // vanish identically), so the only error sources are the
+        // engine `GMIN` shunt (~1e-12 S against |Y| ~ 1.3e-3 S here,
+        // ~1e-9 relative) and LU rounding (backward-error scale
+        // ~1e-13 relative at this condition number): a 1e-7 relative
+        // band has ~100x margin over that derived budget. The
+        // summary preview additionally rounds to six significant
+        // digits, whose worst-case relative rounding is 5e-6 (a
+        // leading digit of 1), so the summary surface takes a 1e-5
+        // band -- 2x the hard rounding bound. Measured errors are
+        // printed below.
+        const SUMMARY_BAND_REL: f64 = 1.0e-5;
+        const PERSISTED_BAND_REL: f64 = 1.0e-7;
+        let analytic = |frequency: f64| {
+            let susceptance = 2.0 * std::f64::consts::PI * frequency * 1.0e-6;
+            1.0 / (1.0e-3_f64.powi(2) + susceptance * susceptance).sqrt()
+        };
+        let check_magnitudes = |values: &[f64], surface: &str, band_rel: f64| {
+            assert_eq!(values.len(), 2, "{surface} values {values:?}");
+            for (frequency, value) in [1200.0, 1800.0].into_iter().zip(values.iter()) {
+                let expected = analytic(frequency);
+                let relative = (value - expected).abs() / expected;
+                println!(
+                    "pac rc {surface} f={frequency}: |V|={value} analytic={expected} rel={relative:e}"
+                );
+                assert!(
+                    relative <= band_rel,
+                    "{surface} f={frequency}: {value} vs analytic {expected} (rel {relative:e})"
+                );
+            }
+        };
+        // Summary surface: the k = 0 preview signals only.
+        let summary_signal = |name: &str| {
+            parsed
+                .get("signals")
+                .and_then(|value| value.as_array())
+                .expect("signals")
+                .iter()
+                .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some(name))
+                .unwrap_or_else(|| panic!("summary signal '{name}'"))
+                .clone()
+        };
+        for name in ["in|mag|", "out|mag|"] {
+            assert!(summary_signal(name).get("preview").is_some(), "{name}");
+        }
+        assert!(
+            parsed
+                .get("signals")
+                .and_then(|value| value.as_array())
+                .expect("signals")
+                .iter()
+                .all(|signal| {
+                    let name = signal
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    !name.contains("|sb")
+                }),
+            "summary carries the k = 0 preview only, no sideband signals"
+        );
+        let out_preview: Vec<f64> = summary_signal("out|mag|")
+            .get("preview")
+            .and_then(|value| value.as_array())
+            .expect("out preview")
+            .iter()
+            .map(|point| {
+                let pair = point.as_array().expect("preview point");
+                pair[1].as_f64().expect("preview value")
+            })
+            .collect();
+        check_magnitudes(&out_preview, "summary k=0", SUMMARY_BAND_REL);
+
+        // Persisted surface: the full sideband contract, manifest
+        // `pac`, k = 0 analytic, k != 0 zero (decoupled blocks with
+        // zero right-hand sides solve to ~exact zero; the 1e-9
+        // absolute allowance is LU rounding against |x| ~ 1e2).
+        assert_eq!(
+            parsed.get("persistedRun").and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pac manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+        assert_eq!(stored.manifest().run_id, run_id);
+        for node in ["in", "out"] {
+            for k in -2..=2 {
+                let name = format!("{node}|sb{k:+}|mag|");
+                let signal = stored
+                    .signals()
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("persisted signal '{name}'"));
+                assert_eq!(signal.axis, [1200.0, 1800.0], "{name} axis");
+                assert_eq!(signal.values.len(), 2, "{name} values");
+                assert!(
+                    signal.values.iter().all(|value| value.is_finite()),
+                    "{name} finite"
+                );
+                if k == 0 && node == "out" {
+                    check_magnitudes(&signal.values, "persisted k=0", PERSISTED_BAND_REL);
+                } else if k != 0 {
+                    let worst = signal.values.iter().copied().fold(0.0f64, f64::max);
+                    println!("pac rc persisted {name}: worst |sb| = {worst:e}");
+                    assert!(
+                        worst <= 1.0e-9,
+                        "{name} LTI sideband must vanish, got {worst:e}"
+                    );
+                }
+            }
+        }
+
+        // Defaulting: omitting `--input-source` selects the first
+        // independent source in the bound circuit (the empty name
+        // goes to the core builder and `resolve` fills it in), so
+        // the omitted run is byte-identical to explicitly naming
+        // whichever source it resolved to.
+        let omitted_args: Vec<&str> = base
+            .iter()
+            .copied()
+            .filter(|token| *token != "--input-source" && *token != "IPROBE")
+            .collect();
+        let (status, omitted_out, err) = run_capture(&omitted_args);
+        assert_eq!(status, 0, "{err}");
+        let omitted = summary(&omitted_out);
+        let resolved = omitted
+            .get("pac")
+            .and_then(|pac| pac.get("inputSource"))
+            .and_then(|value| value.as_str())
+            .expect("resolved default inputSource")
+            .to_string();
+        let instance_token = resolved
+            .split_once('_')
+            .map_or(resolved.as_str(), |(_, rest)| rest);
+        let mut explicit_args: Vec<&str> = omitted_args.clone();
+        explicit_args.push("--input-source");
+        explicit_args.push(instance_token);
+        let (status, explicit_out, err) = run_capture(&explicit_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            explicit_out, omitted_out,
+            "omitted --input-source (resolved to '{resolved}') must equal naming it"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pac_diode_detector_netlist_finite_sidebands() {
+        // PAC through the netlist path with a diode `.model` card
+        // and a distinct zero-valued current probe at the diode
+        // node. The fixture is the small-signal resistive-biased
+        // shape of `simulate_netlist_diode_hb_end_to_end` (1.4 V
+        // bias, 50 mV drive) at the same `H = 10` that fixture
+        // needs to pass the Moderate HB tail gate the CLI
+        // hardcodes (at `H = 3` the HB trajectory is refused by
+        // name: the truncated tail is still ~18x over tolerance);
+        // PAC's own tail is reported, not gated. The nonlinear
+        // diode converts probe energy into genuine `k != 0`
+        // sidebands, so at least one must be measurably nonzero
+        // beside the finite k = 0 response.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = root.join("diode_pac.spice");
+        std::fs::write(
+            &file,
+            "pac diode detector\n\
+             .model dmod D (IS=1e-14 N=1)\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=sine:1.4,0.05,1k,0,0\n\
+             R1 in out 1k\n\
+             D1 out 0 dmod\n\
+             R2 out 0 1k\n\
+             IPROBE out 0 0\n\
+             .ends top\n",
+        )
+        .expect("write pac deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "10",
+            "--input-source",
+            "IPROBE",
+            // 1250/1750 Hz: at least 250 Hz clear of every DC
+            // crossing at k*f0 for |k| <= 10 (multiples of 1000 Hz).
+            "--start-frequency",
+            "1250",
+            "--stop-frequency",
+            "1750",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pac")
+        );
+        let pac = parsed.get("pac").expect("pac block");
+        assert_eq!(
+            pac.get("harmonics").and_then(|value| value.as_i64()),
+            Some(10)
+        );
+        assert_eq!(
+            pac.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(63)
+        );
+        // Netlist element names are verbatim (no flattening prefix).
+        assert_eq!(
+            pac.get("inputSource").and_then(|value| value.as_str()),
+            Some("IPROBE")
+        );
+        for field in ["residualRatio", "hbResidualRatio"] {
+            let ratio = pac
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            println!("pac diode {field} = {ratio:e}");
+            assert!((0.0..=1.0 + 1e-6).contains(&ratio), "{field} {ratio}");
+        }
+        for field in ["tailRatio", "hbTailRatio"] {
+            let ratio = pac
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            println!("pac diode {field} (reported) = {ratio:e}");
+            assert!(ratio.is_finite() && ratio >= 0.0, "{field} {ratio}");
+        }
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert_eq!(
+            parsed.get("persistedRun").and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        // Summary k = 0 magnitudes at the diode node are finite and
+        // positive (a 1 A probe phasor into the ~tens-of-ohms diode
+        // node impedance).
+        let out_mag = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out|mag|"))
+            .expect("out|mag| summary signal");
+        let (minimum, maximum) = (
+            out_mag
+                .get("min")
+                .and_then(|value| value.as_f64())
+                .expect("out|mag| min"),
+            out_mag
+                .get("max")
+                .and_then(|value| value.as_f64())
+                .expect("out|mag| max"),
+        );
+        assert!(
+            minimum.is_finite() && maximum.is_finite() && minimum > 0.0,
+            "out|mag| [{minimum}, {maximum}]"
+        );
+
+        // Persisted sidebands: every offset present and finite, the
+        // k = 0 response nonzero, and genuine conversion visible --
+        // the diode conductance is modulated by the LO swing at the
+        // output node (a few mV against Vt ~ 26 mV, a ~5-10%
+        // conductance modulation), so the largest `k != 0` sideband
+        // sits at the percent level of k = 0; the asserted floor is
+        // 0.1% of k = 0, an order below that estimate. Measured
+        // values are printed.
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pac manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+        let mut k0_worst = 0.0f64;
+        let mut converted_worst = 0.0f64;
+        for k in -10..=10 {
+            let name = format!("out|sb{k:+}|mag|");
+            let signal = stored
+                .signals()
+                .get(&name)
+                .unwrap_or_else(|| panic!("persisted signal '{name}'"));
+            assert_eq!(signal.axis, [1250.0, 1750.0], "{name} axis");
+            assert!(
+                signal.values.iter().all(|value| value.is_finite()),
+                "{name} finite: {:?}",
+                signal.values
+            );
+            let worst = signal.values.iter().copied().fold(0.0f64, f64::max);
+            println!("pac diode persisted {name}: worst = {worst:e}");
+            if k == 0 {
+                k0_worst = worst;
+            } else {
+                converted_worst = converted_worst.max(worst);
+            }
+        }
+        assert!(k0_worst > 0.0, "k=0 response must be nonzero");
+        assert!(
+            converted_worst >= 1.0e-3 * k0_worst,
+            "nonlinear conversion sideband {converted_worst:e} below 0.1% of k=0 {k0_worst:e}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pac_rejects_missing_invalid_and_core_refusals_before_any_run() {
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let valid: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ];
+        // `arguments` with one flag (and its value) removed, or with
+        // one flag's value replaced.
+        let without = |flag: &str| -> Vec<&str> {
+            let mut out: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            for token in &valid {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if *token == flag {
+                    skip_next = true;
+                    continue;
+                }
+                out.push(token);
+            }
+            out
+        };
+        let replaced = |flag: &str, value: &'static str| -> Vec<&str> {
+            valid
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, token)| {
+                    if index > 0 && valid[index - 1] == flag {
+                        value
+                    } else {
+                        token
+                    }
+                })
+                .collect()
+        };
+        // One flag's value in an already-built argument list.
+        fn set_value<'a>(
+            mut arguments: Vec<&'a str>,
+            flag: &str,
+            value: &'static str,
+        ) -> Vec<&'a str> {
+            let at = arguments
+                .iter()
+                .position(|token| *token == flag)
+                .unwrap_or_else(|| panic!("flag {flag}"));
+            arguments[at + 1] = value;
+            arguments
+        }
+        let expect_usage = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+        let expect_runtime = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            // A core refusal surfaces as a named runtime failure, not
+            // a CLI usage error (no usage text is printed).
+            assert!(!err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+
+        // Missing flags name the missing flag (period first, as hb).
+        for flag in [
+            "--period",
+            "--harmonics",
+            "--start-frequency",
+            "--stop-frequency",
+            "--points",
+        ] {
+            expect_usage(
+                &without(flag),
+                &format!("simulate requires {flag}"),
+                &format!("missing {flag}"),
+            );
+        }
+
+        // Present-but-invalid positive numbers echo the flag and the
+        // input (the shared required_positive_number wording).
+        for (flag, values) in [
+            ("--period", ["0", "-1", "abc", "inf"]),
+            ("--start-frequency", ["0", "-100", "abc", "inf"]),
+            ("--stop-frequency", ["0", "-100", "abc", "inf"]),
+        ] {
+            for value in values {
+                let (status, out, err) = run_capture(&replaced(flag, value));
+                assert_eq!(status, 1, "{flag}={value}");
+                assert!(out.is_empty(), "{flag}={value}");
+                assert!(err.contains(flag), "{flag}={value}: {err}");
+                assert!(err.contains(&format!("'{value}'")), "{flag}={value}: {err}");
+                assert!(err.contains("Usage: icstudio"), "{flag}={value}: {err}");
+            }
+        }
+
+        // Harmonics: the shared hb bounded-integer wording.
+        for value in ["0", "11", "abc", "1.5"] {
+            expect_usage(
+                &replaced("--harmonics", value),
+                &format!("--harmonics requires an integer between 1 and 10, found '{value}'"),
+                &format!("harmonics={value}"),
+            );
+        }
+
+        // Points: the shared ac-arm parser wording.
+        for value in ["abc", "-1", "1.5"] {
+            expect_usage(
+                &replaced("--points", value),
+                &format!("--points requires a non-negative integer, found '{value}'"),
+                &format!("points={value}"),
+            );
+        }
+
+        // A valueless `--period` is the shared take_option error.
+        let mut arguments = without("--period");
+        arguments.push("--period");
+        expect_usage(
+            &arguments,
+            "--period requires a value",
+            "valueless --period",
+        );
+
+        // Unknown input source: named against the loaded circuit's
+        // available independent sources (noise-arm resolution).
+        expect_usage(
+            &replaced("--input-source", "NOPE"),
+            "unknown independent source 'NOPE'",
+            "unknown input-source",
+        );
+        let (status, out, err) = run_capture(&replaced("--input-source", "NOPE"));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("I_IPROBE"), "{err}");
+
+        // `--adaptive` keeps its tran-only rejection for `pac`.
+        let mut arguments = valid.clone();
+        arguments.push("--adaptive");
+        expect_usage(
+            &arguments,
+            "adaptive is only supported for tran",
+            "adaptive+pac",
+        );
+
+        // `--input-source` with an analysis that does not consume it
+        // mirrors the tran-only-flag precedent: unexpected argument.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "op",
+            "--input-source",
+            "IPROBE",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments"), "{err}");
+        assert!(err.contains("--input-source"), "{err}");
+
+        // Core refusals surface named at run time: the points cap
+        // (65 > 64; the graded work cap shares this validation),
+        // a DC-crossing input frequency (`f_in = f0` puts the
+        // `k = -1` sideband exactly at DC), a reversed sweep, and
+        // zero points (all core `ac_frequencies`/`PacOptions`
+        // validation, not CLI pre-validation).
+        expect_runtime(
+            &replaced("--points", "65"),
+            "PAC input point count 65 exceeds the cap 64",
+            "points cap",
+        );
+        // Single point at f0: start == stop == 1000, points == 1.
+        let arguments = set_value(
+            set_value(
+                replaced("--start-frequency", "1000"),
+                "--stop-frequency",
+                "1000",
+            ),
+            "--points",
+            "1",
+        );
+        expect_runtime(&arguments, "crosses DC at sideband k = -1", "dc crossing");
+        let arguments = set_value(
+            replaced("--start-frequency", "1800"),
+            "--stop-frequency",
+            "1200",
+        );
+        expect_runtime(&arguments, "0 < start <= stop", "reversed sweep");
+        expect_runtime(
+            &replaced("--points", "0"),
+            "at least one point",
+            "zero points",
+        );
 
         // No rejected invocation started a run: nothing was persisted.
         assert!(!root.join(".icstudio/results").exists());
