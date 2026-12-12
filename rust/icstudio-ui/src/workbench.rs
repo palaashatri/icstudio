@@ -3228,6 +3228,28 @@ enum ExperimentPssMeasure {
         /// Frequency in hertz (finite positive; `acFreq`).
         freq: f64,
     },
+    /// Single-frequency noise density: the output-referred noise
+    /// density at the measure node at the typed frequency, in
+    /// `V/sqrt(Hz)`; the measure value is that density through
+    /// [`icstudio_spice::noise_node_density`] (see
+    /// [`measure_op_with_overrides_persisted`]). The helper's landed
+    /// definition (read from `icstudio-spice` `simulate.rs`): the core
+    /// noise analysis stores a one-sided PSD `outputDensity` in
+    /// `V^2/Hz`, and the helper returns `sqrt(psd)` in `V/sqrt(Hz)` --
+    /// not the stored `V^2/Hz` value itself. The run is the
+    /// single-point noise sweep `start == stop == freq` with one
+    /// point (the `Analysis::Noise` arm of [`Self::analysis`], with
+    /// the measure stage overriding `output_node` to the measure
+    /// node -- the only node with a defined density), which is the
+    /// only summary shape the helper accepts -- a multi-point
+    /// density trace is its named error, never a silently chosen
+    /// endpoint. No input-source field exists in this panel: the
+    /// analysis leaves `input_source` at its core default (the first
+    /// independent source, resolved by the core `resolve` step).
+    Noise {
+        /// Frequency in hertz (finite positive; `noiseFreq`).
+        freq: f64,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -3240,7 +3262,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
-            | ExperimentPssMeasure::Ac { .. } => None,
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
         }
     }
 
@@ -3255,7 +3278,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
-            | ExperimentPssMeasure::Ac { .. } => None,
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
         }
     }
 
@@ -3268,7 +3292,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
-            | ExperimentPssMeasure::Ac { .. } => None,
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
         }
     }
 
@@ -3286,7 +3311,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Tran { .. }
-            | ExperimentPssMeasure::Ac { .. } => None,
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
         }
     }
 
@@ -3299,7 +3325,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
-            | ExperimentPssMeasure::Ac { .. } => None,
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
         }
     }
 
@@ -3312,7 +3339,23 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
-            | ExperimentPssMeasure::Tran { .. } => None,
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
+        }
+    }
+
+    /// The noise frequency in hertz, or `None` under any
+    /// PSS/HB/DC/tran/AC mode (whose descriptor/store key is its
+    /// pair/quad/frequency).
+    fn noise_freq(&self) -> Option<f64> {
+        match self {
+            ExperimentPssMeasure::Noise { freq } => Some(*freq),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. } => None,
         }
     }
 
@@ -3355,6 +3398,18 @@ impl ExperimentPssMeasure {
                 start_frequency: *freq,
                 stop_frequency: *freq,
                 points: 1,
+            },
+            // The default output node/input source (`None`): the
+            // core `resolve` step fills them (first non-ground node,
+            // first independent source). The measure stage overrides
+            // `output_node` with the measure node, the only node
+            // with a defined density (see the `Noise` variant docs).
+            ExperimentPssMeasure::Noise { freq } => icstudio_spice::Analysis::Noise {
+                start_frequency: *freq,
+                stop_frequency: *freq,
+                points: 1,
+                output_node: None,
+                input_source: None,
             },
         }
     }
@@ -3754,6 +3809,73 @@ fn parse_experiment_ac_measure(ac_on: bool, freq_text: &str) -> Result<Option<f6
     Ok(Some(parse_simulate_ac_freq(freq_text)?))
 }
 
+/// Parses the experiment noise frequency field
+/// (`inspector-simulate-noise-freq-input`, hertz): a finite, positive
+/// number.
+///
+/// There is no absent value: a single-frequency noise measure has no
+/// sane default frequency in this panel (no Simulate Noise chip or
+/// editable noise frequency field existed to reuse -- the
+/// [`SimulationAnalysisChoice`] list has no Noise variant, grep-
+/// confirmed, and the core sweep `start`/`stop` frequencies belong to
+/// the single-run surfaces' own requests), so the field is prefilled
+/// blank by the PSS-field precedent and a blank field is the named
+/// blank-field error under the noise toggle, never a silent default.
+/// A blank field, non-numeric text, a non-finite value such as
+/// `inf`/`NaN`, or a value at or below zero is a named error echoing
+/// the found text, mirroring [`parse_simulate_pss_seconds`] in GUI
+/// wording (hertz for seconds). Those are the only numeric bounds --
+/// no frequency cap is imposed, mirroring the store validator and the
+/// core noise frequency validation exactly
+/// (`experiment_validate_optional_noise_freq` in `icstudio-project`:
+/// finite and positive, the `Circuit::noise`/`ac_frequencies` bound).
+fn parse_simulate_noise_freq(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate noise freq is required (blank field): enter a finite \
+             positive number of hertz, found ''"
+                .to_string(),
+        );
+    }
+    let hertz: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate noise freq must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        )
+    })?;
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return Err(format!(
+            "simulate noise freq must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        ));
+    }
+    Ok(hertz)
+}
+
+/// Parses the shared experiment noise field for one experiment-arm
+/// run, when the noise measure toggle
+/// (`inspector-experiment-noise-toggle`, session-only form state) is
+/// on: the frequency through [`parse_simulate_noise_freq`] -- the
+/// only numeric bound is the core-mirrored finite-and-positive rule
+/// there (the store validator's `noiseFreq` bound; see the parser's
+/// docs).
+///
+/// Toggle off is absent (`None`) and the field text is not parsed at
+/// all, so every arm takes its legacy (PSS/HB/DC/tran/AC or
+/// operating-point) path byte-identically. Toggle on with a blank or
+/// invalid field is the named shared-parser error: the caller reports
+/// it in the inspector error slot (after temperature/supply/
+/// structural, at the PSS-choice parse site below), simulates and
+/// stores nothing, records no history line, and keeps the previous
+/// readout of that arm.
+fn parse_experiment_noise_measure(noise_on: bool, freq_text: &str) -> Result<Option<f64>, String> {
+    if !noise_on {
+        return Ok(None);
+    }
+    Ok(Some(parse_simulate_noise_freq(freq_text)?))
+}
+
 /// Parses the shared Simulate fields for one experiment-arm run under
 /// ANY of the three mutually exclusive measure toggles (the one parse
 /// site every runner and every kind's save builder shares, called
@@ -3978,6 +4100,73 @@ fn parse_experiment_pss_choice_with_ac(
         .map(|freq| ExperimentPssMeasure::Ac { freq }))
 }
 
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the seven mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): any of the
+/// driven/autonomous/HB/DC/tran/AC toggles on delegates to
+/// [`parse_experiment_pss_choice_with_ac`] verbatim (its landed
+/// precedence autonomous > HB > driven > DC > tran > AC --
+/// untouched); otherwise the noise toggle on reuses
+/// [`parse_experiment_noise_measure`] verbatim (the shared experiment
+/// noise freq field); all seven toggles off parses nothing at all
+/// (absent -- the legacy operating-point path byte-identically, and
+/// the noise freq field is never parsed). A programmatically
+/// multi-on state resolves in the documented order autonomous > HB >
+/// driven > DC > tran > AC > noise: noise is placed LAST so the
+/// legacy PSS/HB/DC/tran/AC precedence is untouched, matching the
+/// seven toggles' mutual-exclusion construction (the panel itself
+/// can never produce a multi-on state, and noise is unreachable
+/// beside any PSS/HB/DC/tran/AC toggle from the UI).
+/// [`parse_experiment_pss_choice_with_ac`] keeps its exact six-mode
+/// behaviour for its landed callers and tests (every runner and save
+/// builder now calls this wrapper).
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_noise(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    noise_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
+    noise_freq_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
+    if let Some(measure) = parse_experiment_pss_choice_with_ac(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        ac_on,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        ac_freq_text,
+    )? {
+        return Ok(Some(measure));
+    }
+    Ok(parse_experiment_noise_measure(noise_on, noise_freq_text)?
+        .map(|freq| ExperimentPssMeasure::Noise { freq }))
+}
+
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
 /// to any experiment arm's history descriptor, LAST -- after the
 /// `supplySource`/`supplyVolts` members when
@@ -4196,6 +4385,39 @@ fn append_ac_to_descriptor(legacy: String, ac: Option<f64>) -> String {
             // before that brace.
             let body = legacy.strip_suffix('}').unwrap_or(&legacy);
             format!("{body},\"acFreq\":{}}}", experiment_history_number(freq))
+        }
+    }
+}
+
+/// Appends the presence-keyed `"noiseFreq"` member to any experiment
+/// arm's history descriptor, LAST -- after the AC `acFreq` member
+/// when [`append_ac_to_descriptor`] added it, otherwise after the
+/// tran pair, the DC quad, the HB pair, the autonomous/driven PSS
+/// pair, the supply members, or the legacy final member -- and only
+/// when the noise measure toggle was on (the frequency is present).
+/// A toggle-off run (`None`) returns `legacy` byte-identically, so
+/// every pre-noise descriptor and `inputHash` on every arm is
+/// unchanged. A sibling of [`append_ac_to_descriptor`], applied
+/// after it at every experiment runner's history site; the seven
+/// measure toggles are mutually exclusive, so at most one of the
+/// seven appends extends a descriptor. The value is spelled by
+/// [`experiment_history_number`], exactly like the sibling appends,
+/// matching the CLI/MCP descriptor for the same frequency on every
+/// arm. Replay note: experiment history entries gain NO argv tokens
+/// for noise -- a recorded setup replays through the saved spec,
+/// whose saved-spec synthesis (CLI/MCP) carries the `noiseFreq` key
+/// (the `simulate noise` argv surface is the single-run Simulate
+/// surface's, unchanged).
+fn append_noise_to_descriptor(legacy: String, noise: Option<f64>) -> String {
+    match noise {
+        None => legacy,
+        Some(freq) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the noiseFreq member
+            // after the last member (the acFreq when present),
+            // before that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!("{body},\"noiseFreq\":{}}}", experiment_history_number(freq))
         }
     }
 }
@@ -7415,12 +7637,26 @@ fn measure_op_with_overrides(
 /// interpolation between swept frequencies, never a fallback to
 /// another analysis; a multi-point trace is its named error) --
 /// whose named errors surface verbatim and route exactly as the PSS
+/// branch's do. `Some(Noise)` runs probe and persisted re-run alike
+/// as the single-point [`icstudio_spice::Analysis::Noise`] sweep
+/// `start == stop == freq` (one point; the same wrapper call,
+/// temperature/supply/package composition unchanged; the analysis
+/// stage sets `output_node` to the measure node -- the only node
+/// with a defined density -- and leaves `input_source` at the core
+/// default) and reads the output-referred noise density at that one
+/// frequency through [`icstudio_spice::noise_node_density`] -- the
+/// helper's landed definition: `sqrt(psd)` of the stored one-sided
+/// `outputDensity` PSD in `V^2/Hz`, returned in `V/sqrt(Hz)` (never
+/// an interpolation between swept frequencies, never a fallback to
+/// another analysis; a multi-point trace is its named error) --
+/// whose named errors surface verbatim and route exactly as the PSS
 /// branch's do. `None`
-/// (all six toggles off, the default) keeps the historical
+/// (all seven toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
 /// `pss` (driven) or `pss-auto` (autonomous), an HB run's is `hb`,
-/// a tran run's is `tran`, and an AC run's is `ac`;
+/// a tran run's is `tran`, an AC run's is `ac`, and a noise run's is
+/// `noise`;
 /// each run id folds the analysis line, through the same entry point
 /// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
@@ -7518,6 +7754,20 @@ fn measure_op_with_overrides_persisted(
                 step: *step,
             }
         }
+        Some(ExperimentPssMeasure::Noise { freq }) => {
+            // The noise helper defines a density only at the run's
+            // output node, so the measure node becomes that output
+            // node (the core then resolves/validates it against this
+            // evaluation's circuit, and `input_source` keeps its
+            // core default -- the first independent source).
+            icstudio_spice::Analysis::Noise {
+                start_frequency: *freq,
+                stop_frequency: *freq,
+                points: 1,
+                output_node: Some(measure.to_string()),
+                input_source: None,
+            }
+        }
         Some(mode) => mode.analysis(),
         None => icstudio_spice::Analysis::Op,
     };
@@ -7583,6 +7833,10 @@ fn measure_op_with_overrides_persisted(
         }
         if matches!(pss, Some(ExperimentPssMeasure::Ac { .. })) {
             return icstudio_spice::ac_node_magnitude(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        if matches!(pss, Some(ExperimentPssMeasure::Noise { .. })) {
+            return icstudio_spice::noise_node_density(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         if pss.is_some() {
@@ -10999,6 +11253,26 @@ struct SchematicForm {
     /// blank-field error, never a silent default (see
     /// [`parse_simulate_ac_freq`]).
     simulate_ac_freq: Entity<InputState>,
+    /// Run-only noise frequency in hertz
+    /// (`inspector-simulate-noise-freq-input`): rendered only while
+    /// the noise measure toggle ([`Self::experiment_noise_measure`])
+    /// is on, and parsed by every experiment-arm run only under that
+    /// toggle (the shared PSS/HB/DC/tran/AC fields' precedent: when
+    /// the toggle is off no experiment runner parses this field at
+    /// all), never applied to the schematic. There is no Simulate
+    /// Noise analysis chip in this panel (`SimulationAnalysisChoice`
+    /// has no Noise variant, grep-confirmed) and no shared noise
+    /// frequency field or parser existed to reuse -- the core
+    /// `Analysis::Noise` sweep bounds belong to the single-run
+    /// surfaces' own requests -- so this experiment-only field is its
+    /// own home, on the DC/tran/AC fields' precedent (their parsers
+    /// mirror [`parse_simulate_pss_seconds`]' grammar in hertz
+    /// wording). Prefilled blank by the PSS precedent's inverse: a
+    /// noise measure frequency has no sane experiment default in this
+    /// panel, so a blank field under the toggle is the named
+    /// blank-field error, never a silent default (see
+    /// [`parse_simulate_noise_freq`]).
+    simulate_noise_freq: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -11138,6 +11412,33 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent key leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_ac_measure: bool,
+    /// Experiment noise density measure toggle
+    /// (`inspector-experiment-noise-toggle`, label "Noise measure"):
+    /// session-only form state, off by default, and MUTUALLY
+    /// EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`],
+    /// [`Self::experiment_hb_measure`], [`Self::experiment_dc_measure`],
+    /// [`Self::experiment_tran_measure`], and
+    /// [`Self::experiment_ac_measure`] (enabling any of the seven
+    /// toggles clears the other six -- see
+    /// [`Workbench::toggle_experiment_noise_measure`]). When on,
+    /// every experiment-arm run (probe and persisted re-runs alike)
+    /// parses the shared experiment noise field
+    /// ([`Self::simulate_noise_freq`]) and measures the
+    /// output-referred noise density at the measure node at that one
+    /// frequency (`V/sqrt(Hz)`, through
+    /// [`icstudio_spice::noise_node_density`]) instead of the
+    /// operating point (see [`parse_experiment_noise_measure`]);
+    /// when off the noise field is not parsed by any experiment
+    /// runner at all and -- with all other measure toggles also off
+    /// -- every arm is byte-identical to its legacy operating-point
+    /// behaviour. A saved-experiment save of any kind stores
+    /// `noiseFreq` iff this toggle is on at save time (see
+    /// [`experiment_save_spec`]), and showing a spec that carries
+    /// `noiseFreq` turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent key leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_noise_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -19279,6 +19580,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -19317,6 +19619,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -19356,6 +19659,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -19397,6 +19701,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -19439,6 +19744,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -19482,6 +19788,53 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_noise_measure = false;
+            }
+        }
+    }
+
+    /// Toggles noise density measure mode for the experiment arms
+    /// (the "Noise measure" chip, `inspector-experiment-noise-toggle`,
+    /// joining the AC measure chip's micro-row -- see
+    /// [`experiment_ac_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_noise_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared experiment noise field (freq) and
+    /// measures the output-referred noise density at the measure
+    /// node at that one frequency instead of the operating point
+    /// (see [`parse_experiment_noise_measure`]); when off the noise
+    /// field is not parsed for noise mode at all. MUTUALLY EXCLUSIVE
+    /// with all six PSS/HB/DC/tran/AC toggles: turning noise on
+    /// clears driven, autonomous, HB, DC, tran, and AC (and turning
+    /// any of those on clears noise -- see
+    /// [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`] /
+    /// [`Self::toggle_experiment_hb_measure`] /
+    /// [`Self::toggle_experiment_dc_measure`] /
+    /// [`Self::toggle_experiment_tran_measure`] /
+    /// [`Self::toggle_experiment_ac_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly).
+    fn toggle_experiment_noise_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_noise_measure = !form.experiment_noise_measure;
+            // Mutually exclusive with all six PSS/HB/DC/tran/AC
+            // toggles (see `toggle_experiment_pss_measure`).
+            if form.experiment_noise_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -20675,6 +21028,8 @@ impl Workbench {
             tran_measure,
             ac_freq_text,
             ac_measure,
+            noise_freq_text,
+            noise_measure,
             persist,
             model_package,
             controls,
@@ -20711,6 +21066,8 @@ impl Workbench {
                 form.experiment_tran_measure,
                 form.simulate_ac_freq.read(cx).value().to_string(),
                 form.experiment_ac_measure,
+                form.simulate_noise_freq.read(cx).value().to_string(),
+                form.experiment_noise_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20827,13 +21184,14 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_ac(
+        let pss = match parse_experiment_pss_choice_with_noise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
             ac_measure,
+            noise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -20844,6 +21202,7 @@ impl Workbench {
             &tran_stop_text,
             &tran_step_text,
             &ac_freq_text,
+            &noise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20860,6 +21219,7 @@ impl Workbench {
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
+        let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         match run_simulate_corners(
             &root,
             &name,
@@ -20904,37 +21264,40 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_ac_to_descriptor(
-                        append_tran_to_descriptor(
-                            append_dc_to_descriptor(
-                                append_hb_to_descriptor(
-                                    append_pss_auto_to_descriptor(
-                                        append_pss_to_descriptor(
-                                            append_supply_to_descriptor(
-                                                append_model_package_to_descriptor(
-                                                    simulate_corners_descriptor(
-                                                        &name,
-                                                        parameter,
-                                                        &values,
-                                                        measure,
-                                                        temperature
-                                                            .map(|(celsius, _kelvin)| celsius),
+                    &append_noise_to_descriptor(
+                        append_ac_to_descriptor(
+                            append_tran_to_descriptor(
+                                append_dc_to_descriptor(
+                                    append_hb_to_descriptor(
+                                        append_pss_auto_to_descriptor(
+                                            append_pss_to_descriptor(
+                                                append_supply_to_descriptor(
+                                                    append_model_package_to_descriptor(
+                                                        simulate_corners_descriptor(
+                                                            &name,
+                                                            parameter,
+                                                            &values,
+                                                            measure,
+                                                            temperature
+                                                                .map(|(celsius, _kelvin)| celsius),
+                                                        ),
+                                                        model_package,
                                                     ),
-                                                    model_package,
+                                                    supply.as_ref(),
                                                 ),
-                                                supply.as_ref(),
+                                                pss_driven,
                                             ),
-                                            pss_driven,
+                                            pss_auto,
                                         ),
-                                        pss_auto,
+                                        pss_hb,
                                     ),
-                                    pss_hb,
+                                    pss_dc,
                                 ),
-                                pss_dc,
+                                pss_tran,
                             ),
-                            pss_tran,
+                            pss_ac,
                         ),
-                        pss_ac,
+                        pss_noise,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -21141,6 +21504,8 @@ impl Workbench {
             tran_measure,
             ac_freq_text,
             ac_measure,
+            noise_freq_text,
+            noise_measure,
             persist,
             model_package,
             controls,
@@ -21180,6 +21545,8 @@ impl Workbench {
                 form.experiment_tran_measure,
                 form.simulate_ac_freq.read(cx).value().to_string(),
                 form.experiment_ac_measure,
+                form.simulate_noise_freq.read(cx).value().to_string(),
+                form.experiment_noise_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21331,13 +21698,14 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_ac(
+        let pss = match parse_experiment_pss_choice_with_noise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
             ac_measure,
+            noise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -21348,6 +21716,7 @@ impl Workbench {
             &tran_stop_text,
             &tran_step_text,
             &ac_freq_text,
+            &noise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21367,6 +21736,7 @@ impl Workbench {
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
+        let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -21408,7 +21778,8 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_ac_to_descriptor(
+                    &append_noise_to_descriptor(
+                        append_ac_to_descriptor(
                         append_tran_to_descriptor(
                             append_dc_to_descriptor(
                                 append_hb_to_descriptor(
@@ -21443,7 +21814,9 @@ impl Workbench {
                             ),
                             pss_tran,
                         ),
-                        pss_ac,
+                            pss_ac,
+                        ),
+                        pss_noise,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -21659,6 +22032,8 @@ impl Workbench {
             tran_measure,
             ac_freq_text,
             ac_measure,
+            noise_freq_text,
+            noise_measure,
             persist,
             model_package,
             controls,
@@ -21700,6 +22075,8 @@ impl Workbench {
                 form.experiment_tran_measure,
                 form.simulate_ac_freq.read(cx).value().to_string(),
                 form.experiment_ac_measure,
+                form.simulate_noise_freq.read(cx).value().to_string(),
+                form.experiment_noise_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21830,13 +22207,14 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_ac(
+        let pss = match parse_experiment_pss_choice_with_noise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
             ac_measure,
+            noise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -21847,6 +22225,7 @@ impl Workbench {
             &tran_stop_text,
             &tran_step_text,
             &ac_freq_text,
+            &noise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21861,6 +22240,7 @@ impl Workbench {
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
+        let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         match run_simulate_yield(
             &root,
             &name,
@@ -21906,44 +22286,47 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_ac_to_descriptor(
-                        append_tran_to_descriptor(
-                            append_dc_to_descriptor(
-                                append_hb_to_descriptor(
-                                    append_pss_auto_to_descriptor(
-                                        append_pss_to_descriptor(
-                                            append_supply_to_descriptor(
-                                                append_model_package_to_descriptor(
-                                                    append_temperature_celsius_to_descriptor(
-                                                        experiment_history_yield_descriptor(
-                                                            &name,
-                                                            measure,
-                                                            seed,
-                                                            samples_count,
-                                                            &simulate_history_variations(
-                                                                &variations,
+                    &append_noise_to_descriptor(
+                        append_ac_to_descriptor(
+                            append_tran_to_descriptor(
+                                append_dc_to_descriptor(
+                                    append_hb_to_descriptor(
+                                        append_pss_auto_to_descriptor(
+                                            append_pss_to_descriptor(
+                                                append_supply_to_descriptor(
+                                                    append_model_package_to_descriptor(
+                                                        append_temperature_celsius_to_descriptor(
+                                                            experiment_history_yield_descriptor(
+                                                                &name,
+                                                                measure,
+                                                                seed,
+                                                                samples_count,
+                                                                &simulate_history_variations(
+                                                                    &variations,
+                                                                ),
+                                                                spec.0,
+                                                                spec.1,
                                                             ),
-                                                            spec.0,
-                                                            spec.1,
+                                                            temperature
+                                                                .map(|(celsius, _kelvin)| celsius),
                                                         ),
-                                                        temperature
-                                                            .map(|(celsius, _kelvin)| celsius),
+                                                        model_package,
                                                     ),
-                                                    model_package,
+                                                    supply.as_ref(),
                                                 ),
-                                                supply.as_ref(),
+                                                pss_driven,
                                             ),
-                                            pss_driven,
+                                            pss_auto,
                                         ),
-                                        pss_auto,
+                                        pss_hb,
                                     ),
-                                    pss_hb,
+                                    pss_dc,
                                 ),
-                                pss_dc,
+                                pss_tran,
                             ),
-                            pss_tran,
+                            pss_ac,
                         ),
-                        pss_ac,
+                        pss_noise,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -22162,6 +22545,8 @@ impl Workbench {
             tran_measure,
             ac_freq_text,
             ac_measure,
+            noise_freq_text,
+            noise_measure,
             persist,
             model_package,
             controls,
@@ -22202,6 +22587,8 @@ impl Workbench {
                 form.experiment_tran_measure,
                 form.simulate_ac_freq.read(cx).value().to_string(),
                 form.experiment_ac_measure,
+                form.simulate_noise_freq.read(cx).value().to_string(),
+                form.experiment_noise_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -22341,13 +22728,14 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_ac(
+        let pss = match parse_experiment_pss_choice_with_noise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
             ac_measure,
+            noise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -22358,6 +22746,7 @@ impl Workbench {
             &tran_stop_text,
             &tran_step_text,
             &ac_freq_text,
+            &noise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -22372,6 +22761,7 @@ impl Workbench {
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
+        let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         match run_simulate_optimize(
             &root,
             &name,
@@ -22418,41 +22808,44 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_ac_to_descriptor(
-                        append_tran_to_descriptor(
-                            append_dc_to_descriptor(
-                                append_hb_to_descriptor(
-                                    append_pss_auto_to_descriptor(
-                                        append_pss_to_descriptor(
-                                            append_supply_to_descriptor(
-                                                append_model_package_to_descriptor(
-                                                    append_temperature_celsius_to_descriptor(
-                                                        experiment_history_optimize_descriptor(
-                                                            &name,
-                                                            measure,
-                                                            target,
-                                                            &specs.descriptor_specs,
-                                                            max_iterations,
-                                                            tolerance,
+                    &append_noise_to_descriptor(
+                        append_ac_to_descriptor(
+                            append_tran_to_descriptor(
+                                append_dc_to_descriptor(
+                                    append_hb_to_descriptor(
+                                        append_pss_auto_to_descriptor(
+                                            append_pss_to_descriptor(
+                                                append_supply_to_descriptor(
+                                                    append_model_package_to_descriptor(
+                                                        append_temperature_celsius_to_descriptor(
+                                                            experiment_history_optimize_descriptor(
+                                                                &name,
+                                                                measure,
+                                                                target,
+                                                                &specs.descriptor_specs,
+                                                                max_iterations,
+                                                                tolerance,
+                                                            ),
+                                                            temperature
+                                                                .map(|(celsius, _kelvin)| celsius),
                                                         ),
-                                                        temperature
-                                                            .map(|(celsius, _kelvin)| celsius),
+                                                        model_package,
                                                     ),
-                                                    model_package,
+                                                    supply.as_ref(),
                                                 ),
-                                                supply.as_ref(),
+                                                pss_driven,
                                             ),
-                                            pss_driven,
+                                            pss_auto,
                                         ),
-                                        pss_auto,
+                                        pss_hb,
                                     ),
-                                    pss_hb,
+                                    pss_dc,
                                 ),
-                                pss_dc,
+                                pss_tran,
                             ),
-                            pss_tran,
+                            pss_ac,
                         ),
-                        pss_ac,
+                        pss_noise,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -22666,6 +23059,8 @@ impl Workbench {
             tran_measure,
             ac_freq_text,
             ac_measure,
+            noise_freq_text,
+            noise_measure,
             persist,
             model_package,
             controls,
@@ -22704,6 +23099,8 @@ impl Workbench {
                 form.experiment_tran_measure,
                 form.simulate_ac_freq.read(cx).value().to_string(),
                 form.experiment_ac_measure,
+                form.simulate_noise_freq.read(cx).value().to_string(),
+                form.experiment_noise_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -22849,13 +23246,14 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_ac(
+        let pss = match parse_experiment_pss_choice_with_noise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
             ac_measure,
+            noise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -22866,6 +23264,7 @@ impl Workbench {
             &tran_stop_text,
             &tran_step_text,
             &ac_freq_text,
+            &noise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -22885,6 +23284,7 @@ impl Workbench {
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
+        let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -22925,7 +23325,8 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_ac_to_descriptor(
+                    &append_noise_to_descriptor(
+                        append_ac_to_descriptor(
                         append_tran_to_descriptor(
                             append_dc_to_descriptor(
                                 append_hb_to_descriptor(
@@ -22957,7 +23358,9 @@ impl Workbench {
                             ),
                             pss_tran,
                         ),
-                        pss_ac,
+                            pss_ac,
+                        ),
+                        pss_noise,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -23731,6 +24134,8 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulateTranStep);
         let simulate_ac_freq =
             experiment_load_text(pending_fields, SimulationPanelField::SimulateAcFreq);
+        let simulate_noise_freq =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateNoiseFreq);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -23814,6 +24219,23 @@ impl Workbench {
             && !experiment_pss_measure
             && !experiment_dc_measure
             && !experiment_tran_measure;
+        // The queued load's noise measure restoration, the mirror of
+        // the toggles above: `Some(true)` when the spec carried
+        // `noiseFreq`, `None` (the off default on a new form) when it
+        // did not. Noise is seeded last (the documented programmatic
+        // precedence autonomous > HB > driven > DC > tran > AC >
+        // noise), so it turns on only when no other queued measure
+        // toggle did.
+        let experiment_noise_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.noise_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure
+            && !experiment_dc_measure
+            && !experiment_tran_measure
+            && !experiment_ac_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -23927,6 +24349,17 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The noise freq field likewise starts blank (no sane
+            // experiment default; see the form-field docs). A queued
+            // saved-experiment load naming `noiseFreq` replaces the
+            // blank with its exact stored text (and turns the noise
+            // measure toggle on, below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills it with
+            // `set_value` on an existing form.
+            simulate_noise_freq: cx.new(|cx| match simulate_noise_freq {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -23961,6 +24394,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_ac_measure,
+            // The noise measure toggle likewise starts off; a queued
+            // load carrying `noiseFreq` turns it on at creation (see
+            // above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_noise_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -31391,6 +31830,7 @@ impl Workbench {
         let dc_measure = experiment_dc_measure(&stored)?;
         let tran_measure = experiment_tran_measure(&stored)?;
         let ac_measure = experiment_ac_measure(&stored)?;
+        let noise_measure = experiment_noise_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -31414,6 +31854,7 @@ impl Workbench {
             dc_measure,
             tran_measure,
             ac_measure,
+            noise_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -31460,6 +31901,7 @@ impl Workbench {
         let dc_measure = load.dc_measure;
         let tran_measure = load.tran_measure;
         let ac_measure = load.ac_measure;
+        let noise_measure = load.noise_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -31470,6 +31912,7 @@ impl Workbench {
         self.apply_loaded_dc_measure(dc_measure);
         self.apply_loaded_tran_measure(tran_measure);
         self.apply_loaded_ac_measure(ac_measure);
+        self.apply_loaded_noise_measure(noise_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -31567,6 +32010,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -31600,6 +32044,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -31633,6 +32078,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -31666,6 +32112,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -31699,6 +32146,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -31732,6 +32180,42 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_noise_measure = false;
+            }
+        }
+    }
+
+    /// Sets the noise measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::noise_measure`] and
+    /// [`experiment_noise_measure`]) on the open form: a present
+    /// `noiseFreq` (`Some(true)`) turns the noise toggle on AND all
+    /// six PSS/HB/DC/tran/AC toggles off (the seven modes are
+    /// mutually exclusive; a multi-mode spec never reaches
+    /// application -- it is refused at extraction). `None` (the spec
+    /// carried no `noiseFreq`) leaves the toggle untouched, exactly
+    /// as absent optionals leave their fields untouched (a
+    /// PSS/HB/DC/tran/AC-pair load applied just before this one has
+    /// already set its toggle). A no-op with no form open (the
+    /// queued path seeds the toggle at form creation instead; see
+    /// `ensure_form`).
+    fn apply_loaded_noise_measure(&mut self, noise_measure: Option<bool>) {
+        let Some(value) = noise_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_noise_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -31835,6 +32319,15 @@ impl Workbench {
         let ac_intact = provenance
             .ac_measure
             .is_none_or(|value| form.experiment_ac_measure == value);
+        // A carried `noiseFreq` joins the bound exactly like the AC
+        // frequency above (its text already rides `fields` in the
+        // experiment noise panel field): turning noise measure off
+        // after the load invalidates provenance, restoring it
+        // revalidates it. An absent `noiseFreq` (`None`) binds no
+        // toggle.
+        let noise_intact = provenance
+            .noise_measure
+            .is_none_or(|value| form.experiment_noise_measure == value);
         (intact
             && package_intact
             && structural_intact
@@ -31843,7 +32336,8 @@ impl Workbench {
             && hb_intact
             && dc_intact
             && tran_intact
-            && ac_intact)
+            && ac_intact
+            && noise_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -32108,6 +32602,8 @@ impl Workbench {
             experiment_tran_measure: form.experiment_tran_measure,
             simulate_ac_freq: form.simulate_ac_freq.read(cx).value().to_string(),
             experiment_ac_measure: form.experiment_ac_measure,
+            simulate_noise_freq: form.simulate_noise_freq.read(cx).value().to_string(),
+            experiment_noise_measure: form.experiment_noise_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -36367,6 +36863,22 @@ struct LoadedExperimentProvenance {
     /// multi-mode spec is refused at load); an absent `acFreq` binds
     /// no toggle, exactly as for any absent optional.
     ac_measure: Option<bool>,
+    /// Noise-measure restoration for application: `Some(true)` when
+    /// a spec of any kind carried `noiseFreq` (see
+    /// [`experiment_noise_measure`]), `None` when it carried none.
+    /// Beside `fields` exactly like `ac_measure` above and part of
+    /// the same record bound: the freq text (when present) is an
+    /// ordinary `fields` entry in the experiment noise panel field,
+    /// and this toggle is compared against the form's noise toggle
+    /// -- turning it off after application invalidates provenance,
+    /// restoring it revalidates it -- because the history descriptor
+    /// hashes `noiseFreq` for a noise-toggle-on run. At most one of
+    /// `pss_measure` / `pss_auto_measure` / `hb_measure` /
+    /// `dc_measure` / `tran_measure` / `ac_measure` /
+    /// `noise_measure` is `Some` (a multi-mode spec is refused at
+    /// load); an absent `noiseFreq` binds no toggle, exactly as for
+    /// any absent optional.
+    noise_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -36437,6 +36949,9 @@ enum SimulationPanelField {
     /// Shared experiment AC freq (loaded only when the spec sets
     /// `acFreq`; every kind).
     SimulateAcFreq,
+    /// Shared experiment noise freq (loaded only when the spec sets
+    /// `noiseFreq`; every kind).
+    SimulateNoiseFreq,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -36486,6 +37001,7 @@ impl SimulationPanelField {
             SimulationPanelField::SimulateTranStop => form.simulate_tran_stop.clone(),
             SimulationPanelField::SimulateTranStep => form.simulate_tran_step.clone(),
             SimulationPanelField::SimulateAcFreq => form.simulate_ac_freq.clone(),
+            SimulationPanelField::SimulateNoiseFreq => form.simulate_noise_freq.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -37237,6 +37753,56 @@ fn experiment_push_pss_load(
         }
         load.push((SimulationPanelField::SimulateAcFreq, text.to_string()));
     }
+    // The single `noiseFreq`, checked after `acFreq` exactly as the
+    // store validator calls `experiment_validate_optional_noise_freq`
+    // after `experiment_validate_optional_ac_freq` on every kind: any
+    // noiseFreq beside a driven key is the driven/noise
+    // mutual-exclusion error, beside only an autonomous key the
+    // autonomous/noise one, beside only an HB key the HB/noise one,
+    // beside only a DC key the DC/noise one, beside only a tran key
+    // the tran/noise one, beside only an `acFreq` the AC/noise one --
+    // all before the noiseFreq value is examined. A present
+    // noiseFreq must be a finite number ('noiseFreq' must be a finite
+    // number) and positive ('noiseFreq' must be positive, found
+    // '<text>') -- the core noise frequency bound, with no frequency
+    // cap (the validator's explicit choice) -- every one the
+    // validator's wording, wrapped in [`experiment_load_error`]. The
+    // text rides its experiment noise panel field verbatim (the
+    // exact-stored-text rule; the run-time noise parser trims and
+    // re-validates).
+    if let Some(freq) = stored.spec.get("noiseFreq") {
+        if driven_present {
+            return Err(experiment_noise_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_noise_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_noise_both_pairs_error(stored, "hb"));
+        }
+        if dc_present {
+            return Err(experiment_noise_both_pairs_error(stored, "dc"));
+        }
+        if tran_present {
+            return Err(experiment_noise_both_pairs_error(stored, "tran"));
+        }
+        if stored.spec.get("acFreq").is_some() {
+            return Err(experiment_noise_both_pairs_error(stored, "ac"));
+        }
+        let text = experiment_number_value(freq, "noiseFreq")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        // `experiment_number_value` already proved the text is a
+        // finite number; the positivity bound is the core noise
+        // frequency bound (the validator's wording).
+        let hertz = text.parse::<f64>().unwrap_or(f64::NAN);
+        if !hertz.is_finite() || hertz <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'noiseFreq' must be positive, found '{text}'"),
+            ));
+        }
+        load.push((SimulationPanelField::SimulateNoiseFreq, text.to_string()));
+    }
     Ok(())
 }
 
@@ -37386,6 +37952,47 @@ fn experiment_ac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Stri
     )
 }
 
+/// The named load error for a spec carrying `noiseFreq` beside a
+/// PSS/HB/DC/tran/AC mode (`noiseFreq` beside driven
+/// `pssPeriod`/`pssTimeStep` when `mode` is `"driven"`, beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when
+/// `"autonomous"`, beside `hbPeriod`/`hbHarmonics` when `"hb"`,
+/// beside `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`,
+/// beside `tranStop`/`tranStep` when `"tran"`, or beside `acFreq`
+/// when `"ac"`): the seven measure modes are mutually exclusive,
+/// mirroring the project store validator's wording exactly
+/// (`experiment_validate_optional_noise_freq`, called after the AC
+/// frequency validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_noise_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_noise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    let (lead, pairs) = match mode {
+        "autonomous" => (
+            "'pssAutoPeriod'/'noiseFreq'",
+            "pssAutoPeriod/pssAutoTimeStep and noiseFreq",
+        ),
+        "hb" => (
+            "'hbPeriod'/'noiseFreq'",
+            "hbPeriod/hbHarmonics and noiseFreq",
+        ),
+        "dc" => (
+            "'dcSource'/'noiseFreq'",
+            "dcSource/dcStart/dcStop/dcStep and noiseFreq",
+        ),
+        "tran" => ("'tranStop'/'noiseFreq'", "tranStop/tranStep and noiseFreq"),
+        "ac" => ("'acFreq'/'noiseFreq'", "acFreq and noiseFreq"),
+        _ => (
+            "'pssPeriod'/'noiseFreq'",
+            "pssPeriod/pssTimeStep and noiseFreq",
+        ),
+    };
+    experiment_load_error(
+        stored,
+        format!("{lead} are mutually exclusive; {pairs} must not be given together"),
+    )
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -37506,6 +38113,17 @@ struct ExperimentSaveTexts {
     /// above, so at most one measure mode is stored). Shared by
     /// every arm, like the field it parses.
     experiment_ac_measure: bool,
+    /// Shared experiment noise freq field text (hertz): stored as
+    /// `"noiseFreq":<num>` only under the noise measure toggle on
+    /// any kind's save; toggle off never parses it.
+    simulate_noise_freq: String,
+    /// Noise measure toggle state at save time (the form's
+    /// `experiment_noise_measure`, set by the "Noise measure" chip):
+    /// a save of any kind stores `noiseFreq` iff this is on
+    /// (mutually exclusive with all six PSS/HB/DC/tran/AC toggles
+    /// above, so at most one measure mode is stored). Shared by
+    /// every arm, like the field it parses.
+    experiment_noise_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -37846,13 +38464,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_ac(
+        parse_experiment_pss_choice_with_noise(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
             texts.experiment_dc_measure,
             texts.experiment_tran_measure,
             texts.experiment_ac_measure,
+            texts.experiment_noise_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
@@ -37863,6 +38482,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_tran_stop,
             &texts.simulate_tran_step,
             &texts.simulate_ac_freq,
+            &texts.simulate_noise_freq,
         )
     };
     let text = match kind {
@@ -37978,6 +38598,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Ac { freq }) => {
                     text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Noise { freq }) => {
+                    text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -38096,6 +38719,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Ac { freq }) => {
                     text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Noise { freq }) => {
+                    text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -38218,6 +38844,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Ac { freq }) => {
                     text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Noise { freq }) => {
+                    text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -38375,6 +39004,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 Some(ExperimentPssMeasure::Ac { freq }) => {
                     text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
                 }
+                Some(ExperimentPssMeasure::Noise { freq }) => {
+                    text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -38506,6 +39138,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Ac { freq }) => {
                     text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Noise { freq }) => {
+                    text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -39589,6 +40224,67 @@ fn experiment_ac_measure(stored: &StoredExperiment) -> Result<Option<bool>, Stri
     }
     if stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some() {
         return Err(experiment_ac_both_pairs_error(stored, "tran"));
+    }
+    Ok(Some(true))
+}
+
+/// The noise-measure toggle restoration one stored experiment's
+/// spec carries: `Some(true)` for a spec of any kind carrying
+/// `noiseFreq`, `None` when it carries none -- the mirror of
+/// [`experiment_ac_measure`] for the single `noiseFreq` key (a
+/// present key turns the noise toggle on when the load applies, see
+/// [`Workbench::apply_loaded_noise_measure`], and clears all six
+/// PSS/HB/DC/tran/AC toggles by the mutual-exclusion construction;
+/// an absent key leaves the toggle untouched). The freq text rides
+/// the ordinary `fields` through [`experiment_push_pss_load`] (in
+/// the experiment noise panel field); this helper is the sole reader
+/// of the toggle half on the load path. Its errors mirror the store
+/// validator's ordering (`experiment_validate_optional_noise_freq`,
+/// called after `experiment_validate_optional_ac_freq`, which is
+/// called after the driven pair, the driven/autonomous mutual
+/// exclusion, the autonomous pair, the PSS/HB mutual exclusion, the
+/// HB pair, the DC mutual exclusions, the DC quad, the tran mutual
+/// exclusion, and the tran pair on every kind): every prior mode is
+/// validated first -- by delegating to [`experiment_ac_measure`],
+/// whose checks are exactly those validators in that order (pairing
+/// and mutual exclusions; values are the push helper's half) -- then
+/// any `noiseFreq` beside a driven key is the driven/noise
+/// mutual-exclusion error, beside only an autonomous key the
+/// autonomous/noise one, beside only an HB key the HB/noise one,
+/// beside only a DC key the DC/noise one, beside only a tran key the
+/// tran/noise one, beside only an `acFreq` the AC/noise one.
+/// Through the store a spec carrying any of those shapes is already
+/// refused at `open` by the project validator before a spec can be
+/// shown; this is the defensive half for direct callers.
+fn experiment_noise_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Every prior mode first (the validator's ordering): pairing and
+    // mutual-exclusion errors among the PSS/HB/DC/tran/AC modes win
+    // over the noise mutual exclusion, exactly as in the store.
+    let _ = experiment_ac_measure(stored)?;
+    let Some(_) = stored.spec.get("noiseFreq") else {
+        return Ok(None);
+    };
+    if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
+        return Err(experiment_noise_both_pairs_error(stored, "driven"));
+    }
+    if stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some() {
+        return Err(experiment_noise_both_pairs_error(stored, "autonomous"));
+    }
+    if stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some() {
+        return Err(experiment_noise_both_pairs_error(stored, "hb"));
+    }
+    if stored.spec.get("dcSource").is_some()
+        || stored.spec.get("dcStart").is_some()
+        || stored.spec.get("dcStop").is_some()
+        || stored.spec.get("dcStep").is_some()
+    {
+        return Err(experiment_noise_both_pairs_error(stored, "dc"));
+    }
+    if stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some() {
+        return Err(experiment_noise_both_pairs_error(stored, "tran"));
+    }
+    if stored.spec.get("acFreq").is_some() {
+        return Err(experiment_noise_both_pairs_error(stored, "ac"));
     }
     Ok(Some(true))
 }
@@ -49206,6 +49902,25 @@ fn ac_fields_row(form: &SchematicForm) -> impl IntoElement {
     )])
 }
 
+/// The experiment noise field, shown only while the noise measure
+/// toggle is on: the single freq field on one micro-row (the
+/// measured-in-view field-row shape -- see `pss_fields_row`'s
+/// placement note). Blank stays a named error under the toggle on
+/// every experiment arm (see [`parse_simulate_noise_freq`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn noise_fields_row(form: &SchematicForm) -> impl IntoElement {
+    field_row([text_field(
+        "inspector-simulate-noise-freq-input",
+        "noise freq (Hz)",
+        &form.simulate_noise_freq,
+    )])
+}
+
 /// The shared experiment "HB measure" chip
 /// (`inspector-experiment-hb-toggle`) on its own micro-row directly
 /// below [`corners_persist_and_pss_measure_row`]: the joined-row
@@ -49285,9 +50000,16 @@ fn experiment_hb_measure_row(
 /// tall-window rationale). The toggle is shared by every
 /// experiment arm (like the other measure toggles beside it, the
 /// temperature-field precedent); its handler
-/// (`toggle_experiment_ac_measure`) names every arm, and the six
+/// (`toggle_experiment_ac_measure`) names every arm, and the seven
 /// measure toggles are mutually exclusive (enabling any one clears
-/// the other five).
+/// the other six).
+///
+/// The "Noise measure" chip (`inspector-experiment-noise-toggle`)
+/// was measured joining this row first (one short chip already
+/// here, unlike the full HB/DC/tran row above): the click-probe
+/// is `experiment_noise_toggles_are_mutually_exclusive`, which
+/// asserts the chip visible and clickable at 288 px on this row;
+/// only a miss there would earn it a dedicated micro-row below.
 ///
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the same frame-size discipline
@@ -49295,7 +50017,11 @@ fn experiment_hb_measure_row(
 /// caller's stack frame (the chop test at the default stack is the
 /// regressor that pins it).
 #[inline(never)]
-fn experiment_ac_measure_row(ac_measure: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+fn experiment_ac_measure_row(
+    ac_measure: bool,
+    noise_measure: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -49308,6 +50034,15 @@ fn experiment_ac_measure_row(ac_measure: bool, cx: &mut Context<Workbench>) -> i
             true,
             cx,
             |workbench| workbench.toggle_experiment_ac_measure(),
+        ))
+        .child(simulation_chip(
+            "inspector-experiment-noise-toggle",
+            "Noise measure",
+            noise_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_noise_measure(),
         ))
 }
 
@@ -49782,8 +50517,11 @@ fn simulation_section(
             // row is the minimum that stays clickable; the experiment
             // tests use the taller window helper for the added
             // height -- see `ac_rc_workbench`).
-            simulation =
-                simulation.child(experiment_ac_measure_row(form.experiment_ac_measure, cx));
+            simulation = simulation.child(experiment_ac_measure_row(
+                form.experiment_ac_measure,
+                form.experiment_noise_measure,
+                cx,
+            ));
             // DC sweep fields (only while the DC measure toggle is
             // on -- no Simulate DC chip exists in this panel, so
             // these experiment-only fields render here): two
@@ -49818,6 +50556,18 @@ fn simulation_section(
             // byte-identical and no runner parses the field.
             if form.experiment_ac_measure {
                 simulation = simulation.child(ac_fields_row(form));
+            }
+            // Noise field (only while the noise measure toggle is on
+            // -- no Simulate Noise chip exists in this panel, so this
+            // experiment-only field renders here; see
+            // `noise_fields_row`): one single-field micro-row directly
+            // below the AC field's position, the measured-in-view
+            // field-row shape. Construction lives in
+            // `noise_fields_row` (`#[inline(never)]`, outside
+            // `inspector`). Toggle off keeps the panel height
+            // byte-identical and no runner parses the field.
+            if form.experiment_noise_measure {
+                simulation = simulation.child(noise_fields_row(form));
             }
             simulation = simulation.child(
                 div()
@@ -66297,6 +67047,44 @@ mod tests {
     /// operating-point confusion (the OP value here is 0).
     const AC_RC_MAGNITUDE_BAND: f64 = 1.0e-5;
 
+    /// Analytic output noise density of the parameterized divider
+    /// fixture in `V/sqrt(Hz)` at series resistance `r1_ohms` (the
+    /// shunt `r2val` is the declared 1k): the core stores the output
+    /// PSD `4 k T (R1||R2)` in V^2/Hz (`R1||R2 = R1*1000/(R1+1000)` --
+    /// the two resistor thermal current sources in parallel across
+    /// the output node), and the measure helper returns its square
+    /// root (the landed `noise_node_density` definition: `sqrt(psd)`
+    /// in `V/sqrt(Hz)`, at the nominal 300.15 K the fixture's circuit
+    /// temperature uses). Frequency-independent here (pure resistors).
+    fn noise_divider_density_exact(r1_ohms: f64) -> f64 {
+        let psd = 4.0
+            * icstudio_models::BOLTZMANN_CONSTANT
+            * icstudio_models::NOMINAL_TEMPERATURE_K
+            * (r1_ohms * 1000.0 / (r1_ohms + 1000.0));
+        psd.sqrt()
+    }
+
+    /// `dD/dR1` of [`noise_divider_density_exact`]: with
+    /// `D = sqrt(4 k T R1 R2 / (R1 + R2))` and `R2 = 1000`,
+    /// `dD/dR1 = (4 k T R2^2 / (R1 + R2)^2) / (2 D)` -- positive: the
+    /// density rises with `R1` toward the `R2`-only asymptote.
+    fn noise_divider_gradient_exact(r1_ohms: f64) -> f64 {
+        let dpsd = 4.0
+            * icstudio_models::BOLTZMANN_CONSTANT
+            * icstudio_models::NOMINAL_TEMPERATURE_K
+            * (1000.0 * 1000.0)
+            / (r1_ohms + 1000.0).powi(2);
+        dpsd / (2.0 * noise_divider_density_exact(r1_ohms))
+    }
+
+    /// Relative-error band for noise densities of
+    /// [`noise_divider_density_exact`] at the arms' Moderate
+    /// accuracy: the core noise test's 1e-3 relative band for this
+    /// circuit's PSD (the `GMIN = 1e-12` shunt perturbs it by far
+    /// less; the density is the closed form of this linear circuit,
+    /// so there is no discretization error to budget).
+    const NOISE_DENSITY_REL_BAND: f64 = 1.0e-3;
+
     /// AC choice parse: AC off parses nothing (garbage tolerated);
     /// AC on parses the shared freq field (trimmed, finite positive;
     /// the validator's only numeric bounds -- no frequency cap);
@@ -67707,6 +68495,1456 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// Noise choice parse: noise off parses nothing (garbage
+    /// tolerated); noise on parses the shared freq field (trimmed,
+    /// finite positive; the validator's only numeric bounds -- no
+    /// frequency cap); a programmatically multi-on state resolves
+    /// autonomous > HB > driven > DC > tran > AC > noise (noise
+    /// last, so the legacy six-mode precedence is untouched -- the
+    /// panel itself can never produce a multi-on state). The legacy
+    /// `parse_experiment_pss_choice_with_ac` entry keeps its landed
+    /// behaviour (no noise arm). Accessors, analysis mapping, and
+    /// the descriptor append (absent byte-identical, present LAST
+    /// after `acFreq`, hash-distinct) ride along.
+    #[test]
+    fn experiment_noise_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_noise(
+                false, false, false, false, false, false, false, "abc", "def", "abc", "abc", "def",
+                "ghi", "jkl", "abc", "def", "abc", "def"
+            ),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_noise(
+                false, false, false, false, false, false, true, "abc", "def", "abc", "abc", "def",
+                "ghi", "jkl", "abc", "def", "abc", " 1000 "
+            ),
+            Ok(Some(ExperimentPssMeasure::Noise { freq: 1000.0 })),
+            "noise on parses the shared freq field (trimmed, other fields ignored)"
+        );
+        // Multi-on precedence: noise last.
+        assert_eq!(
+            parse_experiment_pss_choice_with_noise(
+                true, false, false, false, false, false, true, "1e-3", "2e-6", "abc", "abc", "def",
+                "ghi", "jkl", "abc", "def", "abc", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven+noise resolves to driven (noise last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_noise(
+                false, false, false, false, false, true, true, "abc", "def", "abc", "abc", "def",
+                "ghi", "jkl", "abc", "def", "440", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Ac { freq: 440.0 })),
+            "ac+noise resolves to ac (noise last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_noise(
+                true, true, true, true, true, true, true, "8e-9", "4e-11", "3", "V1", "0", "2",
+                "0.5", "2e-3", "1e-6", "440", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Legacy six-mode wrapper kept intact (no noise arm there: an
+        // all-off six-mode parse still parses nothing).
+        assert_eq!(
+            parse_experiment_pss_choice_with_ac(
+                false, false, false, false, false, false, "abc", "def", "abc", "abc", "def", "ghi",
+                "jkl", "abc", "def", "abc"
+            ),
+            Ok(None),
+            "legacy with_ac all-off still parses nothing"
+        );
+        // Named errors (blank, non-numeric, non-finite, zero/negative).
+        let error = parse_experiment_noise_measure(true, "  ").expect_err("blank freq under noise");
+        assert!(
+            error.contains("simulate noise freq is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_noise_measure(true, "abc").expect_err("non-numeric freq");
+        assert!(
+            error.contains("simulate noise freq") && error.contains("'abc'"),
+            "{error}"
+        );
+        let error = parse_experiment_noise_measure(true, "0").expect_err("zero freq under noise");
+        assert!(
+            error.contains("simulate noise freq")
+                && error.contains("finite positive")
+                && error.contains("'0'"),
+            "{error}"
+        );
+        let error = parse_experiment_noise_measure(true, "-5").expect_err("negative freq");
+        assert!(
+            error.contains("simulate noise freq") && error.contains("finite positive"),
+            "{error}"
+        );
+        let error = parse_experiment_noise_measure(true, "inf").expect_err("non-finite freq");
+        assert!(
+            error.contains("simulate noise freq") && error.contains("finite positive"),
+            "{error}"
+        );
+        // Toggle off never parses, even over garbage.
+        assert_eq!(parse_experiment_noise_measure(false, "abc"), Ok(None));
+        // Accessors + analysis mapping (single-point sweep, core
+        // default output/input resolution).
+        let noise = ExperimentPssMeasure::Noise { freq: 1000.0 };
+        assert_eq!(noise.noise_freq(), Some(1000.0));
+        assert_eq!(noise.driven_pair(), None);
+        assert_eq!(noise.auto_pair(), None);
+        assert_eq!(noise.hb_pair(), None);
+        assert_eq!(noise.dc_quad(), None);
+        assert_eq!(noise.tran_pair(), None);
+        assert_eq!(noise.ac_freq(), None);
+        assert_eq!(
+            noise.analysis(),
+            icstudio_spice::Analysis::Noise {
+                start_frequency: 1000.0,
+                stop_frequency: 1000.0,
+                points: 1,
+                output_node: None,
+                input_source: None,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // noiseFreq LAST (after an acFreq when chained in runner
+        // order).
+        let legacy = r#"{"schematic":"divider"}"#;
+        assert_eq!(
+            append_noise_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "noise toggle off leaves the descriptor byte-identical"
+        );
+        let extended = append_noise_to_descriptor(
+            append_ac_to_descriptor(legacy.to_string(), Some(440.0)),
+            Some(1000.0),
+        );
+        assert!(
+            extended.ends_with(r#","acFreq":440,"noiseFreq":1000}"#),
+            "noiseFreq appends last, after acFreq: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "noiseFreq hashes distinctly"
+        );
+    }
+
+    /// Save-builder noise emission (every kind): toggle on stores
+    /// `noiseFreq` (after the acFreq's position, before `persist`);
+    /// toggle off stores no key and never parses the freq field;
+    /// toggle on with a blank/invalid/zero freq field fails the
+    /// build by the shared parser's named error (nothing stored).
+    #[test]
+    fn experiment_save_spec_emits_noise_freq_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("noiseFreq").is_none(),
+                "toggle-off {kind} save stores no noiseFreq: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field text: still no key, no parse.
+        texts.simulate_noise_freq = "abc".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec over garbage: {error}"));
+            assert!(
+                spec.get("noiseFreq").is_none(),
+                "toggle-off {kind} save over garbage stores no noiseFreq: {spec:?}"
+            );
+        }
+        // Toggle on: the key on every kind, no PSS/HB/DC/tran/AC keys.
+        texts.experiment_noise_measure = true;
+        texts.simulate_noise_freq = "1000".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} noise spec: {error}"));
+            assert_eq!(
+                spec.get("noiseFreq").and_then(JsonValue::as_f64),
+                Some(1000.0),
+                "{kind} noiseFreq: {spec:?}"
+            );
+            assert!(
+                spec.get("pssPeriod").is_none()
+                    && spec.get("pssAutoPeriod").is_none()
+                    && spec.get("hbPeriod").is_none()
+                    && spec.get("dcSource").is_none()
+                    && spec.get("tranStop").is_none()
+                    && spec.get("acFreq").is_none(),
+                "{kind} noise save stores no pss/hb/dc/tran/ac keys: {spec:?}"
+            );
+        }
+        // Invalid fields under the toggle: named refusal, no spec.
+        for (bad, needle) in [
+            ("", "simulate noise freq is required"),
+            ("abc", "simulate noise freq"),
+            ("0", "simulate noise freq"),
+            ("-5", "simulate noise freq"),
+        ] {
+            let saved = texts.simulate_noise_freq.clone();
+            texts.simulate_noise_freq = bad.to_string();
+            let error = experiment_save_spec("corners", &texts)
+                .expect_err("invalid noise freq under the noise toggle");
+            assert!(error.contains(needle), "{bad:?}: {error}");
+            texts.simulate_noise_freq = saved;
+        }
+    }
+
+    /// Panel-load noise restoration (every kind's shared
+    /// `experiment_push_pss_load`): a present `noiseFreq` fills the
+    /// noise field with its exact stored text and restores only the
+    /// noise toggle; an absent key assigns nothing; a wrong-typed
+    /// or non-positive `noiseFreq` is the named validator-wording
+    /// load error; a hand-written spec carrying `noiseFreq` beside
+    /// any PSS/HB/DC/tran/AC pair is the named mutual-exclusion
+    /// error on every load reader. In-memory specs bypassing the
+    /// store (the precedents above): through the store, `open`
+    /// refuses such specs first with the same wording.
+    #[test]
+    fn experiment_panel_load_restores_noise_freq_and_refuses_modes_beside_noise() {
+        for (name, kind, spec_text) in [
+            (
+                "c-noise",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000}"#,
+            ),
+            (
+                "m-noise",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"noiseFreq":1000}"#,
+            ),
+            (
+                "o-noise",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"noiseFreq":1000}"#,
+            ),
+            (
+                "s-noise",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"noiseFreq":1000}"#,
+            ),
+            (
+                "y-noise",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"noiseFreq":1000}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateNoiseFreq).as_deref(),
+                Some("1000"),
+                "{kind} noiseFreq exact text"
+            );
+            assert_eq!(
+                experiment_noise_measure(&stored).expect("noise toggle"),
+                Some(true),
+                "{kind} noise toggle restoration"
+            );
+            assert_eq!(experiment_pss_measure(&stored).expect("pss toggle"), None);
+            assert_eq!(
+                experiment_pss_auto_measure(&stored).expect("auto toggle"),
+                None
+            );
+            assert_eq!(experiment_hb_measure(&stored).expect("hb toggle"), None);
+            assert_eq!(experiment_dc_measure(&stored).expect("dc toggle"), None);
+            assert_eq!(
+                experiment_tran_measure(&stored).expect("tran toggle"),
+                None,
+                "{kind} tran toggle stays off beside noise"
+            );
+            assert_eq!(
+                experiment_ac_measure(&stored).expect("ac toggle"),
+                None,
+                "{kind} ac toggle stays off beside noise"
+            );
+        }
+        // Absent noiseFreq: no assignment, no toggle.
+        let stored = stored_experiment_for_load(
+            "plain",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("plain load");
+        assert!(
+            experiment_load_text(&load, SimulationPanelField::SimulateNoiseFreq).is_none(),
+            "absent noiseFreq assigns nothing"
+        );
+        assert_eq!(
+            experiment_noise_measure(&stored).expect("noise toggle"),
+            None
+        );
+        // Noise beside AC (hand-written): the named mutual-exclusion
+        // error on the push reader and the toggle reader alike.
+        let stored = stored_experiment_for_load(
+            "both-ac-noise",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":440,"noiseFreq":1000}"#,
+        );
+        let needle = "'acFreq'/'noiseFreq' are mutually exclusive; \
+                      acFreq and noiseFreq must not be given together";
+        let error = experiment_panel_load(&stored).expect_err("ac beside noise refused");
+        assert!(error.contains(needle), "{error}");
+        let error = experiment_noise_measure(&stored).expect_err("ac beside noise toggle refused");
+        assert!(error.contains(needle), "{error}");
+        // Noise beside tran: the tran wording.
+        let stored = stored_experiment_for_load(
+            "both-tran-noise",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.002,"tranStep":0.00001,"noiseFreq":1000}"#,
+        );
+        let error = experiment_noise_measure(&stored).expect_err("tran beside noise refused");
+        assert!(
+            error.contains(
+                "'tranStop'/'noiseFreq' are mutually exclusive; \
+                 tranStop/tranStep and noiseFreq must not be given together"
+            ),
+            "{error}"
+        );
+        // Noise beside driven PSS: the driven wording.
+        let stored = stored_experiment_for_load(
+            "both-pss-noise",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"noiseFreq":1000}"#,
+        );
+        let error = experiment_noise_measure(&stored).expect_err("driven beside noise refused");
+        assert!(
+            error.contains(
+                "'pssPeriod'/'noiseFreq' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and noiseFreq must not be given together"
+            ),
+            "{error}"
+        );
+        // Noise beside DC: the dc wording.
+        let stored = stored_experiment_for_load(
+            "both-dc-noise",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5,"noiseFreq":1000}"#,
+        );
+        let error = experiment_noise_measure(&stored).expect_err("dc beside noise refused");
+        assert!(
+            error.contains(
+                "'dcSource'/'noiseFreq' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and noiseFreq must not be given together"
+            ),
+            "{error}"
+        );
+        // Invalid noiseFreq members: validator wordings.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":0}"#,
+                "'noiseFreq' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":-1}"#,
+                "'noiseFreq' must be positive, found '-1'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":"1000"}"#,
+                "'noiseFreq' must be a finite number",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-noise", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid noiseFreq refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+    }
+
+    /// The seven experiment measure toggles are mutually exclusive:
+    /// each chip starts off; enabling any one clears the other six
+    /// (and the form bools mirror the chips); toggling the on one
+    /// off leaves all off.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s. This test
+    /// is also the 288 px row-fit measurement for the seventh chip:
+    /// joining the AC chip's micro-row (two chips: "AC measure" +
+    /// "Noise measure") was measured first -- asserted visible and
+    /// clickable there (the AC precedent measured joining the
+    /// HB/DC/tran row, already full at three chips, as not-visible;
+    /// the AC row carries one short chip, so the noise chip joins
+    /// it with no added height).
+    #[gpui_kit::test]
+    fn experiment_noise_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-noise-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                (
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                    window.find("inspector-experiment-dc-toggle").selected(),
+                    window.find("inspector-experiment-tran-toggle").selected(),
+                    window.find("inspector-experiment-ac-toggle").selected(),
+                    window.find("inspector-experiment-noise-toggle").selected(),
+                )
+            };
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "all seven chips off"
+            );
+            assert!(
+                window.find("inspector-experiment-noise-toggle").visible(),
+                "noise chip joins the ac micro-row at 288px (visible and clickable)"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true)
+                ),
+                "noise on, others off"
+            );
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling driven clears noise"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true)
+                ),
+                "enabling noise clears driven"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false)
+                ),
+                "enabling ac clears noise"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling tran clears noise"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling dc clears noise"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling hb clears noise"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling auto clears noise"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            window.click("inspector-experiment-noise-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "all off again"
+            );
+            window.click("inspector-experiment-noise-toggle", cx);
+            let (driven, auto, hb, dc, tran, ac, noise) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                    form.experiment_tran_measure,
+                    form.experiment_ac_measure,
+                    form.experiment_noise_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb, dc, tran, ac, noise),
+                (false, false, false, false, false, false, true),
+                "form bools mirror the chips, seven-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with noise measure on (divider fixture): the output
+    /// noise density at 1 kHz differs from the operating-point
+    /// readout (the divider OP voltage, ~0.5 V), matches the
+    /// closed-form `sqrt(4 k T (R1||R2))` density in the derived
+    /// relative band, and the history descriptor hashes with the
+    /// trailing `noiseFreq`. Toggle off first proves the legacy OP
+    /// readout.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s (plus the
+    /// noise field's micro-row that renders while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_noise_measure_density_differs_from_op_and_hashes_noise(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-noise-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point.
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(false),
+                "noise measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for ((name, result), ohms) in baseline.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("baseline corner ok");
+                let op_exact = 1000.0 / (ohms + 1000.0);
+                assert!(
+                    (value - op_exact).abs() <= 1e-9,
+                    "baseline OP {name} is the divider voltage {op_exact}, got {value}"
+                );
+            }
+
+            // Noise measure on at 1 kHz.
+            window.click("inspector-experiment-noise-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(true),
+                "noise measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false),
+                "enabling noise keeps ac off"
+            );
+            type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("noise corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("noise corner ok");
+                let exact = noise_divider_density_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= NOISE_DENSITY_REL_BAND * exact,
+                    "noise {name} density {value} vs closed-form {exact} ({} rel band)",
+                    NOISE_DENSITY_REL_BAND
+                );
+                assert!(
+                    (value - 1000.0 / (ohms + 1000.0)).abs() > 0.1,
+                    "noise {name} density {value} differs from the OP readout"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the noise-extended
+            // hash (`noiseFreq` last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let noise_hash = experiment_history_input_hash(&append_noise_to_descriptor(
+                simulate_corners_descriptor(
+                    "divider",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some(1000.0),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(noise_hash.as_str()),
+                "noise run hashes with the trailing noiseFreq"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Noise toggle on with blank/invalid freq fields (blank, abc,
+    /// zero, negative): the named shared-parser error in the
+    /// inspector slot, the previous corners readout kept verbatim,
+    /// and no history line recorded. (There is no frequency cap in
+    /// the core or the validator, so no over-range case exists.)
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_noise_toggle_on_invalid_freq_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-noise-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, freq_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_noise_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // Noise on; then each invalid text in turn.
+            window.click("inspector-experiment-noise-toggle", cx);
+            for (bad, needle) in [
+                ("", "simulate noise freq is required (blank field)"),
+                (
+                    "abc",
+                    "simulate noise freq must be a finite positive number",
+                ),
+                ("0", "simulate noise freq must be a finite positive number"),
+                ("-5", "simulate noise freq must be a finite positive number"),
+                (
+                    "inf",
+                    "simulate noise freq must be a finite positive number",
+                ),
+            ] {
+                set_input_value(window, cx, &freq_state, bad);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid noise freq error")
+                    .to_string();
+                assert!(error.contains(needle), "{bad:?}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid noise freq {bad:?} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid noise freq")
+                        .len(),
+                    history_len,
+                    "invalid noise freq {bad:?} records no history"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with noise measure on (spot-check): every sample
+    /// measures the closed-form divider density at its drawn
+    /// resistance (the `noise_divider_density_exact` band).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_noise_measure_matches_closed_form_densities(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-noise-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-noise-toggle", cx);
+            type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("noise monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "noise samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("noise sample ok");
+                let exact = noise_divider_density_exact(draw["rval"]);
+                assert!(
+                    (value - exact).abs() <= NOISE_DENSITY_REL_BAND * exact,
+                    "draw rval={} density {value} vs closed-form {exact} ({} rel band)",
+                    draw["rval"],
+                    NOISE_DENSITY_REL_BAND
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with noise measure on: every objective evaluation
+    /// (and the search) runs the single-point noise sweep, reaching
+    /// a finite objective at a finite in-bounds best point for the
+    /// target (the divider density at rval=2000; see the tolerance
+    /// note at the assertions).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_noise_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-noise-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10e}", noise_divider_density_exact(2000.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-noise-toggle", cx);
+            type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("noise optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "noise objective is finite (not the objective-none failure): {readout:?}"
+            );
+            // The density scale (~1e-9, objective ~1e-19) sits below
+            // the optimizer's absolute tolerance, so the search stops
+            // near its start point instead of reaching the analytic
+            // optimum as the volt-scale AC arm does: the noise
+            // optimize contract asserted here is a finite objective
+            // at a finite in-bounds best point (the task's "optimize
+            // finite" spot-check).
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (500.0..=3000.0).contains(&best),
+                "noise best rval {best} is finite and in bounds: {readout:?}"
+            );
+            // Iterations may be 0: the tiny-scale objective converged
+            // at the start point under the tolerance (see above).
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with noise measure on: the nominal output is the
+    /// closed-form divider density at the declared rval, and the
+    /// central-difference gradient/sensitivity match the analytic
+    /// derivative (sign and magnitude).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_noise_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-noise-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-noise-toggle", cx);
+            type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("noise sensitivity readout");
+            let exact_nominal = noise_divider_density_exact(1000.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs()
+                    <= NOISE_DENSITY_REL_BAND * exact_nominal,
+                "noise nominal {} vs closed-form {exact_nominal} ({} rel band)",
+                readout.nominal_output,
+                NOISE_DENSITY_REL_BAND
+            );
+            let gradient = readout.gradient["rval"];
+            let analytic_grad = noise_divider_gradient_exact(1000.0);
+            assert!(
+                gradient > 0.0,
+                "density rises with rval: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "noise gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity > 0.0,
+                "relative sensitivity is positive (positive gradient over positive density): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "noise sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted noise corners: each successful corner stores a run
+    /// whose manifest analysis is `noise`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_persisted_noise_corners_manifest_is_noise_and_auto_collects(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-noise-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-noise-toggle", cx);
+            type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("noise corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two noise corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("divider-noise-"),
+                    "persisted noise run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted noise corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "noise",
+                "persisted run {run_id} manifest analysis is noise"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, divider fixture): with the
+    /// noise toggle on, Save stores `noiseFreq` (builder-emitted
+    /// last among the measure keys, before `persist`); scrambling
+    /// the field + toggle off and Showing the setup restores the
+    /// toggle and the stored text (immediate path). The freq text
+    /// is the short spelling `1000` so the restored field text is
+    /// exact (the save/show path never runs the sweep).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_noise_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-noise-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, freq_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_noise_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-noise-toggle", cx);
+            type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "noise-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "noise corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored freq restores both.
+            set_input_value(window, cx, &freq_state, "9");
+            window.click("inspector-experiment-noise-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-noise-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(true),
+                "shown noise setup restores the toggle on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "shown noise setup keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "shown noise setup keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "shown noise setup keeps the hb toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "shown noise setup keeps the dc toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false),
+                "shown noise setup keeps the tran toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false),
+                "shown noise setup keeps the ac toggle off"
+            );
+            assert_eq!(freq_state.read(cx).value().to_string(), "1000");
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "noise-corners").expect("open saved noise");
+        assert_eq!(
+            stored.spec.get("noiseFreq").and_then(JsonValue::as_f64),
+            Some(1000.0),
+            "saved noiseFreq: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none()
+                && stored.spec.get("dcSource").is_none()
+                && stored.spec.get("tranStop").is_none()
+                && stored.spec.get("acFreq").is_none(),
+            "noise save stores no pss/hb/dc/tran/ac keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "noise-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""noiseFreq":1000"#),
+            "stored file carries noiseFreq: {text}"
+        );
+    }
+
+    /// Queued-path noise load: a show clicked with no schematic open
+    /// queues `noiseFreq` + toggle, and creating the next form seeds
+    /// the noise field with the exact stored text and the noise
+    /// toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_noise_freq(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-noise",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-noise",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","noiseFreq":1000}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-noise", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(true),
+                "queued noiseFreq turns the noise toggle on at form creation"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "queued noiseFreq keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "queued noiseFreq keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "queued noiseFreq keeps the hb toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "queued noiseFreq keeps the dc toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false),
+                "queued noiseFreq keeps the tran toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false),
+                "queued noiseFreq keeps the ac toggle off"
+            );
+        })
+        .unwrap();
+
+        let (freq_text, driven, auto, hb, dc, tran, ac, noise) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_noise_freq.read(app).value().to_string(),
+                form.experiment_pss_measure,
+                form.experiment_pss_auto_measure,
+                form.experiment_hb_measure,
+                form.experiment_dc_measure,
+                form.experiment_tran_measure,
+                form.experiment_ac_measure,
+                form.experiment_noise_measure,
+            )
+        });
+        assert_eq!(freq_text, "1000", "queued noiseFreq seeds its field");
+        assert!(noise, "queued noiseFreq seeds the noise toggle on");
+        assert!(
+            !driven && !auto && !hb && !dc && !tran && !ac,
+            "queued noiseFreq leaves all six pss/hb/dc/tran/ac toggles off"
+        );
+    }
+
+    /// AC-beside-noise hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten with a spec
+    /// carrying both `acFreq` and `noiseFreq`): the show fails
+    /// naming the AC/noise mutual exclusion (the store validator's
+    /// wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above
+    /// covers the latter directly) and leaves every field and
+    /// toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_noise_beside_ac_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-noise-beside-ac",
+            &[(
+                "corner-both-noise",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, freq_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+                form.simulate_noise_freq.clone(),
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &freq_state, "old-freq");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-noise")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":440,"noiseFreq":1000}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-noise", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'acFreq'/'noiseFreq' are mutually exclusive; \
+                     acFreq and noiseFreq must not be given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(freq_state.read(cx).value().to_string(), "old-freq");
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
                 Some(false)
             );
         })
@@ -89502,6 +91740,8 @@ END LIBRARY
             experiment_tran_measure: false,
             simulate_ac_freq: "".to_string(),
             experiment_ac_measure: false,
+            simulate_noise_freq: "".to_string(),
+            experiment_noise_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
