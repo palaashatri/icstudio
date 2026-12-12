@@ -8012,6 +8012,50 @@ fn load_primitive_parameter_device(
     None
 }
 
+/// The stored symbols bound to `schematic`'s instances, keyed by
+/// instance name — the map the schematic scene renders instead of the
+/// hardcoded glyphs (see `SchematicScene::layout_with_bound_symbols`).
+///
+/// Resolution is the binding proof itself, per instance: a subcircuit
+/// instance binds when its master-named cached symbol passes
+/// [`Symbol::bind_instance`]; a primitive instance binds when its
+/// device in `package` (resolved against `schematic`'s own parameters
+/// by [`load_primitive_parameter_device`], the same resolution the
+/// inspector gates use) names a cached symbol that passes
+/// [`Symbol::bind_primitive`] for that instance and device. Anything
+/// else — no package, no device (voltage/current sources have none),
+/// no cached symbol, a failed bind — is simply absent from the map,
+/// and the scene keeps that instance's hardcoded glyph. `cache` is the
+/// workbench's stored-symbol cache, never a fresh store read.
+#[inline(never)]
+fn bound_stored_symbols(
+    schematic: &Schematic,
+    cache: &BTreeMap<String, Symbol>,
+    package: Option<&DevicePackage>,
+) -> BTreeMap<String, Symbol> {
+    let mut bound = BTreeMap::new();
+    for instance in schematic.instances().values() {
+        let symbol = match instance.master() {
+            Master::Subcircuit(master) => cache
+                .get(master)
+                .and_then(|symbol| symbol.bind_instance(instance).ok().map(|_| symbol)),
+            Master::Primitive(_) => package.and_then(|package| {
+                let device =
+                    load_primitive_parameter_device(instance, schematic.parameters(), package)?;
+                let symbol = cache.get(&device.name)?;
+                symbol
+                    .bind_primitive(instance, &device)
+                    .ok()
+                    .map(|_| symbol)
+            }),
+        };
+        if let Some(symbol) = symbol {
+            bound.insert(instance.name().to_string(), symbol.clone());
+        }
+    }
+    bound
+}
+
 /// Builds and pre-checks the primitive instance placed for a stored
 /// `symbol` whose name resolved to `device` in the session
 /// structural package (S8 Phase 6 GUI placement; the caller is
@@ -8844,6 +8888,12 @@ pub struct Workbench {
     last_valid_route_options: Option<RouteNetOptions>,
     /// Design files stored under the project root, refreshed when it changes.
     stored: StoredDesigns,
+    /// Stored symbols by name, loaded once per [`Workbench::refresh_stored`]
+    /// (and updated when the symbol editor saves) so schematic scene
+    /// rebuilds never re-open the store per frame. A symbol that fails
+    /// to open is absent here and its instances keep the hardcoded
+    /// glyph (see [`bound_stored_symbols`]).
+    stored_symbols: BTreeMap<String, Symbol>,
     /// Links from hierarchy views to stored designs, loaded when the
     /// project root is opened; a missing file means no links.
     view_links: ViewLinks,
@@ -9668,6 +9718,7 @@ impl Workbench {
             route_net_options: RouteNetOptions::default(),
             last_valid_route_options: None,
             stored: StoredDesigns::default(),
+            stored_symbols: BTreeMap::new(),
             view_links: ViewLinks::new(),
             view_link_error: None,
             library_technologies: LibraryTechnologies::new(),
@@ -10800,9 +10851,11 @@ impl Workbench {
     fn refresh_stored(&mut self) {
         let Some(root) = self.project_root.clone() else {
             self.stored = StoredDesigns::default();
+            self.stored_symbols = BTreeMap::new();
             return;
         };
         let mut stored = StoredDesigns::default();
+        let mut stored_symbols = BTreeMap::new();
         match SchematicStore::list(&root) {
             Ok(names) => stored.schematics = names,
             Err(error) => stored.error = Some(error.to_string()),
@@ -10812,7 +10865,19 @@ impl Workbench {
             Err(error) => stored.error = Some(error.to_string()),
         }
         match SymbolStore::list(&root) {
-            Ok(names) => stored.symbols = names,
+            Ok(names) => {
+                // The scene-render cache: open each listed symbol once
+                // here (never per frame). One corrupt stored symbol is
+                // skipped, so its instances fall back to the hardcoded
+                // glyph instead of bricking the canvas; the listing
+                // itself stays complete either way.
+                for name in &names {
+                    if let Ok(symbol) = SymbolStore::open(&root, name) {
+                        stored_symbols.insert(name.clone(), symbol);
+                    }
+                }
+                stored.symbols = names;
+            }
             Err(error) => stored.error = Some(error.to_string()),
         }
         match ResultStore::list(&results_directory(&root)) {
@@ -10841,6 +10906,7 @@ impl Workbench {
             Err(error) => stored.experiment_list_error = Some(error.to_string()),
         }
         self.stored = stored;
+        self.stored_symbols = stored_symbols;
     }
 
     /// Focus handle of the shell, created on first render (it needs a context).
@@ -10903,7 +10969,7 @@ impl Workbench {
         self.routed_bend_drag = None;
         self.cancel_pending_wire();
         self.label_edit = None;
-        let scene = SchematicScene::layout(&schematic);
+        let scene = self.scene_for(&schematic, &BTreeMap::new());
         self.last_error = scene.warnings().first().cloned();
         self.schematic = Some(SchematicCanvas {
             scene,
@@ -10963,7 +11029,8 @@ impl Workbench {
         self.routed_bend_drag = None;
         self.cancel_pending_wire();
         self.label_edit = None;
-        let (canvas, warning) = Self::schematic_canvas_for(root, name, schematic);
+        let (canvas, warning) =
+            Self::schematic_canvas_for(root, name, schematic, &self.stored_symbols);
         self.schematic = Some(canvas);
         self.needs_fit = true;
         self.last_error = warning;
@@ -10975,6 +11042,7 @@ impl Workbench {
         root: &Path,
         name: &str,
         schematic: Schematic,
+        stored_symbols: &BTreeMap<String, Symbol>,
     ) -> (SchematicCanvas, Option<String>) {
         // Placement is UI session state; a corrupt sidecar keeps the
         // auto-layout and surfaces the error instead of failing the open.
@@ -10984,7 +11052,18 @@ impl Workbench {
             Ok(placements) => (placements, None),
             Err(error) => (BTreeMap::new(), Some(error)),
         };
-        let scene = SchematicScene::layout_with_positions(&schematic, &placements);
+        // Bound stored symbols render at open (the canvas starts with
+        // the default simulation controls, so the default structural
+        // package resolves its primitive devices, exactly as
+        // `scene_for` resolves them after a package selection).
+        let scene = if stored_symbols.is_empty() {
+            SchematicScene::layout_with_positions(&schematic, &placements)
+        } else {
+            let package =
+                session_structural_device_package(SimulationControls::default(), schematic.name());
+            let bound = bound_stored_symbols(&schematic, stored_symbols, package.as_ref());
+            SchematicScene::layout_with_bound_symbols(&schematic, &placements, &bound)
+        };
         let scene_warning = scene.warnings().first().cloned();
         (
             SchematicCanvas {
@@ -11206,9 +11285,11 @@ impl Workbench {
     /// terminal nets under the symbol's name as master.
     ///
     /// Bounds of this slice: place actions are canvas edits and
-    /// are not console-logged (outside the console hook's scope),
-    /// and primitive instances render their existing hardcoded
-    /// glyphs -- stored-symbol scene rendering is deferred.
+    /// are not console-logged (outside the console hook's scope).
+    /// A placed or otherwise bound instance renders its stored symbol
+    /// on the schematic canvas (see [`bound_stored_symbols`]); an
+    /// instance with no resolvable stored symbol keeps the hardcoded
+    /// glyph.
     fn place_symbol(&mut self, symbol_name: &str) {
         let Some(root) = self.project_root.clone() else {
             self.last_error = Some("no project root is open".to_string());
@@ -12062,6 +12143,10 @@ impl Workbench {
 
     /// Adopts a symbol the store accepted: memory, scene, selection, binding.
     fn adopt_symbol_state(&mut self, saved: Symbol, clear_selection: bool) {
+        // Keep the scene-render cache at the saved revision, so the
+        // next schematic repaint renders the edit without a store read.
+        self.stored_symbols
+            .insert(saved.name().to_string(), saved.clone());
         if let Some(canvas) = self.symbol.as_mut() {
             canvas.scene = SymbolScene::layout(&saved);
             // The pin-to-terminal mapping describes the previous pin list.
@@ -13495,7 +13580,8 @@ impl Workbench {
                 return Err(message);
             }
         };
-        let (canvas, warning) = Self::schematic_canvas_for(&root, &master_name, schematic);
+        let (canvas, warning) =
+            Self::schematic_canvas_for(&root, &master_name, schematic, &self.stored_symbols);
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
@@ -15561,7 +15647,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -15599,7 +15685,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -16003,15 +16089,22 @@ impl Workbench {
     /// Adopts a schematic the store accepted: memory, scene, and selection.
     fn adopt_schematic_state(&mut self, saved: Schematic) {
         let mut warning = None;
+        // IR > sidecar > grid: sidecar placements survive a save for
+        // instances the IR has not placed, and IR positions (for
+        // example a Move-mode nudge) are never shadowed by a stale
+        // sidecar entry. The scene (with bound stored symbols) is
+        // built before the canvas mutably borrows below.
+        let placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        let scene = self.scene_for(&saved, &placements);
         if let Some(canvas) = self.schematic.as_mut() {
             // Label indices refer to the pre-patch scene; a commit
             // re-selects explicitly where wanted (label editor commit).
             canvas.selected_label = None;
-            // IR > sidecar > grid: sidecar placements survive a save for
-            // instances the IR has not placed, and IR positions (for
-            // example a Move-mode nudge) are never shadowed by a stale
-            // sidecar entry.
-            canvas.scene = SchematicScene::layout_with_positions(&saved, &canvas.placements);
+            canvas.scene = scene;
             warning = canvas.scene.warnings().first().cloned();
             // A removed or renamed instance must not stay selected.
             canvas
@@ -20545,7 +20638,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -20868,14 +20961,20 @@ impl Workbench {
             (current.y + dy as f32 * metrics.grid_step).max(0.0),
         );
         let schematic_name = source.name().to_string();
-        let placements = {
+        let mut placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        placements.insert(name, next);
+        let scene = self.scene_for(&source, &placements);
+        {
             let Some(canvas) = self.schematic.as_mut() else {
                 return;
             };
-            canvas.placements.insert(name, next);
-            canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
-            canvas.placements.clone()
-        };
+            canvas.placements = placements.clone();
+            canvas.scene = scene;
+        }
         match project_root {
             Some(root) => match crate::placement::save(&root, &schematic_name, &placements) {
                 Ok(()) => self.last_error = None,
@@ -20894,14 +20993,69 @@ impl Workbench {
         }
     }
 
+    /// The schematic scene for `schematic` at `placements`, rendering
+    /// bound stored symbols (see [`bound_stored_symbols`]) instead of
+    /// the hardcoded glyphs where they bind. With an empty symbol
+    /// cache this is exactly the historical layout, so projects with
+    /// no stored symbols repaint byte-identically. All schematic
+    /// rebuild sites go through here (or
+    /// [`Workbench::scene_for_preview`]) so a stored rendering cannot
+    /// flicker back to a glyph after one edit path.
+    #[inline(never)]
+    fn scene_for(
+        &self,
+        schematic: &Schematic,
+        placements: &BTreeMap<String, ScenePoint>,
+    ) -> SchematicScene {
+        if self.stored_symbols.is_empty() {
+            return SchematicScene::layout_with_positions(schematic, placements);
+        }
+        let controls = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.simulation_controls)
+            .unwrap_or_default();
+        let package = session_structural_device_package(controls, schematic.name());
+        let bound = bound_stored_symbols(schematic, &self.stored_symbols, package.as_ref());
+        SchematicScene::layout_with_bound_symbols(schematic, placements, &bound)
+    }
+
+    /// [`Workbench::scene_for`] with one instance's drag-preview origin
+    /// (see `SchematicScene::layout_with_preview`).
+    #[inline(never)]
+    fn scene_for_preview(
+        &self,
+        schematic: &Schematic,
+        placements: &BTreeMap<String, ScenePoint>,
+        preview: Option<(&str, ScenePoint)>,
+    ) -> SchematicScene {
+        if self.stored_symbols.is_empty() {
+            return SchematicScene::layout_with_preview(schematic, placements, preview);
+        }
+        let controls = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.simulation_controls)
+            .unwrap_or_default();
+        let package = session_structural_device_package(controls, schematic.name());
+        let bound = bound_stored_symbols(schematic, &self.stored_symbols, package.as_ref());
+        SchematicScene::layout_with_preview_bound(schematic, placements, preview, &bound)
+    }
+
     /// Repaints the schematic scene from the committed schematic and
     /// placements, discarding any drag preview.
     fn rebuild_schematic_scene(&mut self) {
         let Some(source) = self.schematic_source() else {
             return;
         };
+        let placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        let scene = self.scene_for(&source, &placements);
         if let Some(canvas) = self.schematic.as_mut() {
-            canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
+            canvas.scene = scene;
             canvas.selected_pins.retain(|pin| {
                 canvas
                     .scene
@@ -20972,9 +21126,9 @@ impl Workbench {
             .as_ref()
             .map(|canvas| canvas.placements.clone())
             .unwrap_or_default();
+        let scene = self.scene_for_preview(&source, &placements, Some((&name, preview)));
         if let Some(canvas) = self.schematic.as_mut() {
-            canvas.scene =
-                SchematicScene::layout_with_preview(&source, &placements, Some((&name, preview)));
+            canvas.scene = scene;
         }
     }
 
@@ -21040,14 +21194,20 @@ impl Workbench {
             return;
         };
         let schematic_name = source.name().to_string();
-        let placements = {
+        let mut placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        placements.insert(drag.name.clone(), drag.preview);
+        let scene = self.scene_for(&source, &placements);
+        {
             let Some(canvas) = self.schematic.as_mut() else {
                 return;
             };
-            canvas.placements.insert(drag.name.clone(), drag.preview);
-            canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
-            canvas.placements.clone()
-        };
+            canvas.placements = placements.clone();
+            canvas.scene = scene;
+        }
         match self.project_root.clone() {
             Some(root) => match crate::placement::save(&root, &schematic_name, &placements) {
                 Ok(()) => self.last_error = None,
@@ -21283,7 +21443,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -21407,7 +21567,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -21498,8 +21658,9 @@ impl Workbench {
             .as_ref()
             .map(|canvas| canvas.placements.clone())
             .unwrap_or_default();
+        let scene = self.scene_for(&preview, &placements);
         if let Some(canvas) = self.schematic.as_mut() {
-            canvas.scene = SchematicScene::layout_with_positions(&preview, &placements);
+            canvas.scene = scene;
         }
     }
 
@@ -21696,8 +21857,9 @@ impl Workbench {
             .as_ref()
             .map(|canvas| canvas.placements.clone())
             .unwrap_or_default();
+        let scene = self.scene_for(&preview, &placements);
         if let Some(canvas) = self.schematic.as_mut() {
-            canvas.scene = SchematicScene::layout_with_positions(&preview, &placements);
+            canvas.scene = scene;
         }
     }
 
@@ -21891,7 +22053,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -21965,7 +22127,7 @@ impl Workbench {
                 let scene = self
                     .schematic
                     .as_ref()
-                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                    .map(|canvas| self.scene_for(&next, &canvas.placements));
                 if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
                     self.last_error = scene.warnings().first().cloned();
                     canvas.scene = scene;
@@ -40365,16 +40527,27 @@ fn device_symbol_shape(
                 .h(gpui_kit::px(height))
                 .bg(ink(stroke))
         }
-        DeviceShape::Rect { rect: outline } => div()
-            .id(format!("schematic-symbol-{}-{index}", instance.name()))
-            .test_support()
-            .absolute()
-            .left(gpui_kit::px(outline.x - rect.x))
-            .top(gpui_kit::px(outline.y - rect.y))
-            .w(gpui_kit::px(outline.width.max(space.hairline)))
-            .h(gpui_kit::px(outline.height.max(space.hairline)))
-            .border(gpui_kit::px(space.hairline))
-            .border_color(ink(stroke)),
+        DeviceShape::Rect {
+            rect: outline,
+            filled,
+        } => {
+            let mut element = div()
+                .id(format!("schematic-symbol-{}-{index}", instance.name()))
+                .test_support()
+                .absolute()
+                .left(gpui_kit::px(outline.x - rect.x))
+                .top(gpui_kit::px(outline.y - rect.y))
+                .w(gpui_kit::px(outline.width.max(space.hairline)))
+                .h(gpui_kit::px(outline.height.max(space.hairline)))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(stroke));
+            // Stored-symbol semantics: a filled rect paints its interior;
+            // glyph outline rects (`filled: false`) stay transparent.
+            if filled {
+                element = element.bg(ink(stroke));
+            }
+            element
+        }
         DeviceShape::Circle { center, radius } => div()
             .id(format!("schematic-symbol-{}-{index}", instance.name()))
             .test_support()
@@ -74825,6 +74998,160 @@ END LIBRARY
             "durable revision after reopen"
         );
         symbol
+    }
+
+    /// Stored `invcell` symbol (pins A/Y, one filled rect) plus a
+    /// schematic whose X1 is a subcircuit instance of it.
+    fn save_bound_invcell(root: &TempRoot) {
+        let symbol = Symbol::new("invcell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (0, 0), 100, PinShape::Line).expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (300, 200),
+                filled: true,
+            })
+            .expect("rect");
+        SymbolStore::save(root.path(), 0, &symbol).expect("save symbol");
+        let top = Schematic::new("topbound")
+            .expect("top")
+            .with_instance(
+                Instance::subcircuit("X1", "invcell", vec!["a".to_string(), "y".to_string()])
+                    .expect("X1"),
+            )
+            .expect("add X1");
+        SchematicStore::save(root.path(), 0, &top).expect("save top");
+    }
+
+    fn bound_scene_instance(workbench: &Workbench, name: &str) -> SceneInstance {
+        workbench
+            .schematic
+            .as_ref()
+            .expect("canvas")
+            .scene
+            .instance(name)
+            .expect("scene instance")
+            .clone()
+    }
+
+    fn assert_scene_pin_connectors(instance: &SceneInstance) {
+        for pin in instance.pins() {
+            assert!(
+                instance.symbol_shapes().iter().any(
+                    |shape| matches!(shape, DeviceShape::Line { to, .. } if *to == pin.position())
+                ),
+                "pin {} has no connector ending at its terminal {:?}",
+                pin.index(),
+                pin.position(),
+            );
+        }
+    }
+
+    #[test]
+    fn bound_stored_subcircuit_symbol_renders_on_open() {
+        let root = TempRoot::new();
+        save_bound_invcell(&root);
+        let workbench = Workbench::open_schematic(root.path(), "topbound").expect("open top");
+        let instance = bound_scene_instance(&workbench, "X1");
+        assert!(instance.uses_stored_symbol());
+        assert!(
+            instance
+                .symbol_shapes()
+                .iter()
+                .any(|shape| matches!(shape, DeviceShape::Rect { filled: true, .. })),
+            "stored filled rect not rendered: {:?}",
+            instance.symbol_shapes(),
+        );
+        assert_scene_pin_connectors(&instance);
+    }
+
+    #[test]
+    fn bound_stored_primitive_symbol_renders_on_open() {
+        // The real bind_primitive path: the `nmos` device's terminals
+        // (d, g, s, b) are the symbol's pins in order, and the Mosfet
+        // instance's model names the device.
+        let root = TempRoot::new();
+        let mut symbol = Symbol::new("nmos").expect("symbol");
+        for (index, pin) in ["d", "g", "s", "b"].into_iter().enumerate() {
+            symbol = symbol
+                .with_pin(
+                    SymbolPin::new(
+                        pin,
+                        PinDirection::Passive,
+                        (0, 300 - 100 * index as i64),
+                        100,
+                        PinShape::Line,
+                    )
+                    .expect("pin"),
+                )
+                .expect("add pin");
+        }
+        let symbol = symbol
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (300, 400),
+                filled: true,
+            })
+            .expect("rect");
+        SymbolStore::save(root.path(), 0, &symbol).expect("save symbol");
+        let top = primitive_parameter_top("primbound", mosfet_instance("M1", "nmos"));
+        SchematicStore::save(root.path(), 0, &top).expect("save top");
+        let workbench = Workbench::open_schematic(root.path(), "primbound").expect("open top");
+        let instance = bound_scene_instance(&workbench, "M1");
+        assert!(instance.uses_stored_symbol());
+        assert_scene_pin_connectors(&instance);
+        // The resistor has no bound stored symbol (no `res` symbol in
+        // the store): it keeps the hardcoded glyph.
+        let resistor = bound_scene_instance(&workbench, "R1");
+        assert!(!resistor.uses_stored_symbol());
+    }
+
+    #[test]
+    fn corrupt_stored_symbol_falls_back_to_the_glyph_on_open() {
+        let root = TempRoot::new();
+        save_bound_invcell(&root);
+        std::fs::write(
+            root.path()
+                .join(".icstudio")
+                .join("symbols")
+                .join("invcell.icsym"),
+            "not a symbol\n",
+        )
+        .expect("corrupt the stored symbol");
+        let workbench = Workbench::open_schematic(root.path(), "topbound").expect("open top");
+        let instance = bound_scene_instance(&workbench, "X1");
+        assert!(!instance.uses_stored_symbol());
+        assert_eq!(
+            instance.symbol_shapes(),
+            crate::schematic_scene::symbol_shapes(
+                crate::schematic_scene::SymbolKind::Subcircuit,
+                instance.rect(),
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    fn bound_stored_symbol_paints_on_the_schematic_canvas(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        save_bound_invcell(&root);
+        let workbench = Workbench::open_schematic(root.path(), "topbound").expect("open top");
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The instance card paints the bound symbol's shapes (the
+            // filled rect is shape 0) instead of the glyph set.
+            assert!(window.find("schematic-instance-X1").visible());
+            assert!(window.find("schematic-symbol-X1-0").visible());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

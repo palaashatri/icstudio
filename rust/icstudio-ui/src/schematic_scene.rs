@@ -74,6 +74,27 @@
 //! on the top/bottom rays for a quarter turn of a side pin, for
 //! example — rather than being re-projected onto the box.
 //!
+//! An instance whose name appears in the bound-symbol map of
+//! [`layout_with_bound_symbols`](SchematicScene::layout_with_bound_symbols)
+//! (the caller proves the binding — `bind_instance` for a subcircuit,
+//! `bind_primitive` for a primitive — and keys the map by instance name)
+//! renders its stored symbol instead of the hardcoded kind glyph: the
+//! symbol's coordinate bounds are uniformly scaled (aspect preserved,
+//! centred) into the instance box with +y flipped onto the canvas, then
+//! its graphics (axis-aligned lines, rects honouring `filled`, circles)
+//! paint in drawing order, followed per pin — in pin order, the order
+//! the binding pairs pin `i` with terminal `i` — by the pin body
+//! (anchor to endpoint, the IR +x rule) and an orthogonal connector
+//! from that endpoint to the terminal's [`ScenePin`] position, so the
+//! connector's outer end is exactly the point wires attach to, under
+//! every orientation (the body shapes themselves follow the glyph
+//! convention above: unrotated inside the box, only anchors move). A
+//! bound symbol that cannot render whole — pin-count mismatch with the
+//! instance, a text or diagonal-line graphic (the gpui canvas paints
+//! only axis-aligned strokes), or a degenerate single-point extent —
+//! falls back to the hardcoded glyph for that instance; instances with
+//! no bound entry keep the glyphs exactly as before.
+//!
 //! Consecutive pins whose terminals parse (via
 //! [`NetRef`](icstudio_schematic::NetRef)) to bit-selects or bus ranges
 //! sharing one base, spanning a width of at least two, form one bus glyph
@@ -99,7 +120,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use icstudio_schematic::{NetRef, Orientation, PinRef, SCHEMATIC_GRID, Schematic, Wire};
+use icstudio_schematic::{
+    NetRef, Orientation, PinRef, SCHEMATIC_GRID, Schematic, Symbol as StoredSymbol,
+    SymbolShape as StoredShape, Wire,
+};
 
 /// Width of one instance box in canvas units.
 pub const INSTANCE_WIDTH: f32 = 160.0;
@@ -451,10 +475,13 @@ pub enum SymbolShape {
         /// Stroke end.
         to: Point,
     },
-    /// Axis-aligned outline.
+    /// Axis-aligned rectangle.
     Rect {
-        /// Outline rectangle.
+        /// Rectangle extent.
         rect: Rect,
+        /// Whether the interior is filled (stored-symbol semantics);
+        /// the hardcoded glyphs are outlines (`false`).
+        filled: bool,
     },
     /// Circle, painted as its bounding box.
     Circle {
@@ -484,6 +511,7 @@ pub fn symbol_shapes(kind: SymbolKind, rect: Rect) -> Vec<SymbolShape> {
             ),
             SymbolShape::Rect {
                 rect: Rect::new(center_x - 15.0, center_y - 8.0, 30.0, 16.0),
+                filled: false,
             },
             line(
                 point(center_x + 15.0, center_y),
@@ -605,6 +633,7 @@ pub fn symbol_shapes(kind: SymbolKind, rect: Rect) -> Vec<SymbolShape> {
         SymbolKind::Subcircuit => vec![
             SymbolShape::Rect {
                 rect: Rect::new(center_x - 40.0, center_y - 14.0, 80.0, 28.0),
+                filled: false,
             },
             line(
                 point(center_x - lead, center_y),
@@ -666,6 +695,9 @@ pub struct SceneInstance {
     parameters: BTreeMap<String, String>,
     symbol: SymbolKind,
     orientation: Orientation,
+    /// Canvas shapes of the bound stored symbol (see the module docs),
+    /// in paint order; `None` renders the hardcoded kind glyph.
+    stored_shapes: Option<Vec<SymbolShape>>,
 }
 
 impl SceneInstance {
@@ -717,9 +749,20 @@ impl SceneInstance {
         self.orientation
     }
 
-    /// Paint primitives of the device symbol, in box coordinates.
+    /// Paint primitives of the device symbol, in box coordinates: the
+    /// bound stored symbol's shapes when this instance resolved one
+    /// (see the module docs), otherwise the hardcoded kind glyph.
     pub fn symbol_shapes(&self) -> Vec<SymbolShape> {
-        symbol_shapes(self.symbol, self.rect)
+        match &self.stored_shapes {
+            Some(shapes) => shapes.clone(),
+            None => symbol_shapes(self.symbol, self.rect),
+        }
+    }
+
+    /// Whether this instance renders a bound stored symbol instead of
+    /// the hardcoded kind glyph.
+    pub fn uses_stored_symbol(&self) -> bool {
+        self.stored_shapes.is_some()
     }
 
     /// Bus glyphs formed by this instance's pins (see [`SceneBusGlyph`]),
@@ -1168,6 +1211,19 @@ impl SchematicScene {
     }
 
     /// Like [`layout_with_positions`](SchematicScene::layout_with_positions),
+    /// but instances named in `bound` render the stored symbol bound to
+    /// them (see the module docs). The caller owns the binding proof;
+    /// this builder only re-checks that the symbol's pin count matches
+    /// the instance's terminal count (a mismatch keeps the glyph).
+    pub fn layout_with_bound_symbols(
+        schematic: &Schematic,
+        positions: &BTreeMap<String, Point>,
+        bound: &BTreeMap<String, StoredSymbol>,
+    ) -> Self {
+        Self::layout_with_preview_bound(schematic, positions, None, bound)
+    }
+
+    /// Like [`layout_with_positions`](SchematicScene::layout_with_positions),
     /// but one instance's canvas origin is overridden by `preview`
     /// (instance name and canvas-space top-left corner), ahead of its IR
     /// position, the sidecar, and the grid. The workbench uses this to
@@ -1180,7 +1236,21 @@ impl SchematicScene {
         positions: &BTreeMap<String, Point>,
         preview: Option<(&str, Point)>,
     ) -> Self {
-        let instances = layout_instances(schematic, positions, preview);
+        Self::layout_with_preview_bound(schematic, positions, preview, &BTreeMap::new())
+    }
+
+    /// [`layout_with_preview`](SchematicScene::layout_with_preview) with
+    /// a bound-symbol map (see
+    /// [`layout_with_bound_symbols`](SchematicScene::layout_with_bound_symbols)):
+    /// the drag preview of a bound instance carries its stored symbol
+    /// at the preview origin, exactly like the committed layout.
+    pub fn layout_with_preview_bound(
+        schematic: &Schematic,
+        positions: &BTreeMap<String, Point>,
+        preview: Option<(&str, Point)>,
+        bound: &BTreeMap<String, StoredSymbol>,
+    ) -> Self {
+        let instances = layout_instances(schematic, positions, preview, bound);
         let (graphical_wires, graphical_warnings) =
             resolve_graphical_wires(&instances, schematic.wires());
         // Scene precedence (see the module docs): a resolved stored
@@ -1686,6 +1756,7 @@ fn layout_instances(
     schematic: &Schematic,
     positions: &BTreeMap<String, Point>,
     preview: Option<(&str, Point)>,
+    bound: &BTreeMap<String, StoredSymbol>,
 ) -> Vec<SceneInstance> {
     // `BTreeMap` iteration is instance-name order, which fixes the grid slots.
     schematic
@@ -1720,18 +1791,129 @@ fn layout_instances(
             };
             let master = instance.master().text();
             let orientation = schematic.orientation(instance.name());
+            let pins = layout_pins(instance.terminals(), rect, orientation);
+            let stored_shapes = bound
+                .get(instance.name())
+                .and_then(|symbol| stored_symbol_shapes(symbol, &pins, rect));
             SceneInstance {
                 name: instance.name().to_string(),
                 symbol: SymbolKind::of(&master),
                 master,
                 model: instance.model_or_value().to_string(),
                 rect,
-                pins: layout_pins(instance.terminals(), rect, orientation),
+                pins,
                 parameters: instance.parameters().clone(),
                 orientation,
+                stored_shapes,
             }
         })
         .collect()
+}
+
+/// Canvas shapes of one bound stored `symbol` inside the instance box
+/// `rect`, for the laid-out terminal `pins` (see the module docs):
+/// graphics in drawing order, then per pin its body segment and the
+/// orthogonal connector ending exactly at that pin's position — pin
+/// `i` of the symbol pairs with terminal `i` by the binding the caller
+/// proved, and with `pins[i]` by construction here, so the connector
+/// endpoint cannot drift from the wire attach point.
+///
+/// `None` (the caller then keeps the hardcoded glyph) when the symbol
+/// cannot render whole: a pin-count mismatch, no extent or a
+/// degenerate (zero-width or zero-height) extent to scale, a text
+/// graphic, or a diagonal line graphic (the gpui canvas paints only
+/// axis-aligned strokes; a diagonal would misrender there).
+#[inline(never)]
+fn stored_symbol_shapes(
+    symbol: &StoredSymbol,
+    pins: &[ScenePin],
+    rect: Rect,
+) -> Option<Vec<SymbolShape>> {
+    if symbol.pins().len() != pins.len() {
+        return None;
+    }
+    let bounds = symbol.bounds()?;
+    let (min_x, min_y) = bounds.min();
+    let (max_x, max_y) = bounds.max();
+    let (span_x, span_y) = (max_x - min_x, max_y - min_y);
+    if span_x <= 0 || span_y <= 0 {
+        return None;
+    }
+    let scale = (rect.width / span_x as f32).min(rect.height / span_y as f32);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    // Uniform fit, centred in the box; the stored +y axis flips onto
+    // the canvas (the largest stored y lands on the top inset).
+    let inset_x = rect.x + (rect.width - span_x as f32 * scale) / 2.0;
+    let inset_y = rect.y + (rect.height - span_y as f32 * scale) / 2.0;
+    let map = |x: i64, y: i64| {
+        Point::new(
+            inset_x + (x - min_x) as f32 * scale,
+            inset_y + (max_y - y) as f32 * scale,
+        )
+    };
+    let mut shapes = Vec::new();
+    for graphic in symbol.graphics() {
+        match graphic {
+            StoredShape::Line { a, b } => {
+                if a.0 != b.0 && a.1 != b.1 {
+                    return None;
+                }
+                shapes.push(SymbolShape::Line {
+                    from: map(a.0, a.1),
+                    to: map(b.0, b.1),
+                });
+            }
+            StoredShape::Rect { a, b, filled } => {
+                let first = map(a.0, a.1);
+                let second = map(b.0, b.1);
+                shapes.push(SymbolShape::Rect {
+                    rect: Rect::new(
+                        first.x.min(second.x),
+                        first.y.min(second.y),
+                        (second.x - first.x).abs(),
+                        (second.y - first.y).abs(),
+                    ),
+                    filled: *filled,
+                });
+            }
+            StoredShape::Circle { center, radius } => shapes.push(SymbolShape::Circle {
+                center: map(center.0, center.1),
+                radius: *radius as f32 * scale,
+            }),
+            StoredShape::Text { .. } => return None,
+        }
+    }
+    for (symbol_pin, pin) in symbol.pins().iter().zip(pins) {
+        let anchor = map(symbol_pin.anchor().0, symbol_pin.anchor().1);
+        let endpoint = map(symbol_pin.endpoint().0, symbol_pin.endpoint().1);
+        shapes.push(SymbolShape::Line {
+            from: anchor,
+            to: endpoint,
+        });
+        let terminal = pin.position();
+        if endpoint == terminal {
+            continue;
+        }
+        if endpoint.x == terminal.x || endpoint.y == terminal.y {
+            shapes.push(SymbolShape::Line {
+                from: endpoint,
+                to: terminal,
+            });
+        } else {
+            let elbow = Point::new(terminal.x, endpoint.y);
+            shapes.push(SymbolShape::Line {
+                from: endpoint,
+                to: elbow,
+            });
+            shapes.push(SymbolShape::Line {
+                from: elbow,
+                to: terminal,
+            });
+        }
+    }
+    Some(shapes)
 }
 
 /// Distributes pins on the left and right edges: even indices left, odd
@@ -2768,7 +2950,7 @@ fn scene_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use icstudio_schematic::{DeviceKind, Instance};
+    use icstudio_schematic::{DeviceKind, Instance, PinDirection, PinShape, SymbolPin};
 
     /// Two instances sharing `out` and `gnd`; `vdd` and `in` are single-pin.
     fn fixture() -> Schematic {
@@ -4382,7 +4564,7 @@ mod tests {
             for shape in &shapes {
                 let points: Vec<Point> = match shape {
                     SymbolShape::Line { from, to } => vec![*from, *to],
-                    SymbolShape::Rect { rect } => vec![
+                    SymbolShape::Rect { rect, .. } => vec![
                         Point::new(rect.x, rect.y),
                         Point::new(rect.right(), rect.bottom()),
                     ],
@@ -4481,5 +4663,236 @@ mod tests {
             "out"
         );
         assert_eq!(scene.instance("I1").expect("I1").pins()[1].terminal(), "0");
+    }
+
+    /// Stored symbol on a 640x288 extent (a filled rect, a circle, and
+    /// an axis-aligned line) with pins A/Y inside it. Scaled into the
+    /// 160x72 first grid slot the uniform scale is exactly 0.25 with
+    /// no inset, so every mapped coordinate below is exact.
+    fn stored_inv_symbol() -> StoredSymbol {
+        StoredSymbol::new("buscell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(StoredShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: true,
+            })
+            .expect("rect")
+            .with_shape(StoredShape::Circle {
+                center: (220, 44),
+                radius: 64,
+            })
+            .expect("circle")
+            .with_shape(StoredShape::Line {
+                a: (0, 0),
+                b: (440, 0),
+            })
+            .expect("line")
+    }
+
+    fn stored_inv_schematic() -> Schematic {
+        bus_schematic("stored", vec![subcircuit("X1", &["a", "y"])])
+    }
+
+    /// Every terminal point of `instance` is the `to` end of some
+    /// drawn line: the pin connector endpoint equals the terminal
+    /// point wires attach to.
+    fn assert_pin_connectors_end_at_terminals(instance: &SceneInstance) {
+        let shapes = instance.symbol_shapes();
+        for pin in instance.pins() {
+            assert!(
+                shapes.iter().any(|shape| matches!(
+                    shape,
+                    SymbolShape::Line { to, .. } if *to == pin.position()
+                )),
+                "pin {} terminal {:?} has no connector ending on it: {shapes:?}",
+                pin.index(),
+                pin.position(),
+            );
+        }
+    }
+
+    #[test]
+    fn bound_stored_symbol_replaces_glyph_at_scaled_coords() {
+        let schematic = stored_inv_schematic();
+        let bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("X1").expect("X1");
+        assert!(instance.uses_stored_symbol());
+        let shapes = instance.symbol_shapes();
+        // The filled rect maps onto the whole instance box and the
+        // circle scales by the same 0.25.
+        assert_eq!(
+            shapes[0],
+            SymbolShape::Rect {
+                rect: Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                filled: true,
+            }
+        );
+        assert!(shapes.contains(&SymbolShape::Circle {
+            center: Point::new(MARGIN + 80.0, MARGIN + 36.0),
+            radius: 16.0,
+        }));
+        // Pin A body: anchor (49,46) to endpoint (74,46) in canvas
+        // coordinates (box origin (24,24), scale 0.25, y flipped).
+        assert!(shapes.contains(&SymbolShape::Line {
+            from: Point::new(MARGIN + 25.0, MARGIN + 22.0),
+            to: Point::new(MARGIN + 50.0, MARGIN + 22.0),
+        }));
+        assert_pin_connectors_end_at_terminals(instance);
+        assert_ne!(
+            shapes,
+            symbol_shapes(SymbolKind::Subcircuit, instance.rect())
+        );
+
+        // No bound entry (and an empty bound map) is the historical
+        // glyph scene, byte-identical.
+        let unbound = SchematicScene::layout(&schematic);
+        let unbound_instance = unbound.instance("X1").expect("X1 unbound");
+        assert!(!unbound_instance.uses_stored_symbol());
+        assert_eq!(
+            unbound_instance.symbol_shapes(),
+            symbol_shapes(SymbolKind::Subcircuit, unbound_instance.rect())
+        );
+        assert_eq!(
+            SchematicScene::layout_with_bound_symbols(
+                &schematic,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            ),
+            unbound
+        );
+    }
+
+    #[test]
+    fn bound_primitive_symbol_replaces_glyph_and_connects() {
+        // The bound map is the caller's proof (the workbench binds a
+        // primitive against its PDK device); here the fixture is the
+        // entry that proof produces for a two-terminal resistor.
+        let schematic = Schematic::new("primstored")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["in", "out"]))
+            .expect("add R1");
+        let symbol = StoredSymbol::new("res")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("p", PinDirection::Passive, (0, 100), 100, PinShape::Line)
+                    .expect("p"),
+            )
+            .expect("add p")
+            .with_pin(
+                SymbolPin::new("n", PinDirection::Passive, (400, -100), 100, PinShape::Line)
+                    .expect("n"),
+            )
+            .expect("add n")
+            .with_shape(StoredShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: false,
+            })
+            .expect("rect");
+        let bound = BTreeMap::from([("R1".to_string(), symbol)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("R1").expect("R1");
+        assert!(instance.uses_stored_symbol());
+        assert_eq!(
+            instance.symbol_shapes()[0],
+            SymbolShape::Rect {
+                rect: instance.rect(),
+                filled: false,
+            }
+        );
+        assert_pin_connectors_end_at_terminals(instance);
+    }
+
+    #[test]
+    fn unrenderable_bound_symbols_fall_back_to_the_glyph() {
+        let schematic = stored_inv_schematic();
+        let glyph = symbol_shapes(
+            SymbolKind::Subcircuit,
+            Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+        );
+        let with_text = stored_inv_symbol()
+            .with_shape(StoredShape::Text {
+                position: (0, 0),
+                text: "hi".to_string(),
+            })
+            .expect("text");
+        let with_diagonal = stored_inv_symbol()
+            .with_shape(StoredShape::Line {
+                a: (0, 0),
+                b: (100, 100),
+            })
+            .expect("diagonal");
+        let wrong_pin_count = StoredSymbol::new("buscell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_pin(
+                SymbolPin::new("B", PinDirection::Input, (0, 0), 100, PinShape::Line).expect("B"),
+            )
+            .expect("add B")
+            .with_shape(StoredShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: true,
+            })
+            .expect("rect");
+        for (label, symbol) in [
+            ("text graphic", with_text),
+            ("diagonal line", with_diagonal),
+            ("pin-count mismatch", wrong_pin_count),
+        ] {
+            let bound = BTreeMap::from([("X1".to_string(), symbol)]);
+            let scene =
+                SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+            let instance = scene.instance("X1").expect("X1");
+            assert!(
+                !instance.uses_stored_symbol(),
+                "{label}: expected glyph fallback"
+            );
+            assert_eq!(instance.symbol_shapes(), glyph, "{label}");
+        }
+    }
+
+    #[test]
+    fn bound_stored_symbol_connectors_follow_rotated_terminals() {
+        // Existing orientation convention: body shapes keep their
+        // unrotated box geometry (as the glyphs do in
+        // `orientation_keeps_device_symbol_classification_and_shapes`)
+        // while pin anchors rotate — the stored connectors must still
+        // end exactly on the rotated terminal points.
+        let schematic = stored_inv_schematic()
+            .with_orientation("X1", Orientation::R90)
+            .expect("orientation X1");
+        let bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("X1").expect("X1");
+        assert_eq!(instance.orientation(), Orientation::R90);
+        assert!(instance.uses_stored_symbol());
+        assert_eq!(
+            instance.symbol_shapes()[0],
+            SymbolShape::Rect {
+                rect: Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                filled: true,
+            }
+        );
+        assert_pin_connectors_end_at_terminals(instance);
     }
 }

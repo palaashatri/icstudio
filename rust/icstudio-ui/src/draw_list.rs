@@ -480,12 +480,26 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
             }
         }
         for (index, shape) in instance.symbol_shapes().into_iter().enumerate() {
+            // A filled stored rect is a filled rectangle primitive; an
+            // outline rect (every hardcoded glyph) keeps the outline
+            // polyline below, byte-identical to before.
+            if let SymbolShape::Rect { rect, filled: true } = shape {
+                list.push(DrawPrimitive::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                    color: SCHEMATIC_SYMBOL_COLOR,
+                    label: format!("{} symbol {index} rect", instance.name()),
+                });
+                continue;
+            }
             let (points, label) = match shape {
                 SymbolShape::Line { from, to } => (
                     vec![(from.x, from.y), (to.x, to.y)],
                     format!("{} symbol {index} line", instance.name()),
                 ),
-                SymbolShape::Rect { rect } => (
+                SymbolShape::Rect { rect, .. } => (
                     vec![
                         (rect.x, rect.y),
                         (rect.right(), rect.y),
@@ -751,7 +765,9 @@ mod tests {
         Geometry, Instance as LayoutInstance, Layout, LayoutCell, LayoutShape, Rect as LayoutRect,
         Transform,
     };
-    use icstudio_schematic::{DeviceKind, Instance, Schematic};
+    use icstudio_schematic::{
+        DeviceKind, Instance, PinDirection, PinShape, Schematic, Symbol, SymbolPin, SymbolShape,
+    };
     use std::collections::BTreeMap;
 
     fn schematic_fixture() -> SchematicScene {
@@ -1120,6 +1136,42 @@ mod tests {
         let json = list.to_json();
         assert!(json.contains("\"label\":\"wire_0\""), "{json}");
         assert!(json.contains("\"text\":\"out\""), "{json}");
+    }
+
+    #[test]
+    fn bound_filled_stored_rect_paints_as_a_filled_primitive() {
+        let x1 = Instance::subcircuit("X1", "invcell", vec!["a".to_string(), "y".to_string()])
+            .expect("X1");
+        let schematic = Schematic::new("bound")
+            .expect("schematic")
+            .with_instance(x1)
+            .expect("add X1");
+        let symbol = Symbol::new("invcell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (0, 0), 100, PinShape::Line).expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (300, 200),
+                filled: true,
+            })
+            .expect("rect");
+        let bound = BTreeMap::from([("X1".to_string(), symbol)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let list = schematic_draw_list(&scene);
+        assert!(
+            list.primitives().iter().any(|primitive| {
+                matches!(primitive, DrawPrimitive::Rect { label, .. } if label == "X1 symbol 0 rect")
+            }),
+            "filled stored rect missing from draw list: {:?}",
+            list.primitives(),
+        );
     }
 
     fn label_position_x() -> f32 {
