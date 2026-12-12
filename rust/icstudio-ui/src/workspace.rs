@@ -648,10 +648,14 @@ pub struct WorkspaceFile {
     /// design), and it never enters the authoritative project model.
     /// It records which stored technology the user attached in the
     /// workbench session, drives the attached/(missing) indicator
-    /// there, and is consumed by exactly one path: DEF layout import
-    /// with a blank LEF field opens this stored technology in place
-    /// of a typed LEF path (a non-blank typed path wins, `oasis|gds`
-    /// import ignores it, and no engine consumes it). `None`
+    /// there, and is consumed by exactly two GUI paths: DEF layout
+    /// import with a blank LEF field opens this stored technology in
+    /// place of a typed LEF path (a non-blank typed path wins,
+    /// `oasis|gds` import ignores it), and the GUI routing actions
+    /// open it at route time to apply LEF preferred-direction and
+    /// CUT via-size overrides (no attachment routes legacy-identically;
+    /// attached-but-deleted is a named error routing nothing). No
+    /// DRC/display/engine consumer reads it. `None`
     /// (the field is absent or null in older files) means nothing is
     /// attached.
     pub attached_technology: Option<String>,

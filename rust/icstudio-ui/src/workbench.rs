@@ -35,9 +35,9 @@ use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
     DefDesign, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore, Geometry,
-    Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore, LayoutStoreError, LinkKind,
-    PreferredDirection, Rect as LayoutRect, RouterOptions, RoutingLayer, StoredExperiment,
-    TechnologyStore, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks,
+    Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore, LayoutStoreError, LefLibrary,
+    LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions, RoutingLayer,
+    StoredExperiment, TechnologyStore, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks,
     experiment_history_corners_descriptor, experiment_history_input_hash,
     experiment_history_montecarlo_descriptor, experiment_history_number,
     experiment_history_optimize_descriptor, experiment_history_sensitivity_descriptor,
@@ -936,7 +936,13 @@ fn route_all_summary(
 /// tree is rooted there), and "Route net" has always routed *on* the LSW
 /// active layer, so `layers[0]` is the active pair and the remaining
 /// layers follow in sorted order. Preferred directions alternate
-/// Horizontal/Vertical by stack index.
+/// Horizontal/Vertical by stack index in the stack this function
+/// returns; that alternation is the baseline the attached-technology
+/// LEF overrides replace per stack index (including index 0) when a
+/// technology is attached — see [`route_options_for_stack_with_lef`]
+/// and [`Workbench::route_selected_net`]. This derivation itself
+/// (membership, order, cap, active-first) is unchanged by any
+/// attachment.
 ///
 /// # Absent active layer (documented error)
 ///
@@ -1010,16 +1016,18 @@ fn routing_stack(layout: &Layout, active: (u16, u16)) -> Result<Vec<RoutingLayer
 /// these defaults therefore route byte-identically to the historical
 /// fixed-default behaviour. See [`route_options_for_stack_with`] for
 /// the typed-options form. Production routing always goes through
-/// the `_with` form with the stored session options, so this
-/// defaults wrapper exists for the tests that pin the historical
-/// behaviour.
+/// the `_with_lef` form with the stored session options (and the
+/// attached LEF library when one is attached), so this defaults
+/// wrapper exists for the tests that pin the historical behaviour.
 #[cfg(test)]
 fn route_options_for_stack(active: (u16, u16), stack: &[RoutingLayer]) -> RouterOptions {
     route_options_for_stack_with(active, stack, &RouteNetOptions::default())
 }
 
 /// Router options for one `stack` from [`routing_stack`], with `active`
-/// as the terminal layer and the typed Routing `options`.
+/// as the terminal layer and the typed Routing `options`, and no LEF
+/// library: exactly the historical behaviour (see
+/// [`route_options_for_stack_with_lef`] with a `None` library).
 ///
 /// A one-layer stack takes the legacy options exactly (empty `layers`,
 /// `vias: []`, `via_cost: 0`), so single-layer routing is
@@ -1034,24 +1042,82 @@ fn route_options_for_stack(active: (u16, u16), stack: &[RoutingLayer]) -> Router
 /// `max_ripup_iterations` is carried into the options verbatim for
 /// the batch router (see [`RouteNetOptions`] on why it cannot engage
 /// for the single probed net).
+#[cfg(test)]
 fn route_options_for_stack_with(
     active: (u16, u16),
     stack: &[RoutingLayer],
     options: &RouteNetOptions,
 ) -> RouterOptions {
-    let vias: Vec<ViaSpec> = stack
+    route_options_for_stack_with_lef(active, stack, options, None)
+}
+
+/// Router options for one `stack` from [`routing_stack`], with `active`
+/// as the terminal layer, the typed Routing `options`, and an
+/// optional attached-technology LEF `library` (the layer mappings and
+/// soft-preference / CUT-via-size evidence come from
+/// [`LefLibrary::preferred_directions_for_stack`] /
+/// [`LefLibrary::via_sizes_for_stack`]).
+///
+/// With `library: None` this is byte-identical to the historical
+/// builder above: preferred directions keep [`routing_stack`]'s
+/// alternation and each via's `size` is the synthesized typed width.
+/// With `Some(library)` only two things change, per stack position:
+///
+/// - a `Some` preferred-direction override replaces the alternation
+///   at that stack index, including index 0 (`stack[0]`); `None`
+///   keeps the alternation entry;
+/// - a `Some` via-size override (aligned with `stack.windows(2)`)
+///   replaces the synthesized via `size`; its `spacing` stays the
+///   typed clearance. `None` keeps the typed width as the size.
+///
+/// Stack membership, order, cap and active-first are whatever the
+/// caller derived with [`routing_stack`] and are not re-decided here;
+/// typed [`RouteNetOptions`] resolution (width, clearance, grid, via
+/// cost, rip-up) is likewise unchanged — only the two LEF-sourced
+/// fields above are overridden. The one-layer legacy mapping (empty
+/// `layers`, `vias: []`, `via_cost: 0`) is kept exactly, so a
+/// one-layer stack routes bit-identically with or without a library.
+fn route_options_for_stack_with_lef(
+    active: (u16, u16),
+    stack: &[RoutingLayer],
+    options: &RouteNetOptions,
+    library: Option<&LefLibrary>,
+) -> RouterOptions {
+    let pairs: Vec<(u16, u16)> = stack
+        .iter()
+        .map(|entry| (entry.layer, entry.datatype))
+        .collect();
+    let mut effective_stack = stack.to_vec();
+    let mut via_sizes: Vec<Option<i64>> = vec![None; stack.len().saturating_sub(1)];
+    if let Some(library) = library {
+        for (entry, direction) in effective_stack
+            .iter_mut()
+            .zip(library.preferred_directions_for_stack(&pairs))
+        {
+            if let Some(direction) = direction {
+                entry.preferred_direction = direction;
+            }
+        }
+        via_sizes = library.via_sizes_for_stack(&pairs);
+    }
+    let vias: Vec<ViaSpec> = effective_stack
         .windows(2)
-        .map(|pair| ViaSpec {
+        .enumerate()
+        .map(|(index, pair)| ViaSpec {
             from_layer: pair[0].layer,
             to_layer: pair[1].layer,
-            size: options.width,
+            size: via_sizes
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(options.width),
             spacing: options.clearance,
         })
         .collect();
     let (via_cost, layers) = if vias.is_empty() {
         (0, Vec::new())
     } else {
-        (options.via_cost, stack.to_vec())
+        (options.via_cost, effective_stack)
     };
     RouterOptions {
         layer: active.0,
@@ -7546,13 +7612,24 @@ pub struct Workbench {
     /// Project/workspace-session record only: attaching records the
     /// shown technology's name here and persists it through the
     /// existing workspace save flow; it is NOT a per-library or
-    /// per-cell attachment (that remains #29). Its one consumer is
-    /// DEF layout import with a blank LEF field, which opens this
-    /// stored technology in place of a typed LEF path (see
-    /// [`Workbench::import_layout`]); no engine consumes it, and
-    /// `oasis|gds` import ignores it. Seeded on workspace restore; cleared
-    /// only by attaching toggling the same shown technology off (see
-    /// [`Workbench::attach_technology`]) or by attaching a different
+    /// per-cell attachment (that remains #29). Its consumers are
+    /// precisely bounded to two GUI paths: DEF layout import with a
+    /// blank LEF field, which opens this stored technology in place
+    /// of a typed LEF path (see [`Workbench::import_layout`]; `oasis|gds`
+    /// import ignores it), and the GUI "Route net" / "Route all nets"
+    /// actions, which open it at route time through
+    /// [`Workbench::attached_lef_library`] and apply only its
+    /// preferred-direction and CUT-derived via-size overrides for
+    /// stack pairs that map by exact `(gds_layer, gds_datatype)` under
+    /// the LEF included-order numbering (see
+    /// [`Workbench::route_selected_net`]: no attachment routes
+    /// byte-identically to before, and an attached-but-deleted
+    /// technology is a named error that routes nothing rather than a
+    /// silent fallback). No DRC, display-resource or
+    /// simulation/engine consumer reads this record. Seeded on
+    /// workspace restore; cleared only by attaching toggling the same
+    /// shown technology off (see [`Workbench::attach_technology`]) or
+    /// by attaching a different
     /// shown technology in its place -- a name that later disappears
     /// from the store list renders as `(missing)` and is kept (no
     /// auto-detach).
@@ -11526,6 +11603,54 @@ impl Workbench {
         Ok(options)
     }
 
+    /// The LEF library of the canvas-attached technology, opened at
+    /// route time: `Ok(None)` when nothing is attached (the legacy
+    /// routing behaviour, byte-identical), `Ok(Some(library))` when
+    /// the session attachment
+    /// ([`Workbench::technology_attached`]) names a stored technology
+    /// that opens successfully, and a named `Err` when an attachment
+    /// is present but cannot be opened.
+    ///
+    /// The attachment source is the canvas session state, NOT a
+    /// re-read of the workspace file, so an attach/detach toggle in
+    /// this session takes effect immediately at the next route click
+    /// (the DEF-import fallback precedent in
+    /// [`Workbench::import_layout`]). The named technology is opened
+    /// fresh with [`TechnologyStore::open`] under the project root on
+    /// every call; callers load it once per route action, before any
+    /// net is routed. A blank attached name counts as no attachment,
+    /// mirroring the import fallback.
+    ///
+    /// An attached-but-deleted (or otherwise unopenable) technology
+    /// is the named error
+    /// `attached technology '<name>' cannot be opened for routing: …`
+    /// carrying the store's own named reason (for a deleted
+    /// technology, `unknown technology '<name>'`). Callers must
+    /// surface that error and route nothing: an attachment that no
+    /// longer opens never silently falls back to legacy routing.
+    /// With no project root open while a name is attached, the same
+    /// prefix names that precondition instead.
+    fn attached_lef_library(&self) -> Result<Option<LefLibrary>, String> {
+        let Some(name) = self
+            .technology_attached
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(root) = self.project_root.clone() else {
+            return Err(format!(
+                "attached technology '{name}' cannot be opened for routing: \
+                 no project root is open"
+            ));
+        };
+        TechnologyStore::open(&root, &name)
+            .map(Some)
+            .map_err(|error| {
+                format!("attached technology '{name}' cannot be opened for routing: {error}")
+            })
+    }
+
     /// Routes the probed net with the project maze router and commits the
     /// result as exactly one revision.
     ///
@@ -11571,6 +11696,24 @@ impl Workbench {
     /// still starts life on the active layer. Layers past the second are
     /// reached through the consecutive via pairs (see
     /// [`route_options_for_stack`]).
+    ///
+    /// # Attached-technology LEF overrides
+    ///
+    /// When a technology is attached in this session
+    /// (`technology_attached`), its LEF library is loaded once via
+    /// [`Workbench::attached_lef_library`] before the router runs and
+    /// consumed through [`route_options_for_stack_with_lef`]: a
+    /// `Some` preferred direction replaces [`routing_stack`]'s
+    /// alternation at that stack index (including `stack[0]`) and a
+    /// `Some` CUT via size replaces the synthesized via size (via
+    /// `spacing` stays the typed clearance). Stack
+    /// membership/order/cap/active-first and the typed
+    /// [`RouteNetOptions`] resolution are unchanged. With no
+    /// attachment the library is `None` and routing is byte-identical
+    /// to the legacy behaviour. An attached technology that no longer
+    /// opens is a named error recorded in `last_error` (the inspector
+    /// slot): nothing is routed and the layout revision is unchanged
+    /// — deleted-but-attached never falls back silently.
     ///
     /// Every segment is committed by one
     /// [`LayoutOperation::AddShapes`] through
@@ -11655,8 +11798,19 @@ impl Workbench {
             // here (nothing is committed). A one-layer stack yields the
             // legacy options exactly (see `route_options_for_stack_with`).
             let stack = routing_stack(layout, (layer, datatype))?;
-            let options =
-                route_options_for_stack_with((layer, datatype), &stack, &self.route_net_options);
+            // Attached-technology LEF overrides, loaded once at route
+            // time (session state, not a workspace-file re-read) and
+            // before the router runs: no attachment keeps the legacy
+            // options byte-identically, while an attached technology
+            // that no longer opens is the named error above and routes
+            // nothing (see `attached_lef_library`).
+            let attached_library = self.attached_lef_library()?;
+            let options = route_options_for_stack_with_lef(
+                (layer, datatype),
+                &stack,
+                &self.route_net_options,
+                attached_library.as_ref(),
+            );
             // Previously routed geometry already lives in the routing
             // cell, so it is an obstacle through the cell itself.
             //
@@ -11741,6 +11895,23 @@ impl Workbench {
     /// Previously committed geometry is a cell obstacle, never a
     /// victim. Terminals are projected onto `stack[0]` exactly as
     /// in single-net routing (see `route_selected_net`).
+    ///
+    /// # Attached-technology LEF overrides (whole-action pre-flight)
+    ///
+    /// The attached technology's LEF library is loaded ONCE per
+    /// action, through [`Workbench::attached_lef_library`], before
+    /// the one `route_nets` batch call routes any net, and consumed
+    /// through [`route_options_for_stack_with_lef`] exactly as in
+    /// single-net routing (direction overrides replace the alternation
+    /// per stack index including `stack[0]`; via-size overrides
+    /// replace the synthesized size while `spacing` stays the typed
+    /// clearance; stack derivation and typed [`RouteNetOptions`]
+    /// resolution are unchanged). With no attachment the batch is
+    /// byte-identical to before. An attached technology that no
+    /// longer opens is a whole-action pre-flight named error: recorded
+    /// in `last_error`, no net is routed (no partial batch is routed
+    /// and then failed), nothing is committed and the layout revision
+    /// is unchanged.
     ///
     /// # Commit and reporting
     ///
@@ -11861,8 +12032,19 @@ impl Workbench {
             }
 
             let stack = routing_stack(layout, (layer, datatype))?;
-            let options =
-                route_options_for_stack_with((layer, datatype), &stack, &self.route_net_options);
+            // Attached LEF library, loaded ONCE for the whole action
+            // and before the batch call below routes any net: a
+            // missing/unopenable attachment is this action's
+            // pre-flight named error (nothing routed or committed),
+            // never a partial batch followed by failure. No
+            // attachment keeps the legacy options byte-identically.
+            let attached_library = self.attached_lef_library()?;
+            let options = route_options_for_stack_with_lef(
+                (layer, datatype),
+                &stack,
+                &self.route_net_options,
+                attached_library.as_ref(),
+            );
             let nets: Vec<Vec<(i64, i64)>> = enumeration
                 .attempted
                 .iter()
@@ -20098,11 +20280,15 @@ impl Workbench {
     /// `technology-attached-label` indicator. It is a
     /// project/workspace-session record only -- explicitly NOT a
     /// per-library/per-cell attachment (that remains #29), it never
-    /// enters the authoritative project model, and no engine
-    /// (DRC/LVS/SPICE/PEX/router) consumes it. Its one consumer is
-    /// DEF layout import with a blank LEF field, which opens this
-    /// stored technology in place of a typed LEF path (see
-    /// [`Workbench::import_layout`]); `oasis|gds` import ignores it.
+    /// enters the authoritative project model, and no
+    /// DRC/LVS/SPICE/PEX/simulation engine consumes it. Its consumers
+    /// are precisely bounded to two GUI paths: DEF layout import
+    /// with a blank LEF field, which opens this stored technology in
+    /// place of a typed LEF path (see [`Workbench::import_layout`];
+    /// `oasis|gds` import ignores it), and the GUI routing actions,
+    /// which open it at route time for preferred-direction and
+    /// CUT via-size overrides only (see
+    /// [`Workbench::route_selected_net`]).
     /// The stored technology itself is not read again here: the name is
     /// the selection [`Workbench::show_technology`] remembered (as
     /// export/update trust their selection), so attaching a
@@ -20179,7 +20365,10 @@ impl Workbench {
     /// name is restored from the workspace file and persisted back
     /// through the workspace save flow. DEF layout import with a
     /// blank LEF field falls back to this name (see
-    /// [`Workbench::import_layout`]); nothing else consumes it.
+    /// [`Workbench::import_layout`]), and the GUI routing actions
+    /// open it at route time for LEF preferred-direction / via-size
+    /// overrides (see [`Workbench::route_selected_net`]); no
+    /// DRC/display/engine consumer reads it.
     pub fn attached_technology(&self) -> Option<&str> {
         self.technology_attached.as_deref()
     }
@@ -24061,11 +24250,15 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// window), and the stored bytes are canonical. Attachment is bound
 /// precisely to a workspace-session record: Attach records the shown
 /// technology's name in the workspace file (`attachedTechnology`),
-/// and that record's one consumer is DEF layout import with a blank
-/// LEF field, which opens the attached stored technology in place of
-/// a typed LEF path (see [`Workbench::import_layout`]). It is NOT a
+/// and that record's consumers are precisely bounded to DEF layout
+/// import with a blank LEF field, which opens the attached stored
+/// technology in place of a typed LEF path (see
+/// [`Workbench::import_layout`]), and the GUI routing actions, which
+/// apply its preferred-direction / CUT via-size overrides at route
+/// time (see [`Workbench::route_selected_net`]). It is NOT a
 /// per-library/per-cell attachment (that remains #29), it never
-/// enters the project model, and no engine consumes it.
+/// enters the project model, and no DRC/display/engine consumer
+/// reads it.
 ///
 /// Element ids: name input `technology-name-input`, Import button
 /// `technology-import-button` (imports the LEF library named in the
@@ -63893,6 +64086,546 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
         let (_on_disk, revision) = LayoutStore::open(root.path(), "routeall").expect("reopen");
         assert_eq!(revision, 1, "no commit without candidate nets");
+    }
+
+    // --- Attached-technology LEF routing overrides ---
+
+    /// LEF fixture for the attached-routing tests, in included-order
+    /// (convention) numbering with an interleaved CUT layer:
+    /// `metal1` ROUTING is pair (1, 0) declared `VERTICAL`, `via1`
+    /// CUT is pair (2, 1), and `metal2` ROUTING is pair (3, 2)
+    /// declared `HORIZONTAL` — both directions anti-alternation for a
+    /// [metal1, metal2] stack (the baseline alternation is
+    /// Horizontal, Vertical). `VIA12` carries a CUT rect of
+    /// 0.10 x 0.08 um at 1000 DBU/um, so the CUT-derived via size is
+    /// the known [`ROUTE_LEF_VIA_SIZE_DBU`] (well above the typed
+    /// default width of 20 DBU).
+    const ROUTE_LEF_OVERRIDES: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+END metal2
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.05 -0.04 0.05 0.04 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+    /// The CUT-derived via size of [`ROUTE_LEF_OVERRIDES`] in DBU:
+    /// the largest CUT-rect extent (0.10 um) at 1000 DBU/um.
+    const ROUTE_LEF_VIA_SIZE_DBU: i64 = 100;
+
+    /// Writes [`ROUTE_LEF_OVERRIDES`] as `design.lef` under the
+    /// project root and stores/shows/attaches it as `tech1` (the
+    /// DEF-fallback attach helper's route).
+    fn write_and_attach_route_lef(workbench: &mut Workbench, root: &TempRoot) {
+        std::fs::write(root.path().join("design.lef"), ROUTE_LEF_OVERRIDES)
+            .expect("write routing LEF fixture");
+        store_show_and_attach_tech1(workbench);
+    }
+
+    /// Diagonal routing fixture on the convention pairs: pads on
+    /// (3, 2) centred at (50, 50) and (450, 350), one far-away (1, 0)
+    /// shape so the active pair is present. With a zero via cost the
+    /// router switches layers at the bend, so the LEF directions
+    /// (1/0 Vertical, 3/2 Horizontal) are observable as pure vertical
+    /// wire on 1/0 and pure horizontal wire on 3/2, where the
+    /// baseline alternation would swap the two runs' layers.
+    fn route_layout_lef_diagonal() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(3, 2, 0, 0, 100, 100),
+                rectangle(3, 2, 400, 300, 500, 400),
+            ],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![rectangle(1, 0, 1000, 1000, 1100, 1100)],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Walled-active-layer fixture on arbitrary pairs: pads on `pad`
+    /// centred at (50, 50) and (450, 50), with the second pad boxed
+    /// in on the `active` layer only (walls in TOP), so routing must
+    /// hop through a via to the pad layer. The box is sized for a
+    /// 100-DBU via square at the boxed terminal: the square
+    /// (400..500, 0..100) keeps at least 60 DBU from every wall,
+    /// above the typed 20-DBU via spacing.
+    fn route_layout_walled_on(active: (u16, u16), pad: (u16, u16)) -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(pad.0, pad.1, 0, 0, 100, 100),
+                rectangle(pad.0, pad.1, 400, 0, 500, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(active.0, active.1, 320, 180, 580, 200),
+                rectangle(active.0, active.1, 320, -120, 580, -100),
+                rectangle(active.0, active.1, 320, -120, 340, 200),
+                rectangle(active.0, active.1, 560, -120, 580, 200),
+            ],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[test]
+    fn lef_route_overrides_replace_directions_and_via_sizes_in_options() {
+        let library = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse routing LEF fixture");
+        // The convention pairs under the helpers' included-order
+        // numbering, with anti-alternation directions and the known
+        // CUT size (the interleaved CUT layer is pair (2, 1)).
+        assert_eq!(
+            library.preferred_directions_for_stack(&[(1, 0), (3, 2)]),
+            vec![
+                Some(PreferredDirection::Vertical),
+                Some(PreferredDirection::Horizontal)
+            ]
+        );
+        assert_eq!(
+            library.via_sizes_for_stack(&[(1, 0), (3, 2)]),
+            vec![Some(ROUTE_LEF_VIA_SIZE_DBU)]
+        );
+
+        // Baseline alternation for the same stack order.
+        let stack = vec![
+            RoutingLayer {
+                layer: 1,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 3,
+                datatype: 2,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+        ];
+        let custom = RouteNetOptions {
+            width: 40,
+            clearance: 30,
+            grid: 25,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        let options = route_options_for_stack_with_lef((1, 0), &stack, &custom, Some(&library));
+        // Direction overrides replace the alternation at both
+        // indices, including stack[0]; the typed width/clearance/grid
+        // resolution is unchanged and the via spacing stays the
+        // typed clearance while its size is the LEF CUT size.
+        assert_eq!(
+            options
+                .layers
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![PreferredDirection::Vertical, PreferredDirection::Horizontal]
+        );
+        assert_eq!(
+            options.vias,
+            vec![ViaSpec {
+                from_layer: 1,
+                to_layer: 3,
+                size: ROUTE_LEF_VIA_SIZE_DBU,
+                spacing: 30,
+            }]
+        );
+        assert_eq!(options.width, 40, "typed width is not the via size");
+        assert_eq!(options.clearance, 30);
+        assert_eq!(options.grid, 25);
+        assert_eq!(options.via_cost, 7);
+
+        // No library is exactly the historical builder.
+        assert_eq!(
+            route_options_for_stack_with_lef((1, 0), &stack, &custom, None),
+            route_options_for_stack_with((1, 0), &stack, &custom)
+        );
+
+        // Foreign pairs map to no LEF evidence: the library changes
+        // nothing at all.
+        let foreign = vec![
+            RoutingLayer {
+                layer: 68,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 69,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+        ];
+        assert_eq!(
+            route_options_for_stack_with_lef((68, 20), &foreign, &custom, Some(&library)),
+            route_options_for_stack_with_lef((68, 20), &foreign, &custom, None)
+        );
+
+        // One layer stays on the legacy mapping with or without a
+        // library (empty layers/vias, zero via cost).
+        let single = vec![RoutingLayer {
+            layer: 1,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Horizontal,
+        }];
+        assert_eq!(
+            route_options_for_stack_with_lef((1, 0), &single, &custom, Some(&library)),
+            route_options_for_stack_with((1, 0), &single, &custom)
+        );
+    }
+
+    #[test]
+    fn attached_lef_library_distinguishes_absent_attached_and_deleted() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // Absent attachment: no library, the legacy signal.
+        assert_eq!(
+            workbench.attached_lef_library().expect("no attachment"),
+            None
+        );
+
+        // Stored + session-attached: the library opens at route time
+        // and carries the expected overrides.
+        let library = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        workbench.technology_attached = Some("tech1".to_string());
+        let opened = workbench
+            .attached_lef_library()
+            .expect("attached library opens")
+            .expect("attached library present");
+        assert_eq!(
+            opened.preferred_directions_for_stack(&[(1, 0), (3, 2)]),
+            vec![
+                Some(PreferredDirection::Vertical),
+                Some(PreferredDirection::Horizontal)
+            ]
+        );
+        assert_eq!(
+            opened.via_sizes_for_stack(&[(1, 0), (3, 2)]),
+            vec![Some(ROUTE_LEF_VIA_SIZE_DBU)]
+        );
+
+        // A blank name counts as no attachment (the import
+        // fallback's discipline).
+        workbench.technology_attached = Some("   ".to_string());
+        assert_eq!(
+            workbench.attached_lef_library().expect("blank attachment"),
+            None
+        );
+
+        // Attached but deleted from the store: the named error,
+        // carrying the store's `unknown technology` reason.
+        workbench.technology_attached = Some("tech1".to_string());
+        let stored_path =
+            TechnologyStore::path(root.path(), "tech1").expect("stored technology path");
+        std::fs::remove_file(&stored_path).expect("delete stored technology externally");
+        let error = workbench.attached_lef_library().unwrap_err();
+        assert!(
+            error.contains("attached technology 'tech1' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unknown technology 'tech1'"), "{error}");
+    }
+
+    #[test]
+    fn route_net_with_attached_lef_uses_cut_via_size_and_lef_directions() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        write_and_attach_route_lef(&mut workbench, &root);
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        // A free via makes the layer switch at the bend worthwhile;
+        // the LEF directions then force the vertical run onto 1/0
+        // and the horizontal run onto 3/2 (see the fixture docs).
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_selected_net()
+            .expect("route with LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        let mut vertical_on_active: i64 = 0;
+        let mut horizontal_on_second: i64 = 0;
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        for shape in routed {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_rectangles += 1;
+                    // The via square is the LEF CUT size, not the
+                    // typed width (20 DBU): both extents are 100.
+                    assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                    assert_ne!(rect.max_x - rect.min_x, ROUTE_WIDTH_DBU);
+                    // The square sits on the layer the transition
+                    // entered (the router grows the tree from the
+                    // second terminal, so this is the active layer).
+                    assert!(
+                        [(1, 0), (3, 2)].contains(&(shape.layer, shape.datatype)),
+                        "via on a stack layer: {shape:?}"
+                    );
+                }
+                Geometry::Path {
+                    points: segment,
+                    width,
+                } => {
+                    assert_eq!(*width, ROUTE_WIDTH_DBU, "wire width stays typed");
+                    points.extend(segment.iter().copied());
+                    for pair in segment.windows(2) {
+                        let dx = (pair[0].0 - pair[1].0).abs();
+                        let dy = (pair[0].1 - pair[1].1).abs();
+                        if (shape.layer, shape.datatype) == (1, 0) {
+                            // LEF-preferred Vertical on the active
+                            // layer: no horizontal travel there.
+                            assert_eq!(dx, 0, "active-layer run is vertical: {shape:?}");
+                            vertical_on_active += dy;
+                        } else if (shape.layer, shape.datatype) == (3, 2) {
+                            // LEF-preferred Horizontal on the second
+                            // layer: no vertical travel there.
+                            assert_eq!(dy, 0, "second-layer run is horizontal: {shape:?}");
+                            horizontal_on_second += dx;
+                        } else {
+                            panic!("routed shape on unexpected layer: {shape:?}");
+                        }
+                    }
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert_eq!(
+            via_rectangles, 2,
+            "a layer switch at each terminal end of the L: {routed:?}"
+        );
+        // LEF-preferred dominance: the whole 300-DBU rise is on the
+        // Vertical-preferred active layer and the whole 400-DBU run
+        // on the Horizontal-preferred second layer, meeting at the
+        // (450, 50) corner; the baseline alternation (Horizontal on
+        // 1/0, Vertical on 3/2) penalizes exactly these two runs and
+        // rewards their layer-swapped mirror image instead.
+        assert_eq!(vertical_on_active, 300, "points: {points:?}");
+        assert_eq!(horizontal_on_second, 400, "points: {points:?}");
+        assert!(points.contains(&(50, 50)), "first terminal: {points:?}");
+        assert!(points.contains(&(450, 350)), "second terminal: {points:?}");
+        assert!(points.contains(&(450, 50)), "the bend corner: {points:?}");
+    }
+
+    /// Routes the foreign-pair walled fixture (68/20 over 69/20,
+    /// neither of which maps to any LEF layer) with or without the
+    /// attached routing LEF, and returns the committed route shapes.
+    fn route_foreign_walled_segments(attached: bool) -> Vec<LayoutShape> {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_walled_on((68, 20), (69, 20)))
+            .expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        if attached {
+            write_and_attach_route_lef(&mut workbench, &root);
+        }
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((68, 20));
+        workbench
+            .route_selected_net()
+            .expect("route foreign fixture");
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        on_disk.cells["TOP"].shapes[4..].to_vec()
+    }
+
+    #[test]
+    fn route_net_with_attached_lef_on_foreign_pairs_matches_no_attachment() {
+        let without = route_foreign_walled_segments(false);
+        let with = route_foreign_walled_segments(true);
+        assert!(!without.is_empty(), "the no-attachment route committed");
+        // The route really hops layers (via rectangles exist), so
+        // the identity check covers via geometry too.
+        let mut via_rectangles = 0usize;
+        for shape in &without {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_WIDTH_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_WIDTH_DBU, "{shape:?}");
+            }
+        }
+        assert!(via_rectangles > 0, "foreign route uses vias: {without:?}");
+        assert_eq!(
+            with, without,
+            "foreign pairs take no LEF override: segments identical to no attachment"
+        );
+    }
+
+    #[test]
+    fn route_all_with_attached_lef_applies_the_cut_via_size() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_walled_on((1, 0), (3, 2)))
+            .expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        write_and_attach_route_lef(&mut workbench, &root);
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+
+        workbench
+            .route_all_nets()
+            .expect("route all with LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "the batch commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[4..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                // Spot-check: the batch via carries the LEF CUT size
+                // (100 DBU), not the typed width (20 DBU).
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+            }
+        }
+        assert!(
+            via_rectangles > 0,
+            "the batch route hops layers: {routed:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn route_net_attached_but_deleted_is_a_named_error_without_a_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_walled_on((1, 0), (3, 2)))
+            .expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        write_and_attach_route_lef(&mut workbench, &root);
+
+        // Externally delete the stored technology (the store has no
+        // delete; only filesystem tamper removes one): the
+        // attachment is kept and renders `(missing)`, exactly as in
+        // the DEF-import fallback tests.
+        let stored_path =
+            TechnologyStore::path(root.path(), "tech1").expect("stored technology path");
+        std::fs::remove_file(&stored_path).expect("delete stored technology externally");
+        workbench.refresh_stored();
+        assert_eq!(
+            workbench.attached_technology_label().as_deref(),
+            Some("attached: tech1 (missing)")
+        );
+
+        // The taller window: the Route-net click needs the headroom
+        // (see `route_net_commits_one_revision_detouring_the_obstacle`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            // The panel status still names the stack pairs only (no
+            // LEF claim), and the button is enabled: the attachment
+            // is consulted at route time, not as a panel gate.
+            let status = window
+                .find("layout-route-net-status")
+                .value()
+                .expect("route status")
+                .to_string();
+            assert!(
+                status.contains("route: layers 1/0 -> 3/2, vias allowed"),
+                "{status}"
+            );
+            assert_ne!(window.find("layout-route-net").disabled(), Some(true));
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("route error label")
+                .to_string();
+            assert!(
+                error.contains("attached technology 'tech1' cannot be opened for routing"),
+                "{error}"
+            );
+            assert!(error.contains("unknown technology 'tech1'"), "{error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1"),
+                "attached-but-deleted routes nothing and commits nothing"
+            );
+        })
+        .unwrap();
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "revision is unchanged after the failure");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            4,
+            "only the four walls; no route shapes were committed"
+        );
     }
 
     // --- Design system and direct manipulation ---
