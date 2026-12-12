@@ -430,7 +430,10 @@ impl Journal {
         let normalized = normalize_abs(root);
         let directory = journal_path(&normalized);
         std::fs::create_dir_all(&directory)?;
-        let _lock = commit_lock(&normalized)?;
+        let _lock = project_commit_lock(&normalized).map_err(|error| match error {
+            CommandError::Io(io_error) => io_error,
+            other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+        })?;
 
         // delete incomplete temporaries
         for entry in list_dir(&directory)? {
@@ -544,7 +547,7 @@ impl TransactionalProjectService {
         // Fail with the store's diagnostic before creating a lock file when
         // there is no project at all.
         ProjectStore::open(&self.root).map_err(CommandError::Store)?;
-        let _lock = commit_lock(&self.root).map_err(CommandError::Io)?;
+        let _lock = project_commit_lock(&self.root)?;
 
         // Re-read under the lock: another writer may have advanced the
         // authoritative snapshot since this service was opened.
@@ -677,7 +680,7 @@ impl TransactionalProjectService {
         // Fail with the store's diagnostic before creating a lock file
         // when there is no project at all (mirrors `commit`).
         ProjectStore::open(&self.root).map_err(CommandError::Store)?;
-        let _lock = commit_lock(&self.root).map_err(CommandError::Io)?;
+        let _lock = project_commit_lock(&self.root)?;
 
         // Step 1: registries first, before any write. A missing file
         // loads as empty; a malformed file is a named error.
@@ -873,37 +876,161 @@ fn journal_path(root: &Path) -> PathBuf {
 /// Name of the exclusive commit lock inside `.icstudio`.
 const COMMIT_LOCK_FILE: &str = "commit.lock";
 
-/// Acquires the exclusive commit lock of a project root.
-fn commit_lock(root: &Path) -> io::Result<FileLock> {
-    FileLock::acquire(root.join(STATE_DIRECTORY).join(COMMIT_LOCK_FILE))
-}
-
-/// Cross-process exclusive lock built from an atomically created lock file.
-///
-/// `std` exposes no portable file locking and the crates forbid `unsafe`, so
-/// the lock is a `create_new` sentinel: whoever creates it owns the critical
-/// section and removes it on drop. Contenders poll with a short sleep and give
-/// up after [`LOCK_TIMEOUT`].
-struct FileLock {
-    path: PathBuf,
-}
-
-/// How long a writer waits for the commit lock before reporting failure.
+/// How long a writer waits for the commit lock before reporting failure,
+/// and how old a lock file's mtime must be before it may be stolen (see
+/// [`project_commit_lock`]).
 const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Poll interval while waiting for the commit lock.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
-impl FileLock {
-    fn acquire(path: PathBuf) -> io::Result<Self> {
-        let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
+/// Acquires the exclusive project commit lock for `root`.
+///
+/// This is the lock used by the commit paths in this crate
+/// ([`TransactionalProjectService::commit`],
+/// [`TransactionalProjectService::commit_manager_operation`], and
+/// [`Journal::recover`]). Other writers of project state (the
+/// view-links and registry writers in the CLI, MCP, and GUI crates)
+/// should acquire the same lock through this helper before writing,
+/// so every writer serializes on one sentinel. Hold the returned
+/// [`ProjectCommitLock`] guard for the whole read-modify-write
+/// critical section; it releases the lock when dropped.
+///
+/// # Lock protocol
+///
+/// `std` exposes no portable file locking and the crates forbid
+/// `unsafe`, so the lock is a `create_new` sentinel file,
+/// `<root>/.icstudio/commit.lock` (`<root>` is normalized to an
+/// absolute path and the `.icstudio` directory is created if
+/// needed): whoever creates it owns the critical section.
+///
+/// * Content: on acquisition the file is written with the owner's
+///   diagnostic identity, one fact per line:
+///   `pid=<process id>` then `acquired=<unix seconds>.<9-digit
+///   nanoseconds>` (the acquisition time as a Unix timestamp, e.g.
+///   `pid=12345` / `acquired=1700000000.123456789`). The pid is for
+///   humans debugging a stuck project only: acquire never probes
+///   pid liveness (`kill(pid, 0)` and friends differ per platform
+///   and cannot distinguish a dead holder from a recycled pid).
+/// * Contention: a contender whose `create_new` fails because the
+///   file exists polls every 1 ms until a 30-second budget expires,
+///   then fails with the existing timeout error
+///   (`timed out waiting for lock <path> (last error: <error>)`,
+///   wrapped as [`CommandError::Io`]).
+/// * Stale steal: on each poll a contender also stats the file's
+///   mtime. If the file is older than the same 30-second budget
+///   (`age > 30s`; a mtime in the future from clock skew is never
+///   stale), the contender steals the lock: it removes the file and
+///   retries `create_new`. A crashed holder therefore bricks
+///   commits for at most ~30 s instead of forever. Stealing is by
+///   mtime age only, never by pid. Legacy lock files left by
+///   crashed old binaries are *empty* (no pid/timestamp content);
+///   acquire never parses the content, so an empty file is treated
+///   exactly like any other lock file and becomes stealable by the
+///   same age rule.
+/// * Steal race bound: two stealers can both observe the same stale
+///   file and both remove it; their `create_new` retries then
+///   arbitrate and the loser re-enters the poll loop against the
+///   winner's fresh lock. A residual narrow race remains: a stealer
+///   whose remove lands *after* another stealer's `create_new`
+///   deletes that fresh lock and takes over. The window is the gap
+///   between the first stealer's remove and its `create_new`, and
+///   stealing only happens against a lock already presumed dead
+///   (older than 30 s), so the bound is accepted for this
+///   sentinel protocol.
+/// * Release: dropping the guard removes the lock file only if its
+///   current content still equals the content this guard wrote
+///   (compare-then-remove), so a displaced holder that wakes up
+///   after its lock was stolen does not delete the stealer's fresh
+///   lock. The compare and the remove are not atomic together, so
+///   a steal landing exactly between them can still lose the new
+///   lock; that microsecond window is the documented bound.
+pub fn project_commit_lock(root: &Path) -> Result<ProjectCommitLock, CommandError> {
+    commit_lock_with_timeouts(&normalize_abs(root), LOCK_TIMEOUT, LOCK_TIMEOUT)
+        .map_err(CommandError::Io)
+}
+
+/// Test seam behind [`project_commit_lock`]: like the public helper,
+/// but the poll budget (`poll_timeout`, after which acquisition
+/// fails with the timeout error) and the stale threshold
+/// (`steal_after`, the mtime age a lock file must exceed to be
+/// stolen) are parameters instead of the production 30 s constant.
+///
+/// `std` cannot backdate a file's mtime, so tests cannot manufacture
+/// a genuinely 30 s-old lock file quickly. They instead pre-create
+/// a lock file and call this seam with `steal_after =
+/// Duration::ZERO` (steal any existing lock file immediately,
+/// regardless of age: the zero threshold disables the age guard)
+/// to stand in for "age greater than the threshold", or with a
+/// large `steal_after` and a small `poll_timeout` to stand in for a
+/// fresh lock that must not be stolen and must fail fast. The
+/// production wrapper always passes [`LOCK_TIMEOUT`] for both.
+fn commit_lock_with_timeouts(
+    root: &Path,
+    poll_timeout: std::time::Duration,
+    steal_after: std::time::Duration,
+) -> io::Result<ProjectCommitLock> {
+    let directory = root.join(STATE_DIRECTORY);
+    std::fs::create_dir_all(&directory)?;
+    ProjectCommitLock::acquire_with_timeouts(
+        directory.join(COMMIT_LOCK_FILE),
+        poll_timeout,
+        steal_after,
+    )
+}
+
+/// Exclusive project commit lock guard. See [`project_commit_lock`]
+/// for the lock protocol. The lock file is removed on drop if its
+/// content still matches what this guard wrote.
+#[derive(Debug)]
+pub struct ProjectCommitLock {
+    path: PathBuf,
+    content: String,
+}
+
+impl ProjectCommitLock {
+    /// Path of the `commit.lock` sentinel this guard owns.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn acquire_with_timeouts(
+        path: PathBuf,
+        poll_timeout: std::time::Duration,
+        steal_after: std::time::Duration,
+    ) -> io::Result<Self> {
+        use std::io::Write;
+
+        let deadline = std::time::Instant::now() + poll_timeout;
         loop {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(FileLock { path }),
+                Ok(mut file) => {
+                    let content = lock_file_content();
+                    if let Err(error) = file
+                        .write_all(content.as_bytes())
+                        .and_then(|()| file.flush())
+                    {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(error);
+                    }
+                    return Ok(ProjectCommitLock { path, content });
+                }
                 Err(error) if lock_is_contended(&error) => {
+                    // Steal check first, so a lock that crosses the
+                    // stale threshold on the poll where the deadline
+                    // also expires is stolen rather than timed out.
+                    if lock_is_stale(&path, steal_after) {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => continue,
+                            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     if std::time::Instant::now() >= deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
@@ -921,6 +1048,44 @@ impl FileLock {
     }
 }
 
+/// Content written to the lock file on acquisition: owner pid and
+/// acquisition time as a Unix timestamp (seconds and nanoseconds),
+/// one per line. Diagnostic only; see [`project_commit_lock`].
+fn lock_file_content() -> String {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "pid={}\nacquired={}.{:09}\n",
+        std::process::id(),
+        elapsed.as_secs(),
+        elapsed.subsec_nanos()
+    )
+}
+
+/// Whether an existing lock file at `path` is stale under
+/// `steal_after`: its mtime age exceeds the threshold. A zero
+/// threshold steals any existing lock file regardless of age (test
+/// seam; production never passes zero). A missing file, an
+/// unstatable mtime, or a mtime in the future (clock skew) is never
+/// stale. The file content is never inspected, so legacy empty
+/// lock files are handled exactly like written ones.
+fn lock_is_stale(path: &Path, steal_after: std::time::Duration) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if steal_after.is_zero() {
+        return true;
+    }
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age > steal_after,
+        Err(_) => false,
+    }
+}
+
 /// Whether a failed `create_new` on the lock file means another writer holds,
 /// or is just releasing, the lock.
 ///
@@ -934,9 +1099,17 @@ fn lock_is_contended(error: &io::Error) -> bool {
         || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
 }
 
-impl Drop for FileLock {
+impl Drop for ProjectCommitLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Compare-then-remove (see the release bound in
+        // `project_commit_lock`): only remove the sentinel if it
+        // still carries this guard's content, so a holder displaced
+        // by a stale steal cannot delete the stealer's fresh lock.
+        if let Ok(current) = std::fs::read_to_string(&self.path)
+            && current == self.content
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1007,4 +1180,226 @@ fn normalize_abs(root: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "icstudio-command-lock-{tag}-{}-{unique}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join(STATE_DIRECTORY)).unwrap();
+        dir
+    }
+
+    fn lock_path(root: &Path) -> PathBuf {
+        root.join(STATE_DIRECTORY).join(COMMIT_LOCK_FILE)
+    }
+
+    fn precreate_lock(root: &Path, content: &str) -> PathBuf {
+        let path = lock_path(root);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn expected_pid_line() -> String {
+        format!("pid={}", std::process::id())
+    }
+
+    #[test]
+    fn acquire_writes_pid_and_timestamp_and_release_removes() {
+        let root = tmpdir("content");
+        let path = lock_path(&root);
+        let guard =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::from_secs(30))
+                .unwrap();
+        assert_eq!(guard.path(), path.as_path());
+        assert!(path.exists());
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some(expected_pid_line().as_str()));
+        let acquired = lines.next().unwrap_or_default();
+        let timestamp = acquired
+            .strip_prefix("acquired=")
+            .unwrap_or_else(|| panic!("second line must be a timestamp: {acquired:?}"));
+        let (seconds, nanos) = timestamp
+            .split_once('.')
+            .unwrap_or_else(|| panic!("acquired must be <secs>.<nanos>: {timestamp:?}"));
+        assert!(
+            !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit()),
+            "{timestamp:?}"
+        );
+        assert_eq!(nanos.len(), 9, "{timestamp:?}");
+        assert!(nanos.bytes().all(|b| b.is_ascii_digit()), "{timestamp:?}");
+
+        drop(guard);
+        assert!(!path.exists(), "release must remove our lock file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_lock_is_not_stolen_and_second_acquirer_times_out() {
+        let root = tmpdir("fresh");
+        let path = lock_path(&root);
+        let holder =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::from_secs(30))
+                .unwrap();
+        let holder_content = std::fs::read_to_string(&path).unwrap();
+
+        // A fresh lock (age far below the 60 s steal threshold) must
+        // not be stolen: the contender fails fast on its small poll
+        // budget with the preserved timeout wording, and the
+        // holder's file is untouched.
+        let error =
+            commit_lock_with_timeouts(&root, Duration::from_millis(50), Duration::from_secs(60))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!("timed out waiting for lock {}", path.display())),
+            "{message}"
+        );
+        assert!(message.contains("(last error: "), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            holder_content,
+            "fresh lock must not be stolen or rewritten"
+        );
+
+        // After the holder releases, the same contender parameters
+        // acquire immediately.
+        drop(holder);
+        assert!(!path.exists());
+        let _contender =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::from_secs(60))
+                .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_lock_is_stolen_with_zero_steal_after_seam() {
+        let root = tmpdir("stale");
+        // A crashed holder's leftovers: pid content from a dead
+        // process. std cannot backdate the mtime to a real 30 s age,
+        // so the zero steal threshold stands in for age > threshold.
+        let path = precreate_lock(&root, "pid=999999\nacquired=0.000000000\n");
+
+        let guard =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::ZERO).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(content, "pid=999999\nacquired=0.000000000\n");
+        assert!(
+            content.starts_with(&format!("{}\n", expected_pid_line())),
+            "{content:?}"
+        );
+
+        drop(guard);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_empty_lock_is_stealable_by_age() {
+        let root = tmpdir("legacy-empty");
+        // Old binaries left an empty sentinel behind on crash. The
+        // zero steal threshold stands in for its mtime age exceeding
+        // the production threshold; acquire must tolerate the empty
+        // content (it never parses it) and steal the file.
+        let path = precreate_lock(&root, "");
+
+        let guard =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::ZERO).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.starts_with(&format!("{}\n", expected_pid_line())),
+            "{content:?}"
+        );
+
+        drop(guard);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_empty_fresh_lock_is_not_stolen() {
+        let root = tmpdir("legacy-fresh");
+        let path = precreate_lock(&root, "");
+
+        // Empty content gets no special treatment: with a young age
+        // relative to a 60 s threshold it is a live lock, so the
+        // contender times out fast and the empty file remains.
+        let error =
+            commit_lock_with_timeouts(&root, Duration::from_millis(50), Duration::from_secs(60))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn displaced_holder_release_does_not_remove_stealers_lock() {
+        let root = tmpdir("displaced");
+        let path = lock_path(&root);
+        let holder =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::from_secs(30))
+                .unwrap();
+
+        // Steal the holder's lock out from under it (zero threshold
+        // stands in for the holder having crashed 30 s ago).
+        let stealer =
+            commit_lock_with_timeouts(&root, Duration::from_secs(5), Duration::ZERO).unwrap();
+        let stealer_content = std::fs::read_to_string(&path).unwrap();
+
+        // The displaced holder's drop must leave the stealer's lock
+        // in place; the stealer's own drop then removes it.
+        drop(holder);
+        assert!(
+            path.exists(),
+            "displaced holder must not remove the new lock"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stealer_content);
+
+        drop(stealer);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn public_helper_acquires_writes_content_and_releases() {
+        let root = tmpdir("public");
+        let path = lock_path(&normalize_abs(&root));
+
+        let guard = project_commit_lock(&root).unwrap();
+        assert_eq!(guard.path(), path.as_path());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.starts_with(&format!("{}\n", expected_pid_line())),
+            "{content:?}"
+        );
+
+        drop(guard);
+        assert!(!path.exists());
+
+        // Reacquiring after release succeeds (no stale file left).
+        let _again = project_commit_lock(&root).unwrap();
+        assert!(path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
