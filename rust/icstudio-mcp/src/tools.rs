@@ -32,8 +32,8 @@ use icstudio_spice::{
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SimulationSummary, SolverKind, Sparams, VerilogAModule,
     ac_node_magnitude, dc_endpoint_node_voltage, device_model_package, device_package,
-    hb_endpoint_node_voltage, load_circuit, mosfet_model, noise_node_density, parse_spice_value,
-    parse_verilog_a, pss_endpoint_node_voltage,
+    hb_endpoint_node_voltage, load_circuit, mosfet_model, noise_node_density,
+    pac_k0_node_magnitude, parse_spice_value, parse_verilog_a, pss_endpoint_node_voltage,
     run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
     tran_endpoint_node_voltage,
@@ -1748,6 +1748,20 @@ impl McpServer {
     /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
     /// `-32602` mutually exclusive naming both modes (driven wording
     /// first), and `noiseFreq` is a finite positive number of hertz.
+    /// Any PSS/HB/DC/Tran/AC/Noise key together with any PAC key
+    /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`,
+    /// or `pacInputSource` alone) is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the five
+    /// required PAC keys are all-or-none (any one present without all
+    /// five -- `pacInputSource` alone counts as present -- is refused
+    /// naming the first present and first missing key),
+    /// `pacPeriod`/`pacStartFrequency`/`pacStopFrequency` are finite
+    /// positive numbers, `pacHarmonics` is an integer in 1..=10,
+    /// `pacPoints` is an integer in 1..=64, the optional
+    /// `pacInputSource` must be a string (absent, empty, or
+    /// whitespace-only selects the core default first independent
+    /// source), and `pacStopFrequency` must be at least
+    /// `pacStartFrequency`.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -1758,12 +1772,14 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`), or for Noise [`noise_node_density`] (the
-    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// `acFreq`), for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
+    /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
+    /// magnitude at `pacStartFrequency`, the first input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, and `noiseFreq`), every run is the
+    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -2378,6 +2394,20 @@ impl McpServer {
     /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
     /// `-32602` mutually exclusive naming both modes (driven wording
     /// first), and `noiseFreq` is a finite positive number of hertz.
+    /// Any PSS/HB/DC/Tran/AC/Noise key together with any PAC key
+    /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`,
+    /// or `pacInputSource` alone) is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the five
+    /// required PAC keys are all-or-none (any one present without all
+    /// five -- `pacInputSource` alone counts as present -- is refused
+    /// naming the first present and first missing key),
+    /// `pacPeriod`/`pacStartFrequency`/`pacStopFrequency` are finite
+    /// positive numbers, `pacHarmonics` is an integer in 1..=10,
+    /// `pacPoints` is an integer in 1..=64, the optional
+    /// `pacInputSource` must be a string (absent, empty, or
+    /// whitespace-only selects the core default first independent
+    /// source), and `pacStopFrequency` must be at least
+    /// `pacStartFrequency`.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2388,12 +2418,14 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`), or for Noise [`noise_node_density`] (the
-    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// `acFreq`), for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
+    /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
+    /// magnitude at `pacStartFrequency`, the first input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, and `noiseFreq`), every run is the
+    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -2989,6 +3021,20 @@ impl McpServer {
     /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
     /// `-32602` mutually exclusive naming both modes (driven wording
     /// first), and `noiseFreq` is a finite positive number of hertz.
+    /// Any PSS/HB/DC/Tran/AC/Noise key together with any PAC key
+    /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`,
+    /// or `pacInputSource` alone) is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the five
+    /// required PAC keys are all-or-none (any one present without all
+    /// five -- `pacInputSource` alone counts as present -- is refused
+    /// naming the first present and first missing key),
+    /// `pacPeriod`/`pacStartFrequency`/`pacStopFrequency` are finite
+    /// positive numbers, `pacHarmonics` is an integer in 1..=10,
+    /// `pacPoints` is an integer in 1..=64, the optional
+    /// `pacInputSource` must be a string (absent, empty, or
+    /// whitespace-only selects the core default first independent
+    /// source), and `pacStopFrequency` must be at least
+    /// `pacStartFrequency`.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2999,12 +3045,14 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`), or for Noise [`noise_node_density`] (the
-    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// `acFreq`), for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
+    /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
+    /// magnitude at `pacStartFrequency`, the first input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, and `noiseFreq`), every run is the
+    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -3620,6 +3668,20 @@ impl McpServer {
     /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
     /// `-32602` mutually exclusive naming both modes (driven wording
     /// first), and `noiseFreq` is a finite positive number of hertz.
+    /// Any PSS/HB/DC/Tran/AC/Noise key together with any PAC key
+    /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`,
+    /// or `pacInputSource` alone) is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the five
+    /// required PAC keys are all-or-none (any one present without all
+    /// five -- `pacInputSource` alone counts as present -- is refused
+    /// naming the first present and first missing key),
+    /// `pacPeriod`/`pacStartFrequency`/`pacStopFrequency` are finite
+    /// positive numbers, `pacHarmonics` is an integer in 1..=10,
+    /// `pacPoints` is an integer in 1..=64, the optional
+    /// `pacInputSource` must be a string (absent, empty, or
+    /// whitespace-only selects the core default first independent
+    /// source), and `pacStopFrequency` must be at least
+    /// `pacStartFrequency`.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3630,12 +3692,14 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`), or for Noise [`noise_node_density`] (the
-    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// `acFreq`), for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
+    /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
+    /// magnitude at `pacStartFrequency`, the first input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, and `noiseFreq`), every run is the
+    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -4293,6 +4357,20 @@ impl McpServer {
     /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
     /// `-32602` mutually exclusive naming both modes (driven wording
     /// first), and `noiseFreq` is a finite positive number of hertz.
+    /// Any PSS/HB/DC/Tran/AC/Noise key together with any PAC key
+    /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`,
+    /// or `pacInputSource` alone) is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the five
+    /// required PAC keys are all-or-none (any one present without all
+    /// five -- `pacInputSource` alone counts as present -- is refused
+    /// naming the first present and first missing key),
+    /// `pacPeriod`/`pacStartFrequency`/`pacStopFrequency` are finite
+    /// positive numbers, `pacHarmonics` is an integer in 1..=10,
+    /// `pacPoints` is an integer in 1..=64, the optional
+    /// `pacInputSource` must be a string (absent, empty, or
+    /// whitespace-only selects the core default first independent
+    /// source), and `pacStopFrequency` must be at least
+    /// `pacStartFrequency`.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -4303,12 +4381,14 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`), or for Noise [`noise_node_density`] (the
-    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// `acFreq`), for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
+    /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
+    /// magnitude at `pacStartFrequency`, the first input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, and `noiseFreq`), every run is the
+    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -6928,6 +7008,72 @@ pub(crate) const EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION: &str = "'acFreq'/'noiseFr
     mutually exclusive; acFreq and noiseFreq must not be \
     given together";
 
+/// The driven-PSS/PAC both-modes refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's PAC check
+/// (`experiment_validate_optional_pac` in `icstudio-project`):
+/// the driven pair and any PAC key (the five required keys or
+/// `pacInputSource`) are mutually exclusive, naming both modes
+/// (driven wording first).
+pub(crate) const EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pacPeriod' are \
+    mutually exclusive; pssPeriod/pssTimeStep and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
+/// The autonomous-PSS/PAC both-modes refusal, verbatim from the
+/// project validator's PAC check (the autonomous analog of
+/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the autonomous pair and
+/// any PAC key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'pacPeriod' \
+    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
+/// The HB/PAC both-modes refusal, verbatim from the project
+/// validator's PAC check (the HB analog of
+/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the HB pair and any PAC
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'pacPeriod' are \
+    mutually exclusive; hbPeriod/hbHarmonics and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
+/// The DC-quad/PAC both-modes refusal, verbatim from the project
+/// validator's PAC check (the DC analog of
+/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the DC quad and any PAC
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION: &str = "'dcSource'/'pacPeriod' are \
+    mutually exclusive; dcSource/dcStart/dcStop/dcStep and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
+/// The Tran-pair/PAC both-modes refusal, verbatim from the project
+/// validator's PAC check (the Tran analog of
+/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the Tran pair and any
+/// PAC key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION: &str = "'tranStop'/'pacPeriod' are \
+    mutually exclusive; tranStop/tranStep and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
+/// The AC/PAC both-modes refusal, verbatim from the project
+/// validator's PAC check (the AC analog of
+/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): `acFreq` and any PAC
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION: &str = "'acFreq'/'pacPeriod' are \
+    mutually exclusive; acFreq and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
+/// The Noise/PAC both-modes refusal, verbatim from the project
+/// validator's PAC check (the Noise analog of
+/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): `noiseFreq` and any PAC
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pacPeriod' are \
+    mutually exclusive; noiseFreq and \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
+    given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -6977,11 +7123,14 @@ fn pss_autonomous_steps_per_period(
 /// swept from `dcStart` to `dcStop`), or the transient pair
 /// (`tranStop`/`tranStep`, a fixed-step transient to `tranStop` in
 /// `tranStep` increments), the single-frequency AC argument
-/// (`acFreq`, the node voltage magnitude at that one frequency), or
-/// the single-frequency noise argument (`noiseFreq`, the
+/// (`acFreq`, the node voltage magnitude at that one frequency), the
+/// single-frequency noise argument (`noiseFreq`, the
 /// output-referred noise density in V/sqrt(Hz) at that one
-/// frequency).
-/// All seven are mutually
+/// frequency), or the periodic-AC group
+/// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`
+/// required together, with the optional `pacInputSource`, measuring
+/// the `k = 0` sideband magnitude at the first input frequency).
+/// All eight are mutually
 /// exclusive by construction ([`optional_experiment_pss`] refuses any
 /// two together), so one enum value carries whichever is present.
 #[derive(Debug, Clone, PartialEq)]
@@ -7063,6 +7212,35 @@ enum ExperimentPss {
         /// Frequency in hertz (`noiseFreq`), finite and positive.
         freq: f64,
     },
+    /// Periodic AC (PAC): the `k = 0` sideband magnitude at the
+    /// measure node at the first input frequency (`start`, in hertz;
+    /// [`pac_k0_node_magnitude`]), about the harmonic-balance
+    /// trajectory at the LO `period` (seconds, finite and positive)
+    /// truncated to `harmonics` sidebands each way (1..=10). The five
+    /// required keys are given together; `input_source` is the
+    /// caller's schematic instance name (or its bound element name),
+    /// kept exactly as typed and resolved per evaluation (see
+    /// `bound_experiment_analysis`), with an absent, empty, or
+    /// whitespace-only `pacInputSource` selecting the core default
+    /// (the first independent source, filled in by the core
+    /// `resolve`).
+    Pac {
+        /// LO period in seconds (`pacPeriod`), finite and positive.
+        period: f64,
+        /// Retained sidebands each way (`pacHarmonics`), 1..=10.
+        harmonics: usize,
+        /// Input source instance/bound name (`pacInputSource`), or
+        /// the empty string for the core default.
+        input_source: String,
+        /// First input frequency in hertz (`pacStartFrequency`),
+        /// finite and positive; the measure is taken here.
+        start: f64,
+        /// Last input frequency in hertz (`pacStopFrequency`),
+        /// finite and positive, at least `start`.
+        stop: f64,
+        /// Input-frequency points (`pacPoints`), 1..=64.
+        points: usize,
+    },
 }
 
 /// Reads the paired optional periodic-measure arguments of the
@@ -7132,8 +7310,30 @@ enum ExperimentPss {
 /// `noiseFreq` value; then `noiseFreq` as a finite positive number
 /// ([`required_positive_finite_number`], mirroring the core noise
 /// frequency bounds in `ac_frequencies`, with no frequency cap),
-/// mirroring the project validator's Noise check exactly. Callers
-/// validate this before the active-project check, exactly like
+/// mirroring the project validator's Noise check exactly. Finally
+/// the periodic-AC group: any PAC key (`pacPeriod`, `pacHarmonics`,
+/// `pacStartFrequency`, `pacStopFrequency`, `pacPoints`, or the
+/// optional `pacInputSource`) with any driven key (driven wording
+/// first), autonomous key, HB key, DC key, Tran key, AC key, or
+/// `noiseFreq` is refused naming both modes
+/// ([`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`] and analogs), before the
+/// PAC grouping or any PAC value; then the five required keys are
+/// all-or-none (the first present key -- `pacInputSource` alone
+/// counting as present and naming itself -- requires the first
+/// missing required key, in
+/// `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`
+/// order); then `pacPeriod`, `pacStartFrequency`, and
+/// `pacStopFrequency` as finite positive numbers
+/// ([`required_positive_finite_number`]), `pacHarmonics` as a bounded
+/// integer 1..=10 ([`required_hb_harmonics_for`]), and `pacPoints` as
+/// a bounded integer 1..=64 ([`required_bounded_integer_for`]); then
+/// the optional `pacInputSource` as a string (any string, including
+/// empty or whitespace-only, is accepted and kept exactly as typed;
+/// absent, empty, or whitespace-only selects the core default first
+/// independent source at run time); then the progression
+/// bound `pacStopFrequency >= pacStartFrequency` (the validator's
+/// wording), mirroring the project validator's PAC check exactly.
+/// Callers validate this before the active-project check, exactly like
 /// `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
     let driven = match (object.get("pssPeriod"), object.get("pssTimeStep")) {
@@ -7456,7 +7656,110 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     } else {
         None
     };
-    Ok(noise_values
+    // The PAC mutual exclusions, mirroring the project validator's
+    // PAC check (`experiment_validate_optional_pac_keys`, which runs
+    // immediately after the Noise check): any PAC key -- the five
+    // required keys or the optional `pacInputSource` alone -- together
+    // with any key of a mode validated above is refused naming both
+    // modes, driven wording first, before the PAC grouping or any PAC
+    // value. A present prior mode that was invalid already refused
+    // above (its pairing/values stage), so validated-value presence
+    // here is exactly the prior mode's presence.
+    let pac_keys = [
+        ("pacPeriod", object.get("pacPeriod")),
+        ("pacHarmonics", object.get("pacHarmonics")),
+        ("pacStartFrequency", object.get("pacStartFrequency")),
+        ("pacStopFrequency", object.get("pacStopFrequency")),
+        ("pacPoints", object.get("pacPoints")),
+        ("pacInputSource", object.get("pacInputSource")),
+    ];
+    let pac_present = pac_keys.iter().any(|(_, value)| value.is_some());
+    if pac_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    if pac_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    if pac_present && hb_values.is_some() {
+        return Err(EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    if pac_present && dc_values.is_some() {
+        return Err(EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    if pac_present && tran_values.is_some() {
+        return Err(EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    if pac_present && ac_values.is_some() {
+        return Err(EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    if pac_present && noise_values.is_some() {
+        return Err(EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION.to_string());
+    }
+    let pac_values = if pac_present {
+        // The five required keys are all-or-none; `pacInputSource`
+        // alone still counts as present (it is the last entry of
+        // `pac_keys`), so it names itself against the first missing
+        // required key -- the validator's grouping, verbatim.
+        let pac_required = &pac_keys[..5];
+        if pac_required.iter().any(|(_, value)| value.is_none()) {
+            let present = pac_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a PAC key is present");
+            let missing = pac_required
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a required PAC key is missing");
+            return Err(format!(
+                "'{present}' requires '{missing}'; pacPeriod, pacHarmonics, \
+                 pacStartFrequency, pacStopFrequency and pacPoints must be given together"
+            ));
+        }
+        // The validator's value order: `pacPeriod`, `pacHarmonics`,
+        // `pacStartFrequency`, `pacStopFrequency`, `pacPoints`, the
+        // optional `pacInputSource` string, then the progression.
+        let period = required_positive_finite_number(object, "pacPeriod")?;
+        let harmonics = required_hb_harmonics_for(object, "pacHarmonics")?;
+        let start = required_positive_finite_number(object, "pacStartFrequency")?;
+        let stop = required_positive_finite_number(object, "pacStopFrequency")?;
+        let points = required_bounded_integer_for(object, "pacPoints", 1, 64)?;
+        // Absent selects the empty string (the core default passes
+        // through as `""`); any present string -- including empty or
+        // whitespace-only text -- is kept verbatim here (the CLI /
+        // descriptor precedent: the descriptor member is present
+        // exactly when the typed source is non-empty) and resolved
+        // per evaluation, where an empty or whitespace-only source
+        // collapses to `""` for the core's first-independent-source
+        // default.
+        let input_source = match object.get("pacInputSource") {
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| "'pacInputSource' must be a string".to_string())?
+                .to_string(),
+            None => String::new(),
+        };
+        if stop < start {
+            return Err(format!(
+                "'pacStopFrequency' must be greater than or equal to \
+                 'pacStartFrequency', found pacStartFrequency '{start}' \
+                 and pacStopFrequency '{stop}'"
+            ));
+        }
+        Some(ExperimentPss::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        })
+    } else {
+        None
+    };
+    Ok(pac_values
+        .or(noise_values)
         .or(ac_values)
         .or(tran_values)
         .or(dc_values)
@@ -7509,7 +7812,14 @@ fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
 /// output-referred noise density in V/sqrt(Hz) at `freq`,
 /// [`noise_node_density`]; the sweep's output node is `measure`,
 /// the only node the helper defines a density for, and its input
-/// source keeps the core default).
+/// source keeps the core default), or a periodic-AC (PAC) analysis
+/// at the LO `period`/`harmonics` over the input frequencies
+/// `start..=stop` at `points` points (the measure is the `k = 0`
+/// sideband magnitude at `start`, [`pac_k0_node_magnitude`]; its
+/// `input_source` here is the caller's instance name, resolved to
+/// the bound element name per evaluation by
+/// [`bound_experiment_analysis`], with the empty string selecting
+/// the core default).
 /// The DC
 /// `source` here is the caller's schematic instance name; each
 /// evaluation resolves it to the flattened bound element name with
@@ -7557,6 +7867,21 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             output_node: Some(measure.to_string()),
             input_source: None,
         },
+        Some(ExperimentPss::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        }) => Analysis::Pac {
+            period,
+            harmonics,
+            input_source,
+            start_frequency: start,
+            stop_frequency: stop,
+            points,
+        },
         None => Analysis::Op,
     }
 }
@@ -7565,10 +7890,16 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
 /// element name the spice DC sweep matches on, against one flattened
 /// evaluation's instance names (the [`resolve_bound_supply_source`]
 /// precedent for the supply override: an exact name wins, else the
-/// unique `V_<source>`/`_<source>`/`/<source>` match). Any other
-/// analysis is returned cloned unchanged, byte-identical. Unresolved
-/// names pass through verbatim so spice's named unknown-source
-/// refusal surfaces as-is in the arm's measure error surface.
+/// unique `V_<source>`/`_<source>`/`/<source>` match), and likewise a
+/// PAC analysis's caller-named input source to the bound element name
+/// the core PAC probe matching expects (a typed instance name or an
+/// already-bound element name; an absent, empty, or whitespace-only
+/// `pacInputSource` collapses to the empty string here so the core
+/// default selects the first independent source). Any other analysis
+/// is returned cloned
+/// unchanged, byte-identical. Unresolved names pass through verbatim
+/// so spice's named unknown-source refusal surfaces as-is in the
+/// arm's measure error surface.
 fn bound_experiment_analysis<'a>(
     analysis: &Analysis,
     instance_names: impl Iterator<Item = &'a String>,
@@ -7584,6 +7915,25 @@ fn bound_experiment_analysis<'a>(
             start: *start,
             stop: *stop,
             step: *step,
+        },
+        Analysis::Pac {
+            period,
+            harmonics,
+            input_source,
+            start_frequency,
+            stop_frequency,
+            points,
+        } => Analysis::Pac {
+            period: *period,
+            harmonics: *harmonics,
+            input_source: if input_source.trim().is_empty() {
+                String::new()
+            } else {
+                resolve_bound_supply_source(instance_names, input_source)
+            },
+            start_frequency: *start_frequency,
+            stop_frequency: *stop_frequency,
+            points: *points,
         },
         other => other.clone(),
     }
@@ -7610,7 +7960,16 @@ fn bound_experiment_analysis<'a>(
 /// pair's position, with the number in the shared history spelling;
 /// the Noise argument appends `,"noiseFreq":<number>` last, after the
 /// AC argument's position, with the number in the shared history
-/// spelling.
+/// spelling; the PAC group appends
+/// `,"pacPeriod":<number>,"pacHarmonics":<int>[,"pacInputSource":"<escaped>"],"pacStartFrequency":<number>,"pacStopFrequency":<number>,"pacPoints":<int>`
+/// last, after the Noise argument's position, with the numbers in the
+/// shared history spelling, the counts as plain integers, and the
+/// `pacInputSource` member present only when the typed source is
+/// non-empty, spelled exactly as given through [`json_string`] (the
+/// CLI descriptor decision, mirrored: an absent source and an
+/// explicit empty one produce the identical descriptor and hash;
+/// a whitespace-only source is non-empty as typed and spells its
+/// member, while still resolving to the core default at run time).
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -7700,6 +8059,34 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             ));
             extended
         }
+        Some(ExperimentPss::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}",
+                experiment_history_number(*period)
+            ));
+            if !input_source.is_empty() {
+                extended.push_str(&format!(
+                    ",\"pacInputSource\":{}",
+                    json_string(input_source)
+                ));
+            }
+            extended.push_str(&format!(
+                ",\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                experiment_history_number(*start),
+                experiment_history_number(*stop)
+            ));
+            extended
+        }
         None => descriptor,
     }
 }
@@ -7716,9 +8103,11 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
 /// the final DC sweep sample), [`tran_endpoint_node_voltage`] for
 /// the Tran pair (the trace value at the final time sample,
 /// `tranStop`), [`ac_node_magnitude`] for `acFreq` (the node
-/// voltage magnitude at `acFreq`), or [`noise_node_density`] for
+/// voltage magnitude at `acFreq`), [`noise_node_density`] for
 /// `noiseFreq` (the output-referred noise density in V/sqrt(Hz) at
-/// `noiseFreq`). Each helper's named runtime errors
+/// `noiseFreq`), or [`pac_k0_node_magnitude`] for the PAC group (the
+/// `k = 0` sideband magnitude at `pacStartFrequency`, the first
+/// input frequency). Each helper's named runtime errors
 /// surface verbatim, so each arm's existing
 /// per-slot/objective/whole-call failure routing carries them
 /// unchanged.
@@ -7729,6 +8118,10 @@ fn experiment_measure_voltage(
     pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Pac { .. }) => {
+            return pac_k0_node_magnitude(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Noise { .. }) => {
             return noise_node_density(run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -8032,14 +8425,32 @@ fn required_hb_harmonics(object: &JsonValue) -> Result<usize, String> {
 /// as `1.5`), or out of range -- so the refusal is `-32602` before
 /// the active-project check, like [`required_positive_finite_number`].
 fn required_hb_harmonics_for(object: &JsonValue, key: &str) -> Result<usize, String> {
+    required_bounded_integer_for(object, key, 1, MAX_HB_HARMONICS)
+}
+
+/// Reads the required bounded integer named by `key` in
+/// `minimum..=maximum` (`pacPoints` for the `experiment.*` PAC group,
+/// 1..=64), naming `key` on every refusal -- missing, wrong-typed
+/// (including `null`, a boolean, or a string such as `"5"`),
+/// non-integer (such as `1.5`), or out of range -- so the refusal is
+/// `-32602` before the active-project check, like
+/// [`required_positive_finite_number`]. The range wording is the
+/// bounded-integer parser precedent of [`required_hb_harmonics_for`]
+/// (and the project validator's `pacPoints` range refusal).
+fn required_bounded_integer_for(
+    object: &JsonValue,
+    key: &str,
+    minimum: i64,
+    maximum: i64,
+) -> Result<usize, String> {
     match object.get(key) {
         Some(value) => match value.as_i64() {
-            Some(number) if (1..=MAX_HB_HARMONICS).contains(&number) => Ok(number as usize),
+            Some(number) if (minimum..=maximum).contains(&number) => Ok(number as usize),
             Some(number) => Err(format!(
-                "invalid '{key}' {number}: must be between 1 and {MAX_HB_HARMONICS}"
+                "invalid '{key}' {number}: must be between {minimum} and {maximum}"
             )),
             None => Err(format!(
-                "invalid '{key}': must be an integer between 1 and {MAX_HB_HARMONICS}"
+                "invalid '{key}': must be an integer between {minimum} and {maximum}"
             )),
         },
         None => Err(format!("missing JSON integer field '{key}'")),

@@ -27,18 +27,21 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_DC_AC_MUTUAL_EXCLUSION,
-    EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION,
+    EXPERIMENT_DC_AC_MUTUAL_EXCLUSION, EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION,
+    EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION, EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION,
     EXPERIMENT_HB_AC_MUTUAL_EXCLUSION, EXPERIMENT_HB_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_AC_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_MUTUAL_EXCLUSION, EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION,
-    EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
-    reject_unknown_fields, required_string, tool_result,
+    EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION, json_string,
+    optional_string, optional_usize, reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
 
@@ -510,7 +513,16 @@ impl McpServer {
     /// store open or at synthesis), so a saved noise run measures
     /// the output-referred noise density in V/sqrt(Hz) at
     /// `noiseFreq`, persists, and records history exactly like the
-    /// direct noise call.
+    /// direct noise call. A spec's PAC group
+    /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`,
+    /// with the optional `pacInputSource`) likewise passes through in
+    /// its exact stored source text after `noiseFreq` when present
+    /// (absent stays absent, before `persist`; mutually exclusive with
+    /// either PSS pair, with the HB pair, with the DC quad, with the
+    /// Tran pair, with `acFreq`, and with `noiseFreq`, refused by name
+    /// at store open or at synthesis), so a saved PAC run measures the
+    /// `k = 0` sideband magnitude at `pacStartFrequency`, persists,
+    /// and records history exactly like the direct PAC call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -767,7 +779,7 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The PSS/HB/DC/Tran/AC/Noise fragment for a stored spec: when the driven pair is
+/// The PSS/HB/DC/Tran/AC/Noise/PAC fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
 /// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
@@ -844,6 +856,23 @@ fn experiment_optional_device_package(
 /// positive, found '<text>'`, the validator's wording; no frequency
 /// cap beyond the core's finite-positive bound), synthesizing
 /// `,"noiseFreq":<exact text>` after the AC argument's position.
+/// Finally the PAC group: any PAC key -- the five required keys or
+/// `pacInputSource` alone -- with any driven key (driven wording
+/// first), autonomous key, HB key, DC key, Tran key, AC key, or
+/// `noiseFreq` is the PAC mutual-exclusion failure naming both modes
+/// ([`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`] and analogs), before the
+/// PAC grouping or any PAC value; the five required keys are
+/// all-or-none (the first present key, `pacInputSource` alone naming
+/// itself, requires the first missing required key); then in the
+/// validator's value order `pacPeriod` finite and positive,
+/// `pacHarmonics` an integer in 1..=10, `pacStartFrequency` and
+/// `pacStopFrequency` finite and positive, `pacPoints` an integer in
+/// 1..=64 (the validator's range wordings), the optional
+/// `pacInputSource` a string in its exact stored text when present,
+/// and `pacStopFrequency >= pacStartFrequency` (the validator's
+/// progression wording), synthesizing
+/// `,"pacPeriod":<exact text>,"pacHarmonics":<exact text>[,"pacInputSource":"<text>"],"pacStartFrequency":<exact text>,"pacStopFrequency":<exact text>,"pacPoints":<exact text>`
+/// after the Noise argument's position.
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -1282,6 +1311,166 @@ fn experiment_optional_pss(
             )));
         }
         fragment.push_str(&format!(",\"noiseFreq\":{freq_text}"));
+    }
+    // The PAC mutual exclusions, mirroring the validator (which
+    // checks the PAC keys immediately after `noiseFreq`): any PAC key
+    // -- the five required keys or `pacInputSource` alone -- together
+    // with any driven key (driven wording first), then any autonomous
+    // key, then any HB key, then any DC key, then any Tran key, then
+    // `acFreq`, then `noiseFreq` is refused naming both modes, before
+    // the PAC grouping or any PAC value.
+    let pac_keys = [
+        ("pacPeriod", spec.get("pacPeriod")),
+        ("pacHarmonics", spec.get("pacHarmonics")),
+        ("pacStartFrequency", spec.get("pacStartFrequency")),
+        ("pacStopFrequency", spec.get("pacStopFrequency")),
+        ("pacPoints", spec.get("pacPoints")),
+        ("pacInputSource", spec.get("pacInputSource")),
+    ];
+    if pac_keys.iter().any(|(_, value)| value.is_some()) {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("dcSource").is_some()
+            || spec.get("dcStart").is_some()
+            || spec.get("dcStop").is_some()
+            || spec.get("dcStep").is_some()
+        {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("acFreq").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("noiseFreq").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        // The five required keys are all-or-none; `pacInputSource`
+        // alone still counts as present (the last entry of `pac_keys`),
+        // so it names itself against the first missing required key.
+        let pac_required = &pac_keys[..5];
+        if pac_required.iter().any(|(_, value)| value.is_none()) {
+            let present = pac_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a PAC key is present");
+            let missing = pac_required
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a required PAC key is missing");
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'{present}' requires '{missing}'; pacPeriod, pacHarmonics, \
+                 pacStartFrequency, pacStopFrequency and pacPoints must be given together"
+            )));
+        }
+        // The validator's value order: `pacPeriod` finite and
+        // positive, `pacHarmonics` an integer in 1..=10,
+        // `pacStartFrequency`/`pacStopFrequency` finite and positive,
+        // `pacPoints` an integer in 1..=64, the optional
+        // `pacInputSource` a string, then the progression bound.
+        let (period, harmonics, start, stop, points) = (
+            pac_keys[0].1.expect("all required PAC keys present"),
+            pac_keys[1].1.expect("all required PAC keys present"),
+            pac_keys[2].1.expect("all required PAC keys present"),
+            pac_keys[3].1.expect("all required PAC keys present"),
+            pac_keys[4].1.expect("all required PAC keys present"),
+        );
+        let period_text = experiment_number_value(period, "pacPeriod")?;
+        let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pacPeriod' must be positive, found '{period_text}'"
+            )));
+        }
+        let harmonics_value = experiment_integer_value(harmonics, "pacHarmonics")?;
+        let harmonics_text = match harmonics {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'pacHarmonics' must be an unsigned 64-bit integer".to_string(),
+                ));
+            }
+        };
+        if !(1..=10).contains(&harmonics_value) {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pacHarmonics' must be between 1 and 10, found '{harmonics_text}'"
+            )));
+        }
+        let start_text = experiment_number_value(start, "pacStartFrequency")?;
+        let start_value: f64 = start_text.parse().unwrap_or(f64::NAN);
+        if !start_value.is_finite() || start_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pacStartFrequency' must be positive, found '{start_text}'"
+            )));
+        }
+        let stop_text = experiment_number_value(stop, "pacStopFrequency")?;
+        let stop_value: f64 = stop_text.parse().unwrap_or(f64::NAN);
+        if !stop_value.is_finite() || stop_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pacStopFrequency' must be positive, found '{stop_text}'"
+            )));
+        }
+        let points_value = experiment_integer_value(points, "pacPoints")?;
+        let points_text = match points {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'pacPoints' must be an unsigned 64-bit integer".to_string(),
+                ));
+            }
+        };
+        if !(1..=64).contains(&points_value) {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pacPoints' must be between 1 and 64, found '{points_text}'"
+            )));
+        }
+        // The optional sixth key: a string when present, passed
+        // through in its exact stored text (any string, including
+        // empty or whitespace-only, kept verbatim -- the dispatched
+        // handler and the core resolve select the default for those).
+        let source_fragment = match pac_keys[5].1 {
+            Some(source) => {
+                let name = experiment_string_value(source, "pacInputSource")?;
+                format!(",\"pacInputSource\":{}", json_string(name))
+            }
+            None => String::new(),
+        };
+        if stop_value < start_value {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pacStopFrequency' must be greater than or equal to \
+                 'pacStartFrequency', found pacStartFrequency '{start_text}' \
+                 and pacStopFrequency '{stop_text}'"
+            )));
+        }
+        fragment.push_str(&format!(
+            ",\"pacPeriod\":{period_text},\"pacHarmonics\":{harmonics_text}{source_fragment},\
+             \"pacStartFrequency\":{start_text},\"pacStopFrequency\":{stop_text},\
+             \"pacPoints\":{points_text}"
+        ));
     }
     Ok(if fragment.is_empty() {
         None
