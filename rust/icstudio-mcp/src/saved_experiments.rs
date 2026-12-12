@@ -27,12 +27,15 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_HB_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_DC_AC_MUTUAL_EXCLUSION, EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_AC_MUTUAL_EXCLUSION, EXPERIMENT_HB_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_AC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_MUTUAL_EXCLUSION, EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION, json_string,
-    optional_string, optional_usize, reject_unknown_fields, required_string, tool_result,
+    EXPERIMENT_PSS_MUTUAL_EXCLUSION, EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
+    reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
 
@@ -488,7 +491,15 @@ impl McpServer {
     /// pair, with the HB pair, and with the DC quad, refused by name
     /// at store open or at synthesis), so a saved transient run
     /// measures the endpoint (final time sample) voltage, persists,
-    /// and records history exactly like the direct tran call.
+    /// and records history exactly like the direct tran call. A
+    /// spec's single `acFreq` likewise passes through in its exact
+    /// stored source text after the Tran pair when present (absent
+    /// stays absent; mutually exclusive with either PSS pair, with
+    /// the HB pair, with the DC quad, and with the Tran pair,
+    /// refused by name at store open or at synthesis), so a saved
+    /// AC run measures the node voltage magnitude at `acFreq`,
+    /// persists, and records history exactly like the direct AC
+    /// call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -745,7 +756,7 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The PSS/HB/DC/Tran fragment for a stored spec: when the driven pair is
+/// The PSS/HB/DC/Tran/AC fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
 /// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
@@ -804,7 +815,15 @@ fn experiment_optional_device_package(
 /// out of range, found tranStop '<text>', tranStep '<text>'`
 /// wording; no `tranStep <= tranStop` rule beyond that core count),
 /// synthesizing `,"tranStop":<exact text>,"tranStep":<exact text>`
-/// after the DC quad's position.
+/// after the DC quad's position. Finally the single AC argument:
+/// `acFreq` with any driven key (driven wording first), autonomous
+/// key, HB key, DC key, or Tran key is the AC mutual-exclusion
+/// failure naming both modes ([`EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION`]
+/// and analogs), before the `acFreq` value; then `acFreq` finite
+/// (the store's number mechanism) and positive (`'acFreq' must be
+/// positive, found '<text>'`, the validator's wording; no frequency
+/// cap beyond the core's finite-positive bound), synthesizing
+/// `,"acFreq":<exact text>` after the Tran pair's position.
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -1144,6 +1163,53 @@ fn experiment_optional_pss(
         fragment.push_str(&format!(
             ",\"tranStop\":{stop_text},\"tranStep\":{step_text}"
         ));
+    }
+    // The AC mutual exclusions, mirroring the validator (which
+    // checks `acFreq` immediately after the Tran pair): `acFreq`
+    // together with any driven key (driven wording first), then any
+    // autonomous key, then any HB key, then any DC key, then any
+    // Tran key is refused naming both modes, before the `acFreq`
+    // value.
+    if let Some(freq) = spec.get("acFreq") {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AUTO_AC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_HB_AC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("dcSource").is_some()
+            || spec.get("dcStart").is_some()
+            || spec.get("dcStop").is_some()
+            || spec.get("dcStep").is_some()
+        {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_DC_AC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        // The validator's value order: `acFreq` finite (the store's
+        // number mechanism) and positive.
+        let freq_text = experiment_number_value(freq, "acFreq")?;
+        let freq_value: f64 = freq_text.parse().unwrap_or(f64::NAN);
+        if !freq_value.is_finite() || freq_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'acFreq' must be positive, found '{freq_text}'"
+            )));
+        }
+        fragment.push_str(&format!(",\"acFreq\":{freq_text}"));
     }
     Ok(if fragment.is_empty() {
         None
