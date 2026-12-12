@@ -1533,6 +1533,16 @@ fn layout_import_def_falls_back_to_attached_technology_identical_to_explicit_lef
     let (layout, revision) = LayoutStore::open(&root, "imported-def").unwrap();
     assert_eq!(revision, explicit_revision);
     assert_eq!(layout, explicit_layout);
+    // The fallback import records its technology in the new layout's
+    // per-layout sidecar; the explicit-`lef` import never sets one.
+    assert_eq!(
+        LayoutStore::technology(&root, "imported-def").unwrap(),
+        Some("demo".to_string())
+    );
+    assert_eq!(
+        LayoutStore::technology(&explicit_root, "imported-def").unwrap(),
+        None
+    );
 
     // A conversion failure on the fallback path names the stored file
     // by its project-relative path, the string an explicit `lef`
@@ -1614,6 +1624,11 @@ fn layout_import_def_falls_back_after_technology_attach_tool() {
     );
     let (_, revision) = LayoutStore::open(&root, "imported-def").unwrap();
     assert_eq!(revision, 1);
+    // The fallback import also records the per-layout sidecar.
+    assert_eq!(
+        LayoutStore::technology(&root, "imported-def").unwrap(),
+        Some("demo".to_string())
+    );
 
     // Detaching clears the fallback: the same import without `lef` is
     // the requires-`lef` error again and stores nothing.
@@ -1673,6 +1688,12 @@ fn layout_import_def_explicit_lef_beats_different_attached_technology() {
         explicit_layout.cells["INVX1"].shapes[0].geometry,
         Geometry::Rectangle(Rect::new(100, 100, 900, 300).unwrap())
     );
+    // An explicit-`lef` DEF import never sets the per-layout sidecar,
+    // even with a (different) technology workspace-attached.
+    assert_eq!(
+        LayoutStore::technology(&root, "explicit-wins").unwrap(),
+        None
+    );
 
     // Without `lef`, the attached technology is used instead -- and
     // converts observably differently, proving the precedence above
@@ -1694,6 +1715,12 @@ fn layout_import_def_explicit_lef_beats_different_attached_technology() {
     assert_eq!(
         attached_layout.cells["INVX1"].shapes[0].geometry,
         Geometry::Rectangle(Rect::new(0, 0, 500, 500).unwrap())
+    );
+    // The fallback DEF import records the attached technology in the
+    // new layout's per-layout sidecar.
+    assert_eq!(
+        LayoutStore::technology(&root, "via-attached").unwrap(),
+        Some("other".to_string())
     );
 }
 
@@ -3597,4 +3624,424 @@ fn layout_route_attached_lef_batch_uses_lef_via_size() {
             .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
         "batch via rectangles carry the LEF CUT size 100: {via_extents:?}"
     );
+}
+
+// --- Per-layout technology sidecar: precedence, corrupt/deleted
+// rungs, and the `layout.attachTechnology`/`detachTechnology` tools --
+
+/// Stores `lef_text` as technology `name` in `root`.
+fn store_named_technology(root: &std::path::Path, name: &str, lef_text: &str) {
+    TechnologyStore::save_new(root, name, &parse_lef(lef_text).unwrap()).unwrap();
+}
+
+#[test]
+fn layout_route_per_layout_sidecar_beats_workspace_attachment() {
+    // `routetech` (sidecar A) has the 100-DBU CUT via of
+    // `ATTACHED_ROUTE_LEF`; `bigtech` (workspace B) differs only in
+    // the VIA12 CUT rect (0.30 um = 300 DBU), so the committed via
+    // extents name the rung that supplied the library.
+    let big_lef =
+        ATTACHED_ROUTE_LEF.replace("RECT -0.05 -0.05 0.05 0.05", "RECT -0.15 -0.15 0.15 0.15");
+    assert_ne!(big_lef, ATTACHED_ROUTE_LEF);
+    let run = |workspace: Option<&str>, sidecar: Option<&str>| {
+        let layout = route_pair_layout(
+            (1, 0),
+            (3, 2),
+            vec![
+                Rect::new(0, 0, 100, 100).unwrap(),
+                Rect::new(400, 0, 500, 100).unwrap(),
+            ],
+            vec![rect_shape(1, 0, Rect::new(200, -100, 300, 200).unwrap())],
+        );
+        let root = layout_route_project(&layout, &route_single_schematic());
+        store_named_technology(&root, "routetech", ATTACHED_ROUTE_LEF);
+        store_named_technology(&root, "bigtech", &big_lef);
+        if let Some(name) = workspace {
+            attach_technology(&root, name);
+        }
+        if let Some(name) = sidecar {
+            LayoutStore::set_technology(&root, "route", Some(name)).unwrap();
+        }
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                320,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0,\"width\":40}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "workspace={workspace:?} sidecar={sidecar:?}: {reported:?}"
+        );
+        assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+        assert!(
+            reported.get("attached").is_none() && reported.get("technology").is_none(),
+            "no provenance member is added to the output: {reported:?}"
+        );
+        // TOP originally held the wall plus the dummy (3,2) shape.
+        let (_, via_extents) = route_committed(&root, "route", 2);
+        assert!(
+            !via_extents.is_empty(),
+            "workspace={workspace:?} sidecar={sidecar:?}: the wall detour goes through a via"
+        );
+        via_extents
+    };
+    // Sidecar (100) beats a valid workspace attachment (300).
+    let extents = run(Some("bigtech"), Some("routetech"));
+    assert!(
+        extents
+            .iter()
+            .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "sidecar A wins over workspace B: via extents are A's 100, not B's 300: {extents:?}"
+    );
+    // Workspace rung alone still applies (proves the B fixture differs).
+    let extents = run(Some("bigtech"), None);
+    assert!(
+        extents.iter().all(|extent| *extent == 300),
+        "workspace B alone gives the 300-DBU CUT size: {extents:?}"
+    );
+    // Sidecar alone (no workspace attachment) refines routing.
+    let extents = run(None, Some("routetech"));
+    assert!(
+        extents
+            .iter()
+            .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "sidecar-only refinement gives the 100-DBU CUT size: {extents:?}"
+    );
+    // Neither rung: the typed width (40) is the synthesized via size.
+    let extents = run(None, None);
+    assert!(
+        extents.iter().all(|extent| *extent == 40),
+        "no effective technology gives the typed-width via size 40: {extents:?}"
+    );
+}
+
+#[test]
+fn layout_route_corrupt_or_deleted_sidecar_never_falls_back() {
+    // Corrupt sidecar with a VALID workspace attachment: the sidecar
+    // error is reported verbatim (-32001) and nothing is routed --
+    // the workspace rung is never consulted as a fallback.
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    store_route_technology(&root);
+    attach_technology(&root, "routetech");
+    let tech_path = LayoutStore::technology_path(&root, "route").unwrap();
+    std::fs::write(&tech_path, "bad tech name!").unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            321,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("layout 'route' technology file")
+            && message.contains("is not a valid technology name"),
+        "corrupt sidecar wording verbatim: {message}"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for a corrupt sidecar");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+
+    // Sidecar naming a deleted technology, again with a valid
+    // workspace attachment: the store's `unknown technology` for the
+    // SIDECAR name surfaces verbatim, still with no fallback.
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    store_route_technology(&root);
+    attach_technology(&root, "routetech");
+    LayoutStore::set_technology(&root, "route", Some("ghosttech")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            322,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        error_message(&responses[0]),
+        "unknown technology 'ghosttech'"
+    );
+    let (_, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for a deleted-ref sidecar");
+}
+
+#[test]
+fn layout_attach_detach_technology_round_trip_and_validation() {
+    let root = chip_project();
+    store_named_technology(&root, "demo", ATTACHED_ROUTE_LEF);
+    store_named_technology(&root, "other", ATTACHED_ROUTE_LEF);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Unknown layout: named -32001, and no sidecar is written.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            330,
+            "layout.attachTechnology",
+            "{\"layout\":\"ghost\",\"name\":\"demo\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("unknown layout 'ghost'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(LayoutStore::technology(&root, "chip").unwrap(), None);
+
+    // Unknown technology: the store's named error, sidecar untouched.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            331,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\",\"name\":\"ghosttech\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        error_message(&responses[0]),
+        "unknown technology 'ghosttech'"
+    );
+    assert_eq!(LayoutStore::technology(&root, "chip").unwrap(), None);
+
+    // Successful attach: exact {layout, technology} output, sidecar
+    // recorded, and no revision bump.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            332,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\",\"name\":\"demo\"}",
+        )],
+    );
+    let attached = structured(&responses[0]).clone();
+    assert_eq!(attached.get("layout").unwrap().as_str(), Some("chip"));
+    assert_eq!(attached.get("technology").unwrap().as_str(), Some("demo"));
+    assert_eq!(
+        LayoutStore::technology(&root, "chip").unwrap(),
+        Some("demo".to_string())
+    );
+    let (_, revision) = LayoutStore::open(&root, "chip").unwrap();
+    assert_eq!(revision, 1, "attaching writes no layout revision");
+
+    // Re-attaching replaces the sidecar.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            333,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\",\"name\":\"other\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0])
+            .get("technology")
+            .unwrap()
+            .as_str(),
+        Some("other")
+    );
+    assert_eq!(
+        LayoutStore::technology(&root, "chip").unwrap(),
+        Some("other".to_string())
+    );
+
+    // A failed attach (unknown technology) leaves the recorded
+    // sidecar untouched.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            334,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\",\"name\":\"ghosttech\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        LayoutStore::technology(&root, "chip").unwrap(),
+        Some("other".to_string()),
+        "failed attach must not touch the existing sidecar"
+    );
+
+    // Detach clears the sidecar and reports technology null.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            335,
+            "layout.detachTechnology",
+            "{\"layout\":\"chip\"}",
+        )],
+    );
+    let detached = structured(&responses[0]).clone();
+    assert_eq!(detached.get("layout").unwrap().as_str(), Some("chip"));
+    assert_eq!(detached.get("technology"), Some(&JsonValue::Null));
+    assert_eq!(LayoutStore::technology(&root, "chip").unwrap(), None);
+
+    // Detach is idempotent for an absent sidecar.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            336,
+            "layout.detachTechnology",
+            "{\"layout\":\"chip\"}",
+        )],
+    );
+    assert_eq!(structured(&responses[0]), &detached, "{responses:?}");
+    assert_eq!(LayoutStore::technology(&root, "chip").unwrap(), None);
+
+    // Detach of an unknown layout is still an error.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            337,
+            "layout.detachTechnology",
+            "{\"layout\":\"ghost\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("unknown layout 'ghost'"),
+        "{}",
+        error_message(&responses[0])
+    );
+}
+
+#[test]
+fn layout_attach_detach_bad_args_name_fields_before_active_project() {
+    // No active project: bad arguments still report -32602 naming the
+    // field, before the -32003 active-project requirement.
+    let server = McpServer::new(unique_temp(), None);
+    let cases: [(u64, &str, &str, &str); 6] = [
+        (340, "layout.attachTechnology", "{}", "'layout'"),
+        (
+            341,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\"}",
+            "'name'",
+        ),
+        (
+            342,
+            "layout.attachTechnology",
+            "{\"layout\":42,\"name\":\"demo\"}",
+            "'layout'",
+        ),
+        (
+            343,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\",\"name\":42}",
+            "'name'",
+        ),
+        (344, "layout.detachTechnology", "{}", "'layout'"),
+        (
+            345,
+            "layout.detachTechnology",
+            "{\"layout\":42}",
+            "'layout'",
+        ),
+    ];
+    for (id, tool, arguments, field) in cases {
+        let responses = serve(&server, &[tool_call(id, tool, arguments)]);
+        assert_eq!(
+            error_code(&responses[0]),
+            -32602,
+            "{tool} {arguments}: {responses:?}"
+        );
+        assert!(
+            error_message(&responses[0]).contains(field),
+            "{tool} {arguments}: {}",
+            error_message(&responses[0])
+        );
+    }
+    // Valid arguments without an active project: -32003.
+    for (id, tool, arguments) in [
+        (
+            346,
+            "layout.attachTechnology",
+            "{\"layout\":\"chip\",\"name\":\"demo\"}",
+        ),
+        (347, "layout.detachTechnology", "{\"layout\":\"chip\"}"),
+    ] {
+        let responses = serve(&server, &[tool_call(id, tool, arguments)]);
+        assert_eq!(error_code(&responses[0]), -32003, "{tool}: {responses:?}");
+    }
+}
+
+#[test]
+fn layout_attach_detach_tools_advertise_attach_annotations() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":350,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("{name} tool"))
+    };
+    let required = |tool: &JsonValue| -> Vec<String> {
+        tool.get("inputSchema")
+            .unwrap()
+            .get("required")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Both tools mirror `technology.attach`'s annotation tuple
+    // exactly (mutating, not destructive, not idempotent,
+    // closed-world) and so join the parity mutating inventory.
+    let attach = find("layout.attachTechnology");
+    let detach = find("layout.detachTechnology");
+    let technology_attach = find("technology.attach");
+    assert_eq!(
+        attach.get("annotations").unwrap(),
+        technology_attach.get("annotations").unwrap()
+    );
+    assert_eq!(
+        detach.get("annotations").unwrap(),
+        technology_attach.get("annotations").unwrap()
+    );
+    assert_eq!(required(attach), ["layout", "name"]);
+    assert_eq!(required(detach), ["layout"]);
+    let attach_description = attach
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("attachTechnology description");
+    for needle in [
+        "per-layout",
+        "sidecar",
+        "workspace-attached",
+        "explicit lef import never sets it",
+    ] {
+        assert!(attach_description.contains(needle), "{attach_description}");
+    }
+    let detach_description = detach
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("detachTechnology description");
+    for needle in ["per-layout", "sidecar", "workspace-attached", "Idempotent"] {
+        assert!(detach_description.contains(needle), "{detach_description}");
+    }
 }

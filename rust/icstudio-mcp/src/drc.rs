@@ -13,7 +13,7 @@ use icstudio_drc::{DrcReport, RuleDeck, Violation};
 use icstudio_platform::json::{self, JsonValue, escape};
 use icstudio_project::LayoutStore;
 
-use crate::layout::attached_layout_route_library;
+use crate::layout::effective_layout_technology_library;
 use crate::results::valid_run_id;
 use crate::tools::{optional_bool, optional_string, required_string, tool_result};
 use crate::{McpServer, error_response, text_resource};
@@ -185,14 +185,18 @@ impl McpServer {
     /// is never consulted on that path.
     ///
     /// With `rulesFromAttached:true` the stored layout is loaded first
-    /// (the existing order), then the workspace-attached stored
-    /// technology's LEF library is loaded once through
-    /// [`attached_layout_route_library`] — the same shared extraction
-    /// `layout.route` uses. Nothing attached is the named `-32001`
+    /// (the existing order), then the effective technology's LEF
+    /// library for that layout is loaded once through
+    /// [`effective_layout_technology_library`] — the same shared
+    /// resolver `layout.route` uses: the layout's per-layout sidecar
+    /// first, then the workspace-attached stored technology, then
+    /// none. Nothing attached at either rung is the named `-32001`
     /// `drc.run 'rulesFromAttached' requires an attached technology`;
-    /// a malformed workspace session or an attached-but-deleted
-    /// technology is that helper's named `-32001` verbatim (for a
-    /// deleted name, the store's `unknown technology '<name>'`).
+    /// a corrupt sidecar, a malformed workspace session, or an
+    /// effective-but-deleted technology is that helper's named
+    /// `-32001` verbatim (for a deleted name, the store's
+    /// `unknown technology '<name>'`), with no fallback to the other
+    /// rung.
     /// [`icstudio_project::layout_dbu_per_micron`] then derives the
     /// layout's exact integer DBU-per-micron and
     /// [`icstudio_project::LefLibrary::drc_deck_text`] generates the
@@ -255,9 +259,11 @@ impl McpServer {
                 // `rules_from_attached` is true here: the exactly-one
                 // check above left only `(None, true)` for this arm.
                 // The layout is already loaded (existing order); the
-                // attached library is loaded once, then the layout's
-                // exact DBU-per-micron prefixes the generator.
-                let library = match attached_layout_route_library(active) {
+                // effective library for this layout (per-layout
+                // sidecar, else workspace attachment) is loaded once,
+                // then the layout's exact DBU-per-micron prefixes the
+                // generator.
+                let library = match effective_layout_technology_library(active, &layout_name) {
                     Ok(Some(library)) => library,
                     Ok(None) => {
                         return error_response(

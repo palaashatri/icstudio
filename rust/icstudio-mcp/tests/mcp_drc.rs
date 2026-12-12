@@ -672,3 +672,127 @@ fn drc_run_explicit_rules_ignore_the_attachment() {
     assert_eq!(by_rule.get("M2.ENCLOSE").unwrap().as_i64(), Some(1));
     assert!(!root.join(".icstudio/drc").exists());
 }
+
+// --- Per-layout technology sidecar precedence for `rulesFromAttached` ---
+
+/// `ATTACHED_LEF` with a 40-DBU `metal1.SPACE` rule (spacing
+/// 0.04 um) instead of 100 DBU: against [`attached_layout`] the
+/// 50-DBU gap is then clean, leaving only the `metal2.WIDTH`
+/// violation, so the violation count names the supplying rung.
+const SIDECAR_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+  SPACING 0.04 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.10 ;
+END metal2
+END LIBRARY
+"#;
+
+#[test]
+fn drc_run_per_layout_sidecar_beats_workspace_attachment() {
+    // Workspace tech1 (ATTACHED_LEF) would give 2 violations; the
+    // sidecar tech (spacing 40) gives exactly 1. With both recorded,
+    // the sidecar rung wins.
+    let root = project_with_attached();
+    store_attached_technology(&root, "sidetech", SIDECAR_LEF);
+    LayoutStore::set_technology(&root, "drc_attached_demo", Some("sidetech")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            40,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(1),
+        "sidecar spacing 40 clears metal1.SPACE: {summary:?}"
+    );
+    assert_eq!(
+        summary
+            .get("byRule")
+            .unwrap()
+            .get("metal2.WIDTH")
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+
+    // Sidecar only (no workspace session at all): same deck.
+    let root = project_with(&attached_layout());
+    store_attached_technology(&root, "sidetech", SIDECAR_LEF);
+    LayoutStore::set_technology(&root, "drc_attached_demo", Some("sidetech")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            41,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(summary.get("violationCount").unwrap().as_i64(), Some(1));
+}
+
+#[test]
+fn drc_run_corrupt_or_deleted_sidecar_never_falls_back() {
+    // Corrupt sidecar with a valid workspace attachment: the named
+    // -32001 surfaces verbatim and nothing is run or persisted.
+    let root = project_with_attached();
+    let tech_path = LayoutStore::technology_path(&root, "drc_attached_demo").expect("sidecar path");
+    std::fs::write(&tech_path, "bad tech name!").unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            42,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true,\"persist\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("is not a valid technology name"),
+        "corrupt sidecar wording verbatim: {message}"
+    );
+    assert!(!root.join(".icstudio/drc").exists());
+
+    // Sidecar naming a deleted technology: the store's unknown
+    // technology for the SIDECAR name, again with no fallback to the
+    // (valid) workspace attachment.
+    let root = project_with_attached();
+    LayoutStore::set_technology(&root, "drc_attached_demo", Some("ghosttech")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            43,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true,\"persist\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        error_message(&responses[0]),
+        "unknown technology 'ghosttech'"
+    );
+    assert!(!root.join(".icstudio/drc").exists());
+}

@@ -14,10 +14,12 @@
 //! `layout route` semantics (including its stack derivation: the
 //! optional `layer` argument selects `stack[0]` under the GUI rules,
 //! and the documented divergence from the GUI remains only when it
-//! is absent; when a technology is attached in the workspace session,
-//! its LEF preferred directions and CUT-derived via sizes refine the
-//! derived stack, and with no attachment routing is exactly the legacy
-//! behaviour). `layout.export` serializes a stored layout
+//! is absent; when an effective technology is present (per-layout
+//! sidecar, else the workspace-session attachment), its LEF preferred
+//! directions and CUT-derived via sizes refine the derived stack, and
+//! with no effective technology routing is exactly the legacy
+//! behaviour). `layout.attachTechnology`/`layout.detachTechnology`
+//! write and clear that per-layout sidecar. `layout.export` serializes a stored layout
 //! to a project-relative OASIS,
 //! GDSII or DEF file (creating parent directories and truncating/replacing
 //! any existing file, mirroring the CLI `layout export` / `results export`
@@ -849,7 +851,31 @@ fn resolve_layout_route_options(
     })
 }
 
-/// Loads the attached technology's LEF library for one call that
+/// The effective technology name for `layout_name` by precedence:
+/// the per-layout sidecar ([`LayoutStore::technology`]) first, then
+/// the workspace-session attachment ([`attached_technology_name`]),
+/// then `None` when neither records one.
+///
+/// A corrupt sidecar (non-UTF-8 content, or content that is not a
+/// valid technology name) is that store call's named error verbatim
+/// and NEVER falls back to the workspace attachment: the sidecar is
+/// authoritative once present-but-broken, exactly as a present
+/// sidecar naming a deleted technology is the store-open error in
+/// [`effective_layout_technology_library`] and never falls back
+/// either. A malformed workspace session is the shared extraction's
+/// named error, likewise verbatim. Callers report either as `-32001`.
+pub(crate) fn effective_technology_name(
+    active: &Path,
+    layout_name: &str,
+) -> Result<Option<String>, String> {
+    match LayoutStore::technology(active, layout_name) {
+        Ok(Some(name)) => Ok(Some(name)),
+        Ok(None) => attached_technology_name(active),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Loads the effective technology's LEF library for one call that
 /// opts in to it (`layout.route` by attachment presence, `drc.run`
 /// only by an explicit `rulesFromAttached:true`), or `None` when
 /// nothing is attached. The `layout.route` caller invokes this AFTER
@@ -860,19 +886,23 @@ fn resolve_layout_route_options(
 /// malformed `routerOptions` failing atomically first — and only then
 /// is the attachment consulted; the `drc.run` caller invokes it AFTER
 /// the active-project check and the stored-layout load, only on that
-/// explicit opt-in. The attachment is consulted through the shared
-/// [`attached_technology_name`] extraction. A
-/// present-but-malformed `attachedTechnology` is that extraction's
-/// named error; an attached-but-deleted (or otherwise unopenable)
-/// technology is the store's named error (for a deleted name,
-/// `unknown technology '<name>'`, as on the `layout.import` DEF
-/// fallback). Callers report either as `-32001`; `layout.route` then
-/// routes nothing, and `drc.run` then compiles and runs nothing.
+/// explicit opt-in. The name resolves by per-layout sidecar >
+/// workspace attachment precedence ([`effective_technology_name`]):
+/// a corrupt sidecar is its named error and never falls back, and an
+/// attached-but-deleted (or otherwise unopenable) technology is the
+/// store's named error (for a deleted name, `unknown technology
+/// '<name>'`, as on the `layout.import` DEF fallback), likewise with
+/// no fallback. Callers report either as `-32001`; `layout.route`
+/// then routes nothing, and `drc.run` then compiles and runs nothing.
 /// The library is loaded once per call here, before any net is
 /// routed (including a batch `all:true` call) or any deck is
-/// generated.
-pub(crate) fn attached_layout_route_library(active: &Path) -> Result<Option<LefLibrary>, String> {
-    let Some(name) = attached_technology_name(active)? else {
+/// generated. No output member records which rung supplied the
+/// library.
+pub(crate) fn effective_layout_technology_library(
+    active: &Path,
+    layout_name: &str,
+) -> Result<Option<LefLibrary>, String> {
+    let Some(name) = effective_technology_name(active, layout_name)? else {
         return Ok(None);
     };
     TechnologyStore::open(active, &name)
@@ -947,7 +977,7 @@ fn layout_route_layer_option(
 ///   stack-to-options conversion mirrors the CLI/GUI conversion
 ///   ([`layout_route_router_options`]). When the caller loaded an
 ///   attached technology's library (see
-///   [`attached_layout_route_library`]), its LEF preferred directions
+///   [`effective_layout_technology_library`]), its LEF preferred directions
 ///   replace the alternation at each stack index where present
 ///   (including `stack[0]`; `None` keeps the alternation) and its
 ///   CUT-derived via sizes replace the synthesized via size for each
@@ -2269,7 +2299,14 @@ impl McpServer {
     /// cases. An existing layout of the same name is refused by name
     /// (`-32001`) and left unchanged. On success the response is the
     /// same bounded summary `layout.inspect` returns for the stored
-    /// layout.
+    /// layout. A DEF import that resolved its LEF through the
+    /// workspace-attached fallback additionally records that
+    /// technology in the new layout's per-layout sidecar
+    /// ([`LayoutStore::set_technology`]) after the successful save;
+    /// an explicit-`lef` DEF import never sets the sidecar, and
+    /// neither do `oasis|gds` imports. If that recording fails, the
+    /// layout stays imported but unrecorded and the call reports a
+    /// named `-32001` saying so, instead of the success summary.
     pub(crate) fn layout_import_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -2466,7 +2503,37 @@ impl McpServer {
         // A new layout is based on expected revision 0; the store assigns
         // revision 1 to the first save, as `layout.create`.
         match LayoutStore::save_at(active, 0, &layout) {
-            Ok(revision) => tool_result(id, &layout_summary(&layout, revision)),
+            Ok(revision) => {
+                // DEF fallback recording: only an import that actually
+                // used the workspace-attached technology (format
+                // `def`, no explicit `lef`) records that technology
+                // in the new layout's per-layout sidecar, after the
+                // successful save. An explicit-`lef` DEF import never
+                // sets the sidecar, and neither do `oasis|gds`
+                // imports. If recording fails the layout stays
+                // imported at `revision` but unrecorded (no summary
+                // is returned), mirroring the CLI `layout import`
+                // decision point: a named `-32001` carrying the store
+                // error verbatim and the `layout.attachTechnology`
+                // recovery.
+                if matches!(layout_format, LayoutFormat::Def)
+                    && lef.is_none()
+                    && let Some(technology) = attached_name.as_deref()
+                    && let Err(error) = LayoutStore::set_technology(active, &name, Some(technology))
+                {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "layout '{name}' imported at revision {revision} but technology \
+                             attachment not recorded: {error} (recovery: \
+                             layout.attachTechnology with layout '{name}' and name \
+                             '{technology}')"
+                        ),
+                    );
+                }
+                tool_result(id, &layout_summary(&layout, revision))
+            }
             Err(error) => error_response(id, -32001, &error.to_string()),
         }
     }
@@ -2504,22 +2571,26 @@ impl McpServer {
     /// atomically even when every option is explicit (explicit
     /// arguments override stored values, not their validation),
     /// mirroring the CLI `layout route` resolution. After that
-    /// resolution, an attached technology (the workspace session's
-    /// `attachedTechnology`, read through the shared
-    /// `technology.attached` extraction) refines the routing: its
-    /// stored LEF library is loaded once per call, before any net is
-    /// routed, and its preferred directions and CUT-derived via
-    /// sizes replace the synthesized alternation/sizes per stack
-    /// entry/pair where the LEF has evidence (spacing, width, grid
-    /// and via cost stay the typed values; stack membership, order
-    /// and cap are unchanged). With nothing attached the routing and
-    /// output are exactly the legacy behaviour. A
-    /// present-but-malformed `attachedTechnology`, or an
-    /// attached-but-deleted technology (`unknown technology
-    /// '<name>'`), is a named `-32001` and nothing is routed — the
-    /// malformed-`routerOptions` validation above still takes
-    /// precedence, since the attachment is loaded only after option
-    /// resolution succeeds.
+    /// resolution, the effective technology for this layout (its
+    /// per-layout sidecar via [`LayoutStore::technology`], else the
+    /// workspace session's `attachedTechnology` through the shared
+    /// `technology.attached` extraction, else none) refines the
+    /// routing: its stored LEF library is loaded once per call,
+    /// before any net is routed, and its preferred directions and
+    /// CUT-derived via sizes replace the synthesized
+    /// alternation/sizes per stack entry/pair where the LEF has
+    /// evidence (spacing, width, grid and via cost stay the typed
+    /// values; stack membership, order and cap are unchanged). With
+    /// no effective technology the routing and output are exactly
+    /// the legacy behaviour, and no output member records the rung
+    /// that supplied the library. A corrupt per-layout sidecar is
+    /// its named `-32001` verbatim and never falls back to the
+    /// workspace attachment; likewise a present-but-malformed
+    /// `attachedTechnology`, or an effective-but-deleted technology
+    /// (`unknown technology '<name>'`), is a named `-32001` and
+    /// nothing is routed — the malformed-`routerOptions` validation
+    /// above still takes precedence, since the attachment is loaded
+    /// only after option resolution succeeds.
     /// The optional `layer` string (`N` or `N/D`, non-negative integer
     /// layer and datatype) selects `stack[0]` under the GUI rules —
     /// a bare number resolves to the smallest datatype present for
@@ -2635,13 +2706,16 @@ impl McpServer {
                 Ok(options) => options,
                 Err(message) => return error_response(id, -32001, &message),
             };
-        // Attached-technology refinement, loaded once per call after
-        // option resolution succeeds (see
-        // `attached_layout_route_library` for the ordering): absent
+        // Effective-technology refinement (per-layout sidecar >
+        // workspace attachment), loaded once per call after option
+        // resolution succeeds (see
+        // `effective_layout_technology_library` for the ordering and
+        // the never-fall-back corrupt/deleted rules): absent
         // attachment is `None` and routes exactly as before; a
-        // malformed attachment or an attached-but-deleted technology
-        // is a named `-32001` here, before anything is routed.
-        let attached_library = match attached_layout_route_library(active) {
+        // corrupt sidecar, a malformed workspace attachment, or an
+        // effective-but-deleted technology is a named `-32001` here,
+        // before anything is routed.
+        let attached_library = match effective_layout_technology_library(active, &layout_name) {
             Ok(library) => library,
             Err(message) => return error_response(id, -32001, &message),
         };
@@ -2656,6 +2730,165 @@ impl McpServer {
         ) {
             Ok(summary) => tool_result(id, &summary),
             Err(message) => error_response(id, -32001, &message),
+        }
+    }
+
+    /// `layout.attachTechnology`: record the stored technology `name`
+    /// as the per-layout technology of the stored layout `layout`
+    /// (its `<layout>.tech` sidecar via
+    /// [`LayoutStore::set_technology`]), the headless writer for the
+    /// per-layout rung of the effective-technology precedence.
+    ///
+    /// Precedence for consumers that resolve an effective technology
+    /// (`layout.route` refinement and `drc.run` with
+    /// `rulesFromAttached:true`, through
+    /// [`effective_layout_technology_library`]): this per-layout
+    /// sidecar first, then the workspace-session attachment
+    /// (`technology.attach`), then none. A DEF `layout.import` that
+    /// fell back to the workspace-attached technology records that
+    /// same sidecar automatically; an explicit-`lef` DEF import never
+    /// sets it. A missing or wrong-typed `layout` or `name` is an
+    /// invalid parameter (`-32602` naming the field), checked before
+    /// the active-project requirement (`-32003`), as in the
+    /// neighbouring technology tools. Both the layout (the
+    /// list-membership check shared with `layout.route`, `unknown
+    /// layout '<layout>'; available: ...`) and the technology (the
+    /// `technology.attach`
+    /// store-list membership, `unknown technology '<name>'`) are
+    /// validated BEFORE anything is written: an unknown layout or
+    /// technology, or any store failure, is a named `-32001` carrying
+    /// the store wording verbatim and leaves any existing sidecar
+    /// untouched. On success the structured result is
+    /// `{"layout":"<layout>","technology":"<name>"}` and no layout
+    /// revision is bumped (the sidecar write never touches the
+    /// stream, revision, history, or journal).
+    pub(crate) fn layout_attach_technology_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let layout = match required_string(arguments, "layout") {
+            Ok(layout) => layout,
+            Err(message) if message.contains("'layout'") => {
+                return error_response(id, -32602, &message);
+            }
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'layout': {message}; expected a string"),
+                );
+            }
+        };
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) if message.contains("'name'") => {
+                return error_response(id, -32602, &message);
+            }
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'name': {message}; expected a string"),
+                );
+            }
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // Validate the layout first (the list-membership check),
+        // then the technology against the store (the
+        // `technology.attach` membership check) -- both before any
+        // sidecar write, so a failure leaves it untouched.
+        let layouts = match LayoutStore::list(active) {
+            Ok(layouts) => layouts,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if !layouts.contains(&layout) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown layout '{layout}'; available: {}",
+                    route_bounded_names(&layouts)
+                ),
+            );
+        }
+        let technologies = match TechnologyStore::list(active) {
+            Ok(technologies) => technologies,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if !technologies.contains(&name) {
+            return error_response(id, -32001, &format!("unknown technology '{name}'"));
+        }
+        match LayoutStore::set_technology(active, &layout, Some(&name)) {
+            Ok(()) => tool_result(
+                id,
+                &format!(
+                    "{{\"layout\":{},\"technology\":{}}}",
+                    json_string(&layout),
+                    json_string(&name)
+                ),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `layout.detachTechnology`: clear the per-layout technology
+    /// sidecar of the stored layout `layout`
+    /// ([`LayoutStore::set_technology`] with `None`), so the layout
+    /// falls back to the workspace-session attachment (then to none)
+    /// in the effective-technology precedence (`layout.route` and
+    /// `drc.run` `rulesFromAttached`, through
+    /// [`effective_layout_technology_library`]). Takes only `layout`.
+    ///
+    /// A missing or wrong-typed `layout` is an invalid parameter
+    /// (`-32602` naming the field), checked before the
+    /// active-project requirement (`-32003`). The layout is validated
+    /// (the list-membership check shared with `layout.route`) before
+    /// anything is written: an unknown layout is a named `-32001`
+    /// (`unknown layout '<layout>'; available: ...`), store failures are `-32001`
+    /// with the store wording verbatim, and both leave any sidecar
+    /// untouched. The detach is idempotent for a layout with no
+    /// sidecar: it succeeds and clears nothing. On success the
+    /// structured result is `{"layout":"<layout>","technology":null}`
+    /// and no layout revision is bumped.
+    pub(crate) fn layout_detach_technology_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let layout = match required_string(arguments, "layout") {
+            Ok(layout) => layout,
+            Err(message) if message.contains("'layout'") => {
+                return error_response(id, -32602, &message);
+            }
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'layout': {message}; expected a string"),
+                );
+            }
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let layouts = match LayoutStore::list(active) {
+            Ok(layouts) => layouts,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if !layouts.contains(&layout) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown layout '{layout}'; available: {}",
+                    route_bounded_names(&layouts)
+                ),
+            );
+        }
+        match LayoutStore::set_technology(active, &layout, None) {
+            Ok(()) => tool_result(
+                id,
+                &format!(
+                    "{{\"layout\":{},\"technology\":null}}",
+                    json_string(&layout)
+                ),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
         }
     }
 }

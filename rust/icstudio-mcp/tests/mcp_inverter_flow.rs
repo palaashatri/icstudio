@@ -241,6 +241,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "layout.export",
             "layout.import",
             "layout.route",
+            "layout.attachTechnology",
+            "layout.detachTechnology",
             "schematic.import",
             "schematic.export",
             "lef.inspect",

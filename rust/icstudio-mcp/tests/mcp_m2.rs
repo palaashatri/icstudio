@@ -205,6 +205,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "layout.export",
             "layout.import",
             "layout.route",
+            "layout.attachTechnology",
+            "layout.detachTechnology",
             "schematic.import",
             "schematic.export",
             "lef.inspect",
