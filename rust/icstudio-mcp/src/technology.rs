@@ -1,12 +1,16 @@
 //! Stored-technology tools: `technology.import`, `technology.update`,
 //! `technology.list`, `technology.show`, `technology.attached`,
-//! `technology.attach`, `technology.detach`, and `technology.export` over
-//! the [`icstudio_project::TechnologyStore`] of the active project,
-//! mirroring the CLI `technology import|update|list|show|export`
+//! `technology.attach`, `technology.detach`, `technology.export`, and
+//! `technology.canonicalize` over the
+//! [`icstudio_project::TechnologyStore`] of the active project,
+//! mirroring the CLI `technology import|update|list|show|export|canonicalize`
 //! semantics and shapes. `technology.attached` reads the
 //! workspace-session attachment record the GUI persists, and
 //! `technology.attach`/`technology.detach` are its headless writers
-//! (see their handler documentation).
+//! (see their handler documentation). `technology.canonicalize` is
+//! the writer for the canonical `<name>.ictech` sibling the
+//! `layout.route` loader reads only when no `<name>.lef` is stored
+//! (see its handler documentation for the routing interplay).
 //!
 //! Bounds (mirroring the store documentation): storing is storage only,
 //! and the attachment record is a project/workspace-session record only.
@@ -25,13 +29,16 @@
 //! the parsed library, not the original file text the library was parsed
 //! from.
 
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_platform::json::{JsonValue, parse, parse_top_level_members};
 use icstudio_project::{TechnologyStore, write_lef};
 
+use crate::layout::CANONICAL_TECHNOLOGY_EXTENSION;
 use crate::lef::{lef_summary_json, load_lef_library, validate_lef_path};
-use crate::tools::{json_string, required_string, required_u64, tool_result};
+use crate::tools::{json_string, optional_bool, required_string, required_u64, tool_result};
 use crate::{McpServer, error_response};
 
 /// The stored-technology name recorded as attached in the workspace
@@ -663,4 +670,201 @@ impl McpServer {
             ),
         )
     }
+
+    /// `technology.canonicalize`: open the stored technology `name`,
+    /// convert it through [`icstudio_project::LefLibrary::to_technology`]
+    /// and [`icstudio_pdk::Technology::from_lef_technology`], serialize
+    /// it with [`icstudio_pdk::PdkCodec::serialize`], and write the
+    /// sibling `<name>.ictech` beside the stored `<name>.lef` in the
+    /// same technology-store directory, mirroring the CLI
+    /// `technology canonicalize` semantics. This is the writer surface
+    /// for the canonical rung `layout.route` reads: the sibling path
+    /// is derived exactly as that loader derives it (the store's
+    /// [`TechnologyStore::path`] with the extension swapped to
+    /// [`CANONICAL_TECHNOLOGY_EXTENSION`]), so writer and reader agree
+    /// by construction.
+    ///
+    /// Missing or wrong-typed `name`/`force` fields are invalid
+    /// parameters (`-32602`; `force` is an optional boolean defaulting
+    /// to `false`). With no active project the tool reports `-32003`.
+    /// An unknown name is the store's named `unknown technology
+    /// '<name>'` execution failure (`-32001`), as are an invalid name
+    /// and a stored file that no longer parses; conversion and
+    /// serialization happen fully before anything is written, so a
+    /// failure there also writes nothing. An existing sibling --
+    /// valid or corrupt -- is refused by name (`canonical technology
+    /// '<name>' already exists`, `-32001`) unless `force:true`, in
+    /// which case it is overwritten; either way nothing is silently
+    /// clobbered. The write is atomic in the technology-store idiom
+    /// (a uniquely named temporary sibling is written and synced,
+    /// then renamed over the destination; see
+    /// `write_canonical_technology_file`).
+    ///
+    /// Routing interplay, honestly: canonicalizing makes the
+    /// canonical rung AVAILABLE only. A stored `<name>.lef` still
+    /// wins whenever it is present, this tool never deletes or moves
+    /// the LEF, and the sibling is consulted by `layout.route` only
+    /// once the `.lef` is later removed or renamed. Pitch is
+    /// preserved in the `.ictech` text by the codec; the route
+    /// loader still ignores it. The structured result mirrors the
+    /// sibling technology summaries as `{name, path, layers, forced}`:
+    /// `path` is the sibling's full path, `layers` the canonical
+    /// technology's layer count (MASTERSLICE layers excluded by the
+    /// conversion), and `forced` echoes the `force` argument.
+    pub(crate) fn technology_canonicalize_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let force = match optional_bool(arguments, "force") {
+            Ok(force) => force,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // Open the stored LEF first: an unknown name is the store's
+        // named error (nothing written). Convert and serialize fully
+        // before touching the sibling.
+        let library = match TechnologyStore::open(active, &name) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let canonical = match icstudio_pdk::Technology::from_lef_technology(
+            &library.to_technology(name.clone()),
+        ) {
+            Ok(canonical) => canonical,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let text = match icstudio_pdk::PdkCodec::serialize(&canonical) {
+            Ok(text) => text,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        // Derive the sibling exactly as the route loader does.
+        let lef_path = match TechnologyStore::path(active, &name) {
+            Ok(path) => path,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let canonical_path = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        if let Err(message) = write_canonical_technology_file(&canonical_path, &text, force, &name)
+        {
+            return error_response(id, -32001, &message);
+        }
+        tool_result(
+            id,
+            &format!(
+                "{{\"name\":{},\"path\":{},\"layers\":{},\"forced\":{}}}",
+                json_string(&name),
+                json_string(&canonical_path.display().to_string()),
+                canonical.layers().len(),
+                force
+            ),
+        )
+    }
+}
+
+/// Sequence making each canonical-write temporary sibling unique, as
+/// in the technology store's own staging (`temporary_sibling` in
+/// `icstudio-project`'s `tech_store`).
+static CANONICAL_TECHNOLOGY_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `text` as the canonical sibling at `destination`
+/// (`<name>.ictech`), atomically in the technology-store idiom: the
+/// text is staged in a uniquely named temporary sibling (written,
+/// flushed, and synced, mirroring the store's `write_synced`), then
+/// renamed over the destination. The store's `replace_atomic`
+/// helper lives in `icstudio-project`'s private `store` module, so
+/// the rename (with its Windows remove-then-rename fallback, only
+/// under `force`) is mirrored here rather than imported -- the same
+/// local mirror the CLI writer uses; the staging discipline is the
+/// same. An existing destination -- valid or corrupt -- is refused
+/// by name (`canonical technology '<name>' already exists`) unless
+/// `force`, checked both before staging and again at publish time
+/// (the store's `publish_pair` re-check), and a refused or failed
+/// write removes its temporary and leaves the destination
+/// byte-identical. Errors are the named strings callers report as
+/// `-32001`.
+fn write_canonical_technology_file(
+    destination: &Path,
+    text: &str,
+    force: bool,
+    name: &str,
+) -> Result<(), String> {
+    let refusal = format!("canonical technology '{name}' already exists");
+    if !force && destination.exists() {
+        return Err(refusal);
+    }
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return Err(format!(
+            "cannot create canonical technology directory '{}': {error}",
+            parent.display()
+        ));
+    }
+    let sequence = CANONICAL_TECHNOLOGY_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("technology");
+    let temporary = destination.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        sequence
+    ));
+    let staged = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&temporary).map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        file.write_all(text.as_bytes()).map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        file.flush().map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        file.sync_all().map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    // Re-check at publish time, as the store's `publish_pair` does.
+    if !force && destination.exists() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(refusal);
+    }
+    let replaced = match std::fs::rename(&temporary, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if force => {
+            // Windows `rename` does not replace an existing
+            // destination: the store's `replace_atomic` fallback.
+            let _ = std::fs::remove_file(destination);
+            std::fs::rename(&temporary, destination).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = replaced {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!(
+            "cannot replace canonical technology '{}': {error}",
+            destination.display()
+        ));
+    }
+    Ok(())
 }

@@ -365,7 +365,7 @@ fn bad_arguments_are_rejected_before_the_active_project_check() {
 }
 
 #[test]
-fn tools_list_advertises_pdk_import_symbols_after_technology_detach() {
+fn tools_list_advertises_pdk_import_symbols_after_technology_canonicalize() {
     let server = McpServer::new(unique_temp(), None);
     let responses = serve(
         &server,
@@ -378,7 +378,7 @@ fn tools_list_advertises_pdk_import_symbols_after_technology_detach() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(tools.len(), 81);
+    assert_eq!(tools.len(), 82);
     let mutating: Vec<&str> = tools
         .iter()
         .filter(|tool| {
@@ -389,7 +389,7 @@ fn tools_list_advertises_pdk_import_symbols_after_technology_detach() {
         .filter_map(|tool| tool.get("name"))
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(mutating.len(), 36);
+    assert_eq!(mutating.len(), 37);
     assert!(mutating.contains(&"pdk.importSymbols"));
 
     let names: Vec<&str> = tools
@@ -401,7 +401,8 @@ fn tools_list_advertises_pdk_import_symbols_after_technology_detach() {
         .iter()
         .position(|name| *name == "pdk.importSymbols")
         .expect("pdk.importSymbols listed");
-    assert_eq!(names[position - 1], "technology.detach");
+    assert_eq!(names[position - 1], "technology.canonicalize");
+    assert_eq!(names[position - 2], "technology.detach");
 
     // The exact mutating annotation tuple of `technology.import`.
     let tool = tools[position].clone();

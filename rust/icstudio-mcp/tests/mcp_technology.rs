@@ -118,6 +118,39 @@ END LIBRARY
 /// used to prove a refused duplicate import changes nothing.
 const OTHER_LEF: &str = "LAYER m1\n  TYPE ROUTING ;\n  WIDTH 0.1 ;\nEND m1\n";
 
+/// LEF fixture for `technology.canonicalize`: a MASTERSLICE layer
+/// (excluded by the conversion) plus routing/CUT layers carrying
+/// DIRECTION/WIDTH/SPACING/PITCH, so the `.ictech` sibling proves
+/// the routing attributes survived the canonical bridge.
+const CANONICAL_LEF_FIXTURE: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.20 ;
+  SPACING 0.10 ;
+  PITCH 0.40 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION horizontal ;
+  WIDTH 0.30 ;
+  SPACING 0.05 ;
+  PITCH 0.35 ;
+END metal2
+END LIBRARY
+"#;
+
 /// Workspace-session file text in the shape the GUI `WorkspaceFile`
 /// writer emits (`schemaVersion` 1, the default Hierarchy preset as
 /// `current`, every additive session field present, no saved
@@ -1218,6 +1251,195 @@ fn technology_tools_require_an_active_project() {
 }
 
 #[test]
+fn technology_canonicalize_writes_sibling_refuses_without_force_and_forces() {
+    let root = technology_project();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(CANONICAL_LEF_FIXTURE).unwrap()).unwrap();
+    let lef_path = TechnologyStore::path(&root, "demo").unwrap();
+    let sibling = lef_path.with_extension("ictech");
+    assert_eq!(
+        sibling,
+        root.join(".icstudio")
+            .join("technology")
+            .join("demo.ictech")
+    );
+    assert!(!sibling.exists(), "no sibling before canonicalize");
+    let lef_before = std::fs::read(&lef_path).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Unknown name: the store's named -32001, and nothing written.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            120,
+            "technology.canonicalize",
+            "{\"name\":\"missing\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("unknown technology 'missing'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        !TechnologyStore::root(&root).join("missing.ictech").exists(),
+        "unknown canonicalize wrote a sibling"
+    );
+
+    // Canonicalize writes the sibling and reports the MCP summary
+    // shape {name, path, layers, forced}; layers counts included
+    // layers only (OVERLAP is MASTERSLICE, excluded).
+    let responses = serve(
+        &server,
+        &[tool_call(
+            121,
+            "technology.canonicalize",
+            "{\"name\":\"demo\"}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        reported.get("name").and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert_eq!(
+        reported.get("path").and_then(|value| value.as_str()),
+        Some(sibling.display().to_string().as_str())
+    );
+    assert_eq!(
+        reported.get("layers").and_then(|value| value.as_i64()),
+        Some(3)
+    );
+    assert_eq!(reported.get("forced"), Some(&JsonValue::Bool(false)));
+
+    // The sibling parses via PdkCodec to exactly the canonical
+    // conversion of the stored LEF, routing attributes included,
+    // and the stored LEF is untouched.
+    let text = std::fs::read_to_string(&sibling).expect("read sibling");
+    let decoded = icstudio_pdk::PdkCodec::deserialize(&text).expect("decode sibling");
+    let stored = TechnologyStore::open(&root, "demo").unwrap();
+    let expected =
+        icstudio_pdk::Technology::from_lef_technology(&stored.to_technology("demo")).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.name(), "demo");
+    let layer = |name: &str| {
+        decoded
+            .layers()
+            .values()
+            .find(|layer| layer.name == name)
+            .unwrap_or_else(|| panic!("layer {name}"))
+            .clone()
+    };
+    let metal1 = layer("metal1");
+    assert_eq!(metal1.preferred_direction.as_deref(), Some("VERTICAL"));
+    assert_eq!(metal1.width_um, Some(0.20));
+    assert_eq!(metal1.spacing_um, Some(0.10));
+    assert_eq!(metal1.pitch_um, Some(0.40));
+    let metal2 = layer("metal2");
+    assert_eq!(metal2.preferred_direction.as_deref(), Some("horizontal"));
+    assert_eq!(metal2.width_um, Some(0.30));
+    assert_eq!(metal2.spacing_um, Some(0.05));
+    assert_eq!(metal2.pitch_um, Some(0.35));
+    assert_eq!(std::fs::read(&lef_path).unwrap(), lef_before);
+
+    // A second call without force is refused by name (-32001) and
+    // leaves the sibling byte-identical; a wrong-typed `force` is
+    // an invalid parameter (-32602) and likewise writes nothing.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(122, "technology.canonicalize", "{\"name\":\"demo\"}"),
+            tool_call(
+                123,
+                "technology.canonicalize",
+                "{\"name\":\"demo\",\"force\":\"yes\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("canonical technology 'demo' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32602, "{responses:?}");
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), text);
+
+    // A corrupt existing sibling also refuses without force and is
+    // left byte-identical (never silently overwritten).
+    std::fs::write(&sibling, "garbage\n").unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            124,
+            "technology.canonicalize",
+            "{\"name\":\"demo\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("canonical technology 'demo' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "garbage\n");
+
+    // Change the stored LEF (revision-checked, as technology.update
+    // does), then force:true overwrites the corrupt sibling with
+    // the new canonical bytes and reports forced:true.
+    let revision = TechnologyStore::revision(&root, "demo").unwrap();
+    TechnologyStore::save_at(&root, "demo", revision, &parse_lef(OTHER_LEF).unwrap()).unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            125,
+            "technology.canonicalize",
+            "{\"name\":\"demo\",\"force\":true}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(reported.get("forced"), Some(&JsonValue::Bool(true)));
+    assert_eq!(
+        reported.get("layers").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    let forced_text = std::fs::read_to_string(&sibling).unwrap();
+    assert_ne!(forced_text, "garbage\n");
+    assert_ne!(forced_text, text);
+    let redecoded =
+        icstudio_pdk::PdkCodec::deserialize(&forced_text).expect("decode forced sibling");
+    let stored = TechnologyStore::open(&root, "demo").unwrap();
+    let expected =
+        icstudio_pdk::Technology::from_lef_technology(&stored.to_technology("demo")).unwrap();
+    assert_eq!(redecoded, expected);
+}
+
+#[test]
+fn technology_canonicalize_validates_parameters_before_the_active_project_check() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(130, "technology.canonicalize", "{}"),
+            tool_call(131, "technology.canonicalize", "{\"name\":42}"),
+            tool_call(
+                132,
+                "technology.canonicalize",
+                "{\"name\":\"demo\",\"force\":\"yes\"}",
+            ),
+            tool_call(133, "technology.canonicalize", "{\"name\":\"demo\"}"),
+        ],
+    );
+    // Missing/wrong-typed `name` and wrong-typed `force` are -32602,
+    // before the active-project requirement.
+    for response in &responses[..3] {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    // A valid call without an active project is -32003.
+    assert_eq!(error_code(&responses[3]), -32003, "{responses:?}");
+}
+
+#[test]
 fn technology_tools_advertise_honest_annotations() {
     let server = McpServer::new(unique_temp(), None);
     let responses = serve(
@@ -1398,5 +1620,39 @@ fn technology_tools_advertise_honest_annotations() {
         "oasis|gds import never consults it",
     ] {
         assert!(detach_description.contains(needle), "{detach_description}");
+    }
+
+    // canonicalize is a mutating writer (the `.ictech` sibling), so
+    // it mirrors import's annotations exactly -- readOnlyHint:false
+    // above all, joining the parity mutating inventory -- and
+    // requires only `name` (`force` optional). Its description
+    // carries the honest routing bound: the sibling only makes the
+    // canonical rung available, a stored `.lef` still wins, and the
+    // `.lef` is never deleted or moved by the tool.
+    let canonicalize = find("technology.canonicalize");
+    assert_eq!(
+        canonicalize.get("annotations").unwrap(),
+        import.get("annotations").unwrap()
+    );
+    assert_eq!(
+        canonicalize.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(required(canonicalize), ["name"]);
+    let canonicalize_description = canonicalize
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("canonicalize description");
+    for needle in [
+        "<name>.ictech",
+        "only makes the canonical rung available",
+        "a stored .lef still wins whenever present",
+        "never deleted or moved",
+        "force:true",
+    ] {
+        assert!(
+            canonicalize_description.contains(needle),
+            "{canonicalize_description}"
+        );
     }
 }

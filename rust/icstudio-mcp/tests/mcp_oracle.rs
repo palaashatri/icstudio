@@ -171,6 +171,7 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "technology.attached",
             "technology.attach",
             "technology.detach",
+            "technology.canonicalize",
             "pdk.importSymbols",
             "experiment.corners",
             "experiment.montecarlo",

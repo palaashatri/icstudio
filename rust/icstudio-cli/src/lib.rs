@@ -7,6 +7,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_command::{
     AddCell, AddLibrary, AddView, CommandError, ManagerOperation, ProjectCommand,
@@ -102,6 +103,7 @@ Commands:\n\
 \x20 technology attached --path PATH\n\
 \x20 technology attach --path PATH --name NAME\n\
 \x20 technology detach --path PATH\n\
+\x20 technology canonicalize --path PATH --name NAME [--force]\n\
 \x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
 \x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
@@ -9999,10 +10001,10 @@ fn effective_technology_library(
 /// [`effective_route_technology`]: `<name>.ictech` next to the LEF
 /// store's `<name>.lef` in the same technology directory
 /// ([`icstudio_project::TechnologyStore::root`]), holding
-/// [`icstudio_pdk::PdkCodec`] text. No `.ictech` store existed
-/// before this slice (the store is LEF-only); this names the one
-/// sibling location `layout route` reads, and nothing else in the
-/// CLI writes it.
+/// [`icstudio_pdk::PdkCodec`] text. This names the one sibling
+/// location `layout route` reads; the sole writer is
+/// `technology canonicalize`, which derives the path identically
+/// (the store's `<name>.lef` path with the extension swapped).
 const CANONICAL_TECHNOLOGY_EXTENSION: &str = "ictech";
 
 /// The effective attached technology of one `layout route`
@@ -12620,7 +12622,7 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
     value.map(json_string).unwrap_or_else(|| "null".to_string())
 }
 
-/// `technology import|list|show|export|update|attached|attach|detach --path PATH ...`.
+/// `technology import|list|show|export|update|attached|attach|detach|canonicalize --path PATH ...`.
 ///
 /// Bounds: storage only. A stored technology is not attached to any library
 /// or cell yet. Storing via `import` is create-only (a duplicate import is
@@ -12663,6 +12665,38 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// truncates/replaces `--output` (parent directories created, mirroring
 /// `lef emit`/`layout export`) and prints one bounded JSON line
 /// `{"name":...,"output":<as given>,"bytes":N,"layers":N,"vias":N,"macros":N}`.
+///
+/// `technology canonicalize --name NAME [--force]` is the writer
+/// surface for the canonical rung [`effective_route_technology`]
+/// reads: it opens the stored LEF for `NAME` through
+/// [`icstudio_project::TechnologyStore::open`] (an unknown name is
+/// that store's named `unknown technology '<name>'` error), converts
+/// it through [`icstudio_project::LefLibrary::to_technology`] and
+/// [`icstudio_pdk::Technology::from_lef_technology`], serializes the
+/// canonical technology with [`icstudio_pdk::PdkCodec::serialize`]
+/// (fully, before anything is written), and writes the sibling
+/// `<name>.ictech` beside the stored `<name>.lef` in the same store
+/// directory, deriving the path exactly as the route loader does
+/// (the store's [`icstudio_project::TechnologyStore::path`] with the
+/// extension swapped to [`CANONICAL_TECHNOLOGY_EXTENSION`]). An
+/// existing sibling -- corrupt or not -- is refused by name
+/// (`canonical technology '<name>' already exists`) unless `--force`
+/// is given, in which case it is overwritten; either way nothing is
+/// silently clobbered. The write itself is atomic in the
+/// technology-store idiom (a uniquely named temporary sibling is
+/// written and synced, then renamed over the destination; see
+/// `write_canonical_technology_file`). On success it prints one
+/// bounded JSON line
+/// `{"name":...,"path":<sibling path>,"layers":N,"forced":bool}`
+/// mirroring the other technology summaries, where `layers` is the
+/// canonical technology's layer count (MASTERSLICE layers excluded
+/// by the conversion) and `forced` echoes `--force`. Routing
+/// interplay, honestly: canonicalizing makes the canonical rung
+/// AVAILABLE only -- a stored `<name>.lef` still wins whenever it
+/// is present, and this command never deletes or moves the LEF, so
+/// the sibling is consulted by `layout route` only once the `.lef`
+/// is later removed or renamed. Pitch is preserved in the
+/// `.ictech` text by the codec; the route loader still ignores it.
 ///
 /// `technology attached` is read-only: it prints the uniform
 /// `{"attached":...,"exists":bool}` shape the MCP `technology.attached`
@@ -12952,8 +12986,144 @@ fn technology_command(
             writeln!(out, "{{\"attached\":null,\"exists\":false}}")?;
             Ok(())
         }
+        "canonicalize" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("technology canonicalize requires --name"))?;
+            let force = take_flag(args, "--force");
+            require_empty(args)?;
+            // Open the stored LEF first: an unknown name is the store's
+            // named `unknown technology '<name>'` error and nothing is
+            // written. Convert and serialize fully before touching the
+            // sibling, so a conversion failure writes nothing either.
+            let library = icstudio_project::TechnologyStore::open(&path, &name)?;
+            let canonical = icstudio_pdk::Technology::from_lef_technology(
+                &library.to_technology(name.clone()),
+            )?;
+            let text = icstudio_pdk::PdkCodec::serialize(&canonical)?;
+            // Derive the sibling exactly as the route loader does: the
+            // store's validated `<name>.lef` path with the extension
+            // swapped, so writer and reader agree by construction.
+            let lef_path = icstudio_project::TechnologyStore::path(&path, &name)?;
+            let canonical_path = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+            write_canonical_technology_file(&canonical_path, &text, force, &name)?;
+            writeln!(
+                out,
+                "{{\"name\":{},\"path\":{},\"layers\":{},\"forced\":{}}}",
+                json_string(&name),
+                json_string(&canonical_path.display().to_string()),
+                canonical.layers().len(),
+                force
+            )?;
+            Ok(())
+        }
         other => Err(usage(format!("unknown technology command '{other}'"))),
     }
+}
+
+/// Sequence making each canonical-write temporary sibling unique, as
+/// in the technology store's own staging (`temporary_sibling` in
+/// `icstudio-project`'s `tech_store`): pid plus this counter keeps
+/// concurrent writers of the same destination from sharing a temp.
+static CANONICAL_TECHNOLOGY_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `text` as the canonical sibling at `destination`
+/// (`<name>.ictech`), atomically in the technology-store idiom: the
+/// text is staged in a uniquely named temporary sibling (written,
+/// flushed, and synced, mirroring the store's `write_synced`), then
+/// renamed over the destination. The store's `replace_atomic`
+/// helper lives in `icstudio-project`'s private `store` module, so
+/// the rename (with its Windows remove-then-rename fallback, only
+/// under `force`) is mirrored here rather than imported; the
+/// staging discipline is the same. An existing destination -- valid
+/// or corrupt -- is refused by name
+/// (`canonical technology '<name>' already exists`) unless `force`,
+/// checked both before staging and again at publish time (the
+/// store's `publish_pair` re-check), and a refused or failed write
+/// removes its temporary and leaves the destination byte-identical.
+fn write_canonical_technology_file(
+    destination: &Path,
+    text: &str,
+    force: bool,
+    name: &str,
+) -> Result<(), CliError> {
+    let refusal = || CliError::Failure(format!("canonical technology '{name}' already exists"));
+    if !force && destination.exists() {
+        return Err(refusal());
+    }
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CliError::Failure(format!(
+                "cannot create canonical technology directory '{}': {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let sequence = CANONICAL_TECHNOLOGY_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("technology");
+    let temporary = destination.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        sequence
+    ));
+    let staged = (|| -> Result<(), CliError> {
+        let mut file = std::fs::File::create(&temporary).map_err(|error| {
+            CliError::Failure(format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            ))
+        })?;
+        file.write_all(text.as_bytes()).map_err(|error| {
+            CliError::Failure(format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            ))
+        })?;
+        file.flush().map_err(|error| {
+            CliError::Failure(format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            ))
+        })?;
+        file.sync_all().map_err(|error| {
+            CliError::Failure(format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            ))
+        })?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    // Re-check at publish time, as the store's `publish_pair` does.
+    if !force && destination.exists() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(refusal());
+    }
+    let replaced = match std::fs::rename(&temporary, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if force => {
+            // Windows `rename` does not replace an existing
+            // destination: the store's `replace_atomic` fallback.
+            let _ = std::fs::remove_file(destination);
+            std::fs::rename(&temporary, destination).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = replaced {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(CliError::Failure(format!(
+            "cannot replace canonical technology '{}': {error}",
+            destination.display()
+        )));
+    }
+    Ok(())
 }
 
 /// `pdk symbols --path PATH [--pdk-registry DIR --pack NAME]`.
@@ -15615,6 +15785,7 @@ mod tests {
             "technology attached --path PATH",
             "technology attach --path PATH --name NAME",
             "technology detach --path PATH",
+            "technology canonicalize --path PATH --name NAME [--force]",
             "pdk symbols --path PATH [--pdk-registry DIR --pack NAME]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
@@ -40116,6 +40287,23 @@ END LIBRARY
                 "unexpected arguments: extra",
             ),
             (
+                vec!["technology", "canonicalize", "--path", path],
+                "technology canonicalize requires --name",
+            ),
+            (
+                vec![
+                    "technology",
+                    "canonicalize",
+                    "--path",
+                    path,
+                    "--name",
+                    "tech1",
+                    "--bogus",
+                    "x",
+                ],
+                "unexpected arguments: --bogus x",
+            ),
+            (
                 vec!["technology", "frobnicate", "--path", path],
                 "unknown technology command 'frobnicate'",
             ),
@@ -40156,6 +40344,10 @@ END LIBRARY
             "{err}"
         );
         assert!(err.contains("technology detach --path PATH"), "{err}");
+        assert!(
+            err.contains("technology canonicalize --path PATH --name NAME [--force]"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -40726,6 +40918,258 @@ END LIBRARY
             2
         );
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_canonicalize_writes_sibling_refuses_and_forces() {
+        // The equivalence fixture carries DIRECTION/WIDTH/SPACING/PITCH
+        // (plus a MASTERSLICE layer the conversion excludes).
+        let project = new_commands_project("technologycanonicalize");
+        let path = project.to_string_lossy().to_string();
+        store_def_import_technology(&project, "canontech", &route_canonical_equivalence_lef());
+        let lef_path = icstudio_project::TechnologyStore::path(&project, "canontech").unwrap();
+        let sibling = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        assert_eq!(
+            sibling,
+            icstudio_project::TechnologyStore::root(&project).join("canontech.ictech")
+        );
+        assert!(!sibling.exists(), "no sibling before canonicalize");
+        let lef_before = std::fs::read(&lef_path).unwrap();
+
+        // Unknown name: the store's named error, and nothing written.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "canonicalize",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown technology 'missing'"), "{err}");
+        assert!(
+            !icstudio_project::TechnologyStore::root(&project)
+                .join("missing.ictech")
+                .exists()
+        );
+
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "canonicalize",
+            "--path",
+            &path,
+            "--name",
+            "canontech",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let reported = summary(&out);
+        assert_eq!(
+            reported.get("name").and_then(|value| value.as_str()),
+            Some("canontech")
+        );
+        assert_eq!(
+            reported.get("path").and_then(|value| value.as_str()),
+            Some(sibling.display().to_string().as_str())
+        );
+        // Included layers only: OVERLAP (MASTERSLICE) is excluded.
+        assert_eq!(
+            reported.get("layers").and_then(|value| value.as_i64()),
+            Some(5)
+        );
+        assert_eq!(reported.get("forced"), Some(&JsonValue::Bool(false)));
+
+        // The sibling parses via PdkCodec to exactly the canonical
+        // conversion of the stored LEF, routing attributes included,
+        // and the LEF itself is untouched.
+        let text = std::fs::read_to_string(&sibling).expect("read sibling");
+        let decoded = icstudio_pdk::PdkCodec::deserialize(&text).expect("decode sibling");
+        let stored = icstudio_project::TechnologyStore::open(&project, "canontech").unwrap();
+        let expected =
+            icstudio_pdk::Technology::from_lef_technology(&stored.to_technology("canontech"))
+                .expect("bridge expected");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.name(), "canontech");
+        let layer = |name: &str| {
+            decoded
+                .layers()
+                .values()
+                .find(|layer| layer.name == name)
+                .unwrap_or_else(|| panic!("layer {name}"))
+                .clone()
+        };
+        let metal1 = layer("metal1");
+        assert_eq!(metal1.preferred_direction.as_deref(), Some("VERTICAL"));
+        assert_eq!(metal1.width_um, Some(0.20));
+        assert_eq!(metal1.spacing_um, Some(0.10));
+        assert_eq!(metal1.pitch_um, Some(0.40));
+        let metal2 = layer("metal2");
+        assert_eq!(metal2.preferred_direction.as_deref(), Some("horizontal"));
+        assert_eq!(metal2.width_um, Some(0.30));
+        assert_eq!(metal2.spacing_um, Some(0.05));
+        assert_eq!(metal2.pitch_um, Some(0.35));
+        assert_eq!(std::fs::read(&lef_path).unwrap(), lef_before);
+
+        // A second run without --force is refused by name and leaves
+        // the sibling byte-identical.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "canonicalize",
+            "--path",
+            &path,
+            "--name",
+            "canontech",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("canonical technology 'canontech' already exists"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), text);
+
+        // A corrupt existing sibling also refuses without --force and
+        // is left byte-identical (never silently overwritten).
+        std::fs::write(&sibling, "garbage\n").unwrap();
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "canonicalize",
+            "--path",
+            &path,
+            "--name",
+            "canontech",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("canonical technology 'canontech' already exists"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "garbage\n");
+
+        // Change the stored LEF (revision-checked, as `update` does),
+        // then --force overwrites the corrupt sibling with the new
+        // canonical bytes.
+        let revision = icstudio_project::TechnologyStore::revision(&project, "canontech").unwrap();
+        let replacement = icstudio_project::parse_lef(&route_widths_lef()).unwrap();
+        icstudio_project::TechnologyStore::save_at(&project, "canontech", revision, &replacement)
+            .unwrap();
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "canonicalize",
+            "--path",
+            &path,
+            "--name",
+            "canontech",
+            "--force",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(reported.get("forced"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            reported.get("layers").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let forced_text = std::fs::read_to_string(&sibling).unwrap();
+        assert_ne!(forced_text, "garbage\n");
+        assert_ne!(forced_text, text);
+        let redecoded =
+            icstudio_pdk::PdkCodec::deserialize(&forced_text).expect("decode forced sibling");
+        let stored = icstudio_project::TechnologyStore::open(&project, "canontech").unwrap();
+        let expected =
+            icstudio_pdk::Technology::from_lef_technology(&stored.to_technology("canontech"))
+                .expect("bridge expected");
+        assert_eq!(redecoded, expected);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_canonicalize_then_route_without_lef_uses_canonical_widths() {
+        // Mirror of `layout_route_canonical_only_attachment_reaches_
+        // committed_tracks`, but the sibling is produced by
+        // `technology canonicalize` from the stored LEF instead of
+        // hand-written: after the `.lef` is removed, routing falls
+        // to the canonical rung and carries its widths (300/200),
+        // with via rectangles at the synthesized typed width 20.
+        let root = layout_route_project(
+            "clicanonicalizewidths",
+            &route_widths_layout(),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "routetech", &route_widths_lef());
+        write_attached_workspace(&root, r#"{"attachedTechnology":"routetech"}"#);
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "canonicalize",
+            "--path",
+            &path,
+            "--name",
+            "routetech",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out).get("layers").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let lef_path = icstudio_project::TechnologyStore::path(&root, "routetech").unwrap();
+        let sibling = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        assert!(sibling.exists(), "canonicalize wrote the sibling");
+        std::fs::remove_file(&lef_path).unwrap();
+        assert!(!lef_path.exists(), "fixture is canonical-only now");
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(
+            layout_route_string_array(reported.get("routed").expect("routed")),
+            ["out"]
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let widths_on = |layer: u16| {
+            routed
+                .iter()
+                .filter(|shape| shape.layer == layer)
+                .filter_map(|shape| match &shape.geometry {
+                    icstudio_project::Geometry::Path { width, .. } => Some(*width),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let metal1_widths = widths_on(1);
+        let metal2_widths = widths_on(3);
+        assert!(
+            !metal1_widths.is_empty() && metal1_widths.iter().all(|width| *width == 300),
+            "(1,0) tracks carry canonicalized WIDTH 0.30um = 300 DBU: {metal1_widths:?}"
+        );
+        assert!(
+            !metal2_widths.is_empty() && metal2_widths.iter().all(|width| *width == 200),
+            "(3,2) tracks carry canonicalized WIDTH 0.20um = 200 DBU: {metal2_widths:?}"
+        );
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (20, 20)),
+            "via rectangles keep the synthesized typed width 20: {extents:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // --- `layout route` -------------------------------------------------

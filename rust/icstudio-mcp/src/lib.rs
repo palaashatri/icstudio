@@ -269,6 +269,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Clear the attached technology in the active project workspace session (.icstudio/workspace.json attachedTechnology), writing the GUI detached representation (the key present with an explicit null) and preserving every other session key. Idempotent: when nothing is attached it succeeds and leaves the workspace file unchanged (no file is created). This is a project/workspace-session attachment record only: it is NOT a per-library or per-cell attachment and it never enters the authoritative project model. Its one consumer is layout.import DEF import with no explicit lef (an explicit lef wins and is unaffected; oasis|gds import never consults it, and with neither lef nor attachment the DEF import is an error). Returns {attached:null,exists:false}.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"technology.canonicalize\",\"title\":\"Canonicalize stored technology\",\
+\"description\":\"Open the stored technology name under the active project (.icstudio/technology/<name>.lef), convert it through the LEF technology view and the canonical icstudio_pdk Technology bridge, serialize it with the PDK codec, and write the sibling <name>.ictech in the same technology-store directory (the path layout.route derives for its canonical rung). An existing sibling, valid or corrupt, is refused by name unless force:true, in which case it is overwritten; an unknown name is a named error. Routing interplay: this only makes the canonical rung available -- a stored .lef still wins whenever present, the .lef is never deleted or moved, and the sibling is consulted by layout.route only when no .lef is stored under the effective name (e.g. after the .lef is later removed or renamed); pitch is preserved in the .ictech text but still ignored by the route loader. Returns {name, path, layers, forced} with path the sibling's full path, layers the canonical layer count (MASTERSLICE layers excluded), and forced echoing the force argument.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored technology name to canonicalize\"},\"force\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Overwrite an existing <name>.ictech sibling (default false: refuse an existing sibling by name and write nothing)\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"pdk.importSymbols\",\"title\":\"Import PDK device symbols\",\
  \"description\":\"Import generated device symbols for every device in a PDK pack into the active project's symbol store (.icstudio/symbols/<device>.icsym) through the same core import the CLI uses, returning {imported:[...],skipped:[...]} with imported the newly imported device names and skipped the input device names not newly imported (identical existing symbols are skipped unchanged; a conflicting existing symbol or a generation failure aborts with a named error and nothing written). Give pdkRegistry (a PDK pack registry directory path relative to the active project; absolute paths and '..' are rejected) together with pack (the registered pack name, discovered and opened through the pack registry); giving only one of them is an invalid parameter. With neither given, the built-in sky130_style scaffold pack is the fallback: it is unqualified demo data (qualified=false, not a foundry PDK), so the fallback imports demo symbols only. Artifact only: the symbols are stored in the project symbol store and nothing is attached to a library or cell.\",\
  \"inputSchema\":{\"type\":\"object\",\"properties\":{\"pdkRegistry\":{\"type\":\"string\",\"description\":\"PDK pack registry directory path relative to the active project, e.g. pdk/registry ('..' and absolute paths are rejected); must be given together with pack\"},\"pack\":{\"type\":\"string\",\"description\":\"Registered PDK pack name whose devices' symbols are imported; must be given together with pdkRegistry\"}},\"additionalProperties\":false},\
@@ -785,6 +789,7 @@ impl McpServer {
             | "technology.attached"
             | "technology.attach"
             | "technology.detach"
+            | "technology.canonicalize"
             | "pdk.importSymbols"
             | "project.copyLibrary"
             | "project.renameLibrary"
@@ -861,6 +866,7 @@ impl McpServer {
                     "technology.attached" => self.technology_attached_tool(id, &arguments),
                     "technology.attach" => self.technology_attach_tool(id, &arguments),
                     "technology.detach" => self.technology_detach_tool(id, &arguments),
+                    "technology.canonicalize" => self.technology_canonicalize_tool(id, &arguments),
                     "pdk.importSymbols" => self.pdk_import_symbols_tool(id, &arguments),
                     "project.copyLibrary" => self.project_copy_library_tool(id, &arguments),
                     "project.renameLibrary" => self.project_rename_library_tool(id, &arguments),

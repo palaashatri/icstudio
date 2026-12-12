@@ -1114,10 +1114,13 @@ pub(crate) fn effective_layout_technology_library(
 /// [`effective_route_technology`]: `<name>.ictech` next to the LEF
 /// store's `<name>.lef` in the same technology directory
 /// ([`TechnologyStore::root`]), holding
-/// [`icstudio_pdk::PdkCodec`] text. No `.ictech` writer exists on
-/// this surface (read-only rung, as in the CLI): this names the one
-/// sibling location `layout.route` reads, and nothing here writes it.
-const CANONICAL_TECHNOLOGY_EXTENSION: &str = "ictech";
+/// [`icstudio_pdk::PdkCodec`] text. This names the one sibling
+/// location `layout.route` reads; the sole writer on this surface
+/// is `technology.canonicalize` (in `technology.rs`), which derives
+/// the path identically (the store's `<name>.lef` path with the
+/// extension swapped), so writer and this loader agree by
+/// construction. The loader itself remains read-only.
+pub(crate) const CANONICAL_TECHNOLOGY_EXTENSION: &str = "ictech";
 
 /// The effective attached technology of one `layout.route`
 /// invocation, in the precedence the handler documents: an attached
