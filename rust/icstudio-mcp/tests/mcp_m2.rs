@@ -221,6 +221,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "technology.attached",
             "technology.attach",
             "technology.detach",
+            "pdk.importSymbols",
             "experiment.corners",
             "experiment.montecarlo",
             "experiment.optimize",

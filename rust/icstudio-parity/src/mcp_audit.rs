@@ -808,6 +808,7 @@ pub fn authorization() -> Report {
         "lef.emit",
         "library.attachTechnology",
         "library.detachTechnology",
+        "pdk.importSymbols",
         "project.copyCell",
         "project.copyLibrary",
         "project.deleteCell",

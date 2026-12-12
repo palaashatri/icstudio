@@ -257,6 +257,7 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "technology.attached",
             "technology.attach",
             "technology.detach",
+            "pdk.importSymbols",
             "experiment.corners",
             "experiment.montecarlo",
             "experiment.optimize",
