@@ -15,7 +15,9 @@
 //! optional `layer` argument selects `stack[0]` under the GUI rules,
 //! and the documented divergence from the GUI remains only when it
 //! is absent; when an effective technology is present (per-layout
-//! sidecar, else the workspace-session attachment), its LEF preferred
+//! sidecar, else the per-library registry assignment for a library
+//! the layout is linked from, else the workspace-session
+//! attachment), its LEF preferred
 //! directions, CUT-derived via sizes, and per-layer widths/clearances
 //! refine the derived stack, and with no effective technology routing
 //! is exactly the legacy behaviour).
@@ -42,12 +44,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
+use icstudio_command::TransactionalProjectService;
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError,
-    LefLibrary, PreferredDirection, Rect, RouterOptions, RoutingLayer, TechnologyStore, Transform,
-    ViaSpec, layout_dbu_per_micron, parse_def, parse_lef, read_gds, read_oasis, route_nets,
-    write_def, write_gds, write_oasis,
+    LefLibrary, LibraryTechnologies, ObjectId, PreferredDirection, Project, ProjectStore, Rect,
+    Revision, RouterOptions, RoutingLayer, TechnologyStore, Transform, ViaSpec, ViewLinks,
+    effective_technology_for_layout, layout_dbu_per_micron, parse_def, parse_lef, read_gds,
+    read_oasis, route_nets, write_def, write_gds, write_oasis,
 };
 use icstudio_schematic::{Schematic, SchematicStore};
 
@@ -852,26 +856,96 @@ fn resolve_layout_route_options(
     })
 }
 
-/// The effective technology name for `layout_name` by precedence:
-/// the per-layout sidecar ([`LayoutStore::technology`]) first, then
-/// the workspace-session attachment ([`attached_technology_name`]),
-/// then `None` when neither records one.
+/// The effective technology name for `layout_name`, resolved by the
+/// shared [`effective_technology_for_layout`] helper with the
+/// precedence: per-layout sidecar ([`LayoutStore::technology`])
+/// first, then the per-library registry assignment for a library
+/// the layout is view-linked from, then the workspace-session
+/// attachment ([`attached_technology_name`]), then `None` when no
+/// rung records one. An unlinked layout (or one whose linked
+/// libraries are stale or unassigned) skips the library rung
+/// silently and falls through to the workspace attachment.
+///
+/// This is the MCP loader around the helper: it supplies the
+/// authoritative project, the view links, the library-technology
+/// registry, and the already-extracted workspace name. The
+/// snapshot-absent decision is load-bearing for the route/DRC
+/// surfaces: `layout.route` (and `drc.run`) operate on active
+/// projects that may have stored layouts without ever having had
+/// a project snapshot (`<active>/.icstudio/project.icst`
+/// absent), so an absent snapshot file supplies an empty
+/// placeholder project (no libraries, which is all the helper
+/// reads from it) and the library rung simply finds nothing —
+/// it must never fail the call. A present-but-malformed snapshot
+/// is instead the snapshot loader's named error verbatim
+/// (`-32001`), as are malformed view-links and registry files.
+/// Those library-rung inputs are loaded before the helper runs.
 ///
 /// A corrupt sidecar (non-UTF-8 content, or content that is not a
-/// valid technology name) is that store call's named error verbatim
-/// and NEVER falls back to the workspace attachment: the sidecar is
-/// authoritative once present-but-broken, exactly as a present
-/// sidecar naming a deleted technology is the store-open error in
+/// valid technology name) is the helper's `Sidecar` error, whose
+/// `Display` is the store wording verbatim, and NEVER falls back
+/// to a lower rung: the sidecar is authoritative once
+/// present-but-broken, exactly as a present sidecar naming a
+/// deleted technology is the store-open error in
 /// [`effective_layout_technology_library`] and never falls back
-/// either. A malformed workspace session is the shared extraction's
-/// named error, likewise verbatim. Callers report either as `-32001`.
+/// either. An ambiguous library rung (the layout linked from
+/// libraries with different assigned technologies) is likewise a
+/// named error with no fallback to the workspace name. A
+/// malformed workspace session keeps its previous place in the
+/// precedence: the extraction error is held back while the helper
+/// runs (with no workspace name), so a sidecar or library name
+/// still wins over it exactly as before, and it surfaces verbatim
+/// only when no higher rung supplied a name. Callers report every
+/// error here as `-32001` and route/run nothing.
 pub(crate) fn effective_technology_name(
     active: &Path,
     layout_name: &str,
 ) -> Result<Option<String>, String> {
-    match LayoutStore::technology(active, layout_name) {
+    // Library-rung inputs. A missing snapshot file is the
+    // snapshot-absent case documented above: an empty placeholder
+    // project (the helper reads only its `libraries`) so the rung
+    // skips silently instead of failing a snapshot-less project.
+    // A present snapshot loads through the transactional service,
+    // the `project.inspect` / library-tools precedent, and any
+    // failure (malformed snapshot included) is named verbatim.
+    let project = if ProjectStore::snapshot_path(active).is_file() {
+        let snapshot = TransactionalProjectService::open(active)
+            .map(|service| service.snapshot())
+            .map_err(|error| error.to_string())?;
+        Project {
+            id: snapshot.project_id,
+            name: snapshot.name,
+            revision: snapshot.revision,
+            libraries: snapshot.libraries,
+        }
+    } else {
+        Project {
+            id: ObjectId::ZERO,
+            name: String::new(),
+            revision: Revision::ZERO,
+            libraries: BTreeMap::new(),
+        }
+    };
+    let view_links = ViewLinks::load(active).map_err(|error| error.to_string())?;
+    let registry = LibraryTechnologies::load(active).map_err(|error| error.to_string())?;
+    // The workspace extraction error is deferred (see the docs):
+    // it is passed to neither rung as a name, and surfaces only
+    // when the helper resolves nothing above the workspace rung.
+    let workspace = attached_technology_name(active);
+    let workspace_name = workspace.clone().ok().flatten();
+    match effective_technology_for_layout(
+        active,
+        layout_name,
+        &project,
+        &view_links,
+        &registry,
+        workspace_name.as_deref(),
+    ) {
         Ok(Some(name)) => Ok(Some(name)),
-        Ok(None) => attached_technology_name(active),
+        Ok(None) => match workspace {
+            Ok(_) => Ok(None),
+            Err(message) => Err(message),
+        },
         Err(error) => Err(error.to_string()),
     }
 }
@@ -888,12 +962,14 @@ pub(crate) fn effective_technology_name(
 /// is the attachment consulted; the `drc.run` caller invokes it AFTER
 /// the active-project check and the stored-layout load, only on that
 /// explicit opt-in. The name resolves by per-layout sidecar >
-/// workspace attachment precedence ([`effective_technology_name`]):
-/// a corrupt sidecar is its named error and never falls back, and an
-/// attached-but-deleted (or otherwise unopenable) technology is the
-/// store's named error (for a deleted name, `unknown technology
-/// '<name>'`, as on the `layout.import` DEF fallback), likewise with
-/// no fallback. Callers report either as `-32001`; `layout.route`
+/// per-library registry > workspace attachment precedence
+/// ([`effective_technology_name`]): a corrupt sidecar or an
+/// ambiguous library rung is its named error and never falls back,
+/// and an attached-but-deleted (or otherwise unopenable) technology
+/// is the store's named error (for a deleted name, `unknown
+/// technology '<name>'`, as on the `layout.import` DEF fallback),
+/// likewise with no fallback. Callers report either as `-32001`;
+/// `layout.route`
 /// then routes nothing, and `drc.run` then compiles and runs nothing.
 /// The library is loaded once per call here, before any net is
 /// routed (including a batch `all:true` call) or any deck is
@@ -2794,12 +2870,15 @@ impl McpServer {
                 Err(message) => return error_response(id, -32001, &message),
             };
         // Effective-technology refinement (per-layout sidecar >
-        // workspace attachment), loaded once per call after option
-        // resolution succeeds (see
+        // per-library registry > workspace attachment), loaded once
+        // per call after option resolution succeeds (see
         // `effective_layout_technology_library` for the ordering and
-        // the never-fall-back corrupt/deleted rules): absent
-        // attachment is `None` and routes exactly as before; a
-        // corrupt sidecar, a malformed workspace attachment, or an
+        // the never-fall-back corrupt/ambiguous/deleted rules; a
+        // missing project snapshot skips the library rung silently,
+        // see `effective_technology_name`): absent attachment is
+        // `None` and routes exactly as before; a corrupt sidecar, an
+        // ambiguous library rung, a malformed snapshot/view-links/
+        // registry/workspace attachment, or an
         // effective-but-deleted technology is a named `-32001` here,
         // before anything is routed. With a library present,
         // `execute_layout_route` derives the layout's exact integer
@@ -2834,8 +2913,10 @@ impl McpServer {
     /// (`layout.route` refinement and `drc.run` with
     /// `rulesFromAttached:true`, through
     /// [`effective_layout_technology_library`]): this per-layout
-    /// sidecar first, then the workspace-session attachment
-    /// (`technology.attach`), then none. A DEF `layout.import` that
+    /// sidecar first, then the per-library registry assignment for
+    /// a library the layout is linked from, then the
+    /// workspace-session attachment (`technology.attach`), then
+    /// none. A DEF `layout.import` that
     /// fell back to the workspace-attached technology records that
     /// same sidecar automatically; an explicit-`lef` DEF import never
     /// sets it. A missing or wrong-typed `layout` or `name` is an
@@ -2924,7 +3005,8 @@ impl McpServer {
     /// `layout.detachTechnology`: clear the per-layout technology
     /// sidecar of the stored layout `layout`
     /// ([`LayoutStore::set_technology`] with `None`), so the layout
-    /// falls back to the workspace-session attachment (then to none)
+    /// falls back to the per-library assignment, then the
+    /// workspace-session attachment (then to none)
     /// in the effective-technology precedence (`layout.route` and
     /// `drc.run` `rulesFromAttached`, through
     /// [`effective_layout_technology_library`]). Takes only `layout`.

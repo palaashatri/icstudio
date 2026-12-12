@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, escape, parse};
 use icstudio_project::{
-    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, ProjectStore, Rect, TechnologyStore,
-    parse_lef,
+    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LibraryTechnologies, LinkKind,
+    ProjectStore, Rect, TechnologyStore, ViewLink, ViewLinks, parse_lef,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -795,4 +795,124 @@ fn drc_run_corrupt_or_deleted_sidecar_never_falls_back() {
         "unknown technology 'ghosttech'"
     );
     assert!(!root.join(".icstudio/drc").exists());
+}
+
+// --- Per-library rung of the effective technology for
+// `rulesFromAttached` ---
+
+/// A project holding [`attached_layout`] linked (layout view
+/// `analog/inv/layout` -> `drc_attached_demo`), with the workspace
+/// attachment `tech1` ([`ATTACHED_LEF`], spacing 100) and the
+/// library assignment `analog -> libtech` ([`SIDECAR_LEF`],
+/// spacing 40). The two technologies generate different decks
+/// against the fixture layout (2 vs 1 violations), so the counts
+/// name the supplying rung.
+fn project_with_library_rung() -> PathBuf {
+    let root = unique_temp();
+    let mut store = ProjectStore::create(
+        &root,
+        "drc-demo",
+        icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+    )
+    .unwrap();
+    let project = store
+        .project()
+        .clone()
+        .with_library_added("analog")
+        .unwrap()
+        .with_cell_added("analog", "inv")
+        .unwrap()
+        .with_view_added("analog", "inv", "layout", "layout")
+        .unwrap();
+    store.save(project).unwrap();
+    drop(store);
+    LayoutStore::save(&root, &attached_layout()).unwrap();
+    store_attached_technology(&root, "tech1", ATTACHED_LEF);
+    store_attached_technology(&root, "libtech", SIDECAR_LEF);
+    write_attached_workspace(&root, "tech1");
+    let snapshot = ProjectStore::open(&root).unwrap().snapshot();
+    let mut links = ViewLinks::new();
+    links
+        .link(
+            &snapshot,
+            "analog",
+            "inv",
+            "layout",
+            ViewLink::new(LinkKind::Layout, "drc_attached_demo").unwrap(),
+        )
+        .unwrap();
+    links.save_to(&root).unwrap();
+    set_library_assignment(&root, Some("libtech"));
+    root
+}
+
+/// Sets (`Some`) or clears (`None`) the `analog` library-technology
+/// assignment of `root`.
+fn set_library_assignment(root: &Path, technology: Option<&str>) {
+    let mut registry = LibraryTechnologies::load(root).unwrap();
+    match technology {
+        Some(name) => {
+            registry.set("analog", name).unwrap();
+        }
+        None => {
+            registry.clear("analog").unwrap();
+        }
+    }
+    registry.save_to(root).unwrap();
+}
+
+#[test]
+fn drc_run_rules_from_attached_uses_library_rung() {
+    let root = project_with_library_rung();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let run = |id: u64| {
+        let responses = serve(
+            &server,
+            &[tool_call(
+                id,
+                "drc.run",
+                "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true}",
+            )],
+        );
+        structured(&responses[0]).clone()
+    };
+
+    // Library rung (libtech, spacing 40) beats the workspace
+    // attachment (tech1, spacing 100): the 50-DBU gap is clean, so
+    // exactly the `metal2.WIDTH` violation remains.
+    let summary = run(50);
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(1),
+        "library spacing 40 clears metal1.SPACE: {summary:?}"
+    );
+    let by_rule = summary.get("byRule").unwrap();
+    assert_eq!(by_rule.get("metal2.WIDTH").unwrap().as_i64(), Some(1));
+    assert!(by_rule.get("metal1.SPACE").is_none(), "{summary:?}");
+
+    // Counts differ by technology: with the library assignment
+    // cleared, the workspace deck (spacing 100) gives both
+    // violations again.
+    set_library_assignment(&root, None);
+    let summary = run(51);
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(2),
+        "workspace spacing 100 violates metal1.SPACE: {summary:?}"
+    );
+    let by_rule = summary.get("byRule").unwrap();
+    assert_eq!(by_rule.get("metal1.SPACE").unwrap().as_i64(), Some(1));
+    assert_eq!(by_rule.get("metal2.WIDTH").unwrap().as_i64(), Some(1));
+
+    // Library rung alone (no workspace session at all): same
+    // 1-violation deck as the first run.
+    set_library_assignment(&root, Some("libtech"));
+    std::fs::remove_file(root.join(".icstudio").join("workspace.json")).unwrap();
+    let summary = run(52);
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(1),
+        "library-only deck: {summary:?}"
+    );
 }

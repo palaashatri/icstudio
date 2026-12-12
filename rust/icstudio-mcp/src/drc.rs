@@ -189,13 +189,17 @@ impl McpServer {
     /// library for that layout is loaded once through
     /// [`effective_layout_technology_library`] — the same shared
     /// resolver `layout.route` uses: the layout's per-layout sidecar
-    /// first, then the workspace-attached stored technology, then
-    /// none. Nothing attached at either rung is the named `-32001`
-    /// `drc.run 'rulesFromAttached' requires an attached technology`;
-    /// a corrupt sidecar, a malformed workspace session, or an
-    /// effective-but-deleted technology is that helper's named
+    /// first, then the per-library registry assignment for a library
+    /// the layout is linked from, then the workspace-attached stored
+    /// technology, then none (a missing project snapshot skips the
+    /// library rung silently; see `effective_technology_name` in
+    /// `layout.rs`). Nothing attached at any rung is the named
+    /// `-32001` `drc.run 'rulesFromAttached' requires an attached
+    /// technology`; a corrupt sidecar, an ambiguous library rung, a
+    /// malformed snapshot/view-links/registry/workspace session, or
+    /// an effective-but-deleted technology is that helper's named
     /// `-32001` verbatim (for a deleted name, the store's
-    /// `unknown technology '<name>'`), with no fallback to the other
+    /// `unknown technology '<name>'`), with no fallback to a lower
     /// rung.
     /// [`icstudio_project::layout_dbu_per_micron`] then derives the
     /// layout's exact integer DBU-per-micron and
@@ -260,7 +264,8 @@ impl McpServer {
                 // check above left only `(None, true)` for this arm.
                 // The layout is already loaded (existing order); the
                 // effective library for this layout (per-layout
-                // sidecar, else workspace attachment) is loaded once,
+                // sidecar, else per-library registry assignment, else
+                // workspace attachment) is loaded once,
                 // then the layout's exact DBU-per-micron prefixes the
                 // generator.
                 let library = match effective_layout_technology_library(active, &layout_name) {

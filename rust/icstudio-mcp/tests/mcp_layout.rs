@@ -12,7 +12,8 @@ use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     DefComponent, DefDesign, Geometry, Instance, Layout, LayoutCell, LayoutShape, LayoutStore,
-    ProjectStore, Rect, TechnologyStore, Transform, parse_def, parse_lef, read_gds, read_oasis,
+    LibraryTechnologies, LinkKind, ProjectStore, Rect, TechnologyStore, Transform, ViewLink,
+    ViewLinks, parse_def, parse_lef, read_gds, read_oasis,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -4232,4 +4233,329 @@ fn layout_attach_detach_tools_advertise_attach_annotations() {
     for needle in ["per-layout", "sidecar", "workspace-attached", "Idempotent"] {
         assert!(detach_description.contains(needle), "{detach_description}");
     }
+}
+
+// --- `layout.route` per-library rung of the effective technology ---
+//
+// The shared resolver inserts the per-library registry rung
+// (view-links reverse lookup) between the per-layout sidecar and
+// the workspace attachment. The wall-detour fixture below makes
+// the supplying rung observable through the committed via sizes:
+// `routetech` (the library fixture) carries a 100-DBU CUT via,
+// `midtech` 200 DBU and `bigtech` 300 DBU, against a typed width
+// of 40. A missing project snapshot (`project.icst` absent) must
+// skip the library rung silently rather than fail the route,
+// while a present-but-malformed snapshot is a named `-32001`.
+
+/// The wall-detour layout of the sidecar precedence test: pads on
+/// `(1, 0)` either side of a `(1, 0)` wall, so the `viaCost:0`
+/// route detours through a via to `(3, 2)`.
+fn library_rung_wall_layout() -> Layout {
+    route_pair_layout(
+        (1, 0),
+        (3, 2),
+        vec![
+            Rect::new(0, 0, 100, 100).unwrap(),
+            Rect::new(400, 0, 500, 100).unwrap(),
+        ],
+        vec![rect_shape(1, 0, Rect::new(200, -100, 300, 200).unwrap())],
+    )
+}
+
+/// Stores the three via-size technologies (`routetech` 100 DBU,
+/// `midtech` 200 DBU, `bigtech` 300 DBU CUT) distinguished only by
+/// the `VIA12` CUT rect, mirroring the sidecar fixture's derivation.
+fn store_library_rung_technologies(root: &std::path::Path) {
+    store_named_technology(root, "routetech", ATTACHED_ROUTE_LEF);
+    store_named_technology(
+        root,
+        "midtech",
+        &ATTACHED_ROUTE_LEF.replace("RECT -0.05 -0.05 0.05 0.05", "RECT -0.10 -0.10 0.10 0.10"),
+    );
+    store_named_technology(
+        root,
+        "bigtech",
+        &ATTACHED_ROUTE_LEF.replace("RECT -0.05 -0.05 0.05 0.05", "RECT -0.15 -0.15 0.15 0.15"),
+    );
+}
+
+/// A route project whose snapshot carries `libraries` (each with
+/// cell `inv` and a `layout` view linked to the layout artifact),
+/// with `assignments` saved in the library-technology registry.
+/// An assignment may name a library absent from the snapshot.
+fn linked_route_project(
+    layout: &Layout,
+    schematic: &icstudio_schematic::Schematic,
+    libraries: &[&str],
+    assignments: &[(&str, &str)],
+) -> PathBuf {
+    let root = unique_temp();
+    let mut store = ProjectStore::create(
+        &root,
+        "layout-route-demo",
+        icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+    )
+    .unwrap();
+    let mut project = store.project().clone();
+    for library in libraries {
+        project = project
+            .with_library_added(*library)
+            .unwrap()
+            .with_cell_added(library, "inv")
+            .unwrap()
+            .with_view_added(library, "inv", "layout", "layout")
+            .unwrap();
+    }
+    store.save(project).unwrap();
+    drop(store);
+    assert_eq!(LayoutStore::save_at(&root, 0, layout).unwrap(), 1);
+    icstudio_schematic::SchematicStore::save(&root, 0, schematic).unwrap();
+    if !libraries.is_empty() {
+        let snapshot = ProjectStore::open(&root).unwrap().snapshot();
+        let mut links = ViewLinks::new();
+        for library in libraries {
+            links
+                .link(
+                    &snapshot,
+                    library,
+                    "inv",
+                    "layout",
+                    ViewLink::new(LinkKind::Layout, layout.name.clone()).unwrap(),
+                )
+                .unwrap();
+        }
+        links.save_to(&root).unwrap();
+    }
+    if !assignments.is_empty() {
+        let mut registry = LibraryTechnologies::load(&root).unwrap();
+        for (library, technology) in assignments {
+            registry.set(library, technology).unwrap();
+        }
+        registry.save_to(&root).unwrap();
+    }
+    root
+}
+
+/// Routes the wall layout on `root` (`width:40`, `viaCost:0`,
+/// `layer:"1/0"`) and returns the committed wires and via extents,
+/// asserting the single-revision success and no provenance member.
+fn run_library_rung_wall_route(root: &std::path::Path) -> (Vec<CommittedWire>, Vec<i64>) {
+    let server = McpServer::new(root.to_path_buf(), Some(root.to_path_buf()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            400,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0,\"width\":40}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    assert!(
+        reported.get("attached").is_none() && reported.get("technology").is_none(),
+        "no provenance member is added to the output: {reported:?}"
+    );
+    // TOP originally held the wall plus the dummy (3,2) shape.
+    let (wires, via_extents) = route_committed(root, "route", 2);
+    assert!(
+        !via_extents.is_empty(),
+        "the wall detour goes through a via: {wires:?}"
+    );
+    (wires, via_extents)
+}
+
+#[test]
+fn layout_route_library_rung_refines_routing_via_sizes() {
+    // Linked layout + library technology, no sidecar and no
+    // workspace attachment: the library rung alone supplies the
+    // LEF, so the via rectangles carry its 100-DBU CUT size (not
+    // the typed width 40) while the wires keep the typed width.
+    let root = linked_route_project(
+        &library_rung_wall_layout(),
+        &route_single_schematic(),
+        &["analog"],
+        &[("analog", "routetech")],
+    );
+    store_library_rung_technologies(&root);
+    let (wires, via_extents) = run_library_rung_wall_route(&root);
+    assert!(
+        via_extents
+            .iter()
+            .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "library rung gives the 100-DBU CUT size: {via_extents:?}"
+    );
+    assert!(
+        wires.iter().all(|(_, _, width)| *width == 40),
+        "the typed width still draws the wires: {wires:?}"
+    );
+}
+
+#[test]
+fn layout_route_sidecar_beats_library_and_library_beats_workspace() {
+    let run = |libraries: &[&str],
+               assignments: &[(&str, &str)],
+               workspace: Option<&str>,
+               sidecar: Option<&str>|
+     -> Vec<i64> {
+        let root = linked_route_project(
+            &library_rung_wall_layout(),
+            &route_single_schematic(),
+            libraries,
+            assignments,
+        );
+        store_library_rung_technologies(&root);
+        if let Some(name) = workspace {
+            attach_technology(&root, name);
+        }
+        if let Some(name) = sidecar {
+            LayoutStore::set_technology(&root, "route", Some(name)).unwrap();
+        }
+        run_library_rung_wall_route(&root).1
+    };
+    // Library (100) beats a valid workspace attachment (300).
+    let extents = run(
+        &["analog"],
+        &[("analog", "routetech")],
+        Some("bigtech"),
+        None,
+    );
+    assert!(
+        extents.iter().all(|extent| *extent == 100),
+        "library rung wins over workspace: {extents:?}"
+    );
+    // Sidecar (200) beats both the library (100) and workspace (300).
+    let extents = run(
+        &["analog"],
+        &[("analog", "routetech")],
+        Some("bigtech"),
+        Some("midtech"),
+    );
+    assert!(
+        extents.iter().all(|extent| *extent == 200),
+        "sidecar wins over library and workspace: {extents:?}"
+    );
+    // Unlinked (no libraries in the snapshot, no view links) with a
+    // stale registry assignment: the assignment is ignored and the
+    // workspace attachment (300) supplies the LEF, as in the
+    // existing workspace-only route tests.
+    let extents = run(&[], &[("analog", "routetech")], Some("bigtech"), None);
+    assert!(
+        extents.iter().all(|extent| *extent == 300),
+        "unlinked layout falls through to the workspace rung: {extents:?}"
+    );
+}
+
+#[test]
+fn layout_route_ambiguous_library_link_is_named_error_and_routes_nothing() {
+    // The layout is linked from two libraries whose assignments
+    // name different technologies: the helper's ambiguous error
+    // surfaces verbatim as `-32001`, with no fallback to the valid
+    // workspace attachment, and nothing is routed.
+    let root = linked_route_project(
+        &library_rung_wall_layout(),
+        &route_single_schematic(),
+        &["analog", "digital"],
+        &[("analog", "routetech"), ("digital", "bigtech")],
+    );
+    store_library_rung_technologies(&root);
+    attach_technology(&root, "midtech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            401,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0,\"width\":40}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        error_message(&responses[0]),
+        "layout 'route' is linked from multiple libraries with different \
+         attached technologies: analog=routetech, digital=bigtech"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for an ambiguous library rung");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 2, "only wall + dummy");
+}
+
+#[test]
+fn layout_route_snapshot_absent_skips_library_rung_and_still_routes() {
+    // Snapshot-absent decision: a project with stored layout and
+    // schematic but no `project.icst` at all routes successfully —
+    // the library rung is skipped silently (empty project) and
+    // the workspace attachment still supplies the LEF.
+    let root = unique_temp();
+    assert!(!ProjectStore::snapshot_path(&root).exists());
+    assert_eq!(
+        LayoutStore::save_at(&root, 0, &library_rung_wall_layout()).unwrap(),
+        1
+    );
+    icstudio_schematic::SchematicStore::save(&root, 0, &route_single_schematic()).unwrap();
+    store_route_technology(&root);
+    attach_technology(&root, "routetech");
+    let (_, via_extents) = run_library_rung_wall_route(&root);
+    assert!(
+        via_extents
+            .iter()
+            .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "snapshot-less route still refinines via the workspace rung: {via_extents:?}"
+    );
+    assert!(
+        !ProjectStore::snapshot_path(&root).exists(),
+        "routing a snapshot-less project creates no snapshot"
+    );
+
+    // Snapshot-less with nothing attached at any rung: the typed
+    // width is the synthesized via size, exactly as before.
+    let root = unique_temp();
+    assert_eq!(
+        LayoutStore::save_at(&root, 0, &library_rung_wall_layout()).unwrap(),
+        1
+    );
+    icstudio_schematic::SchematicStore::save(&root, 0, &route_single_schematic()).unwrap();
+    let (_, via_extents) = run_library_rung_wall_route(&root);
+    assert!(
+        via_extents.iter().all(|extent| *extent == 40),
+        "snapshot-less unattached route keeps the typed via size: {via_extents:?}"
+    );
+}
+
+#[test]
+fn layout_route_malformed_snapshot_is_named_error_and_routes_nothing() {
+    // A present-but-malformed snapshot is a named `-32001` (the
+    // snapshot loader's wording), even with a valid workspace
+    // attachment recorded: the library-rung inputs load before
+    // the resolver runs, and nothing is routed.
+    let root = layout_route_project(&library_rung_wall_layout(), &route_single_schematic());
+    store_route_technology(&root);
+    attach_technology(&root, "routetech");
+    std::fs::write(
+        ProjectStore::snapshot_path(&root),
+        "not a project snapshot\n",
+    )
+    .unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            402,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("invalid project"),
+        "malformed snapshot wording verbatim: {message}"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for a malformed snapshot");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 2, "only wall + dummy");
 }
