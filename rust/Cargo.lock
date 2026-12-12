@@ -3732,6 +3732,7 @@ dependencies = [
  "icstudio-models",
  "icstudio-netlist",
  "icstudio-pdk",
+ "icstudio-pex",
  "icstudio-platform",
  "icstudio-project",
  "icstudio-results",

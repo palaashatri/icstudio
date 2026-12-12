@@ -32,8 +32,11 @@ icstudio-spice = { path = "../icstudio-spice" }
 icstudio-platform = { path = "../icstudio-platform" }
 # ERC reports imported into the unified marker database.
 icstudio-connectivity = { path = "../icstudio-connectivity" }
-# LVS mismatch reports imported into the unified marker database.
+# LVS mismatch reports imported into the unified marker database, and the
+# LVS engine run by the inspector Signoff section.
 icstudio-lvs = { path = "../icstudio-lvs" }
+# PEX engine run by the inspector Signoff section (extract + back-annotate).
+icstudio-pex = { path = "../icstudio-pex" }
 # Parametric cells placed on the layout canvas (PcellCache/PcellRegistry).
 icstudio-models = { path = "../icstudio-models" }
 # Structural device package the built-in PCells are generated over.

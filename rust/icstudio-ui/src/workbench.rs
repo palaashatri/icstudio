@@ -53,9 +53,9 @@ use icstudio_results::{
 };
 use icstudio_schematic::{
     DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, PatchOp, PinBinding,
-    PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch,
-    SchematicStore, Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape,
-    SymbolStore, Wire,
+    PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicCodec, SchematicError,
+    SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin,
+    SymbolShape, SymbolStore, Wire,
 };
 use icstudio_spice::{MAX_SUMMARY_NODES, SimulationRequest, SimulationSummary, SolverKind};
 
@@ -123,6 +123,14 @@ pub const MAX_PORT_DIRECTION_ROWS: usize = 32;
 const MAX_WAVEFORM_STATS_SIGNALS: usize = 16;
 /// Directory of persisted DRC reports under a project root.
 const DRC_DIRECTORY: &str = ".icstudio/drc";
+/// Directory of persisted LVS reports under a project root (the CLI/MCP
+/// `lvs run --persist` location the Signoff section writes).
+const LVS_DIRECTORY: &str = ".icstudio/lvs";
+/// Directory of persisted PEX reports under a project root (the CLI/MCP
+/// `pex run --persist` location the Signoff section writes).
+const PEX_DIRECTORY: &str = ".icstudio/pex";
+/// File name of a persisted PEX back-annotated netlist, beside its report.
+const PEX_ANNOTATED_FILE: &str = "backannotated.spice";
 /// Directory of persisted result sets under a project root.
 const RESULTS_DIRECTORY: &str = ".icstudio/results";
 /// File name of a persisted DRC report.
@@ -1595,6 +1603,81 @@ impl SimulationControls {
     fn tran_defaults_text() -> String {
         format!("tran: step {TRAN_TIME_STEP:e} s, stop {TRAN_STOP_TIME:e} s")
     }
+}
+
+/// Signoff engine chosen in the inspector Signoff section: the closed
+/// chip list (`inspector-signoff-drc` / `-lvs` / `-pex`, in
+/// [`SignoffTool::ALL`] order), DRC first (the default, and the only
+/// engine the GUI could previously view reports for).
+///
+/// Every engine fits the same run shape the section implements (see
+/// [`Workbench::run_signoff_with_rules_path`]): compile a tab-separated
+/// deck text, run it on the currently open layout (plus the currently
+/// open schematic where the engine needs it -- LVS always, PEX only for
+/// back-annotation under Persist), and render the engine's own report
+/// counts. No engine needed materially different inputs, so all three
+/// are implemented for real; there is no stub chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SignoffTool {
+    /// `icstudio-drc` over the open layout.
+    #[default]
+    Drc,
+    /// `icstudio-lvs` over the open layout and open schematic.
+    Lvs,
+    /// `icstudio-pex` extraction over the open layout.
+    Pex,
+}
+
+impl SignoffTool {
+    /// Engines in chip order.
+    const ALL: [SignoffTool; 3] = [SignoffTool::Drc, SignoffTool::Lvs, SignoffTool::Pex];
+
+    /// Visible chip text.
+    fn label(self) -> &'static str {
+        match self {
+            SignoffTool::Drc => "DRC",
+            SignoffTool::Lvs => "LVS",
+            SignoffTool::Pex => "PEX",
+        }
+    }
+
+    /// Stable element id of the chip.
+    fn id(self) -> &'static str {
+        match self {
+            SignoffTool::Drc => "inspector-signoff-drc",
+            SignoffTool::Lvs => "inspector-signoff-lvs",
+            SignoffTool::Pex => "inspector-signoff-pex",
+        }
+    }
+
+    /// CLI command name, for the `--rules` error wordings mirrored from
+    /// the CLI (`drc run requires --rules`, and likewise for lvs/pex).
+    fn cli_name(self) -> &'static str {
+        match self {
+            SignoffTool::Drc => "drc",
+            SignoffTool::Lvs => "lvs",
+            SignoffTool::Pex => "pex",
+        }
+    }
+}
+
+/// Last completed Signoff run (`Workbench::run_signoff_with_rules_path`):
+/// the engine's counts as one summary line plus, when Persist was on,
+/// the persisted run id (and whether a PEX back-annotated netlist was
+/// written beside it). Kept (not cleared) by a later failed run -- a
+/// failure lands in `last_error` and replaces only on the next success,
+/// exactly like the Simulation readouts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignoffReadout {
+    /// Engine that produced the counts.
+    tool: SignoffTool,
+    /// Summary line: the engine report's own counts (see the runner).
+    summary: String,
+    /// Deterministic run id of the persisted report, when Persist was on.
+    persisted_run: Option<String>,
+    /// Whether a PEX `backannotated.spice` was written beside the report
+    /// (only possible for PEX with an open schematic under Persist).
+    backannotated: bool,
 }
 
 /// Parses the Simulation section's run-only parameter overrides field.
@@ -7950,6 +8033,33 @@ struct LayoutCanvas {
     /// Parent layout contexts while descended, innermost last; each
     /// frame restores its viewport and selection on ascend.
     descend_stack: Vec<LayoutDescendFrame>,
+    /// Signoff engine of the inspector Signoff section (default DRC).
+    /// Session-only canvas form state (like the schematic canvas's
+    /// simulation choices): reset on every layout install, never
+    /// persisted in the layout or the workspace file.
+    signoff_tool: SignoffTool,
+    /// Whether the next DRC run generates its deck from the attached
+    /// technology (`inspector-signoff-from-attached-toggle`; DRC only
+    /// -- the chip is disabled for LVS/PEX, selecting one of them
+    /// clears this flag, and toggling it under LVS/PEX is a no-op, so
+    /// it can never be silently applied to those engines; see
+    /// [`Workbench::run_signoff_with_rules_path`]). Default off: an
+    /// explicit deck file path is the only rules source unless the
+    /// user opts in, exactly as CLI/MCP.
+    signoff_from_attached: bool,
+    /// Whether the next signoff run also persists its full report
+    /// under `<root>/.icstudio/<engine>/<runId>/report.json` (CLI
+    /// `--persist`), via the Persist toggle chip
+    /// (`inspector-signoff-persist-toggle`). Default off, which is
+    /// byte-identically the legacy behaviour: the GUI only viewed
+    /// persisted reports and wrote nothing. Session-only, like the
+    /// simulation Persist toggles.
+    signoff_persist: bool,
+    /// Last completed signoff readout; `None` until a run completes.
+    /// Kept (not cleared) by a later failed run, and replaced only by
+    /// the next completed run -- see
+    /// [`Workbench::run_signoff_with_rules_path`].
+    signoff_readout: Option<SignoffReadout>,
 }
 
 /// Parent layout context saved while descending into an instance.
@@ -8065,6 +8175,13 @@ struct LayoutForm {
     /// Routing rip-up iterations text, prefilled likewise (default
     /// [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]); parsed on Route click.
     route_ripup: Entity<InputState>,
+    /// Signoff rules deck FILE path (`inspector-signoff-rules-input`):
+    /// the text mirrors CLI `--rules FILE` for every engine (absolute,
+    /// or relative to the project root). Prefilled blank: a blank field
+    /// is absent, so DRC then requires the from-attached toggle and
+    /// LVS/PEX fail with their named `--rules` error. Read (never
+    /// written) by every Signoff run; session-only form state.
+    signoff_rules: Entity<InputState>,
 }
 
 /// Symbol canvas state: the laid-out scene, selection, and editing session.
@@ -8782,6 +8899,10 @@ impl Workbench {
             pcell_cursor: None,
             descend_path: Vec::new(),
             descend_stack: Vec::new(),
+            signoff_tool: SignoffTool::default(),
+            signoff_from_attached: false,
+            signoff_persist: false,
+            signoff_readout: None,
             session: Some(LayoutSession {
                 pcell_cache: PcellCache::new(root.join(".icstudio/pcell-cache")),
                 root: root.to_path_buf(),
@@ -11379,6 +11500,9 @@ impl Workbench {
                     InputState::new(window, cx)
                         .default_value(route_options.max_ripup_iterations.to_string())
                 }),
+                // Blank on purpose (see the field docs): absent is a
+                // distinct state from any typed path.
+                signoff_rules: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -13086,6 +13210,375 @@ impl Workbench {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.simulation_sensitivity_persist = !canvas.simulation_sensitivity_persist;
         }
+    }
+
+    /// Selects the Signoff section's engine (DRC, LVS, or PEX; see
+    /// [`SignoffTool`]). Selecting LVS or PEX clears the from-attached
+    /// flag: generated decks are DRC-only (there is no honest
+    /// generation source for the LVS/PEX extraction roles, exactly as
+    /// in CLI/MCP), so the flag is never carried silently into an
+    /// LVS/PEX run -- the same clearing rule as adaptive step control
+    /// under Op.
+    fn set_signoff_tool(&mut self, tool: SignoffTool) {
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.signoff_tool = tool;
+            if tool != SignoffTool::Drc {
+                canvas.signoff_from_attached = false;
+            }
+        }
+    }
+
+    /// Toggles generating the DRC deck from the attached technology
+    /// (the `inspector-signoff-from-attached-toggle` chip); a no-op
+    /// unless DRC is selected, matching the disabled chip shown for
+    /// LVS/PEX.
+    fn toggle_signoff_from_attached(&mut self) {
+        if let Some(canvas) = self.layout.as_mut()
+            && canvas.signoff_tool == SignoffTool::Drc
+        {
+            canvas.signoff_from_attached = !canvas.signoff_from_attached;
+        }
+    }
+
+    /// Toggles whether the next signoff run persists its full report
+    /// (the `inspector-signoff-persist-toggle` chip, CLI `--persist`).
+    /// Default off; flipping it is session-only state on the layout
+    /// canvas and runs/persists nothing by itself.
+    fn toggle_signoff_persist(&mut self) {
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.signoff_persist = !canvas.signoff_persist;
+        }
+    }
+
+    /// Runs the Signoff section's selected engine from its rules field
+    /// (`inspector-signoff-rules-input`, a deck FILE path). The GUI
+    /// click entry point: reads the field text and delegates to
+    /// [`Workbench::run_signoff_with_rules_path`], which owns every
+    /// error/readout rule.
+    fn run_signoff(&mut self, cx: &mut Context<Self>) {
+        let rules_path = self
+            .layout_form()
+            .map(|form| form.signoff_rules.read(cx).value().to_string())
+            .unwrap_or_default();
+        self.run_signoff_with_rules_path(&rules_path);
+    }
+
+    /// Runs the Signoff section's selected engine on the currently
+    /// open layout (and, where the engine needs it, the currently open
+    /// schematic), mirroring CLI/MCP `drc run` / `lvs run` / `pex run`.
+    ///
+    /// # Inputs per engine (the uniform shape)
+    ///
+    /// Every engine fits compile-deck-text + run-on-open-designs +
+    /// summary-report, so all three are implemented with no stub:
+    ///
+    /// - **DRC**: the open layout only. Rules are exactly one of the
+    ///   deck FILE path in the rules field (CLI `--rules FILE`) or the
+    ///   from-attached toggle (`--rules-from-attached`): the attached
+    ///   technology's [`LefLibrary::drc_deck_text`] over
+    ///   [`icstudio_project::layout_dbu_per_micron`] of the open layout,
+    ///   loaded through [`Workbench::attached_lef_library`]. The
+    ///   generated deck is a PARTIAL base deck only -- ROUTING layers
+    ///   emit `min_width`/`min_spacing` from LEF `WIDTH`/`SPACING`
+    ///   treated as minima, CUT layers are counted in the numbering but
+    ///   emit nothing, and there are no enclosure, cross-layer,
+    ///   spacing-table, or contextual rules (the `lefdef` module
+    ///   documentation in `icstudio-project` is authoritative; the
+    ///   generated text is never complete signoff). An explicit deck
+    ///   file is used verbatim even when a technology is attached.
+    /// - **LVS**: the open layout plus the open schematic (session or
+    ///   ephemeral, via [`Workbench::schematic_source`]), converted
+    ///   through the same `schematic_library` + netlister path CLI/MCP
+    ///   use. Rules are a deck FILE path only: the from-attached toggle
+    ///   is disabled for LVS/PEX (selecting either engine clears it and
+    ///   toggling it there is a no-op) because there is no honest
+    ///   generation source for their extraction roles.
+    /// - **PEX**: the open layout. Rules are a deck FILE path only
+    ///   (same DRC-only bound as LVS). The open schematic is used only
+    ///   when Persist is on, to write the back-annotated SPICE beside
+    ///   the report exactly as CLI/MCP do when a schematic is given;
+    ///   with no schematic open (or Persist off) only the extraction
+    ///   runs, matching CLI `pex run` without `--schematic`.
+    ///
+    /// # Errors and the readout
+    ///
+    /// Every failure lands in `last_error` (the inspector error slot)
+    /// naming its cause, keeps the previous [`SignoffReadout`]
+    /// byte-identically, and persists nothing: exactly-one-of
+    /// violations (both sources, or neither for DRC; a set from-attached
+    /// flag under LVS/PEX hand-set state is the same named bound),
+    /// no-attachment / attached-but-deleted for the generated deck
+    /// (the deleted case carries the store's `unknown technology
+    /// '<name>'`), an unreadable deck file (`cannot read rules
+    /// '<path>': ...`, as CLI), a deck that fails to compile (`invalid
+    /// rules '<path>': ...` for a file, `invalid generated rules: ...`
+    /// for the generated deck, as CLI), and any engine/conversion
+    /// error verbatim. A relative deck path resolves under the project
+    /// root when it exists there, else as given (the GUI has no
+    /// separate invoke root like the CLI's `--project-root`).
+    ///
+    /// # Persist compatibility
+    ///
+    /// With the Persist chip on, the full report is written through
+    /// the same on-disk format and run-id formulas CLI/MCP use --
+    /// `<root>/.icstudio/<drc|lvs|pex>/<runId>/report.json` holding the
+    /// engine report's own `to_json()` bytes, plus PEX
+    /// `backannotated.spice` when a schematic was annotated -- so a
+    /// GUI-produced report opens in the existing stored-report viewer
+    /// (`open_stored_drc` and the marker browser) unchanged, and the
+    /// run id is the CLI/MCP id for the same inputs (CLI/MCP export no
+    /// shared writer to call -- both duplicate this ~10-line write --
+    /// so [`persist_signoff_report`] mirrors it byte-for-byte and the
+    /// compatibility test proves the viewer opens the result). The
+    /// layout half of every run id hashes the STORED layout bytes
+    /// (`LayoutStore::read`, as CLI/MCP), which coincide with the open
+    /// layout because GUI layouts are store-authoritative (every edit
+    /// commits a revision before the session state changes); schematic
+    /// bytes are the canonical serialization of the open schematic,
+    /// exactly the bytes CLI/MCP derive from the stored schematic for
+    /// LVS, and for PEX only on the persisted-annotation path. All
+    /// engine/annotation computation finishes before any file is
+    /// created, so a failed run writes nothing.
+    fn run_signoff_with_rules_path(&mut self, rules_path: &str) {
+        match self.execute_signoff(rules_path) {
+            Ok(readout) => {
+                let persisted = readout.persisted_run.is_some();
+                if let Some(canvas) = self.layout.as_mut() {
+                    canvas.signoff_readout = Some(readout);
+                }
+                self.last_error = None;
+                if persisted {
+                    // The new run joins the stored-designs listing, so
+                    // its Hierarchy row (and the DRC viewer path) can
+                    // open it like any CLI/MCP-produced run.
+                    self.refresh_stored();
+                }
+            }
+            Err(message) => {
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    /// The [`Workbench::run_signoff_with_rules_path`] body: resolves the
+    /// rules source, compiles, runs the selected engine on the open
+    /// designs, optionally persists, and returns the readout. Pure with
+    /// respect to workbench state (reads only), so a failure cannot
+    /// disturb the kept readout.
+    fn execute_signoff(&self, rules_path: &str) -> Result<SignoffReadout, String> {
+        let canvas = self
+            .layout
+            .as_ref()
+            .ok_or_else(|| "signoff run: no layout is open".to_string())?;
+        let session = canvas
+            .session
+            .as_ref()
+            .ok_or_else(|| "signoff run: no editable layout is open".to_string())?;
+        let root = session.root.clone();
+        let layout_name = session.name.clone();
+        let layout = session.layout.clone();
+        let tool = canvas.signoff_tool;
+        let from_attached = canvas.signoff_from_attached;
+        let persist = canvas.signoff_persist;
+
+        // Exactly one rules source, checked before any deck read or
+        // store access -- the CLI/MCP order and wordings.
+        let rules_given = rules_path.trim();
+        let rules_present = !rules_given.is_empty();
+        match tool {
+            SignoffTool::Drc => {
+                if rules_present && from_attached {
+                    return Err("signoff run requires exactly one of --rules or \
+                         --rules-from-attached"
+                        .to_string());
+                }
+                if !rules_present && !from_attached {
+                    return Err("drc run requires --rules".to_string());
+                }
+            }
+            SignoffTool::Lvs | SignoffTool::Pex => {
+                if from_attached {
+                    return Err(format!(
+                        "{} run requires --rules (from-attached generation is DRC-only)",
+                        tool.cli_name()
+                    ));
+                }
+                if !rules_present {
+                    return Err(format!("{} run requires --rules", tool.cli_name()));
+                }
+            }
+        }
+
+        // LVS converts the open schematic before the deck is read,
+        // mirroring the CLI order (layout, schematic, netlist, deck).
+        let lvs_prep: Option<(String, Vec<u8>, icstudio_netlist::Netlist)> =
+            if tool == SignoffTool::Lvs {
+                let schematic = self
+                    .schematic_source()
+                    .ok_or_else(|| "no schematic is open".to_string())?;
+                let schematic_name = self
+                    .schematic
+                    .as_ref()
+                    .and_then(|canvas| canvas.session.as_ref())
+                    .map(|session| session.name.clone())
+                    .unwrap_or_else(|| schematic.name().to_string());
+                let schematic_bytes = SchematicCodec::serialize(&schematic)
+                    .map_err(|error| error.to_string())?
+                    .into_bytes();
+                let library =
+                    icstudio_spice::schematic_library(&root).map_err(|error| error.to_string())?;
+                let netlist = icstudio_schematic::netlist(&schematic, &library)
+                    .map_err(|error| error.to_string())?;
+                Some((schematic_name, schematic_bytes, netlist))
+            } else {
+                None
+            };
+
+        // The deck text: the typed file verbatim, or the generated
+        // DRC-only deck. Exactly-one above leaves only the generated
+        // arm for a blank rules field (DRC with the toggle set).
+        let deck_text: String = if rules_present {
+            read_signoff_rules_file(&root, rules_given)?
+        } else {
+            let library = self
+                .attached_lef_library()
+                .map_err(|error| error.replace("for routing", "for signoff"))?;
+            let Some(library) = library else {
+                return Err("--rules-from-attached requires an attached technology".to_string());
+            };
+            let dbu_per_micron = icstudio_project::layout_dbu_per_micron(&layout)
+                .map_err(|error| error.to_string())?;
+            library
+                .drc_deck_text(dbu_per_micron)
+                .map_err(|error| error.to_string())?
+        };
+        // Compile errors name the source exactly as CLI does.
+        let compile_error = |message: String| -> String {
+            if rules_present {
+                format!("invalid rules '{rules_given}': {message}")
+            } else {
+                format!("invalid generated rules: {message}")
+            }
+        };
+
+        let (summary, persisted_run, backannotated) = match tool {
+            SignoffTool::Drc => {
+                let deck = icstudio_drc::RuleDeck::compile(&deck_text)
+                    .map_err(|error| compile_error(error.0))?;
+                let report = icstudio_drc::run(&layout, &deck).map_err(|error| error.0)?;
+                let summary = format!(
+                    "DRC: {} violation(s), {} rule(s), {} shape(s) checked",
+                    report.violations.len(),
+                    report.checked_rules,
+                    report.checked_shapes
+                );
+                let report_text = report.to_json();
+                let persisted_run = if persist {
+                    // Stored bytes, as CLI/MCP hash (see the persist
+                    // compatibility docs on the runner).
+                    let layout_bytes = signoff_layout_bytes(&root, &layout_name)?;
+                    let run_id = drc_signoff_run_id(&layout_name, &deck_text, &layout_bytes);
+                    persist_signoff_report(&root, "drc", &run_id, &report_text, None)?;
+                    Some(run_id)
+                } else {
+                    None
+                };
+                (summary, persisted_run, false)
+            }
+            SignoffTool::Lvs => {
+                let (schematic_name, schematic_bytes, netlist) =
+                    lvs_prep.expect("LVS preparation above");
+                let deck = icstudio_lvs::RuleDeck::compile(&deck_text)
+                    .map_err(|error| compile_error(error.0))?;
+                let report =
+                    icstudio_lvs::run(&layout, &netlist, &deck).map_err(|error| error.0)?;
+                let summary = format!(
+                    "LVS: matched={}, {}/{} device(s) matched, {} mismatch(es)",
+                    report.matched,
+                    report.matched_devices,
+                    report.expected_devices,
+                    report.mismatches.len()
+                );
+                let report_text = report.to_json();
+                let persisted_run = if persist {
+                    let layout_bytes = signoff_layout_bytes(&root, &layout_name)?;
+                    let run_id = lvs_signoff_run_id(
+                        &layout_name,
+                        &schematic_name,
+                        &layout_bytes,
+                        &schematic_bytes,
+                        &deck_text,
+                    );
+                    persist_signoff_report(&root, "lvs", &run_id, &report_text, None)?;
+                    Some(run_id)
+                } else {
+                    None
+                };
+                (summary, persisted_run, false)
+            }
+            SignoffTool::Pex => {
+                let deck = icstudio_pex::PexRuleDeck::compile(&deck_text)
+                    .map_err(|error| compile_error(error.0))?;
+                let result = icstudio_pex::extract(&layout, &deck).map_err(|error| error.0)?;
+                let summary = format!(
+                    "PEX: {} net(s), resistance {}, ground capacitance {}, \
+                     coupling {}, {} conflict(s)",
+                    result.nets.len(),
+                    result.total_resistance(),
+                    result.total_ground_capacitance(),
+                    result.total_coupling(),
+                    result.conflicts.len()
+                );
+                let report_text = result.to_json();
+                // Back-annotation (persist only, schematic open) is
+                // computed BEFORE any file is created, so an annotation
+                // failure persists nothing -- the CLI annotation
+                // failures leave the report behind, a documented
+                // tightening, never a format change.
+                let mut annotated_text: Option<String> = None;
+                let mut schematic_bytes: Option<Vec<u8>> = None;
+                if persist && let Some(schematic) = self.schematic_source() {
+                    let library = icstudio_spice::schematic_library(&root)
+                        .map_err(|error| error.to_string())?;
+                    let netlist = icstudio_schematic::netlist(&schematic, &library)
+                        .map_err(|error| error.to_string())?;
+                    let annotated =
+                        icstudio_pex::back_annotate(&netlist, &result).map_err(|error| error.0)?;
+                    annotated_text = Some(
+                        icstudio_netlist::SpiceWriter::canonical_text(&annotated)
+                            .map_err(|error| error.0)?,
+                    );
+                    schematic_bytes = Some(
+                        SchematicCodec::serialize(&schematic)
+                            .map_err(|error| error.to_string())?
+                            .into_bytes(),
+                    );
+                }
+                let backannotated = annotated_text.is_some();
+                let persisted_run = if persist {
+                    let layout_bytes = signoff_layout_bytes(&root, &layout_name)?;
+                    let run_id =
+                        pex_signoff_run_id(&layout_bytes, &deck_text, schematic_bytes.as_deref());
+                    persist_signoff_report(
+                        &root,
+                        "pex",
+                        &run_id,
+                        &report_text,
+                        annotated_text.as_deref(),
+                    )?;
+                    Some(run_id)
+                } else {
+                    None
+                };
+                (summary, persisted_run, backannotated)
+            }
+        };
+        Ok(SignoffReadout {
+            tool,
+            summary,
+            persisted_run,
+            backannotated,
+        })
     }
 
     /// Runs the opened schematic with the analysis, solver, adaptive,
@@ -21666,6 +22159,136 @@ fn valid_run_id(run_id: &str) -> bool {
         && !run_id
             .chars()
             .any(|character| character == '/' || character == '\\' || character.is_control())
+}
+
+/// Reads a Signoff rules deck file named as typed in the rules field.
+///
+/// Resolution mirrors CLI `read_input_text`: an absolute path as given,
+/// a relative path under the project root when it exists there, else
+/// as given (the GUI has no separate invoke root). The error names the
+/// path as typed, verbatim CLI: `cannot read rules '<path>': ...`.
+fn read_signoff_rules_file(root: &Path, display: &str) -> Result<String, String> {
+    let path = PathBuf::from(display);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        let in_project = root.join(&path);
+        if in_project.exists() {
+            in_project
+        } else {
+            path
+        }
+    };
+    std::fs::read_to_string(&resolved)
+        .map_err(|error| format!("cannot read rules '{display}': {error}"))
+}
+
+/// The exact stored GDSII bytes of a stored layout, for Signoff run-id
+/// hashing -- the bytes CLI/MCP hash (`LayoutStore::read`), so a GUI
+/// persisted run lands in the same directory a CLI/MCP run over the
+/// same stored layout and deck would use.
+fn signoff_layout_bytes(root: &Path, layout_name: &str) -> Result<Vec<u8>, String> {
+    LayoutStore::read(root, layout_name)
+        .map(|(_, bytes)| bytes)
+        .map_err(|error| error.to_string())
+}
+
+/// Deterministic DRC run id, byte-identical to CLI `drc_run_identity` /
+/// MCP `drc::run_identity`: FNV-1a-64 over the deck text (explicit or
+/// generated, verbatim) followed by the stored layout bytes, first 8
+/// hex digits behind `<layout>-drc-`.
+fn drc_signoff_run_id(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
+    let mut input = Vec::with_capacity(deck.len() + layout_bytes.len());
+    input.extend_from_slice(deck.as_bytes());
+    input.extend_from_slice(layout_bytes);
+    let digest = icstudio_platform::evidence::fnv1a64(&input);
+    format!("{layout}-drc-{}", &digest[..8])
+}
+
+/// Deterministic LVS run id, byte-identical to CLI `lvs_run_identity` /
+/// MCP `lvs::run_identity`: FNV-1a-64 over the stored layout bytes, the
+/// canonical serialized schematic bytes, and the deck text, first 8
+/// hex digits behind `<layout>-<schematic>-lvs-`.
+fn lvs_signoff_run_id(
+    layout: &str,
+    schematic: &str,
+    layout_bytes: &[u8],
+    schematic_bytes: &[u8],
+    deck: &str,
+) -> String {
+    let mut input = Vec::with_capacity(layout_bytes.len() + schematic_bytes.len() + deck.len());
+    input.extend_from_slice(layout_bytes);
+    input.extend_from_slice(schematic_bytes);
+    input.extend_from_slice(deck.as_bytes());
+    let digest = icstudio_platform::evidence::fnv1a64(&input);
+    format!("{layout}-{schematic}-lvs-{}", &digest[..8])
+}
+
+/// Deterministic PEX run id, byte-identical to CLI `pex_run_identity` /
+/// MCP `pex::run_identity`: the full 16-hex FNV-1a-64 digest over the
+/// stored layout bytes, the deck text, and (when a schematic was
+/// annotated) its canonical serialized bytes.
+fn pex_signoff_run_id(layout_bytes: &[u8], deck: &str, schematic_bytes: Option<&[u8]>) -> String {
+    let mut input = Vec::with_capacity(
+        layout_bytes.len() + deck.len() + schematic_bytes.map_or(0, <[u8]>::len),
+    );
+    input.extend_from_slice(layout_bytes);
+    input.extend_from_slice(deck.as_bytes());
+    if let Some(bytes) = schematic_bytes {
+        input.extend_from_slice(bytes);
+    }
+    icstudio_platform::evidence::fnv1a64(&input)
+}
+
+/// Writes one Signoff report (and optional PEX back-annotated netlist)
+/// to `<root>/.icstudio/<kind>/<runId>/`.
+///
+/// This mirrors CLI `persist_report` (and the MCP inline equivalent)
+/// byte-for-byte -- same directory, same `report.json` name, same
+/// contents (the engine report's `to_json()` with no added newline),
+/// same error wordings -- because neither CLI nor MCP exports a shared
+/// writer to call. The viewer compatibility test (a GUI-persisted DRC
+/// report opened through `open_stored_drc`) pins the format: if this
+/// writer ever drifts from `DrcReport::to_json`, that test fails.
+fn persist_signoff_report(
+    root: &Path,
+    kind: &str,
+    run_id: &str,
+    report_text: &str,
+    annotated_text: Option<&str>,
+) -> Result<(), String> {
+    // `kind` is an internal literal at every call site (`drc`/`lvs`/
+    // `pex`, matching the CLI directory names); the fallback keeps this
+    // helper total without a panic path and is unreachable in practice.
+    let kind_directory = match kind {
+        "drc" => DRC_DIRECTORY,
+        "lvs" => LVS_DIRECTORY,
+        "pex" => PEX_DIRECTORY,
+        _ => ".icstudio",
+    };
+    let directory = root.join(kind_directory).join(run_id);
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        format!(
+            "cannot create {kind} run directory '{}': {error}",
+            directory.display()
+        )
+    })?;
+    let destination = directory.join(DRC_REPORT_FILE);
+    std::fs::write(&destination, report_text).map_err(|error| {
+        format!(
+            "cannot write {kind} report '{}': {error}",
+            destination.display()
+        )
+    })?;
+    if let Some(text) = annotated_text {
+        std::fs::write(directory.join(PEX_ANNOTATED_FILE), text).map_err(|error| {
+            format!(
+                "cannot write back-annotated netlist in '{}': {error}",
+                directory.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Reads and parses one persisted DRC report.
@@ -36142,6 +36765,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         panel = panel.child(symbol_editor(canvas, cx));
     }
 
+    // --- Signoff ---
+    //
+    // Last section on purpose (see `signoff_panel`): a dedicated
+    // micro-section that pushes no existing control down.
+    if let Some(canvas) = layout
+        && canvas.session.is_some()
+    {
+        panel = panel.child(inspector_section("Signoff", signoff_panel(canvas, cx)));
+    }
+
     panel
 }
 
@@ -37147,6 +37780,113 @@ fn layout_instance_op_status(canvas: &LayoutCanvas) -> (bool, String) {
             "Rotate/mirror unavailable: selected instance no longer exists".to_string(),
         ),
     }
+}
+
+/// Signoff controls for the opened layout: engine chips, the rules
+/// source (deck FILE path field plus the DRC-only from-attached
+/// toggle), the Persist toggle, the Run button, and the last readout.
+///
+/// Placement rationale (measured at the 288 px inspector): the three
+/// short tool chips fit one row beside nothing, but the toggle row,
+/// the full-width rules field, the Run row, and the readout
+/// rows join no existing row/section without pushing existing
+/// controls apart, so this is a dedicated micro-section -- rendered
+/// LAST in the inspector (after the editing forms), so it pushes no
+/// existing control down; the existing tall-window test helper
+/// (`open_tall_workbench`) covers its clicks, with assertions
+/// unchanged. The section renders only for a store-backed layout
+/// session (the form fields live there); with no layout open there is
+/// nothing to run on and the runner's named error covers direct calls.
+fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut section = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    let Some(session) = canvas.session.as_ref() else {
+        return section;
+    };
+    let tool = canvas.signoff_tool;
+
+    let mut tool_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+    for choice in SignoffTool::ALL {
+        tool_row = tool_row.child(simulation_chip(
+            choice.id(),
+            choice.label(),
+            tool == choice,
+            false,
+            false,
+            cx,
+            move |workbench| workbench.set_signoff_tool(choice),
+        ));
+    }
+    section = section.child(tool_row);
+
+    // Toggles on one row: from-attached (DRC only -- disabled, with
+    // the reason row below, for LVS/PEX: no honest generation source
+    // exists for their extraction roles) beside Persist.
+    let mut toggle_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+    toggle_row = toggle_row.child(simulation_chip(
+        "inspector-signoff-from-attached-toggle",
+        "Attached",
+        canvas.signoff_from_attached,
+        tool != SignoffTool::Drc,
+        true,
+        cx,
+        |workbench| workbench.toggle_signoff_from_attached(),
+    ));
+    toggle_row = toggle_row.child(simulation_chip(
+        "inspector-signoff-persist-toggle",
+        "Persist",
+        canvas.signoff_persist,
+        false,
+        true,
+        cx,
+        |workbench| workbench.toggle_signoff_persist(),
+    ));
+    section = section.child(toggle_row);
+
+    if tool != SignoffTool::Drc {
+        section = section.child(info_row(
+            "inspector-signoff-rules-hint",
+            "rules: deck file only (from-attached is DRC-only)",
+        ));
+    }
+    if let Some(form) = session.form.as_ref() {
+        section = section.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(&form.signoff_rules)
+                    .id("inspector-signoff-rules-input")
+                    .aria_label("Signoff rules deck file"),
+            ),
+        );
+    }
+    section = section.child(
+        Button::new("inspector-signoff-run-button")
+            .label("Run")
+            .compact()
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.run_signoff(cx);
+                    this.focus_shell(window, cx);
+                    cx.notify();
+                },
+            )),
+    );
+    if let Some(readout) = canvas.signoff_readout.as_ref() {
+        section = section.child(info_row(
+            "inspector-signoff-readout",
+            readout.summary.clone(),
+        ));
+        if let Some(run_id) = readout.persisted_run.as_ref() {
+            let text = if readout.backannotated {
+                format!("persisted run: {run_id} (back-annotated netlist written)")
+            } else {
+                format!("persisted run: {run_id}")
+            };
+            section = section.child(info_row("inspector-signoff-persisted-run", text));
+        }
+    }
+    section
 }
 
 /// Editing controls for the opened layout: add rectangle, move,
@@ -72619,5 +73359,615 @@ END LIBRARY
             assert_eq!(window.find("status-zoom").value(), Some(fitted.as_str()));
         })
         .unwrap();
+    }
+
+    // --- Signoff runner (inspector Signoff section) ---
+
+    /// LEF fixture for the from-attached DRC tests: `metal1` ROUTING
+    /// with WIDTH/SPACING, CUT `via1` (counted in the numbering, emits
+    /// nothing), `metal2` ROUTING with WIDTH only -- included-order
+    /// numbering gives `metal1` (1, 0) and `metal2` (3, 2), and the
+    /// generated deck has exactly three rules (the CLI fixture's
+    /// analytic counts). At 1000 DBU/um `metal1.SPACE` is 100 DBU and
+    /// `metal2.WIDTH` is 100 DBU.
+    const SIGNOFF_ATTACHED_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+  SPACING 0.10 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.10 ;
+END metal2
+END LIBRARY
+"#;
+
+    /// One-cell TOP layout of rectangle shapes for the signoff tests.
+    fn signoff_test_layout(name: &str, dbu_in_meters: f64, shapes: Vec<LayoutShape>) -> Layout {
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes,
+                instances: Vec::new(),
+            },
+        );
+        Layout {
+            name: name.to_string(),
+            dbu_in_meters,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Writes a text fixture under the temp root, returning its path.
+    fn signoff_write_file(root: &TempRoot, name: &str, text: &str) -> String {
+        let path = root.path().join(name);
+        std::fs::write(&path, text).expect("write signoff fixture");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Opens a workbench in the taller window (the Signoff section is
+    /// the inspector's last section, below the layout editor; the
+    /// default window's fold would leave Run unclickable -- see
+    /// `open_tall_workbench`) and renders twice so the layout form
+    /// (which holds the rules field) is created.
+    fn signoff_window(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (window, content)
+    }
+
+    /// The inspector error text, panicking when no error is shown.
+    fn signoff_error(window: &Window) -> String {
+        window
+            .find("inspector-error")
+            .value()
+            .expect("inspector error")
+            .to_string()
+    }
+
+    /// The one-shape DRC fixture (a 5-DBU-wide rect on 1/0) and its
+    /// min-width-10 deck: analytically exactly one violation over one
+    /// rule and one shape.
+    const SIGNOFF_DRC_DECK: &str =
+        "ICSTUDIO_DRC\t1\nlayer\tM1\t1\t0\nrule\tM1.WIDTH\tmin_width\tM1\t10\n";
+
+    fn signoff_drc_project() -> (TempRoot, String) {
+        let root = TempRoot::new();
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout("drcchip", 1e-9, vec![rectangle(1, 0, 0, 0, 5, 100)]),
+        )
+        .expect("save layout");
+        let deck = signoff_write_file(&root, "drc.deck", SIGNOFF_DRC_DECK);
+        (root, deck)
+    }
+
+    #[gpui_kit::test]
+    fn signoff_drc_explicit_deck_file_runs_and_writes_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, _content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("1 violation"), "{readout}");
+            assert!(readout.contains("1 rule"), "{readout}");
+            assert!(readout.contains("1 shape"), "{readout}");
+            assert!(window.try_find("inspector-signoff-persisted-run").is_none());
+        })
+        .unwrap();
+        // Persist defaults off: nothing is written under .icstudio/drc.
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    #[gpui_kit::test]
+    fn signoff_drc_both_and_neither_rules_sources_are_named_errors(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, _content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Neither source: the CLI legacy wording.
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("drc run requires --rules"), "{error}");
+            assert!(window.try_find("inspector-signoff-readout").is_none());
+
+            // Both sources: the CLI exactly-one wording.
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(
+                error.contains("exactly one of --rules or --rules-from-attached"),
+                "{error}"
+            );
+            assert!(window.try_find("inspector-signoff-readout").is_none());
+
+            // Toggle back off: the explicit deck runs.
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                window
+                    .find("inspector-signoff-readout")
+                    .value()
+                    .expect("readout")
+                    .to_string()
+                    .contains("1 violation")
+            );
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    #[gpui_kit::test]
+    fn signoff_drc_from_attached_generates_deck_and_names_attachment_errors(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Analytic generated-deck fixture (see SIGNOFF_ATTACHED_LEF):
+        // (1,0) rects 200 wide with a 50-DBU gap (below metal1.SPACE
+        // 100, at/above metal1.WIDTH 200), one (3,2) rect 50 wide
+        // (below metal2.WIDTH 100): 3 rules, 3 shapes, 2 violations.
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout(
+                "attchip",
+                1e-9,
+                vec![
+                    rectangle(1, 0, 0, 0, 200, 200),
+                    rectangle(1, 0, 250, 0, 450, 200),
+                    rectangle(3, 2, 0, 250, 50, 350),
+                ],
+            ),
+        )
+        .expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "attchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // No attachment yet: the CLI named error.
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(
+                error.contains("--rules-from-attached requires an attached technology"),
+                "{error}"
+            );
+            assert!(window.try_find("inspector-signoff-readout").is_none());
+
+            // Store + attach the LEF technology, then the generated
+            // deck runs with the analytic counts above.
+            let library = parse_lef(SIGNOFF_ATTACHED_LEF).expect("parse attached LEF");
+            TechnologyStore::save_new(root.path(), "tech1", &library).expect("store attached LEF");
+            content.update(cx, |workbench, _cx| {
+                workbench.technology_attached = Some("tech1".to_string());
+            });
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("2 violation"), "{readout}");
+            assert!(readout.contains("3 rule"), "{readout}");
+            assert!(readout.contains("3 shape"), "{readout}");
+            let kept = readout.clone();
+
+            // Attached-but-deleted (here: never stored): the store's
+            // named reason in signoff context, readout kept.
+            content.update(cx, |workbench, _cx| {
+                workbench.technology_attached = Some("ghosttech".to_string());
+            });
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("unknown technology 'ghosttech'"), "{error}");
+            assert!(error.contains("signoff"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-signoff-readout")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept)
+            );
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    /// Inverter schematic for the LVS test: MP (pmos) and MN (nmos)
+    /// between out/in with vdd/vss rails (the CLI/MCP fixture shape).
+    fn signoff_inverter_schematic() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("inv")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_port("vdd")
+            .expect("port vdd")
+            .with_port("vss")
+            .expect("port vss")
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .expect("MP instance"),
+            )
+            .expect("add MP")
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vss", "vss"]),
+                    "nmos",
+                )
+                .expect("MN instance"),
+            )
+            .expect("add MN")
+    }
+
+    #[gpui_kit::test]
+    fn signoff_lvs_matches_inverter_on_open_layout_and_schematic(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Layout layers: METAL 10, VIA 11, POLY 12, DIFF 13, labels
+        // in/out/vdd/vss on 14..17 (the CLI/MCP inverter fixture):
+        // analytically 2 extracted devices matching the schematic's 2.
+        let shapes = vec![
+            rectangle(12, 0, 50, -20, 60, 330),
+            rectangle(13, 0, 0, 0, 120, 100),
+            rectangle(13, 0, 0, 200, 120, 300),
+            rectangle(11, 0, 10, 10, 20, 20),
+            rectangle(11, 0, 100, 10, 110, 20),
+            rectangle(11, 0, 10, 210, 20, 220),
+            rectangle(11, 0, 100, 210, 110, 220),
+            rectangle(11, 0, 50, 310, 60, 320),
+            rectangle(10, 0, 0, 0, 20, 220),
+            rectangle(10, 0, 95, 0, 115, 30),
+            rectangle(10, 0, 95, 200, 115, 230),
+            rectangle(10, 0, 45, 305, 65, 330),
+            rectangle(15, 0, 5, 150, 15, 160),
+            rectangle(17, 0, 100, 5, 110, 15),
+            rectangle(16, 0, 100, 205, 110, 215),
+            rectangle(14, 0, 50, 310, 60, 320),
+        ];
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout("inv_layout", 1e-9, shapes),
+        )
+        .expect("save layout");
+        let schematic = signoff_inverter_schematic();
+        // No SchematicStore save: the schematic is opened ephemerally
+        // (`with_schematic` below). A store-backed session would add
+        // the Simulation section and schematic editor above the
+        // end-of-inspector Signoff section and push its chips below
+        // the tall window's fold; the ephemeral open is a real GUI
+        // path and exercises the same `schematic_source` read.
+        let deck = signoff_write_file(
+            &root,
+            "lvs.deck",
+            "ICSTUDIO_LVS\t1\nconductor\tMETAL\t10\t0\ncontact\tVIA\t11\t0\n\
+             gate\tPOLY\t12\t0\ndiff\tDIFF\t13\t0\nlabel\tin\t14\t0\n\
+             label\tout\t15\t0\nlabel\tvdd\t16\t0\nlabel\tvss\t17\t0\n",
+        );
+        let workbench = Workbench::open_layout(root.path(), "inv_layout")
+            .expect("open layout")
+            .with_schematic(schematic);
+        let (window, _content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("inspector-signoff-lvs", cx);
+            // No deck file: the CLI-worded named error.
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("lvs run requires --rules"), "{error}");
+            // The from-attached chip is disabled for LVS: clicking it
+            // must not turn generation on (the run below proves it).
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("matched=true"), "{readout}");
+            assert!(readout.contains("2/2"), "{readout}");
+            assert!(readout.contains("0 mismatch"), "{readout}");
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/lvs").exists());
+    }
+
+    #[gpui_kit::test]
+    fn signoff_pex_extracts_wire_and_persists_with_back_annotation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // At 1e-6 m/DBU a 10x1 rect is 10x1 um: R = 0.1 * 10/1 = 1 ohm,
+        // C = 1 fF/um2 * 10 um2 = 10 fF, one labelled net (the CLI
+        // wire fixture's analytic counts).
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout(
+                "wirechip",
+                1e-6,
+                vec![rectangle(1, 0, 0, 0, 10, 1), rectangle(5, 0, 0, 0, 1, 1)],
+            ),
+        )
+        .expect("save layout");
+        let schematic = Schematic::new("wire")
+            .expect("schematic")
+            .with_port("A")
+            .expect("port A")
+            .with_port("B")
+            .expect("port B")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["A".to_string(), "B".to_string()],
+                    "1k",
+                )
+                .expect("R1 instance"),
+            )
+            .expect("add R1");
+        // Ephemeral schematic open, as in the LVS test above: same
+        // `schematic_source` read for back-annotation, without the
+        // session sections pushing Signoff below the tall fold.
+        let deck = signoff_write_file(
+            &root,
+            "pex.deck",
+            "ICSTUDIO_PEX\t1\nconductor\tM1\t1\t0\t0.1\t1\nlabel\tA\t5\t0\n",
+        );
+        let workbench = Workbench::open_layout(root.path(), "wirechip")
+            .expect("open layout")
+            .with_schematic(schematic);
+        let (window, _content) = signoff_window(cx, workbench);
+
+        let mut persisted_run = String::new();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("inspector-signoff-pex", cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            // Persist off first: extraction readout, nothing on disk.
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("1 net(s)"), "{readout}");
+            assert!(readout.contains("resistance 1"), "{readout}");
+            assert!(readout.contains("ground capacitance 10"), "{readout}");
+            assert!(readout.contains("0 conflict"), "{readout}");
+            assert!(window.try_find("inspector-signoff-persisted-run").is_none());
+
+            // Persist on: report + back-annotated netlist appear.
+            window.click("inspector-signoff-persist-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let persisted = window
+                .find("inspector-signoff-persisted-run")
+                .value()
+                .expect("persisted row")
+                .to_string();
+            persisted_run = persisted
+                .trim_start_matches("persisted run: ")
+                .split(' ')
+                .next()
+                .expect("run id")
+                .to_string();
+        })
+        .unwrap();
+        assert_eq!(persisted_run.len(), 16, "{persisted_run}");
+        assert!(persisted_run.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let directory = root.path().join(".icstudio/pex").join(&persisted_run);
+        let report = std::fs::read_to_string(directory.join("report.json")).expect("report");
+        assert!(report.contains("\"nets\":1"), "{report}");
+        assert!(report.contains("\"totalResistance\":1"), "{report}");
+        assert!(report.contains("\"totalGroundCapacitance\":10"), "{report}");
+        let annotated = std::fs::read_to_string(directory.join("backannotated.spice"))
+            .expect("back-annotated netlist");
+        assert!(annotated.contains("Rpar_A A A#par 1"), "{annotated}");
+        assert!(annotated.contains("Cgnd_A A#par 0 10"), "{annotated}");
+    }
+
+    #[gpui_kit::test]
+    fn signoff_deck_errors_keep_previous_readout_and_persist_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            let rules_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_rules
+                .clone();
+
+            // Unreadable deck file: CLI wording, readout kept.
+            set_input_value(window, cx, &rules_state, "missing-deck.deck");
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(
+                error.contains("cannot read rules 'missing-deck.deck'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-signoff-readout")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept.clone())
+            );
+
+            // Deck that fails to compile: file + line named, kept too.
+            let bad = signoff_write_file(&root, "bad.deck", "ICSTUDIO_DRC\t1\nbogus\tM1\t1\t0\n");
+            set_input_value(window, cx, &rules_state, &bad);
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains(&format!("invalid rules '{bad}'")), "{error}");
+            assert!(error.contains("line 2"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-signoff-readout")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept)
+            );
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    #[gpui_kit::test]
+    fn signoff_persisted_drc_opens_in_stored_report_viewer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        let mut run_id = String::new();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-persist-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            run_id = window
+                .find("inspector-signoff-persisted-run")
+                .value()
+                .expect("persisted row")
+                .to_string()
+                .trim_start_matches("persisted run: ")
+                .to_string();
+        })
+        .unwrap();
+
+        // The run id is the CLI/MCP id, recomputed independently here
+        // from the stored layout bytes + deck text (FNV-1a-64).
+        let (_, layout_bytes) =
+            LayoutStore::read(root.path(), "drcchip").expect("read stored layout");
+        let deck_text = std::fs::read_to_string(&deck).expect("deck text");
+        let mut input = deck_text.as_bytes().to_vec();
+        input.extend_from_slice(&layout_bytes);
+        let digest = icstudio_platform::evidence::fnv1a64(&input);
+        assert_eq!(run_id, format!("drcchip-drc-{}", &digest[..8]));
+
+        // The report sits at the CLI-expected location and parses as a
+        // DRC report with the analytic counts.
+        let report_path = root
+            .path()
+            .join(".icstudio/drc")
+            .join(&run_id)
+            .join("report.json");
+        let report_text = std::fs::read_to_string(&report_path).expect("persisted report");
+        let report = DrcReport::from_json(&report_text).expect("parse persisted report");
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.checked_rules, 1);
+        assert_eq!(report.checked_shapes, 1);
+
+        // And it opens through the existing stored-report viewer path:
+        // one marker imported, run remembered, marker browser shows it.
+        content.update(cx, |workbench, _cx| {
+            workbench
+                .open_stored_drc(&run_id)
+                .expect("viewer opens GUI report");
+        });
+        {
+            let (marker_count, last_run) = cx.update(|app| {
+                let workbench = content.read(app);
+                (workbench.markers.len(), workbench.last_drc_run.clone())
+            });
+            assert_eq!(marker_count, 1);
+            assert_eq!(last_run.as_deref(), Some(run_id.as_str()));
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("marker-count").value(), Some("1 of 1 markers"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signoff_no_layout_open_is_named_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // No layout canvas, so no Signoff section is rendered.
+            assert!(window.try_find("inspector-signoff-run-button").is_none());
+        })
+        .unwrap();
+        content.update(cx, |workbench, _cx| {
+            workbench.run_signoff_with_rules_path("drc.deck");
+        });
+        let (error, no_layout) = cx.update(|app| {
+            let workbench = content.read(app);
+            (workbench.last_error.clone(), workbench.layout.is_none())
+        });
+        let error = error.as_deref().expect("named error");
+        assert!(error.contains("no layout is open"), "{error}");
+        assert!(no_layout);
     }
 }
