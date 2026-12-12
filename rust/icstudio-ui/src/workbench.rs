@@ -1885,6 +1885,22 @@ const TRAN_TIME_STEP: f64 = 1e-11;
 /// in seconds (the documented workbench default).
 const TRAN_STOP_TIME: f64 = 1e-9;
 
+/// The shared tran stop field's prefill text: [`TRAN_STOP_TIME`] in the
+/// `{:e}` spelling the `inspector-simulate-tran-defaults` readout and the
+/// legacy replay argv (`--stop-time`) already use, so an untouched field
+/// replays byte-identically. It round-trips through
+/// [`parse_simulate_tran_stop`] to the constant bit-for-bit (pinned by
+/// `simulate_tran_default_texts_round_trip_to_the_constants`).
+fn tran_stop_default_text() -> String {
+    format!("{TRAN_STOP_TIME:e}")
+}
+
+/// The shared tran step field's prefill text: see
+/// [`tran_stop_default_text`] / [`parse_simulate_tran_step`].
+fn tran_step_default_text() -> String {
+    format!("{TRAN_TIME_STEP:e}")
+}
+
 /// Analysis chosen in the inspector Simulation section.
 ///
 /// The third chip, `Pss`, is a driven periodic-steady-state (shooting PSS)
@@ -1943,8 +1959,12 @@ enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
     #[default]
     Op,
-    /// Fixed-step transient at [`TRAN_TIME_STEP`] to [`TRAN_STOP_TIME`],
-    /// optionally with adaptive LTE step control.
+    /// Fixed-step transient at the shared tran stop/step fields
+    /// ([`SchematicForm::simulate_tran_stop`] /
+    /// [`SchematicForm::simulate_tran_step`], prefilled with
+    /// [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`] so an untouched run is
+    /// byte-identical to the historical fixed-default run), optionally
+    /// with adaptive LTE step control.
     Tran,
     /// Driven periodic steady state at the typed period/time step (see
     /// the type docs).
@@ -2492,12 +2512,25 @@ impl SimulationControls {
     /// [`Self::noise_request`] after parsing, and the placeholders
     /// below (blank source, non-finite bounds, zero points) are
     /// rejected by name by the spice validators rather than silently
-    /// simulating at a default.
+    /// simulating at a default. Tran is likewise not built here: its
+    /// stop/step are the shared tran fields' click-time texts threaded
+    /// through [`Self::tran_request`] after parsing (the fields are
+    /// prefilled with [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`], so the
+    /// untouched chip run is byte-identical to the historical
+    /// constants run), and the placeholder below (non-finite
+    /// step/stop) is rejected by name by the spice transient validator
+    /// (`transient_waveforms`: finite and positive) rather than
+    /// silently simulating at the constants -- no second, divergent
+    /// tran stop/step survives in this builder. The only remaining
+    /// `request()` callers are the device-package lookup in
+    /// `session_structural_device_package` (which never runs the
+    /// request) and the Simulate handler's Op fallback (the Tran chip
+    /// always builds through [`Self::tran_request`] there).
     fn request(&self, schematic_name: &str) -> SimulationRequest {
         let request = match self.analysis {
             SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
             SimulationAnalysisChoice::Tran => {
-                SimulationRequest::tran(schematic_name, TRAN_TIME_STEP, TRAN_STOP_TIME)
+                SimulationRequest::tran(schematic_name, f64::NAN, f64::NAN)
             }
             SimulationAnalysisChoice::Pss => {
                 SimulationRequest::pss(schematic_name, f64::NAN, f64::NAN)
@@ -2566,6 +2599,29 @@ impl SimulationControls {
             initial_period,
             steps_per_period,
         ))
+    }
+
+    /// The shared transient [`SimulationRequest`] for a stored
+    /// schematic at the already-parsed `stop`/`step` (seconds; the
+    /// handler parses the shared tran fields, see
+    /// [`parse_simulate_tran_stop`] / [`parse_simulate_tran_step`] and
+    /// the composed [`parse_experiment_tran_measure`], whose
+    /// step-count bound the values already satisfy), through the same
+    /// `with_*` setters as the Op/PSS arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, and adaptive step control applies only here
+    /// (Tran is the one analysis it is ever enabled for -- see
+    /// [`Self::adaptive_enabled`]). The temperature hook is applied by
+    /// the handler on top, exactly as for Op/PSS. Both Simulate paths
+    /// consume this request: the plain `run_simulation` path and the
+    /// `--param` override runner, which re-runs the overridden
+    /// netlist with the passed request's analysis verbatim, so a Tran
+    /// run with parameter overrides simulates the transient analysis
+    /// it names at the typed stop/step. The fields are prefilled with
+    /// [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`], so at those texts this
+    /// request is exactly the historical constants request.
+    fn tran_request(&self, schematic_name: &str, stop: f64, step: f64) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::tran(schematic_name, step, stop))
     }
 
     /// The shared harmonic-balance [`SimulationRequest`] for a stored
@@ -3844,15 +3900,17 @@ fn parse_simulate_dc_sweep(
 /// `inspector-simulate-tran-step-input`, seconds): a finite, positive
 /// number.
 ///
-/// There is no absent value: a transient measure has no sane default
-/// stop/step in this panel (the Simulate Tran chip's fixed
-/// [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`] defaults belong to that
-/// chip's own run, not to these experiment fields -- no editable
-/// Simulate Tran stop/step fields or parsers existed to reuse, only
-/// the constants behind the `inspector-simulate-tran-defaults`
-/// readout), so both fields are prefilled blank by the PSS-field
-/// precedent and a blank field is the named blank-field error under
-/// the tran toggle, never a silent default. A blank field,
+/// There is no absent value: both fields are prefilled with the
+/// Simulate Tran constants ([`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`],
+/// in the readout/replay `{:e}` spelling -- see
+/// [`tran_stop_default_text`]), so an untouched field parses to the
+/// historical fixed-default run on either surface (the Simulate Tran
+/// chip or the experiment tran toggle, which share these fields).
+/// The prefill is the only default: a field the user clears (or any
+/// blank hand-built/programmatic text) is the named blank-field
+/// error under either surface, never a silent fallback to the
+/// constants -- clearing a prefilled field is the one documented
+/// behaviour change for the chip (it previously had no fields). A blank field,
 /// non-numeric text, a non-finite value such as `inf`/`NaN`, or a
 /// value at or below zero is a named error echoing the field and the
 /// found text, mirroring [`parse_simulate_pss_seconds`] in GUI
@@ -3914,7 +3972,9 @@ fn parse_simulate_tran_step(text: &str) -> Result<f64, String> {
 /// inspector error slot (after temperature/supply/structural, at the
 /// PSS-choice parse site below), simulates and stores nothing,
 /// records no history line, and keeps the previous readout of that
-/// arm.
+/// arm. The Simulate Tran chip reuses this composed parse verbatim
+/// (called with the chip selection as the on-flag), so chip and
+/// experiment runs share one grammar and one step-count bound.
 fn parse_experiment_tran_measure(
     tran_on: bool,
     stop_text: &str,
@@ -7096,10 +7156,11 @@ fn console_params_with_argv(params_json: &str, argv: &[String]) -> String {
 /// subtracting 273.15 from kelvin would drift values such as
 /// `20.1` and desynchronise the replayed run identity). The GUI
 /// offers only Op/Tran (no DC/AC/noise controls, no persist), so
-/// those forms are the whole argv; the transient stop/step are
-/// the handler's own constants ([`TRAN_STOP_TIME`] /
-/// [`TRAN_TIME_STEP`], spelled as the inspector readout spells
-/// them). Nothing is re-parsed: every element is a value the
+/// those forms are the whole argv; the transient stop/step tokens
+/// are the shared tran fields' validated trimmed texts (see
+/// [`tran_replay_token`]: this test-only wrapper passes blanks, so
+/// its Tran arm spells the constants exactly as the legacy argv
+/// did). Nothing is re-parsed: every element is a value the
 /// handler itself already read or parsed. Ephemeral sessions
 /// never reach this helper -- the handler's no-session exit
 /// records no argv at all.
@@ -7237,7 +7298,28 @@ fn simulate_replay_argv_with_pss_and_hb(
         "",
         structural_registry_text,
         structural_pack_text,
+        "",
+        "",
     )
+}
+
+/// One Tran replay token: the validated trimmed field text verbatim
+/// (the PSS/temperature precedent), or -- for a blank text, reachable
+/// only from the test-only wrappers that pass blanks -- the legacy
+/// constant in its `{:e}` spelling (`1e-9` / `1e-11`), so those
+/// wrappers keep the pre-fields argv byte-identically. The Simulate
+/// handler reaches argv construction only after the shared tran parse
+/// accepted the fields, and an untouched field's text IS the constant
+/// spelling, so the production Tran argv is byte-identical to the
+/// legacy constants argv when untouched and carries the exact typed
+/// texts when edited.
+fn tran_replay_token(text: &str, constant: f64) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("{constant:e}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// [`simulate_replay_argv_with_pss_and_hb`] with the DC/AC/noise
@@ -7256,11 +7338,13 @@ fn simulate_replay_argv_with_pss_and_hb(
 /// token likewise rides only a non-blank text, though the handler
 /// reaches argv construction only after the required-output parse).
 /// All texts are the validated trimmed field texts, verbatim like
-/// the PSS/temperature elements; Op/Tran/PSS/HB arms are
-/// byte-identical to [`simulate_replay_argv_with_pss_and_hb`]. Only
-/// the Simulate handler calls this, and only after the
-/// corresponding sweep parse (and, for DC/noise input, source
-/// resolution) accepted the fields.
+/// the PSS/temperature elements; Op/PSS/HB arms are byte-identical to
+/// [`simulate_replay_argv_with_pss_and_hb`], and the Tran arm carries
+/// the shared tran fields' validated trimmed texts (see
+/// [`tran_replay_token`] for the blank-text legacy-constant rule).
+/// Only the Simulate handler calls this in production, and only
+/// after the corresponding sweep parse (and, for DC/noise input,
+/// source resolution) accepted the fields.
 #[allow(clippy::too_many_arguments)]
 fn simulate_replay_argv_with_dc_ac_noise(
     root: &Path,
@@ -7286,6 +7370,8 @@ fn simulate_replay_argv_with_dc_ac_noise(
     noise_input_text: &str,
     structural_registry_text: &str,
     structural_pack_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -7300,9 +7386,9 @@ fn simulate_replay_argv_with_dc_ac_noise(
         SimulationAnalysisChoice::Tran => {
             argv.push("tran".to_string());
             argv.push("--stop-time".to_string());
-            argv.push(format!("{TRAN_STOP_TIME:e}"));
+            argv.push(tran_replay_token(tran_stop_text, TRAN_STOP_TIME));
             argv.push("--time-step".to_string());
-            argv.push(format!("{TRAN_TIME_STEP:e}"));
+            argv.push(tran_replay_token(tran_step_text, TRAN_TIME_STEP));
         }
         SimulationAnalysisChoice::Pss => {
             argv.push("pss".to_string());
@@ -11906,25 +11992,19 @@ struct SchematicForm {
     /// [`Self::simulate_dc_source`] / [`parse_simulate_dc_step`].
     simulate_dc_step: Entity<InputState>,
     /// Run-only tran stop in seconds
-    /// (`inspector-simulate-tran-stop-input`): rendered only while
-    /// the tran measure toggle ([`Self::experiment_tran_measure`])
-    /// is on, and parsed by every experiment-arm run only under that
-    /// toggle (the shared PSS/HB/DC fields' precedent: when the
-    /// toggle is off no experiment runner parses these fields at
-    /// all), never applied to the schematic. There were no editable
-    /// Simulate Tran stop/step fields to reuse -- the Simulate Tran
-    /// chip runs at the fixed [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`]
-    /// defaults behind the `inspector-simulate-tran-defaults`
-    /// readout, with no input fields or parsers -- so these
-    /// experiment-only fields are their own home, on the DC fields'
-    /// precedent (their parsers mirror
-    /// [`parse_simulate_pss_seconds`]' grammar in tran wording, plus
-    /// the core-mirrored step-count bound).
-    /// Prefilled blank by the PSS precedent's inverse: a transient
-    /// measure stop has no sane experiment default in this panel, so
-    /// a blank field under the toggle is the named blank-field
-    /// error, never a silent default (see
-    /// [`parse_simulate_tran_stop`]).
+    /// (`inspector-simulate-tran-stop-input`): rendered while the
+    /// tran measure toggle ([`Self::experiment_tran_measure`]) is on
+    /// OR the Simulate `Tran` chip is selected (the shared DC fields'
+    /// precedent: one field set, two surfaces), parsed by every
+    /// experiment-arm run only under that toggle and by the Simulate
+    /// button only under the chip (when both are off no runner parses
+    /// this field at all), never applied to the schematic. The
+    /// `inspector-simulate-tran-defaults` readout remains beside the
+    /// chips as the reference spelling of the defaults. Prefilled
+    /// with [`TRAN_STOP_TIME`] (see [`tran_stop_default_text`]): an
+    /// untouched field therefore runs the historical fixed-default
+    /// transient on either surface, and only a cleared field is the
+    /// named blank-field error (see [`parse_simulate_tran_stop`]).
     simulate_tran_stop: Entity<InputState>,
     /// Run-only tran step in seconds
     /// (`inspector-simulate-tran-step-input`): see
@@ -21346,6 +21426,23 @@ impl Workbench {
     /// the same slot as the runner's named error, previous readout
     /// kept.
     ///
+    /// Transient (`Tran`) parses after the Noise fields and only
+    /// under the Tran chip, through the composed
+    /// [`parse_experiment_tran_measure`] over the shared tran fields
+    /// (the same fields the tran experiment toggle parses, prefilled
+    /// with [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`]): a blank
+    /// (cleared-prefill) or invalid field, or an out-of-range step
+    /// count, names itself in the same slot before argv construction,
+    /// so a parse failure records the plain params and keeps the
+    /// previous readout -- the PSS discipline. The request goes
+    /// through [`SimulationControls::tran_request`] with the identical
+    /// shared setters/temperature/override-runner treatment (adaptive
+    /// step control, Tran-only, applies there); untouched prefilled
+    /// fields therefore run -- and replay -- byte-identically to the
+    /// historical constants run. A well-formed request the engine
+    /// refuses lands in the same slot as the runner's named error,
+    /// previous readout kept.
+    ///
     /// Structural selection (the scaffold chips plus the
     /// `pdk registry`/`device pack` fields): resolved by
     /// [`resolve_structural_selection`] after the PSS fields and
@@ -21384,6 +21481,8 @@ impl Workbench {
             dc_start_text,
             dc_stop_text,
             dc_step_text,
+            tran_stop_text,
+            tran_step_text,
             ac_start_text,
             ac_stop_text,
             ac_points_text,
@@ -21440,6 +21539,16 @@ impl Workbench {
                 .form
                 .as_ref()
                 .map(|form| form.simulate_dc_step.read(cx).value().to_string())
+                .unwrap_or_default();
+            let tran_stop_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_tran_stop.read(cx).value().to_string())
+                .unwrap_or_default();
+            let tran_step_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_tran_step.read(cx).value().to_string())
                 .unwrap_or_default();
             let ac_start_text = session
                 .form
@@ -21510,6 +21619,8 @@ impl Workbench {
                 dc_start_text,
                 dc_stop_text,
                 dc_step_text,
+                tran_stop_text,
+                tran_step_text,
                 ac_start_text,
                 ac_stop_text,
                 ac_points_text,
@@ -21540,7 +21651,10 @@ impl Workbench {
         // their own chips (`dcSource`/`dcStart`/`dcStop`/`dcStep`,
         // `acStart`/`acStop`/`acPoints`,
         // `noiseStart`/`noiseStop`/`noisePoints`/`noiseOutputNode`/
-        // `noiseInputSource`); every other entry stays byte-identical.
+        // `noiseInputSource`), and the shared tran texts analogously
+        // only under the Tran chip (`tranStop`/`tranStep` -- the DC
+        // params precedent; a Tran entry therefore gains these two
+        // pairs, every other entry stays byte-identical).
         let mut console_param_pairs: Vec<(&str, &str)> = vec![
             ("schematic", &name),
             ("params", &params_text),
@@ -21571,6 +21685,10 @@ impl Workbench {
             console_param_pairs.push(("noisePoints", &noise_points_text));
             console_param_pairs.push(("noiseOutputNode", &noise_output_text));
             console_param_pairs.push(("noiseInputSource", &noise_input_text));
+        }
+        if controls.analysis.is_tran() {
+            console_param_pairs.push(("tranStop", &tran_stop_text));
+            console_param_pairs.push(("tranStep", &tran_step_text));
         }
         let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
@@ -21729,6 +21847,30 @@ impl Workbench {
                 &noise_input_text,
             ) {
                 Ok(sweep) => Some(sweep),
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // Tran stop/step fields parse after the Noise fields and
+        // only under the Tran chip, through the composed
+        // `parse_experiment_tran_measure` (the shared tran fields --
+        // stop first, then step, then the core-mirrored step-count
+        // bound; the DC-chip precedent of one composed shared parse).
+        // A blank/invalid field (a cleared prefill included) or an
+        // out-of-range step count names itself in the same slot,
+        // before argv construction, so a parse failure records the
+        // plain params and keeps the previous readout -- the PSS
+        // discipline. Under every other chip they are not parsed on
+        // this path (the experiment arms' tran toggle path parses
+        // them independently, exactly as before).
+        let tran_stop_step = if controls.analysis.is_tran() {
+            match parse_experiment_tran_measure(true, &tran_stop_text, &tran_step_text) {
+                Ok(pair) => pair,
                 Err(error) => {
                     self.last_error = Some(error.clone());
                     self.record_console_action("simulate", &console_params, "error", &error);
@@ -21958,9 +22100,13 @@ impl Workbench {
                 &noise_input_text,
                 &structural_registry_text,
                 &structural_pack_text,
+                &tran_stop_text,
+                &tran_step_text,
             ),
         );
-        let request = if let Some((source, start, stop, step)) = dc_sweep {
+        let request = if let Some((stop, step)) = tran_stop_step {
+            controls.tran_request(&name, stop, step)
+        } else if let Some((source, start, stop, step)) = dc_sweep {
             controls.dc_request(&name, &source, start, stop, step)
         } else if let Some((start, stop, points)) = ac_sweep {
             controls.ac_request(&name, start, stop, points)
@@ -25484,20 +25630,24 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
-            // The tran stop/step fields likewise start blank (no
-            // sane experiment default; see the form-field docs). A
-            // queued saved-experiment load naming the tran pair
-            // replaces the blanks with their exact stored texts (and
-            // turns the tran measure toggle on, below), exactly as
-            // the immediate `apply_experiment_panel_load` path fills
-            // them with `set_value` on an existing form.
+            // The tran stop/step fields start prefilled with the
+            // Simulate Tran constants (the readout/replay `{:e}`
+            // spelling; see `tran_stop_default_text`), so an
+            // untouched field runs the historical fixed-default
+            // transient on either surface (Simulate Tran chip or tran
+            // measure toggle). A queued saved-experiment load naming
+            // the tran pair replaces the prefills with their exact
+            // stored texts (and turns the tran measure toggle on,
+            // below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills them with
+            // `set_value` on an existing form.
             simulate_tran_stop: cx.new(|cx| match simulate_tran_stop {
                 Some(text) => InputState::new(window, cx).default_value(text),
-                None => InputState::new(window, cx),
+                None => InputState::new(window, cx).default_value(tran_stop_default_text()),
             }),
             simulate_tran_step: cx.new(|cx| match simulate_tran_step {
                 Some(text) => InputState::new(window, cx).default_value(text),
-                None => InputState::new(window, cx),
+                None => InputState::new(window, cx).default_value(tran_step_default_text()),
             }),
             // The AC freq field likewise starts blank (no sane
             // experiment default; see the form-field docs). A queued
@@ -51079,11 +51229,12 @@ fn dc_fields_row(form: &SchematicForm) -> impl IntoElement {
         ]))
 }
 
-/// The experiment tran fields, shown only while the tran measure
-/// toggle is on: the stop/step pair on one two-field micro-row (the
-/// measured-in-view shape at the 288 px inspector -- see
-/// `pss_fields_row`'s placement note). Blank stays a named error
-/// under the toggle on every experiment arm (see
+/// The shared tran fields, shown while the tran measure toggle is
+/// on OR the Simulate `Tran` chip is selected (one field set, two
+/// surfaces -- the DC fields' precedent): the stop/step pair on one
+/// two-field micro-row (the measured-in-view shape at the 288 px
+/// inspector -- see `pss_fields_row`'s placement note). Blank (a
+/// cleared prefill) stays a named error under either surface (see
 /// [`parse_simulate_tran_stop`] and kin).
 ///
 /// `#[inline(never)]`, outside `inspector` (and outside
@@ -51914,16 +52065,18 @@ fn simulation_section(
             if form.experiment_dc_measure || controls.analysis.is_dc() {
                 simulation = simulation.child(dc_fields_row(form));
             }
-            // Tran fields (only while the tran measure toggle is on
-            // -- the Simulate Tran chip's fixed defaults keep their
-            // own readout above and are not these fields; see
-            // `tran_fields_row`): one two-field micro-row directly
-            // below the DC fields' position, the measured-in-view
-            // field-row shape. Construction lives in
+            // Tran fields (while the tran measure toggle is on OR
+            // the Simulate Tran chip is selected -- one shared field
+            // set, two surfaces, rendered once either way; the
+            // `inspector-simulate-tran-defaults` readout above stays
+            // as the reference spelling of the prefilled defaults;
+            // see `tran_fields_row`): one two-field micro-row
+            // directly below the DC fields' position, the
+            // measured-in-view field-row shape. Construction lives in
             // `tran_fields_row` (`#[inline(never)]`, outside
-            // `inspector`). Toggle off keeps the panel height
+            // `inspector`). Both off keeps the panel height
             // byte-identical and no runner parses the fields.
-            if form.experiment_tran_measure {
+            if form.experiment_tran_measure || controls.analysis.is_tran() {
                 simulation = simulation.child(tran_fields_row(form));
             }
             // AC field (only while the AC measure toggle is on -- a
@@ -60453,13 +60606,29 @@ mod tests {
         controls.toggle_adaptive();
         assert!(!controls.adaptive_enabled());
         assert!(!controls.request("inverter").adaptive);
-        // Tran enables the toggle; the request carries the documented
-        // defaults and the adaptive flag.
+        // Tran enables the toggle; the handler-built request (through
+        // `tran_request` with the parsed shared fields, prefilled with
+        // the constants) carries the documented defaults and the
+        // adaptive flag. The analysis-independent `request()` builder
+        // carries only the non-finite placeholder there (the PSS/DC
+        // precedent): no second, divergent tran stop/step survives.
         controls.set_analysis(SimulationAnalysisChoice::Tran);
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
+        let placeholder = controls.request("inverter");
+        assert!(
+            matches!(
+                placeholder.analysis,
+                icstudio_spice::Analysis::Tran {
+                    time_step,
+                    stop_time,
+                } if time_step.is_nan() && stop_time.is_nan()
+            ),
+            "request() Tran arm is the rejected-by-name placeholder: {:?}",
+            placeholder.analysis
+        );
         let request = controls
-            .request("inverter")
+            .tran_request("inverter", TRAN_STOP_TIME, TRAN_TIME_STEP)
             .with_solver(SimulationControls::SOLVERS[1]);
         assert_eq!(
             request.analysis,
@@ -60479,6 +60648,148 @@ mod tests {
         controls.set_analysis(SimulationAnalysisChoice::Op);
         assert!(!controls.adaptive);
         assert!(!controls.request("inverter").adaptive);
+    }
+
+    #[test]
+    fn simulate_tran_default_texts_round_trip_to_the_constants() {
+        // The prefill spelling is the legacy readout/replay spelling.
+        assert_eq!(tran_stop_default_text(), "1e-9");
+        assert_eq!(tran_step_default_text(), "1e-11");
+        // Both parsers (and the composed chip/experiment parse)
+        // round-trip the prefill to the constants bit-for-bit.
+        assert_eq!(
+            parse_simulate_tran_stop(&tran_stop_default_text())
+                .expect("stop prefill parses")
+                .to_bits(),
+            TRAN_STOP_TIME.to_bits()
+        );
+        assert_eq!(
+            parse_simulate_tran_step(&tran_step_default_text())
+                .expect("step prefill parses")
+                .to_bits(),
+            TRAN_TIME_STEP.to_bits()
+        );
+        assert_eq!(
+            parse_experiment_tran_measure(
+                true,
+                &tran_stop_default_text(),
+                &tran_step_default_text()
+            ),
+            Ok(Some((TRAN_STOP_TIME, TRAN_TIME_STEP)))
+        );
+    }
+
+    #[test]
+    fn simulate_tran_replay_argv_carries_typed_tokens_untouched_is_legacy() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        let overrides: BTreeMap<String, String> = BTreeMap::new();
+        // Edited fields: the exact trimmed typed texts ride the
+        // `--stop-time`/`--time-step` tokens (the PSS precedent).
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcstep",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            " 2e-9 ",
+            "2e-11",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcstep",
+                "--analysis",
+                "tran",
+                "--stop-time",
+                "2e-9",
+                "--time-step",
+                "2e-11",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+        // Untouched prefilled fields: byte-identical to the legacy
+        // constants argv (the prefill texts ARE the constant
+        // spellings), and blank wrapper texts spell the constants
+        // the same way.
+        for (stop_text, step_text) in [
+            (tran_stop_default_text(), tran_step_default_text()),
+            (String::new(), String::new()),
+        ] {
+            let argv = simulate_replay_argv_with_dc_ac_noise(
+                Path::new("/tmp/proj"),
+                "rcstep",
+                &controls,
+                &overrides,
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                &stop_text,
+                &step_text,
+            );
+            assert_eq!(
+                argv,
+                vec![
+                    "simulate",
+                    "--path",
+                    "/tmp/proj",
+                    "--schematic",
+                    "rcstep",
+                    "--analysis",
+                    "tran",
+                    "--stop-time",
+                    "1e-9",
+                    "--time-step",
+                    "1e-11",
+                    "--package",
+                    "open_demo_level1",
+                    "--solver",
+                    "dense",
+                ],
+                "stop {stop_text:?} step {step_text:?}"
+            );
+        }
     }
 
     #[gpui_kit::test]
@@ -60762,6 +61073,150 @@ mod tests {
                 .parse()
                 .expect("accepted parses");
             assert!(accepted > 0, "accepted count in {counts}");
+        })
+        .unwrap();
+    }
+
+    /// Simulate Tran chip over the shared tran fields (RC step
+    /// fixture, tau = 1 ms): untouched prefilled fields run the
+    /// constants-era transient (run id equal to a direct spice run
+    /// at [`TRAN_TIME_STEP`] / [`TRAN_STOP_TIME`]); edited stop/step
+    /// move the endpoint to the backward-Euler/analytic value at the
+    /// typed stop; a cleared field is the named blank-field error
+    /// keeping the previous readout.
+    ///
+    /// Tall-window rationale: `tran_rc_workbench`'s (the tran fields
+    /// render below the measure chips while the chip is selected).
+    #[gpui_kit::test]
+    fn simulate_tran_chip_prefill_edited_and_cleared_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = tran_rc_workbench(cx, "simulate-tran-chip-fields-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (stop_state, step_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
+                )
+            };
+            // No tran fields under the default Op selection.
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-stop-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-step-input")
+                    .is_none()
+            );
+            window.click("inspector-simulate-analysis-tran", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(true)
+            );
+            assert!(window.find("inspector-simulate-tran-stop-input").visible());
+            assert!(window.find("inspector-simulate-tran-step-input").visible());
+            // Prefilled with the constants in the readout spelling.
+            assert_eq!(
+                stop_state.read(cx).value().to_string(),
+                tran_stop_default_text()
+            );
+            assert_eq!(
+                step_state.read(cx).value().to_string(),
+                tran_step_default_text()
+            );
+            // Untouched: the constants-era run identity, byte for byte.
+            let expected = icstudio_spice::run_simulation(
+                root.path(),
+                &SimulationRequest::tran("rcstep", TRAN_TIME_STEP, TRAN_STOP_TIME),
+            )
+            .expect("constants tran");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert_eq!(kept_run, format!("run: {}", expected.run_id()));
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: tran")
+            );
+
+            // Edited stop/step: the endpoint shifts to the typed stop
+            // (1 ms = tau, 500 steps; BE band derived in-test exactly
+            // as the tran corners analytic test derives it).
+            set_input_value(window, cx, &stop_state, "1e-3");
+            set_input_value(window, cx, &step_state, "2e-6");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let edited_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("edited tran run label")
+                .to_string();
+            assert_ne!(edited_run, kept_run, "edited tran identity differs");
+            assert!(edited_run.starts_with("run: rcstep-tran-"), "{edited_run}");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored tran summary");
+            assert_eq!(summary.analysis(), "tran");
+            let endpoint =
+                icstudio_spice::tran_endpoint_node_voltage(&summary, "out").expect("tran endpoint");
+            let (stop, step): (f64, f64) = (1e-3, 2e-6);
+            let steps = (stop / step).round();
+            let tau = 1e-3;
+            let be = 1.0 - (1.0 + step / tau).powf(-steps);
+            let exact = 1.0 - (-stop / tau).exp();
+            assert!(
+                (endpoint - be).abs() <= 2e-3,
+                "tran endpoint {endpoint} vs BE-derived {be} (2e-3 band)"
+            );
+            assert!(
+                (endpoint - exact).abs() <= 2e-3,
+                "tran endpoint {endpoint} vs continuous analytic {exact} (2e-3 band)"
+            );
+            assert!(
+                endpoint > 0.1,
+                "edited tran endpoint {endpoint} differs from the untouched ~0 endpoint"
+            );
+
+            // Cleared step: the named blank-field error, readout kept.
+            set_input_value(window, cx, &step_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank tran step error")
+                .to_string();
+            assert!(
+                error.contains("simulate Tran step is required (blank field)"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(edited_run),
+                "cleared tran step must keep the previous readout"
+            );
         })
         .unwrap();
     }
@@ -62838,6 +63293,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -62903,6 +63360,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -62951,6 +63410,8 @@ mod tests {
             "100",
             "10000",
             "3",
+            "",
+            "",
             "",
             "",
             "",
@@ -63017,6 +63478,8 @@ mod tests {
             "  ",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -63067,6 +63530,8 @@ mod tests {
             "3",
             "out",
             " V1 ",
+            "",
+            "",
             "",
             "",
         );
@@ -69121,7 +69586,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            let (param_state, values_state, measure_state) = {
+            let (param_state, values_state, measure_state, stop_state, step_state) = {
                 let form = content
                     .read(cx)
                     .schematic
@@ -69137,6 +69602,8 @@ mod tests {
                     form.corners_param.clone(),
                     form.corners_values.clone(),
                     form.corners_measure.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
                 )
             };
             set_input_value(window, cx, &param_state, "rval");
@@ -69180,8 +69647,11 @@ mod tests {
                 Some(false),
                 "enabling tran keeps hb off"
             );
-            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-3");
-            type_into(window, cx, "inspector-simulate-tran-step-input", "2e-6");
+            // The tran fields are prefilled with the constants, so
+            // set them by replacement (append-typing would corrupt
+            // the prefill text).
+            set_input_value(window, cx, &stop_state, "1e-3");
+            set_input_value(window, cx, &step_state, "2e-6");
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let readout = content
@@ -69389,7 +69859,14 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            let (seed_state, samples_state, variations_state, measure_state) = {
+            let (
+                seed_state,
+                samples_state,
+                variations_state,
+                measure_state,
+                stop_state,
+                step_state,
+            ) = {
                 let form = content
                     .read(cx)
                     .schematic
@@ -69406,6 +69883,8 @@ mod tests {
                     form.monte_carlo_samples.clone(),
                     form.monte_carlo_variations.clone(),
                     form.corners_measure.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
                 )
             };
             set_input_value(window, cx, &seed_state, "42");
@@ -69413,8 +69892,11 @@ mod tests {
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
             window.click("inspector-experiment-tran-toggle", cx);
-            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
-            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            // The tran fields are prefilled with the constants, so
+            // set them by replacement (append-typing would corrupt
+            // the prefill text).
+            set_input_value(window, cx, &stop_state, "1e-6");
+            set_input_value(window, cx, &step_state, "1e-8");
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let readout = content
@@ -69458,7 +69940,14 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            let (params_state, target_state, measure_state, maxiter_state) = {
+            let (
+                params_state,
+                target_state,
+                measure_state,
+                maxiter_state,
+                stop_state,
+                step_state,
+            ) = {
                 let form = content
                     .read(cx)
                     .schematic
@@ -69475,6 +69964,8 @@ mod tests {
                     form.optimize_target.clone(),
                     form.corners_measure.clone(),
                     form.optimize_max_iterations.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
                 )
             };
             set_input_value(window, cx, &params_state, "rval=500:3000:1000");
@@ -69487,8 +69978,11 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
             window.click("inspector-experiment-tran-toggle", cx);
-            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
-            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            // The tran fields are prefilled with the constants, so
+            // set them by replacement (append-typing would corrupt
+            // the prefill text).
+            set_input_value(window, cx, &stop_state, "1e-6");
+            set_input_value(window, cx, &step_state, "1e-8");
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let readout = content
@@ -69536,7 +70030,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            let (params_state, measure_state) = {
+            let (params_state, measure_state, stop_state, step_state) = {
                 let form = content
                     .read(cx)
                     .schematic
@@ -69548,13 +70042,21 @@ mod tests {
                     .form
                     .as_ref()
                     .expect("form");
-                (form.sensitivity_params.clone(), form.corners_measure.clone())
+                (
+                    form.sensitivity_params.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
+                )
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
             window.click("inspector-experiment-tran-toggle", cx);
-            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
-            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            // The tran fields are prefilled with the constants, so
+            // set them by replacement (append-typing would corrupt
+            // the prefill text).
+            set_input_value(window, cx, &stop_state, "1e-6");
+            set_input_value(window, cx, &step_state, "1e-8");
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let readout = content
@@ -69613,7 +70115,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            let (param_state, values_state, measure_state) = {
+            let (param_state, values_state, measure_state, stop_state, step_state) = {
                 let form = content
                     .read(cx)
                     .schematic
@@ -69629,14 +70131,19 @@ mod tests {
                     form.corners_param.clone(),
                     form.corners_values.clone(),
                     form.corners_measure.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
                 )
             };
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
             window.click("inspector-experiment-tran-toggle", cx);
-            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
-            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            // The tran fields are prefilled with the constants, so
+            // set them by replacement (append-typing would corrupt
+            // the prefill text).
+            set_input_value(window, cx, &stop_state, "1e-6");
+            set_input_value(window, cx, &step_state, "1e-8");
             window.click("inspector-simulate-corners-persist-toggle", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -69723,8 +70230,11 @@ mod tests {
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
             window.click("inspector-experiment-tran-toggle", cx);
-            type_into(window, cx, "inspector-simulate-tran-stop-input", "2");
-            type_into(window, cx, "inspector-simulate-tran-step-input", "0.5");
+            // The tran fields are prefilled with the constants, so
+            // typing replaces via `set_input_value` (append-typing
+            // would corrupt the prefill text).
+            set_input_value(window, cx, &stop_state, "2");
+            set_input_value(window, cx, &step_state, "0.5");
             type_into(
                 window,
                 cx,
