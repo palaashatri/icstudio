@@ -969,6 +969,479 @@ impl Instance {
     }
 }
 
+/// The declared type of a schematic parameter.
+///
+/// This is a generic, typed parameter schema only: a type tag, an
+/// optional enumeration of allowed values (for
+/// [`Enum`](ParameterType::Enum)), optional numeric bounds (for
+/// [`Integer`](ParameterType::Integer) and
+/// [`Number`](ParameterType::Number)), and a visibility flag. There
+/// are no callbacks and no expressions of any kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterType {
+    /// An opaque token: any non-empty value without whitespace or
+    /// control characters (SPICE literals and parameter references
+    /// such as `{w}` are tokens).
+    Token,
+    /// A strict decimal integer (no SPICE suffixes), optionally
+    /// bounded by `min`/`max`.
+    Integer,
+    /// A finite SPICE number (optional scale suffix), optionally
+    /// bounded by `min`/`max`.
+    Number,
+    /// One of an enumerated set of allowed token values.
+    Enum,
+}
+
+impl ParameterType {
+    /// Durable token: `token`, `integer`, `number`, or `enum`.
+    pub fn text(self) -> &'static str {
+        match self {
+            ParameterType::Token => "token",
+            ParameterType::Integer => "integer",
+            ParameterType::Number => "number",
+            ParameterType::Enum => "enum",
+        }
+    }
+
+    /// Parses a durable token produced by [`text`](ParameterType::text).
+    pub fn parse(text: &str) -> Result<Self, SchematicError> {
+        match text {
+            "token" => Ok(ParameterType::Token),
+            "integer" => Ok(ParameterType::Integer),
+            "number" => Ok(ParameterType::Number),
+            "enum" => Ok(ParameterType::Enum),
+            other => Err(SchematicError(format!(
+                "unknown parameter type '{other}' (expected token, integer, number, or enum)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for ParameterType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+/// The typed definition of one declared schematic parameter.
+///
+/// A definition names a parameter in the schematic's declared
+/// `parameters` map (see [`Schematic::validate`]); the declared value
+/// is the default, and this definition constrains the values instance
+/// parameters (and overrides) may take. `min`/`max` are persisted as
+/// exact strings and parsed only at validation time: strict `i64`
+/// decimals for [`ParameterType::Integer`], finite SPICE numbers for
+/// [`ParameterType::Number`]. `values` carries the allowed tokens for
+/// [`ParameterType::Enum`] and must be empty for every other type.
+/// `visible` is presentational (whether a form shows the parameter);
+/// a hidden parameter is still validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterDef {
+    /// Name of the declared parameter this definition constrains.
+    pub name: String,
+    /// The declared type.
+    pub param_type: ParameterType,
+    /// Allowed values, for `enum` definitions only (in declaration
+    /// order); empty for every other type.
+    pub values: Vec<String>,
+    /// Lower bound as written, for `integer`/`number` definitions only.
+    pub min: Option<String>,
+    /// Upper bound as written, for `integer`/`number` definitions only.
+    pub max: Option<String>,
+    /// Whether the parameter is shown by parameter forms. Hidden
+    /// definitions are validated exactly like visible ones.
+    pub visible: bool,
+}
+
+impl ParameterDef {
+    /// A definition with no values, no bounds, and `visible` set.
+    ///
+    /// Only the name syntax is checked here; the semantic rules
+    /// (enum values, bounds, whether the named parameter is declared)
+    /// are checked by [`Schematic::validate`] / [`ParameterDef::validate`],
+    /// mirroring the deferred-existence builder patterns of
+    /// [`Schematic::with_position`].
+    pub fn new(name: impl Into<String>, param_type: ParameterType) -> Result<Self, SchematicError> {
+        let name = name.into();
+        validate_name("parameter", &name)?;
+        Ok(ParameterDef {
+            name,
+            param_type,
+            values: Vec::new(),
+            min: None,
+            max: None,
+            visible: true,
+        })
+    }
+
+    /// Checks this definition's intrinsic rules (see
+    /// `validate_parameter_def`); whether its name is a declared
+    /// parameter is a schematic-wide check made by
+    /// [`Schematic::validate`].
+    pub fn validate(&self) -> Result<(), SchematicError> {
+        validate_parameter_def(self)
+    }
+}
+
+/// Checks one parameter definition's intrinsic rules: a valid name;
+/// value tokens (non-empty, no whitespace or control characters);
+/// `enum` values present and duplicate-free, `values` empty for every
+/// other type; `min`/`max` only on `integer`/`number`, each parseable
+/// in its type (strict `i64` for `integer`, finite SPICE number for
+/// `number`) with `min <= max` by parsed comparison. The persisted
+/// bound strings are never rewritten. Errors name the parameter.
+pub(crate) fn validate_parameter_def(def: &ParameterDef) -> Result<(), SchematicError> {
+    validate_name("parameter", &def.name)?;
+    for value in &def.values {
+        if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(SchematicError(format!(
+                "parameter definition '{}' has invalid value '{value}': values must be \
+                 non-empty tokens without whitespace or control characters",
+                def.name
+            )));
+        }
+    }
+    if matches!(def.param_type, ParameterType::Token | ParameterType::Enum)
+        && (def.min.is_some() || def.max.is_some())
+    {
+        return Err(SchematicError(format!(
+            "parameter definition '{}' of type {} must not have min or max bounds \
+             (bounds apply only to integer and number parameters)",
+            def.name,
+            def.param_type.text()
+        )));
+    }
+    match def.param_type {
+        ParameterType::Enum => {
+            if def.values.is_empty() {
+                return Err(SchematicError(format!(
+                    "parameter definition '{}' of type enum must declare at least one value",
+                    def.name
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for value in &def.values {
+                if !seen.insert(value) {
+                    return Err(SchematicError(format!(
+                        "parameter definition '{}' of type enum has duplicate value '{value}'",
+                        def.name
+                    )));
+                }
+            }
+        }
+        other => {
+            if !def.values.is_empty() {
+                return Err(SchematicError(format!(
+                    "parameter definition '{}' of type {} must not declare values \
+                     (values apply only to enum parameters)",
+                    def.name,
+                    other.text()
+                )));
+            }
+        }
+    }
+    match def.param_type {
+        ParameterType::Integer => {
+            let min = def
+                .min
+                .as_deref()
+                .map(|bound| {
+                    parse_strict_integer(bound).ok_or_else(|| {
+                        SchematicError(format!(
+                            "parameter definition '{}' has invalid integer min bound \
+                             '{bound}': expected a strict i64 decimal",
+                            def.name
+                        ))
+                    })
+                })
+                .transpose()?;
+            let max = def
+                .max
+                .as_deref()
+                .map(|bound| {
+                    parse_strict_integer(bound).ok_or_else(|| {
+                        SchematicError(format!(
+                            "parameter definition '{}' has invalid integer max bound \
+                             '{bound}': expected a strict i64 decimal",
+                            def.name
+                        ))
+                    })
+                })
+                .transpose()?;
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return Err(SchematicError(format!(
+                    "parameter definition '{}' has min '{}' greater than max '{}'",
+                    def.name,
+                    def.min.as_deref().unwrap_or_default(),
+                    def.max.as_deref().unwrap_or_default()
+                )));
+            }
+        }
+        ParameterType::Number => {
+            let min = def
+                .min
+                .as_deref()
+                .map(|bound| {
+                    parse_spice_number(bound).ok_or_else(|| {
+                        SchematicError(format!(
+                            "parameter definition '{}' has invalid number min bound \
+                             '{bound}': expected a finite SPICE number",
+                            def.name
+                        ))
+                    })
+                })
+                .transpose()?;
+            let max = def
+                .max
+                .as_deref()
+                .map(|bound| {
+                    parse_spice_number(bound).ok_or_else(|| {
+                        SchematicError(format!(
+                            "parameter definition '{}' has invalid number max bound \
+                             '{bound}': expected a finite SPICE number",
+                            def.name
+                        ))
+                    })
+                })
+                .transpose()?;
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return Err(SchematicError(format!(
+                    "parameter definition '{}' has min '{}' greater than max '{}'",
+                    def.name,
+                    def.min.as_deref().unwrap_or_default(),
+                    def.max.as_deref().unwrap_or_default()
+                )));
+            }
+        }
+        ParameterType::Token | ParameterType::Enum => {}
+    }
+    Ok(())
+}
+
+/// Parses a strict decimal `i64`: `str::parse::<i64>` accepts an
+/// optional sign and digits only, so suffixes (`1k`), decimals
+/// (`1.0`), exponents (`1e3`), and overflow are all rejected.
+fn parse_strict_integer(text: &str) -> Option<i64> {
+    text.parse::<i64>().ok()
+}
+
+/// Parses a finite SPICE number with an optional scale suffix.
+///
+/// This deliberately duplicates the small parser in
+/// `icstudio_spice::parse_spice_value` (see that function for the
+/// suffix rules): `icstudio-spice` depends on `icstudio-schematic`,
+/// so this crate cannot call it (dependency cycle), and relocating
+/// the original into `icstudio-netlist` would change its error type
+/// from `SimError` to `NetlistError`, breaking every existing
+/// `icstudio-spice` caller. Keep the two parsers in parity; the
+/// `parameter_defs` integration tests exercise the `icstudio-spice`
+/// test cases (`1k`, `2.5u`, `1meg`, `10m`, `1e-9`, `1kohm`, `2um`,
+/// `150nm`, `1.8V`, `10ohm`, `1kHz`, `1mil`, `nope`) through this one.
+fn parse_spice_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut split = text.len();
+    while split > 0 {
+        if let Ok(number) = text[..split].parse::<f64>() {
+            let suffix = text[split..].to_ascii_lowercase();
+            let scale = spice_scale(&suffix)?;
+            let value = number * scale;
+            return value.is_finite().then_some(value);
+        }
+        split -= 1;
+        while split > 0 && !text.is_char_boundary(split) {
+            split -= 1;
+        }
+    }
+    None
+}
+
+/// Scale factor of a SPICE suffix; see [`parse_spice_number`].
+fn spice_scale(suffix: &str) -> Option<f64> {
+    if suffix.is_empty() {
+        return Some(1.0);
+    }
+    if suffix.starts_with("meg") {
+        return Some(1e6);
+    }
+    if suffix.starts_with("mil") {
+        return Some(25.4e-6);
+    }
+    match suffix.chars().next().unwrap() {
+        't' => Some(1e12),
+        'g' => Some(1e9),
+        'k' => Some(1e3),
+        'm' => Some(1e-3),
+        'u' => Some(1e-6),
+        'n' => Some(1e-9),
+        'p' => Some(1e-12),
+        'f' => Some(1e-15),
+        'a' => Some(1e-18),
+        'v' | 'h' | 'z' | 'o' | 's' | 'w' => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Validates `instance`'s parameters against the typed definitions
+/// on `master` (a schematic acting as a subcircuit master).
+///
+/// For each instance parameter that has a [`ParameterDef`] on
+/// `master`, the value must satisfy that definition:
+///
+/// * `token`: the existing token rules (non-empty, no whitespace or
+///   control characters), so SPICE literals and parameter references
+///   pass unchanged;
+/// * `integer`: a strict `i64` decimal (no suffixes) within
+///   `[min, max]` when bounds are declared;
+/// * `number`: a finite SPICE number (suffixes allowed) within
+///   `[min, max]` when bounds are declared;
+/// * `enum`: one of the declared `values`.
+///
+/// Parameters with no definition on `master` pass through untouched
+/// (a documented passthrough: undeclared instance parameters keep
+/// their historical behaviour). Hidden definitions
+/// (`visible == false`) are validated exactly like visible ones.
+/// Errors name the instance, the parameter, and the expected form.
+/// This is a pure check: neither value is modified, and netlist
+/// output is unchanged by definition validation.
+pub fn validate_instance_parameters(
+    instance: &Instance,
+    master: &Schematic,
+) -> Result<(), SchematicError> {
+    for (name, value) in instance.parameters() {
+        let Some(def) = master.parameter_def(name) else {
+            continue;
+        };
+        let fail = |expected: String| {
+            SchematicError(format!(
+                "instance '{}' parameter '{name}': expected {expected}, found '{value}'",
+                instance.name()
+            ))
+        };
+        match def.param_type {
+            ParameterType::Token => {
+                if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(fail(
+                        "a token value (non-empty, no whitespace or control characters)"
+                            .to_string(),
+                    ));
+                }
+            }
+            ParameterType::Integer => {
+                let Some(parsed) = parse_strict_integer(value) else {
+                    return Err(fail("an integer value (strict i64 decimal)".to_string()));
+                };
+                let min = optional_bound(
+                    def.min.as_deref(),
+                    name,
+                    "integer min",
+                    parse_strict_integer,
+                    "a strict i64 decimal",
+                )?;
+                let max = optional_bound(
+                    def.max.as_deref(),
+                    name,
+                    "integer max",
+                    parse_strict_integer,
+                    "a strict i64 decimal",
+                )?;
+                if let Some(min) = min
+                    && parsed < min
+                {
+                    return Err(fail(format!(
+                        "an integer value >= '{}' (min bound of parameter definition '{name}')",
+                        def.min.as_deref().unwrap_or_default()
+                    )));
+                }
+                if let Some(max) = max
+                    && parsed > max
+                {
+                    return Err(fail(format!(
+                        "an integer value <= '{}' (max bound of parameter definition '{name}')",
+                        def.max.as_deref().unwrap_or_default()
+                    )));
+                }
+            }
+            ParameterType::Number => {
+                let Some(parsed) = parse_spice_number(value) else {
+                    return Err(fail("a finite number (SPICE value)".to_string()));
+                };
+                let min = optional_bound(
+                    def.min.as_deref(),
+                    name,
+                    "number min",
+                    parse_spice_number,
+                    "a finite SPICE number",
+                )?;
+                let max = optional_bound(
+                    def.max.as_deref(),
+                    name,
+                    "number max",
+                    parse_spice_number,
+                    "a finite SPICE number",
+                )?;
+                if let Some(min) = min
+                    && parsed < min
+                {
+                    return Err(fail(format!(
+                        "a number >= '{}' (min bound of parameter definition '{name}')",
+                        def.min.as_deref().unwrap_or_default()
+                    )));
+                }
+                if let Some(max) = max
+                    && parsed > max
+                {
+                    return Err(fail(format!(
+                        "a number <= '{}' (max bound of parameter definition '{name}')",
+                        def.max.as_deref().unwrap_or_default()
+                    )));
+                }
+            }
+            ParameterType::Enum => {
+                if !def.values.iter().any(|allowed| allowed == value) {
+                    let allowed = def
+                        .values
+                        .iter()
+                        .map(|allowed| format!("'{allowed}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(fail(format!("one of {allowed}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses an optional definition bound for
+/// [`validate_instance_parameters`], naming the parameter when the
+/// persisted bound does not parse in its declared type.
+fn optional_bound<T>(
+    bound: Option<&str>,
+    parameter: &str,
+    kind: &str,
+    parse: fn(&str) -> Option<T>,
+    expected: &str,
+) -> Result<Option<T>, SchematicError> {
+    bound
+        .map(|text| {
+            parse(text).ok_or_else(|| {
+                SchematicError(format!(
+                    "parameter definition '{parameter}' has invalid {kind} bound \
+                     '{text}': expected {expected}"
+                ))
+            })
+        })
+        .transpose()
+}
+
 /// An ordered-port schematic cell with parameters, named instances, and
 /// optional graphical data (instance positions and orientations,
 /// wires, and net labels).
@@ -982,6 +1455,10 @@ pub struct Schematic {
     /// absence, never by a stored record.
     port_directions: BTreeMap<String, PinDirection>,
     parameters: BTreeMap<String, String>,
+    /// Typed definitions of declared parameters, in declaration
+    /// order; empty for a schematic without a parameter schema
+    /// (the historical state, serialized as format v1/v2).
+    parameter_defs: Vec<ParameterDef>,
     instances: BTreeMap<String, Instance>,
     positions: BTreeMap<String, (i64, i64)>,
     /// Non-default orientations by instance name; the default `R0`
@@ -1002,6 +1479,7 @@ impl Schematic {
             ports: Vec::new(),
             port_directions: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            parameter_defs: Vec::new(),
             instances: BTreeMap::new(),
             positions: BTreeMap::new(),
             orientations: BTreeMap::new(),
@@ -1074,6 +1552,32 @@ impl Schematic {
         Ok(self)
     }
 
+    /// Adds a typed definition for a declared parameter; duplicate
+    /// definition names are rejected here.
+    ///
+    /// Only the definition name syntax and uniqueness are checked
+    /// here: whether the named parameter is declared, and the
+    /// definition's semantic rules (enum values, bounds), are
+    /// schematic-wide / intrinsic checks made by
+    /// [`validate`](Schematic::validate), so a definition may be
+    /// recorded before its parameter is declared (mirroring
+    /// [`with_position`](Schematic::with_position)).
+    pub fn with_parameter_def(mut self, def: ParameterDef) -> Result<Self, SchematicError> {
+        validate_name("parameter", &def.name)?;
+        if self
+            .parameter_defs
+            .iter()
+            .any(|existing| existing.name == def.name)
+        {
+            return Err(SchematicError(format!(
+                "parameter definition '{}' already exists in schematic '{}'",
+                def.name, self.name
+            )));
+        }
+        self.parameter_defs.push(def);
+        Ok(self)
+    }
+
     /// Returns a copy of this schematic with `overrides` applied to its
     /// schematic parameters, leaving this schematic untouched.
     ///
@@ -1090,8 +1594,8 @@ impl Schematic {
     /// named by parameter. Everything else is copied from this schematic
     /// through the same builders, in the same order the CLI rebuild
     /// uses: the name and revision, ports and their electrical
-    /// directions, instances, instance positions and orientations,
-    /// graphical wires, and net labels. The rebuilt schematic is then
+    /// directions, parameter definitions, instances, instance positions
+    /// and orientations, graphical wires, and net labels. The rebuilt schematic is then
     /// checked with [`validate`](Schematic::validate) and that check's
     /// errors propagate too, so an `Ok` result is always a valid
     /// schematic; nothing is written to any store.
@@ -1124,6 +1628,9 @@ impl Schematic {
                 .map_err(|error| {
                     SchematicError(format!("invalid parameter '{name}={value}': {}", error.0))
                 })?;
+        }
+        for def in &self.parameter_defs {
+            rebuilt = rebuilt.with_parameter_def(def.clone())?;
         }
         for instance in self.instances.values() {
             rebuilt = rebuilt.with_instance(instance.clone())?;
@@ -1258,6 +1765,17 @@ impl Schematic {
 
     pub fn parameters(&self) -> &BTreeMap<String, String> {
         &self.parameters
+    }
+
+    /// Typed definitions of declared parameters, in declaration
+    /// order; empty when the schematic carries no parameter schema.
+    pub fn parameter_defs(&self) -> &[ParameterDef] {
+        &self.parameter_defs
+    }
+
+    /// The typed definition of one parameter, if it has one.
+    pub fn parameter_def(&self, name: &str) -> Option<&ParameterDef> {
+        self.parameter_defs.iter().find(|def| def.name == name)
     }
 
     pub fn instances(&self) -> &BTreeMap<String, Instance> {
@@ -1605,6 +2123,42 @@ impl Schematic {
         Ok(())
     }
 
+    /// Inserts or replaces a parameter definition by name (patch
+    /// semantics: `set`, unlike the add-only
+    /// [`with_parameter_def`](Schematic::with_parameter_def)).
+    /// Whether the named parameter is declared is re-checked when
+    /// the whole patch validates.
+    pub(crate) fn set_parameter_def(&mut self, def: ParameterDef) -> Result<(), SchematicError> {
+        validate_name("parameter", &def.name)?;
+        match self
+            .parameter_defs
+            .iter_mut()
+            .find(|existing| existing.name == def.name)
+        {
+            Some(existing) => *existing = def,
+            None => self.parameter_defs.push(def),
+        }
+        Ok(())
+    }
+
+    /// Removes a parameter definition, erroring when it does not exist.
+    pub(crate) fn remove_parameter_def(&mut self, name: &str) -> Result<(), SchematicError> {
+        match self
+            .parameter_defs
+            .iter()
+            .position(|existing| existing.name == name)
+        {
+            Some(index) => {
+                self.parameter_defs.remove(index);
+                Ok(())
+            }
+            None => Err(SchematicError(format!(
+                "parameter definition '{name}' does not exist in schematic '{}'",
+                self.name
+            ))),
+        }
+    }
+
     /// Removes an instance, erroring when it does not exist.
     ///
     /// The instance's graphical position and orientation and any wires
@@ -1652,6 +2206,11 @@ impl Schematic {
     /// inside a declared bus range for its base when one is declared; and
     /// ports must not expand to the same scalar net twice.
     ///
+    /// It also checks the parameter definitions: names are unique,
+    /// every definition names a declared parameter, and each
+    /// definition satisfies its intrinsic rules (see
+    /// `validate_parameter_def`).
+    ///
     /// It also checks the graphical data: positions name existing
     /// instances and sit on the grid; orientations name existing
     /// instances; wire endpoints name existing
@@ -1673,6 +2232,7 @@ impl Schematic {
             validate_name("parameter", name)?;
             validate_value("parameter", value)?;
         }
+        self.validate_parameter_defs()?;
         for (key, instance) in &self.instances {
             if key != instance.name() {
                 return Err(SchematicError(format!(
@@ -1683,6 +2243,31 @@ impl Schematic {
         }
         self.validate_bus_references()?;
         self.validate_graphical()
+    }
+
+    /// The schematic-wide parameter-definition rules (see
+    /// [`validate`](Schematic::validate)): unique names, every
+    /// definition naming a declared parameter, and each
+    /// definition's intrinsic rules.
+    fn validate_parameter_defs(&self) -> Result<(), SchematicError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for def in &self.parameter_defs {
+            validate_parameter_def(def)?;
+            if !seen.insert(def.name.as_str()) {
+                return Err(SchematicError(format!(
+                    "duplicate parameter definition '{}' in schematic '{}'",
+                    def.name, self.name
+                )));
+            }
+            if !self.parameters.contains_key(&def.name) {
+                return Err(SchematicError(format!(
+                    "parameter definition '{}' in schematic '{}' does not name a \
+                     declared parameter",
+                    def.name, self.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The schematic-wide graphical rules (see [`validate`](Schematic::validate)).

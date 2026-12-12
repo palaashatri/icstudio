@@ -148,7 +148,7 @@ fn v2_reader_accepts_a_file_without_graphical_records() {
 #[test]
 fn codec_rejects_unknown_versions_records_and_v1_graphical_records() {
     for bad_header in [
-        "ICSTUDIO_SCHEMATIC\t3\nschematic\ts\t0\n",
+        "ICSTUDIO_SCHEMATIC\t4\nschematic\ts\t0\n",
         "ICSTUDIO_SCHEMATIC\tx\n",
     ] {
         let error = SchematicCodec::deserialize(bad_header).unwrap_err();

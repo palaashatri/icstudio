@@ -34,7 +34,8 @@ pub use diff::{ParameterChange, SchematicDiff};
 pub use icstudio_netlist::DeviceKind;
 pub use ir::{
     Instance, MAX_BUS_INDEX, MAX_GRAPHICAL_COORDINATE, MAX_NAME_BYTES, MAX_WIRE_VIA_POINTS, Master,
-    NetLabel, NetRef, Orientation, PinRef, SCHEMATIC_GRID, Schematic, Wire,
+    NetLabel, NetRef, Orientation, ParameterDef, ParameterType, PinRef, SCHEMATIC_GRID, Schematic,
+    Wire, validate_instance_parameters,
 };
 pub use netlister::netlist;
 pub use patch::{PatchOp, SchematicPatch};

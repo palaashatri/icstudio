@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use crate::PinDirection;
 use crate::SchematicError;
 use crate::ir::{
-    Instance, Master, NetLabel, Orientation, PinRef, Schematic, Wire, validate_instance_position,
-    validate_label, validate_name, validate_net_ref, validate_value, validate_via_list,
-    validate_wire,
+    Instance, Master, NetLabel, Orientation, ParameterDef, PinRef, Schematic, Wire,
+    validate_instance_position, validate_label, validate_name, validate_net_ref, validate_value,
+    validate_via_list, validate_wire,
 };
 
 /// One semantic schematic edit.
@@ -31,6 +31,14 @@ pub enum PatchOp {
         value: String,
     },
     RemoveParameter(String),
+    /// Inserts or replaces the typed definition of a declared
+    /// parameter (set semantics, unlike the add-only
+    /// [`Schematic::with_parameter_def`] builder).
+    SetParameterDef(ParameterDef),
+    /// Removes a parameter definition; the declared parameter
+    /// itself stays (remove it with
+    /// [`RemoveParameter`](PatchOp::RemoveParameter)).
+    RemoveParameterDef(String),
     SetInstanceParameter {
         instance: String,
         name: String,
@@ -129,6 +137,23 @@ impl PatchOp {
         let name = name.into();
         validate_name("parameter", &name)?;
         Ok(PatchOp::RemoveParameter(name))
+    }
+
+    /// Sets a parameter definition (inserting or replacing by name).
+    /// The name syntax is checked here; whether the parameter is
+    /// declared and the definition's semantic rules are checked when
+    /// the whole patch re-validates.
+    pub fn set_parameter_def(def: ParameterDef) -> Result<Self, SchematicError> {
+        validate_name("parameter", &def.name)?;
+        Ok(PatchOp::SetParameterDef(def))
+    }
+
+    /// Removes a parameter definition, erroring at apply time when
+    /// no such definition exists.
+    pub fn remove_parameter_def(name: impl Into<String>) -> Result<Self, SchematicError> {
+        let name = name.into();
+        validate_name("parameter", &name)?;
+        Ok(PatchOp::RemoveParameterDef(name))
     }
 
     pub fn set_instance_parameter(
@@ -255,6 +280,8 @@ impl PatchOp {
             PatchOp::SetPortDirection { .. } => "set_port_direction",
             PatchOp::SetParameter { .. } => "set_parameter",
             PatchOp::RemoveParameter(_) => "remove_parameter",
+            PatchOp::SetParameterDef(_) => "set_parameter_def",
+            PatchOp::RemoveParameterDef(_) => "remove_parameter_def",
             PatchOp::SetInstanceParameter { .. } => "set_instance_parameter",
             PatchOp::SetPosition { .. } => "set_position",
             PatchOp::SetOrientation { .. } => "set_orientation",
@@ -289,6 +316,14 @@ impl PatchOp {
             }
             PatchOp::RemoveParameter(name) => {
                 schematic.remove_parameter(name)?;
+                Ok(schematic)
+            }
+            PatchOp::SetParameterDef(def) => {
+                schematic.set_parameter_def(def.clone())?;
+                Ok(schematic)
+            }
+            PatchOp::RemoveParameterDef(name) => {
+                schematic.remove_parameter_def(name)?;
                 Ok(schematic)
             }
             PatchOp::SetInstanceParameter {

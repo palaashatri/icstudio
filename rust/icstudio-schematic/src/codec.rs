@@ -1,4 +1,4 @@
-//! Durable schematic text codec, format versions 1 and 2.
+//! Durable schematic text codec, format versions 1, 2, and 3.
 //!
 //! The format is deterministic UTF-8 with LF line endings and tab-separated
 //! fields. Backslash, tab, LF, and CR inside a field are escaped as `\\`,
@@ -64,6 +64,32 @@
 //! record; they are applied once every instance is known and the
 //! result is fully validated before it is returned.
 //!
+//! # Version 3 (parameter definitions)
+//!
+//! Version 3 adds one record per typed parameter definition
+//! ([`ParameterDef`](crate::ParameterDef)), emitted after the
+//! instance records and before any graphical records:
+//!
+//! ```text
+//! paramdef<TAB>NAME<TAB>TYPE<TAB>MIN<TAB>MAX<TAB>VISIBILITY[<TAB>VALUES...]
+//! ```
+//!
+//! `TYPE` is `token|integer|number|enum`, `VISIBILITY` is
+//! `visible|hidden`, and `-` spells an absent `min`/`max` bound.
+//! Version 3 is emitted if and only if the schematic carries at
+//! least one parameter definition, so a schematic with no
+//! definitions serializes byte-for-byte exactly as before (v1
+//! without graphical data, v2 with it). The reader accepts v1, v2,
+//! and v3, rejects `paramdef` records in v1/v2 files with a line
+//! error (mirroring the graphical-record discipline), and applies
+//! collected definitions after every record has been read, so a
+//! `paramdef` record may appear anywhere after the schematic
+//! record. Names, bounds, and values are validated tokens (no tab,
+//! CR, or LF) by the IR, so the existing field escaping ([`escape`])
+//! is the identity on them apart from backslash; it is applied
+//! uniformly regardless, and `-` is unambiguous as the absent-bound
+//! sentinel because no valid bound token parses from `-`.
+//!
 //! Bus nets need no format change: ports and terminals are stored verbatim,
 //! so a bus reference `data[3:0]` or a bit-select `data[2]` is simply the
 //! stored string in version 1 (no commas, so the terminal field stays
@@ -76,24 +102,30 @@ use std::fmt::Write as _;
 use crate::PinDirection;
 use crate::SchematicError;
 use crate::ir::{
-    Instance, Master, NetLabel, Orientation, PinRef, Schematic, Wire, validate_via_list,
+    Instance, Master, NetLabel, Orientation, ParameterDef, ParameterType, PinRef, Schematic, Wire,
+    validate_via_list,
 };
 
-/// Durable schematic text codec (format versions 1 and 2; see the
-/// module documentation for the version rule).
+/// Durable schematic text codec (format versions 1, 2, and 3; see
+/// the module documentation for the version rule).
 pub struct SchematicCodec;
 
 const FORMAT_VERSION_1: &str = "1";
 const FORMAT_VERSION_2: &str = "2";
+const FORMAT_VERSION_3: &str = "3";
 
 impl SchematicCodec {
     /// Serializes a schematic deterministically, always ending with a LF.
     ///
-    /// Version 1 is emitted when the schematic carries no positions,
-    /// wires, labels, non-default orientations, or non-default port
-    /// directions; otherwise version 2 with `pos`, `wire`, `label`,
-    /// `orient`, and `portdir` records (in that order, after the
-    /// instance records).
+    /// Version 3 is emitted if and only if the schematic carries
+    /// parameter definitions (`paramdef` records after the instance
+    /// records, before any graphical records). Otherwise version 1
+    /// is emitted when the schematic carries no positions, wires,
+    /// labels, non-default orientations, or non-default port
+    /// directions, and version 2 (with `pos`, `wire`, `label`,
+    /// `orient`, and `portdir` records, in that order, after the
+    /// instance records) otherwise -- so a definition-free schematic
+    /// serializes byte-for-byte exactly as before version 3.
     pub fn serialize(schematic: &Schematic) -> Result<String, SchematicError> {
         schematic.validate()?;
         let graphical = !schematic.positions().is_empty()
@@ -107,7 +139,10 @@ impl SchematicCodec {
                 .port_directions()
                 .values()
                 .any(|direction| *direction != PinDirection::Bidirectional);
-        let version = if graphical {
+        let has_parameter_defs = !schematic.parameter_defs().is_empty();
+        let version = if has_parameter_defs {
+            FORMAT_VERSION_3
+        } else if graphical {
             FORMAT_VERSION_2
         } else {
             FORMAT_VERSION_1
@@ -167,6 +202,31 @@ impl SchematicCodec {
                 escape(instance.model_or_value()),
                 parameters
             );
+        }
+        if has_parameter_defs {
+            for def in schematic.parameter_defs() {
+                let min = def
+                    .min
+                    .as_deref()
+                    .map(escape)
+                    .unwrap_or_else(|| "-".to_string());
+                let max = def
+                    .max
+                    .as_deref()
+                    .map(escape)
+                    .unwrap_or_else(|| "-".to_string());
+                let visibility = if def.visible { "visible" } else { "hidden" };
+                let mut record = format!(
+                    "paramdef\t{}\t{}\t{min}\t{max}\t{visibility}",
+                    escape(&def.name),
+                    def.param_type.text()
+                );
+                for value in &def.values {
+                    record.push('\t');
+                    record.push_str(&escape(value));
+                }
+                let _ = writeln!(output, "{record}");
+            }
         }
         if graphical {
             for (instance, position) in schematic.positions() {
@@ -242,9 +302,10 @@ impl SchematicCodec {
         Ok(output)
     }
 
-    /// Parses a format-version-1 or version-2 schematic, rejecting
-    /// anything ambiguous (unknown versions and records are line
-    /// errors, as are graphical records in a version-1 file).
+    /// Parses a format-version-1, version-2, or version-3 schematic,
+    /// rejecting anything ambiguous (unknown versions and records
+    /// are line errors, as are graphical records in a version-1 file
+    /// and `paramdef` records in a version-1 or version-2 file).
     pub fn deserialize(text: &str) -> Result<Schematic, SchematicError> {
         let mut lines = text.split('\n').enumerate().peekable();
         let mut header_seen = false;
@@ -257,6 +318,9 @@ impl SchematicCodec {
         let mut labels: Vec<(usize, NetLabel)> = Vec::new();
         let mut orientations: Vec<(usize, String, Orientation)> = Vec::new();
         let mut port_directions: Vec<(usize, String, PinDirection)> = Vec::new();
+        // Parameter definitions are likewise collected with their
+        // line numbers and applied after every parameter is known.
+        let mut parameter_defs: Vec<(usize, ParameterDef)> = Vec::new();
         while let Some((index, raw)) = lines.next() {
             let line_number = index + 1;
             let is_last = lines.peek().is_none();
@@ -279,12 +343,15 @@ impl SchematicCodec {
                         return Err(invalid(line_number, "duplicate or misplaced header"));
                     }
                     if fields.len() != 2
-                        || (fields[1] != FORMAT_VERSION_1 && fields[1] != FORMAT_VERSION_2)
+                        || (fields[1] != FORMAT_VERSION_1
+                            && fields[1] != FORMAT_VERSION_2
+                            && fields[1] != FORMAT_VERSION_3)
                     {
                         return Err(invalid(
                             line_number,
                             "unsupported schematic format; expected \
-                             'ICSTUDIO_SCHEMATIC\t1' or 'ICSTUDIO_SCHEMATIC\t2'",
+                             'ICSTUDIO_SCHEMATIC\t1', 'ICSTUDIO_SCHEMATIC\t2', or \
+                             'ICSTUDIO_SCHEMATIC\t3'",
                         ));
                     }
                     version = Some(fields[1]);
@@ -353,6 +420,65 @@ impl SchematicCodec {
                     with_current(&mut schematic, line_number, |current| {
                         current.with_instance(instance)
                     })?;
+                }
+                "paramdef" => {
+                    if version != Some(FORMAT_VERSION_3) {
+                        return Err(invalid(
+                            line_number,
+                            "record 'paramdef' requires schematic format version 3",
+                        ));
+                    }
+                    if schematic.is_none() {
+                        return Err(invalid(line_number, "record before the schematic line"));
+                    }
+                    if fields.len() < 6 {
+                        return Err(invalid(
+                            line_number,
+                            &format!(
+                                "record 'paramdef' has {} fields, expected at least 6",
+                                fields.len()
+                            ),
+                        ));
+                    }
+                    let name = unescape(fields[1])?;
+                    let param_type = ParameterType::parse(fields[2])
+                        .map_err(|error| invalid(line_number, &error.0))?;
+                    let min = parse_optional_bound(fields[3])?;
+                    let max = parse_optional_bound(fields[4])?;
+                    let visible = match fields[5] {
+                        "visible" => true,
+                        "hidden" => false,
+                        other => {
+                            return Err(invalid(
+                                line_number,
+                                &format!(
+                                    "invalid paramdef visibility '{other}': expected \
+                                     'visible' or 'hidden'"
+                                ),
+                            ));
+                        }
+                    };
+                    let mut values = Vec::with_capacity(fields.len() - 6);
+                    for field in &fields[6..] {
+                        values.push(unescape(field)?);
+                    }
+                    if parameter_defs.iter().any(|(_, seen)| seen.name == name) {
+                        return Err(invalid(
+                            line_number,
+                            &format!("duplicate parameter definition '{name}'"),
+                        ));
+                    }
+                    parameter_defs.push((
+                        line_number,
+                        ParameterDef {
+                            name,
+                            param_type,
+                            values,
+                            min,
+                            max,
+                            visible,
+                        },
+                    ));
                 }
                 "pos" | "wire" | "label" | "orient" | "portdir" => {
                     if version == Some(FORMAT_VERSION_1) {
@@ -465,6 +591,9 @@ impl SchematicCodec {
         }
         let mut schematic =
             schematic.ok_or_else(|| SchematicError("schematic record is missing".to_string()))?;
+        for (_line, def) in parameter_defs {
+            schematic = schematic.with_parameter_def(def)?;
+        }
         for (_line, instance, position) in positions {
             schematic = schematic.with_position(instance, position)?;
         }
@@ -555,6 +684,17 @@ fn parse_via_field(line_number: usize, field: &str) -> Result<Vec<(i64, i64)>, S
     }
     validate_via_list(&via).map_err(|error| invalid(line_number, &error.0))?;
     Ok(via)
+}
+
+/// Parses an optional `paramdef` bound field: `-` is an absent
+/// bound, anything else is the escaped bound string as written
+/// (its type-specific parse happens in IR validation).
+fn parse_optional_bound(field: &str) -> Result<Option<String>, SchematicError> {
+    if field == "-" {
+        Ok(None)
+    } else {
+        Ok(Some(unescape(field)?))
+    }
 }
 
 fn parse_pin(line_number: usize, field: &str) -> Result<usize, SchematicError> {
