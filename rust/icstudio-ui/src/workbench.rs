@@ -2546,6 +2546,72 @@ fn append_supply_to_descriptor(legacy: String, supply: Option<&(String, f64)>) -
     }
 }
 
+/// Parses the shared Simulate PSS period/time-step fields for an
+/// experiment-arm run, when the `PSS measure` toggle
+/// (`inspector-experiment-pss-toggle`, session-only form state) is on:
+/// the pair from [`parse_simulate_pss_period`] /
+/// [`parse_simulate_pss_time_step`] (the shared parsers, reused
+/// verbatim -- blank, non-numeric, non-finite, or non-positive text is
+/// their named error echoing the field), threaded into the runners as
+/// a driven [`icstudio_spice::Analysis::Pss`] whose measure value is
+/// the endpoint (`tau = T`) node voltage (see
+/// [`measure_op_with_overrides_persisted`]).
+///
+/// Toggle off is absent (`None`) and the field texts are not parsed at
+/// all -- not even looked at -- so every arm takes its legacy
+/// operating-point path byte-identically (history descriptor, run ids,
+/// and readouts included), exactly as a blank temperature field or a
+/// blank supply pair is absent. Toggle on with a blank or invalid
+/// field is the shared parser's named error: the caller reports it in
+/// the inspector error slot (after its temperature parse, before
+/// anything is computed), simulates and stores nothing, records no
+/// history line, and keeps the previous readout of that arm.
+fn parse_experiment_pss_measure(
+    toggle_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    if !toggle_on {
+        return Ok(None);
+    }
+    Ok(Some((
+        parse_simulate_pss_period(period_text)?,
+        parse_simulate_pss_time_step(time_step_text)?,
+    )))
+}
+
+/// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
+/// to any experiment arm's history descriptor, LAST -- after the
+/// `supplySource`/`supplyVolts` members when
+/// [`append_supply_to_descriptor`] added them, otherwise after the
+/// `modelPackage`/`temperatureCelsius` members or the legacy final
+/// member -- and only when the PSS measure toggle was on (the
+/// `(period, time_step)` pair is present): a toggle-off run (`None`)
+/// returns `legacy` byte-identically, so every pre-PSS descriptor and
+/// `inputHash` on every arm is unchanged. A sibling of
+/// [`append_supply_to_descriptor`], applied after it at every
+/// experiment runner's history site. Both values are spelled by
+/// [`experiment_history_number`], exactly like the sibling appends,
+/// so the spelling matches the CLI/MCP descriptor for the same pair
+/// on every arm.
+fn append_pss_to_descriptor(legacy: String, pss: Option<(f64, f64)>) -> String {
+    match pss {
+        None => legacy,
+        Some((period, time_step)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the PSS members after
+            // the last member (supply when present), before that
+            // brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!(
+                "{body},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+                experiment_history_number(period),
+                experiment_history_number(time_step)
+            )
+        }
+    }
+}
+
 /// Parses the paired structural registry fields
 /// (`inspector-simulate-pdk-registry-input` /
 /// `inspector-simulate-device-pack-input`): a registry directory
@@ -5351,6 +5417,16 @@ fn resolve_simulate_corners_supply_source(
 /// is skipped and the per-corner loop reports the failure in each
 /// corner's slot exactly as a blank-pair sweep does today.
 ///
+/// PSS measure (`pss`, the shared `(period, time_step)` pair from
+/// [`parse_experiment_pss_measure`]; the caller parses -- and names
+/// any parse error -- before this runner runs): `None` (toggle off)
+/// measures every corner at the operating point byte-identically;
+/// `Some` measures probe and persisted re-run alike as driven PSS
+/// and reads the endpoint (`tau = T`) voltage (see
+/// [`measure_op_with_overrides_persisted`]), so a persisted corner's
+/// manifest analysis is `pss`. Corners carry no PSS corner state --
+/// the pair is run-level, exactly as the temperature and supply are.
+///
 /// Temperature comes from the Simulation section's temperature field
 /// (`temperature`, the `(celsius, kelvin)` pair from
 /// [`parse_simulate_corners_temperature`]; the caller parses -- and
@@ -5386,6 +5462,7 @@ fn run_simulate_corners(
     persist: bool,
     temperature: Option<(f64, f64)>,
     supply: Option<(String, f64)>,
+    pss: Option<(f64, f64)>,
     model_package: SimulationModelPackageChoice,
     devices: DevicePackage,
 ) -> Result<SimulateCornersReadout, String> {
@@ -5492,6 +5569,9 @@ fn run_simulate_corners(
                 // The shared supply pair, typed or blank (see the
                 // function docs).
                 supply.as_ref(),
+                // The shared PSS measure pair, toggle on or off (see
+                // the function docs).
+                pss,
             )
         })();
         persisted_runs.borrow_mut().push(match &outcome {
@@ -5564,6 +5644,8 @@ fn run_simulate_corners(
 /// optimize objective evaluations and the sensitivity nominal /
 /// perturbed probes it serves measure under the same override as
 /// their persisted re-runs and as every other arm's evaluations.
+/// `pss` likewise forwards identically (see
+/// [`measure_op_with_overrides_persisted`]).
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides(
     root: &Path,
@@ -5576,6 +5658,7 @@ fn measure_op_with_overrides(
     measure: &str,
     temperature_k: Option<f64>,
     supply_override: Option<&(String, f64)>,
+    pss: Option<(f64, f64)>,
 ) -> Result<f64, String> {
     measure_op_with_overrides_persisted(
         root,
@@ -5589,6 +5672,7 @@ fn measure_op_with_overrides(
         false,
         temperature_k,
         supply_override,
+        pss,
     )
     .map(|(voltage, _)| voltage)
 }
@@ -5649,6 +5733,25 @@ fn measure_op_with_overrides(
 /// per-sample slots, yield failed measures, optimize's stopped
 /// minimization, sensitivity's whole-action nominal/perturbed
 /// error -- see each runner's docs).
+///
+/// `pss` is the shared `PSS measure` pair (see
+/// [`parse_experiment_pss_measure`]): `Some((period, time_step))`
+/// runs probe and persisted re-run alike as a driven
+/// [`icstudio_spice::Analysis::Pss`] over one stimulus period (the
+/// same wrapper call, temperature/supply/package composition
+/// unchanged), and the measured value is the endpoint (`tau = T`)
+/// node voltage through
+/// [`icstudio_spice::pss_endpoint_node_voltage`], whose named errors
+/// (no PSS sweep traces, an absent/empty trace, a non-finite
+/// endpoint) surface verbatim as this evaluation's error -- callers
+/// route them exactly as they routed the operating-point extraction
+/// failure (per-corner/sample slots, yield failed measures,
+/// optimize's objective failure, sensitivity's whole-action error).
+/// `None` (toggle off, the default) keeps the historical
+/// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
+/// byte-identically. A persisted PSS run's manifest analysis is
+/// `pss` and its run id folds the period/time-step line, through the
+/// same entry point with `persist=true`.
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides_persisted(
     root: &Path,
@@ -5662,6 +5765,7 @@ fn measure_op_with_overrides_persisted(
     persist: bool,
     temperature_k: Option<f64>,
     supply_override: Option<&(String, f64)>,
+    pss: Option<(f64, f64)>,
 ) -> Result<(f64, Option<String>), String> {
     let top = session_schematic
         .with_overridden_parameters(overrides)
@@ -5712,8 +5816,20 @@ fn measure_op_with_overrides_persisted(
         }
         None => None,
     };
+    // The analysis every evaluation runs under (see the function
+    // docs): the legacy operating point, or driven PSS over one
+    // stimulus period on the fixed grid when the PSS measure pair is
+    // present -- the same wrapper call either way, so the
+    // temperature/supply/package composition is unchanged by the
+    // switch and a persisted re-run folds the PSS line into its
+    // identity through the shared entry point.
+    let analysis = match pss {
+        Some((period, time_step)) => icstudio_spice::Analysis::Pss { period, time_step },
+        None => icstudio_spice::Analysis::Op,
+    };
     // One operating-point run of the flattened netlist, at Moderate
-    // accuracy with the dense solver. A supply override goes
+    // accuracy with the dense solver (a PSS run when `pss` is
+    // present, above). A supply override goes
     // through the supply entry point (with the temperature, when set);
     // otherwise a set temperature (any experiment arm) goes through
     // the temperature entry point, mirroring the Simulate
@@ -5736,7 +5852,7 @@ fn measure_op_with_overrides_persisted(
             &flattened,
             schematic_name,
             models,
-            &icstudio_spice::Analysis::Op,
+            &analysis,
             icstudio_spice::AccuracyMode::Moderate,
             persist_run,
             SolverKind::Dense,
@@ -5755,6 +5871,14 @@ fn measure_op_with_overrides_persisted(
     // and every probe error are exactly the legacy ones.
     let measured = (|| {
         let run_summary = run_op(false)?;
+        // PSS measure: the endpoint (`tau = T`) voltage through the
+        // shared spice helper, its named errors verbatim (see the
+        // function docs). Operating point: the legacy extraction
+        // exactly (finite check and unknown-node wording included).
+        if pss.is_some() {
+            return icstudio_spice::pss_endpoint_node_voltage(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         match run_summary
             .node_voltages()
             .iter()
@@ -5872,6 +5996,14 @@ fn measure_op_with_overrides_persisted(
 /// fails, the `summary: none` readout), through this arm's existing
 /// structured-partial contract -- unlike corners' pre-flight
 /// whole-action refusal.
+///
+/// PSS measure (`pss`, the shared pair from
+/// [`parse_experiment_pss_measure`]): `None` measures
+/// byte-identically to the legacy run; `Some` measures every sample
+/// (probe and persisted re-run alike) as driven PSS endpoint voltage
+/// (see [`measure_op_with_overrides_persisted`]). Samples carry no
+/// PSS state -- the pair is run-level, exactly as the temperature
+/// and supply are.
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_montecarlo(
     root: &Path,
@@ -5884,6 +6016,7 @@ fn run_simulate_montecarlo(
     persist: bool,
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
+    pss: Option<(f64, f64)>,
     model_package: SimulationModelPackageChoice,
     devices: DevicePackage,
 ) -> Result<SimulateMonteCarloReadout, String> {
@@ -5952,6 +6085,9 @@ fn run_simulate_montecarlo(
             // The shared supply pair, typed or blank (see the
             // function docs).
             supply.as_ref(),
+            // The shared PSS measure pair, toggle on or off (see
+            // the function docs).
+            pss,
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -6071,6 +6207,14 @@ fn run_simulate_montecarlo(
 /// counts-only readout tallies in `failed_measures` (not passing,
 /// denominator intact) with no per-sample reason -- the existing
 /// failed-measure contract, unlike corners' pre-flight refusal.
+///
+/// PSS measure (`pss`, the shared pair from
+/// [`parse_experiment_pss_measure`]): `None` measures
+/// byte-identically to the legacy run; `Some` measures every sample
+/// (probe and persisted re-run alike) as driven PSS endpoint voltage
+/// (see [`measure_op_with_overrides_persisted`]), so pass/fail counts
+/// move electrically with the endpoint values. A failed PSS measure
+/// counts exactly as any failed measure does here.
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_yield(
     root: &Path,
@@ -6084,6 +6228,7 @@ fn run_simulate_yield(
     persist: bool,
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
+    pss: Option<(f64, f64)>,
     model_package: SimulationModelPackageChoice,
     devices: DevicePackage,
 ) -> Result<SimulateYieldReadout, String> {
@@ -6154,6 +6299,9 @@ fn run_simulate_yield(
             // The shared supply pair, typed or blank (see the
             // function docs).
             supply.as_ref(),
+            // The shared PSS measure pair, toggle on or off (see
+            // the function docs).
+            pss,
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -6271,6 +6419,16 @@ fn run_simulate_yield(
 /// existing structured-partial contract (see the objective-failure
 /// paragraph above), unlike corners' pre-flight refusal.
 ///
+/// PSS measure (`pss`, the shared pair from
+/// [`parse_experiment_pss_measure`]): `None` minimizes
+/// byte-identically to the legacy run; `Some` measures every
+/// objective evaluation and the persisted best-point re-run as
+/// driven PSS endpoint voltage (see
+/// [`measure_op_with_overrides_persisted`]), so the objective
+/// surface (and therefore the best point) moves electrically. A
+/// failed PSS measure stops the minimization through the objective
+/// `Err` exactly as an operating-point failure does.
+///
 /// # Persist (GUI-first; CLI/MCP optimize persists nothing)
 ///
 /// Probe minimization is unchanged whatever `persist` is: every
@@ -6304,6 +6462,7 @@ fn run_simulate_optimize(
     persist: bool,
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
+    pss: Option<(f64, f64)>,
     model_package: SimulationModelPackageChoice,
     devices: DevicePackage,
 ) -> Result<SimulateOptimizeReadout, String> {
@@ -6362,6 +6521,9 @@ fn run_simulate_optimize(
             // The shared supply pair, typed or blank (see the
             // function docs).
             supply.as_ref(),
+            // The shared PSS measure pair, toggle on or off (see
+            // the function docs).
+            pss,
         )?;
         let error = voltage - target;
         Ok(error * error)
@@ -6405,6 +6567,9 @@ fn run_simulate_optimize(
             // The shared supply pair, typed or blank (see the
             // function docs).
             supply.as_ref(),
+            // The shared PSS measure pair, toggle on or off (see
+            // the function docs).
+            pss,
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -6518,6 +6683,16 @@ fn run_simulate_optimize(
 /// same surfacing, reached through the measure error rather than
 /// corners' pre-flight.
 ///
+/// PSS measure (`pss`, the shared pair from
+/// [`parse_experiment_pss_measure`]): `None` measures
+/// byte-identically to the legacy run; `Some` measures nominal,
+/// perturbed, and persisted nominal evaluations alike as driven PSS
+/// endpoint voltage (see [`measure_op_with_overrides_persisted`]),
+/// so the nominal output and gradients move electrically together.
+/// A failed PSS measure fails the whole action through this arm's
+/// nominal/perturbed error exactly as an operating-point failure
+/// does.
+///
 /// # Persist (nominal only)
 ///
 /// Only the nominal point persists, mirroring the CLI `--persist`
@@ -6550,6 +6725,7 @@ fn run_simulate_sensitivity(
     persist: bool,
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
+    pss: Option<(f64, f64)>,
     model_package: SimulationModelPackageChoice,
     devices: DevicePackage,
 ) -> Result<SimulateSensitivityReadout, String> {
@@ -6611,6 +6787,9 @@ fn run_simulate_sensitivity(
         // The shared supply pair, typed or blank (see the function
         // docs).
         supply.as_ref(),
+        // The shared PSS measure pair, toggle on or off (see the
+        // function docs).
+        pss,
     )
     .map_err(|error| {
         format!(
@@ -6655,6 +6834,9 @@ fn run_simulate_sensitivity(
                 // The shared supply pair, typed or blank (see the
                 // function docs).
                 supply.as_ref(),
+                // The shared PSS measure pair, toggle on or off (see
+                // the function docs).
+                pss,
             )
             .map_err(|error| {
                 format!(
@@ -6700,6 +6882,9 @@ fn run_simulate_sensitivity(
             // The shared supply pair, typed or blank (see the
             // function docs).
             supply.as_ref(),
+            // The shared PSS measure pair, toggle on or off (see
+            // the function docs).
+            pss,
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -8982,8 +9167,10 @@ struct SchematicForm {
     /// Run-only PSS period in seconds (`inspector-simulate-pss-period-input`),
     /// rendered only when a PSS-family analysis chip (driven Pss or
     /// autonomous PssAuto) is selected and read by every Simulate run
-    /// under that selection (never by the experiment arms, which are
-    /// operating-point only), and never applied to the schematic. Under
+    /// under that selection, and by every experiment-arm run when the
+    /// PSS measure toggle ([`Self::experiment_pss_measure`]) is on
+    /// (the temperature-field precedent: shared fields feed
+    /// experiments), and never applied to the schematic. Under
     /// PssAuto the same field is the *initial period guess* (its label
     /// says so; the readout prints the solved period). Prefilled blank
     /// by the temperature precedent's inverse: PSS has no sane default
@@ -8996,6 +9183,24 @@ struct SchematicForm {
     /// exactly like [`Self::simulate_pss_period`] (see
     /// [`parse_simulate_pss_time_step`]).
     simulate_pss_time_step: Entity<InputState>,
+    /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
+    /// label "PSS measure"): session-only form state, off by default.
+    /// When on, every experiment-arm run (corners, Monte Carlo,
+    /// optimize, sensitivity, yield -- probe and persisted re-runs
+    /// alike) parses the shared [`Self::simulate_pss_period`] /
+    /// [`Self::simulate_pss_time_step`] fields (on the
+    /// temperature-field precedent: shared fields feed experiments)
+    /// and measures the endpoint (`tau = T`) node voltage of a driven
+    /// PSS run instead of the operating point (see
+    /// [`parse_experiment_pss_measure`]); when off the fields are not
+    /// parsed at all and every arm is byte-identical to its legacy
+    /// operating-point behaviour. A saved-experiment save of any kind
+    /// stores `pssPeriod`/`pssTimeStep` iff this toggle is on at save
+    /// time (see [`experiment_save_spec`]), and showing a spec that
+    /// carries the pair turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent pair leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_pss_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -16984,6 +17189,29 @@ impl Workbench {
         }
     }
 
+    /// Toggles PSS measure mode for the experiment arms (the
+    /// "PSS measure" chip, `inspector-experiment-pss-toggle`, on the
+    /// corners Persist micro-row). Default off; session-only form
+    /// state on [`SchematicForm::experiment_pss_measure`], and
+    /// flipping it simulates/stores nothing by itself. When on, every
+    /// experiment run parses the shared Simulate PSS period/time-step
+    /// fields and measures the driven-PSS endpoint voltage instead
+    /// of the operating point (see [`parse_experiment_pss_measure`]);
+    /// when off those fields are not parsed at all. Independent of
+    /// every Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggle governs them directly).
+    fn toggle_experiment_pss_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pss_measure = !form.experiment_pss_measure;
+        }
+    }
+
     /// Selects the Signoff section's engine (DRC, LVS, or PEX; see
     /// [`SignoffTool`]). Selecting LVS or PEX clears the from-attached
     /// flag: generated decks are DRC-only (there is no honest
@@ -18035,6 +18263,21 @@ impl Workbench {
     /// actions); corners alone pre-flights the refusal and carries
     /// the pair on each `Corner`.
     ///
+    /// PSS measure (the "PSS measure" toggle chip,
+    /// `inspector-experiment-pss-toggle`, and the shared Simulate PSS
+    /// period/time-step fields): parsed by
+    /// [`parse_experiment_pss_measure`] after the structural
+    /// selection and before anything runs -- toggle on with a blank
+    /// or invalid field lands the shared parser's named error in
+    /// `last_error`, simulates and stores nothing, records no
+    /// history, and keeps the previous readout. Toggle off parses
+    /// nothing and is byte-identical to the legacy operating-point
+    /// run; toggle on measures driven-PSS endpoint voltage (see
+    /// [`measure_op_with_overrides_persisted`] for the threading) and the history
+    /// descriptor gains trailing `pssPeriod`/`pssTimeStep` members
+    /// LAST, after any supply members (see
+    /// [`append_pss_to_descriptor`]).
+    ///
     /// Whole-action input failures -- an empty param or measure field, a
     /// bad values field ([`parse_simulate_corner_values`]), a bad
     /// temperature field, an unpaired/invalid supply pair, an undeclared
@@ -18068,6 +18311,9 @@ impl Workbench {
             temperature_text,
             supply_source_text,
             supply_volts_text,
+            pss_period_text,
+            pss_time_step_text,
+            pss_measure,
             persist,
             model_package,
             controls,
@@ -18086,6 +18332,11 @@ impl Workbench {
                 form.simulate_temperature.read(cx).value().to_string(),
                 form.corners_supply_source.read(cx).value().to_string(),
                 form.corners_supply_volts.read(cx).value().to_string(),
+                // The shared PSS fields and measure toggle (see the
+                // docs above).
+                form.simulate_pss_period.read(cx).value().to_string(),
+                form.simulate_pss_time_step.read(cx).value().to_string(),
+                form.experiment_pss_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -18192,6 +18443,26 @@ impl Workbench {
                 return;
             }
         };
+        // PSS measure parses after the structural selection (the
+        // store validator's order: temperature, then model package,
+        // then supply, then the device-package selection, then the
+        // PSS pair), before the runner runs: toggle off parses
+        // nothing (byte-identical legacy operating-point runs),
+        // toggle on with a blank or invalid shared field is the
+        // shared parser's named error in the same slot, keeping the
+        // previous readout and recording no history line.
+        let pss = match parse_experiment_pss_measure(
+            pss_measure,
+            &pss_period_text,
+            &pss_time_step_text,
+        ) {
+            Ok(pss) => pss,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.corners", &console_params, "error", &error);
+                return;
+            }
+        };
         match run_simulate_corners(
             &root,
             &name,
@@ -18202,6 +18473,7 @@ impl Workbench {
             persist,
             temperature,
             supply.clone(),
+            pss,
             model_package,
             structural_devices,
         ) {
@@ -18235,18 +18507,21 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_supply_to_descriptor(
-                        append_model_package_to_descriptor(
-                            simulate_corners_descriptor(
-                                &name,
-                                parameter,
-                                &values,
-                                measure,
-                                temperature.map(|(celsius, _kelvin)| celsius),
+                    &append_pss_to_descriptor(
+                        append_supply_to_descriptor(
+                            append_model_package_to_descriptor(
+                                simulate_corners_descriptor(
+                                    &name,
+                                    parameter,
+                                    &values,
+                                    measure,
+                                    temperature.map(|(celsius, _kelvin)| celsius),
+                                ),
+                                model_package,
                             ),
-                            model_package,
+                            supply.as_ref(),
                         ),
-                        supply.as_ref(),
+                        pss,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -18379,6 +18654,21 @@ impl Workbench {
     /// structured-partial contract below (unlike corners' pre-flight
     /// whole-action refusal).
     ///
+    /// PSS measure (the "PSS measure" toggle chip,
+    /// `inspector-experiment-pss-toggle`, and the shared Simulate PSS
+    /// period/time-step fields): parsed by
+    /// [`parse_experiment_pss_measure`] after the structural
+    /// selection and before anything runs -- toggle on with a blank
+    /// or invalid field lands the shared parser's named error in
+    /// `last_error`, simulates and stores nothing, records no
+    /// history, and keeps the previous readout. Toggle off parses
+    /// nothing and is byte-identical to the legacy operating-point
+    /// run; toggle on measures driven-PSS endpoint voltage (see
+    /// [`measure_op_with_overrides_persisted`] for the threading) and the history
+    /// descriptor gains trailing `pssPeriod`/`pssTimeStep` members
+    /// LAST, after any supply members (see
+    /// [`append_pss_to_descriptor`]).
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
     /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
@@ -18415,6 +18705,9 @@ impl Workbench {
             temperature_text,
             supply_source_text,
             supply_volts_text,
+            pss_period_text,
+            pss_time_step_text,
+            pss_measure,
             persist,
             model_package,
             controls,
@@ -18436,6 +18729,11 @@ impl Workbench {
                 // The shared supply pair (see the docs above).
                 form.corners_supply_source.read(cx).value().to_string(),
                 form.corners_supply_volts.read(cx).value().to_string(),
+                // The shared PSS fields and measure toggle (see the
+                // docs above).
+                form.simulate_pss_period.read(cx).value().to_string(),
+                form.simulate_pss_time_step.read(cx).value().to_string(),
+                form.experiment_pss_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -18577,6 +18875,31 @@ impl Workbench {
                 return;
             }
         };
+        // PSS measure parses after the structural selection (the
+        // store validator's order: temperature, then model package,
+        // then supply, then the device-package selection, then the
+        // PSS pair), before the runner runs: toggle off parses
+        // nothing (byte-identical legacy operating-point runs),
+        // toggle on with a blank or invalid shared field is the
+        // shared parser's named error in the same slot, keeping the
+        // previous readout and recording no history line.
+        let pss = match parse_experiment_pss_measure(
+            pss_measure,
+            &pss_period_text,
+            &pss_time_step_text,
+        ) {
+            Ok(pss) => pss,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
+                return;
+            }
+        };
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -18588,6 +18911,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
+            pss,
             model_package,
             structural_devices,
         ) {
@@ -18617,21 +18941,24 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_supply_to_descriptor(
-                        append_model_package_to_descriptor(
-                            append_temperature_celsius_to_descriptor(
-                                experiment_history_montecarlo_descriptor(
-                                    &name,
-                                    measure,
-                                    seed,
-                                    samples_count,
-                                    &simulate_history_variations(&variations),
+                    &append_pss_to_descriptor(
+                        append_supply_to_descriptor(
+                            append_model_package_to_descriptor(
+                                append_temperature_celsius_to_descriptor(
+                                    experiment_history_montecarlo_descriptor(
+                                        &name,
+                                        measure,
+                                        seed,
+                                        samples_count,
+                                        &simulate_history_variations(&variations),
+                                    ),
+                                    temperature.map(|(celsius, _kelvin)| celsius),
                                 ),
-                                temperature.map(|(celsius, _kelvin)| celsius),
+                                model_package,
                             ),
-                            model_package,
+                            supply.as_ref(),
                         ),
-                        supply.as_ref(),
+                        pss,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -18771,6 +19098,21 @@ impl Workbench {
     /// `failed_measures` with no per-sample reason (the existing
     /// counts-only contract, unlike corners' pre-flight refusal).
     ///
+    /// PSS measure (the "PSS measure" toggle chip,
+    /// `inspector-experiment-pss-toggle`, and the shared Simulate PSS
+    /// period/time-step fields): parsed by
+    /// [`parse_experiment_pss_measure`] after the structural
+    /// selection and before anything runs -- toggle on with a blank
+    /// or invalid field lands the shared parser's named error in
+    /// `last_error`, simulates and stores nothing, records no
+    /// history, and keeps the previous readout. Toggle off parses
+    /// nothing and is byte-identical to the legacy operating-point
+    /// run; toggle on measures driven-PSS endpoint voltage (see
+    /// [`measure_op_with_overrides_persisted`] for the threading) and the history
+    /// descriptor gains trailing `pssPeriod`/`pssTimeStep` members
+    /// LAST, after any supply members (see
+    /// [`append_pss_to_descriptor`]).
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
     /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
@@ -18809,6 +19151,9 @@ impl Workbench {
             temperature_text,
             supply_source_text,
             supply_volts_text,
+            pss_period_text,
+            pss_time_step_text,
+            pss_measure,
             persist,
             model_package,
             controls,
@@ -18832,6 +19177,11 @@ impl Workbench {
                 // The shared supply pair (see the docs above).
                 form.corners_supply_source.read(cx).value().to_string(),
                 form.corners_supply_volts.read(cx).value().to_string(),
+                // The shared PSS fields and measure toggle (see the
+                // docs above).
+                form.simulate_pss_period.read(cx).value().to_string(),
+                form.simulate_pss_time_step.read(cx).value().to_string(),
+                form.experiment_pss_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -18952,6 +19302,26 @@ impl Workbench {
                 return;
             }
         };
+        // PSS measure parses after the structural selection (the
+        // store validator's order: temperature, then model package,
+        // then supply, then the device-package selection, then the
+        // PSS pair), before the runner runs: toggle off parses
+        // nothing (byte-identical legacy operating-point runs),
+        // toggle on with a blank or invalid shared field is the
+        // shared parser's named error in the same slot, keeping the
+        // previous readout and recording no history line.
+        let pss = match parse_experiment_pss_measure(
+            pss_measure,
+            &pss_period_text,
+            &pss_time_step_text,
+        ) {
+            Ok(pss) => pss,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
+                return;
+            }
+        };
         match run_simulate_yield(
             &root,
             &name,
@@ -18964,6 +19334,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
+            pss,
             model_package,
             structural_devices,
         ) {
@@ -18996,23 +19367,26 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_supply_to_descriptor(
-                        append_model_package_to_descriptor(
-                            append_temperature_celsius_to_descriptor(
-                                experiment_history_yield_descriptor(
-                                    &name,
-                                    measure,
-                                    seed,
-                                    samples_count,
-                                    &simulate_history_variations(&variations),
-                                    spec.0,
-                                    spec.1,
+                    &append_pss_to_descriptor(
+                        append_supply_to_descriptor(
+                            append_model_package_to_descriptor(
+                                append_temperature_celsius_to_descriptor(
+                                    experiment_history_yield_descriptor(
+                                        &name,
+                                        measure,
+                                        seed,
+                                        samples_count,
+                                        &simulate_history_variations(&variations),
+                                        spec.0,
+                                        spec.1,
+                                    ),
+                                    temperature.map(|(celsius, _kelvin)| celsius),
                                 ),
-                                temperature.map(|(celsius, _kelvin)| celsius),
+                                model_package,
                             ),
-                            model_package,
+                            supply.as_ref(),
                         ),
-                        supply.as_ref(),
+                        pss,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -19157,6 +19531,21 @@ impl Workbench {
     /// through the structured-partial contract below (unlike
     /// corners' pre-flight whole-action refusal).
     ///
+    /// PSS measure (the "PSS measure" toggle chip,
+    /// `inspector-experiment-pss-toggle`, and the shared Simulate PSS
+    /// period/time-step fields): parsed by
+    /// [`parse_experiment_pss_measure`] after the structural
+    /// selection and before anything runs -- toggle on with a blank
+    /// or invalid field lands the shared parser's named error in
+    /// `last_error`, simulates and stores nothing, records no
+    /// history, and keeps the previous readout. Toggle off parses
+    /// nothing and is byte-identical to the legacy operating-point
+    /// run; toggle on measures driven-PSS endpoint voltage (see
+    /// [`measure_op_with_overrides_persisted`] for the threading) and the history
+    /// descriptor gains trailing `pssPeriod`/`pssTimeStep` members
+    /// LAST, after any supply members (see
+    /// [`append_pss_to_descriptor`]).
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// target (not a finite number), bad max-iterations/tolerance
     /// fields (see [`parse_simulate_optimize_max_iterations`] /
@@ -19193,6 +19582,9 @@ impl Workbench {
             temperature_text,
             supply_source_text,
             supply_volts_text,
+            pss_period_text,
+            pss_time_step_text,
+            pss_measure,
             persist,
             model_package,
             controls,
@@ -19215,6 +19607,11 @@ impl Workbench {
                 // The shared supply pair (see the docs above).
                 form.corners_supply_source.read(cx).value().to_string(),
                 form.corners_supply_volts.read(cx).value().to_string(),
+                // The shared PSS fields and measure toggle (see the
+                // docs above).
+                form.simulate_pss_period.read(cx).value().to_string(),
+                form.simulate_pss_time_step.read(cx).value().to_string(),
+                form.experiment_pss_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -19344,6 +19741,26 @@ impl Workbench {
             tolerance,
             step_scale: OptimizeOptions::default().step_scale,
         };
+        // PSS measure parses after the structural selection (the
+        // store validator's order: temperature, then model package,
+        // then supply, then the device-package selection, then the
+        // PSS pair), before the runner runs: toggle off parses
+        // nothing (byte-identical legacy operating-point runs),
+        // toggle on with a blank or invalid shared field is the
+        // shared parser's named error in the same slot, keeping the
+        // previous readout and recording no history line.
+        let pss = match parse_experiment_pss_measure(
+            pss_measure,
+            &pss_period_text,
+            &pss_time_step_text,
+        ) {
+            Ok(pss) => pss,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
+                return;
+            }
+        };
         match run_simulate_optimize(
             &root,
             &name,
@@ -19355,6 +19772,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
+            pss,
             model_package,
             structural_devices,
         ) {
@@ -19389,22 +19807,25 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_supply_to_descriptor(
-                        append_model_package_to_descriptor(
-                            append_temperature_celsius_to_descriptor(
-                                experiment_history_optimize_descriptor(
-                                    &name,
-                                    measure,
-                                    target,
-                                    &specs.descriptor_specs,
-                                    max_iterations,
-                                    tolerance,
+                    &append_pss_to_descriptor(
+                        append_supply_to_descriptor(
+                            append_model_package_to_descriptor(
+                                append_temperature_celsius_to_descriptor(
+                                    experiment_history_optimize_descriptor(
+                                        &name,
+                                        measure,
+                                        target,
+                                        &specs.descriptor_specs,
+                                        max_iterations,
+                                        tolerance,
+                                    ),
+                                    temperature.map(|(celsius, _kelvin)| celsius),
                                 ),
-                                temperature.map(|(celsius, _kelvin)| celsius),
+                                model_package,
                             ),
-                            model_package,
+                            supply.as_ref(),
                         ),
-                        supply.as_ref(),
+                        pss,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -19546,6 +19967,21 @@ impl Workbench {
     /// surfacing as corners' pre-flight refusal, reached through
     /// the measure error instead.
     ///
+    /// PSS measure (the "PSS measure" toggle chip,
+    /// `inspector-experiment-pss-toggle`, and the shared Simulate PSS
+    /// period/time-step fields): parsed by
+    /// [`parse_experiment_pss_measure`] after the structural
+    /// selection and before anything runs -- toggle on with a blank
+    /// or invalid field lands the shared parser's named error in
+    /// `last_error`, simulates and stores nothing, records no
+    /// history, and keeps the previous readout. Toggle off parses
+    /// nothing and is byte-identical to the legacy operating-point
+    /// run; toggle on measures driven-PSS endpoint voltage (see
+    /// [`measure_op_with_overrides_persisted`] for the threading) and the history
+    /// descriptor gains trailing `pssPeriod`/`pssTimeStep` members
+    /// LAST, after any supply members (see
+    /// [`append_pss_to_descriptor`]).
+    ///
     /// Whole-action failures -- an empty measure field, a bad params
     /// field ([`parse_simulate_sensitivity_params`]), a bad step-scale
     /// field ([`parse_simulate_sensitivity_step_scale`]; blank means the
@@ -19580,6 +20016,9 @@ impl Workbench {
             temperature_text,
             supply_source_text,
             supply_volts_text,
+            pss_period_text,
+            pss_time_step_text,
+            pss_measure,
             persist,
             model_package,
             controls,
@@ -19600,6 +20039,11 @@ impl Workbench {
                 // The shared supply pair (see the docs above).
                 form.corners_supply_source.read(cx).value().to_string(),
                 form.corners_supply_volts.read(cx).value().to_string(),
+                // The shared PSS fields and measure toggle (see the
+                // docs above).
+                form.simulate_pss_period.read(cx).value().to_string(),
+                form.simulate_pss_time_step.read(cx).value().to_string(),
+                form.experiment_pss_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -19735,6 +20179,31 @@ impl Workbench {
                 return;
             }
         };
+        // PSS measure parses after the structural selection (the
+        // store validator's order: temperature, then model package,
+        // then supply, then the device-package selection, then the
+        // PSS pair), before the runner runs: toggle off parses
+        // nothing (byte-identical legacy operating-point runs),
+        // toggle on with a blank or invalid shared field is the
+        // shared parser's named error in the same slot, keeping the
+        // previous readout and recording no history line.
+        let pss = match parse_experiment_pss_measure(
+            pss_measure,
+            &pss_period_text,
+            &pss_time_step_text,
+        ) {
+            Ok(pss) => pss,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
+                return;
+            }
+        };
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -19745,6 +20214,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
+            pss,
             model_package,
             structural_devices,
         ) {
@@ -19774,20 +20244,23 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_supply_to_descriptor(
-                        append_model_package_to_descriptor(
-                            append_temperature_celsius_to_descriptor(
-                                experiment_history_sensitivity_descriptor(
-                                    &name,
-                                    measure,
-                                    &readout.nominal_parameters,
-                                    step_scale,
+                    &append_pss_to_descriptor(
+                        append_supply_to_descriptor(
+                            append_model_package_to_descriptor(
+                                append_temperature_celsius_to_descriptor(
+                                    experiment_history_sensitivity_descriptor(
+                                        &name,
+                                        measure,
+                                        &readout.nominal_parameters,
+                                        step_scale,
+                                    ),
+                                    temperature.map(|(celsius, _kelvin)| celsius),
                                 ),
-                                temperature.map(|(celsius, _kelvin)| celsius),
+                                model_package,
                             ),
-                            model_package,
+                            supply.as_ref(),
                         ),
-                        supply.as_ref(),
+                        pss,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -20541,6 +21014,19 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::StructuralRegistry);
         let structural_pack =
             experiment_load_text(pending_fields, SimulationPanelField::StructuralPack);
+        let simulate_pss_period =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulatePssPeriod);
+        let simulate_pss_time_step =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulatePssTimeStep);
+        // The queued load's PSS measure restoration (see
+        // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
+        // when the spec carried the paired keys, `None` when it did
+        // not -- a new form has no prior toggle to leave untouched,
+        // so absent is the off default here.
+        let experiment_pss_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.pss_measure)
+            .unwrap_or(false);
         let Some(session) = self
             .schematic
             .as_mut()
@@ -20576,10 +21062,24 @@ impl Workbench {
             // sane default period or step, so a blank field is the
             // named blank-field error on Simulate under the PSS chip,
             // never a silent default (see `parse_simulate_pss_period`).
-            // They are not saved-setup fields, so a queued experiment
-            // load never names them.
-            simulate_pss_period: cx.new(|cx| InputState::new(window, cx)),
-            simulate_pss_time_step: cx.new(|cx| InputState::new(window, cx)),
+            // A queued saved-experiment load naming the paired
+            // `pssPeriod`/`pssTimeStep` keys replaces the blanks with
+            // their exact stored texts (and turns the PSS measure
+            // toggle on, below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills them with
+            // `set_value` on an existing form.
+            simulate_pss_period: cx.new(|cx| match simulate_pss_period {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_pss_time_step: cx.new(|cx| match simulate_pss_time_step {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            // The PSS measure toggle starts off (a new form has no
+            // prior toggle to leave untouched); a queued load carrying
+            // the PSS pair turns it on at creation (see above).
+            experiment_pss_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -27766,6 +28266,21 @@ impl Workbench {
     /// project validator refuses an unpaired pair at `open`
     /// first; the panel extraction is the defensive half).
     ///
+    /// PSS restoration (every kind): a spec carrying the paired
+    /// `pssPeriod`/`pssTimeStep` keys also fills both shared Simulate
+    /// PSS fields with their exact stored texts when the load applies
+    /// (see [`experiment_push_pss_load`]) and turns the PSS measure
+    /// toggle on (see [`experiment_pss_measure`] and
+    /// [`Workbench::apply_loaded_pss_measure`]); an absent pair leaves
+    /// both fields and the toggle untouched. Like the temperature it
+    /// rides the bound: the pair texts as ordinary fields, the toggle
+    /// beside them like the model package (see
+    /// [`LoadedExperimentProvenance`]). An unpaired, wrong-typed, or
+    /// non-positive pair fails the show by name with every field
+    /// unchanged (through the store, the project validator refuses
+    /// such a pair at `open` first; the panel extraction is the
+    /// defensive half).
+    ///
     /// Application timing: this window-free surface records the
     /// extracted load in `experiment_panel_load`; the GUI click path
     /// (`apply_experiment_show`, which has the window `set_value`
@@ -27841,6 +28356,7 @@ impl Workbench {
         let persist_toggle = experiment_persist_toggle(&stored)?;
         let model_package = experiment_model_package(&stored)?;
         let structural_package = experiment_structural_scaffold(&stored)?;
+        let pss_measure = experiment_pss_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -27858,6 +28374,7 @@ impl Workbench {
             persist_toggle,
             model_package,
             structural_package,
+            pss_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -27898,10 +28415,12 @@ impl Workbench {
         let persist_toggle = load.persist_toggle;
         let model_package = load.model_package;
         let structural_package = load.structural_package;
+        let pss_measure = load.pss_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
         self.apply_loaded_structural_package(structural_package);
+        self.apply_loaded_pss_measure(pss_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -27973,6 +28492,28 @@ impl Workbench {
         }
     }
 
+    /// Sets the PSS measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::pss_measure`] and
+    /// [`experiment_pss_measure`]) on the open form: a present pair
+    /// (`Some(true)`) turns the toggle on. `None` (the spec carried
+    /// no PSS pair) leaves the toggle untouched, exactly as absent
+    /// optionals leave their fields untouched. A no-op with no form
+    /// open (the queued path seeds the toggle at form creation
+    /// instead; see `ensure_form`).
+    fn apply_loaded_pss_measure(&mut self, pss_measure: Option<bool>) {
+        let Some(value) = pss_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pss_measure = value;
+        }
+    }
+
     /// The history `setup` name for a panel run of the schematic
     /// named `schematic` right now: `Some(name)` iff an applied
     /// loaded provenance is remembered, `schematic` is exactly the
@@ -28019,7 +28560,19 @@ impl Workbench {
                 .as_ref()
                 .is_some_and(|canvas| canvas.simulation_controls.structural_package == package)
         });
-        (intact && package_intact && structural_intact).then(|| provenance.name.clone())
+        // A carried PSS pair joins the bound exactly like the model
+        // package above, with the pair's texts already riding
+        // `fields` like the temperature's: the toggle is form state
+        // rather than canvas state, so it is compared against the
+        // form's toggle instead of a field text -- turning PSS
+        // measure off after the load invalidates provenance,
+        // restoring it revalidates it. An absent pair (`None`) binds
+        // no toggle.
+        let pss_intact = provenance
+            .pss_measure
+            .is_none_or(|value| form.experiment_pss_measure == value);
+        (intact && package_intact && structural_intact && pss_intact)
+            .then(|| provenance.name.clone())
     }
 
     /// Deletes the saved experiment `name`, mirroring CLI
@@ -28173,6 +28726,14 @@ impl Workbench {
     /// `simulate corners supply ...` save error with nothing stored
     /// (see [`experiment_save_spec`]).
     ///
+    /// PSS measure (every kind): stores `"pssPeriod"` and
+    /// `"pssTimeStep"` together iff the PSS measure toggle is on at
+    /// save time, parsed after the structural selection in every
+    /// kind's builder (see [`experiment_save_spec`]); toggle off
+    /// stores neither key and does not parse the shared PSS fields,
+    /// and toggle on with a blank/invalid field is the shared
+    /// parser's named save error with nothing stored.
+    ///
     /// Persist: a save of any kind stores `"persist":true` iff the
     /// corresponding Persist toggle is on at save time (corners,
     /// montecarlo, optimize, sensitivity, and yield alike); toggle off
@@ -28259,6 +28820,9 @@ impl Workbench {
             corners_supply_source: form.corners_supply_source.read(cx).value().to_string(),
             corners_supply_volts: form.corners_supply_volts.read(cx).value().to_string(),
             simulate_temperature: form.simulate_temperature.read(cx).value().to_string(),
+            simulate_pss_period: form.simulate_pss_period.read(cx).value().to_string(),
+            simulate_pss_time_step: form.simulate_pss_time_step.read(cx).value().to_string(),
+            experiment_pss_measure: form.experiment_pss_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -32322,6 +32886,21 @@ struct LoadedExperimentProvenance {
     /// registry/pack texts, when present, are ordinary `fields`
     /// entries and bound like the temperature/supply fields.
     structural_package: Option<SimulationStructuralPackageChoice>,
+    /// PSS-measure restoration for application: `Some(true)` when a
+    /// spec of any kind carried the paired `pssPeriod`/`pssTimeStep`
+    /// keys (see [`experiment_pss_measure`]), `None` when it carried
+    /// neither. Like `model_package` it IS part of the record bound
+    /// (see the type docs): carried beside `fields` because the
+    /// toggle is form state rather than a text field `set_value` can
+    /// fill, but checked exactly like an ordinary fields entry --
+    /// turning the toggle off after application invalidates
+    /// provenance, turning it back on revalidates it -- because the
+    /// history descriptor hashes the PSS pair for a toggle-on run.
+    /// The pair's two texts, when present, are ordinary `fields`
+    /// entries and bound like the temperature fields. A spec carrying
+    /// no PSS pair binds no toggle, so flipping it then does not
+    /// affect the bound, exactly as for any absent optional.
+    pss_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -32364,6 +32943,12 @@ enum SimulationPanelField {
     /// Shared simulate temperature (loaded only when the spec sets
     /// `temperatureCelsius`; every kind).
     SimulateTemperature,
+    /// Shared Simulate PSS period (loaded only when the spec sets
+    /// the paired `pssPeriod`/`pssTimeStep` keys; every kind).
+    SimulatePssPeriod,
+    /// Shared Simulate PSS time-step (loaded only with
+    /// `SimulatePssPeriod`).
+    SimulatePssTimeStep,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -32403,6 +32988,8 @@ impl SimulationPanelField {
             SimulationPanelField::CornersSupplySource => form.corners_supply_source.clone(),
             SimulationPanelField::CornersSupplyVolts => form.corners_supply_volts.clone(),
             SimulationPanelField::SimulateTemperature => form.simulate_temperature.clone(),
+            SimulationPanelField::SimulatePssPeriod => form.simulate_pss_period.clone(),
+            SimulationPanelField::SimulatePssTimeStep => form.simulate_pss_time_step.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -32697,6 +33284,78 @@ fn experiment_push_structural_load(
     }
 }
 
+/// The shared PSS measure assignments of one saved-experiment load:
+/// when a spec of any kind carries the paired `pssPeriod`/
+/// `pssTimeStep` members, appends `(SimulatePssPeriod, exact stored
+/// number text)` and `(SimulatePssTimeStep, exact stored number
+/// text)` in that order; when both are absent appends nothing (both
+/// fields -- and the PSS measure toggle, see
+/// [`experiment_pss_measure`] -- keep whatever they hold on
+/// application, exactly as absent optionals do).
+///
+/// Pairing and types are checked here, before either value is
+/// examined beyond presence/type -- exactly one present is the named
+/// validator-wording load error (`'pssPeriod' requires
+/// 'pssTimeStep'; pssPeriod and pssTimeStep must be given together`,
+/// or the mirrored wording), a wrong-typed/non-finite value the
+/// named `'<key>' must be a finite number` error (through
+/// [`experiment_number_value`]), and a non-positive value the named
+/// `'<key>' must be positive, found '<text>'` error naming the
+/// stored number text -- every one wrapped in
+/// [`experiment_load_error`], mirroring the project store validator
+/// (`experiment_validate_optional_pss_pair`). The texts are restored
+/// verbatim (the exact-stored-text rule the temperature load
+/// follows); the run-time shared parsers remain the field grammars.
+/// Through the store an unpaired/wrong-typed/non-positive pair is
+/// already refused at `open` by the project validator before a spec
+/// can be shown -- on every kind; this helper is the defensive half
+/// of the same check, exercised directly by bypassing-store unit
+/// tests, mirroring [`experiment_push_supply_load`]. Every arm's
+/// panel-load branch calls this after its structural assignment
+/// (the store validator's temperature -> modelPackage -> supply ->
+/// devicePackage -> PSS pair ordering).
+fn experiment_push_pss_load(
+    stored: &StoredExperiment,
+    load: &mut Vec<(SimulationPanelField, String)>,
+) -> Result<(), String> {
+    match (stored.spec.get("pssPeriod"), stored.spec.get("pssTimeStep")) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(experiment_load_error(
+            stored,
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        )),
+        (None, Some(_)) => Err(experiment_load_error(
+            stored,
+            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        )),
+        (Some(period), Some(time_step)) => {
+            let mut texts = Vec::with_capacity(2);
+            for (value, label) in [(period, "pssPeriod"), (time_step, "pssTimeStep")] {
+                let text = experiment_number_value(value, label)
+                    .map_err(|reason| experiment_load_error(stored, reason))?;
+                // `experiment_number_value` already proved the text is
+                // a finite number; the positivity bound is this
+                // pair's own (the validator's wording).
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(experiment_load_error(
+                        stored,
+                        format!("'{label}' must be positive, found '{text}'"),
+                    ));
+                }
+                texts.push(text.to_string());
+            }
+            load.push((SimulationPanelField::SimulatePssPeriod, texts[0].clone()));
+            load.push((SimulationPanelField::SimulatePssTimeStep, texts[1].clone()));
+            Ok(())
+        }
+    }
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -32730,6 +33389,24 @@ struct ExperimentSaveTexts {
     /// is non-blank and valid at save time (see
     /// [`experiment_save_spec`]); blank stores no key.
     simulate_temperature: String,
+    /// Shared Simulate PSS period field text (seconds): every kind's
+    /// save stores `"pssPeriod":<num>` together with
+    /// `simulate_pss_time_step` iff the PSS measure toggle
+    /// (`experiment_pss_measure`) is on at save time and both fields
+    /// parse (see [`experiment_save_spec`]); toggle off stores
+    /// neither key and does not parse the fields.
+    simulate_pss_period: String,
+    /// Shared Simulate PSS time-step field text (seconds): stored as
+    /// `"pssTimeStep":<num>` only paired with `simulate_pss_period`
+    /// under the PSS measure toggle on any kind's save; an unpaired
+    /// or invalid field under the toggle is the named save refusal.
+    simulate_pss_time_step: String,
+    /// PSS measure toggle state at save time (the form's
+    /// `experiment_pss_measure`, set by the "PSS measure" chip): a
+    /// save of any kind stores the paired `pssPeriod`/`pssTimeStep`
+    /// keys iff this is on. Irrelevant distinction between kinds --
+    /// the toggle is shared by every arm, like the fields it parses.
+    experiment_pss_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -32944,6 +33621,24 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// spec is produced, so `save_current_experiment` stores
 /// nothing (the supply save discipline, on every kind).
 ///
+/// PSS inclusion rule (every kind): `"pssPeriod":<num>` and
+/// `"pssTimeStep":<num>` are stored together iff the PSS measure
+/// toggle (`texts.experiment_pss_measure`, the form's "PSS measure"
+/// chip) is on at save time, parsed by
+/// [`parse_experiment_pss_measure`] (the shared Simulate PSS parsers
+/// over `texts.simulate_pss_period` / `texts.simulate_pss_time_step`)
+/// after the structural emission and before `persist` -- the
+/// ordering the store validator checks (temperature ->
+/// modelPackage -> supply -> devicePackage -> PSS pair -> persist)
+/// -- and numbered by [`experiment_json_number`] from the parsed
+/// values, exactly like the temperature emission. Toggle off stores
+/// neither key (absent, never `null`/`0`) and does not parse the
+/// fields at all, byte-identical to a pre-PSS GUI save; toggle on
+/// with a blank/invalid field is the shared parser's named error
+/// and the builder fails before any spec is produced, so
+/// `save_current_experiment` stores nothing (the temperature save
+/// discipline, on every kind).
+///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
 /// value this builder ever emits, and only on the kind whose
 /// corresponding toggle is on at save time (corners, montecarlo,
@@ -33010,6 +33705,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &format!("experiment {kind}"),
         )
     };
+    // The shared PSS measure pair, parsed only when a branch asks
+    // (after that kind's structural emission, the store validator's
+    // temperature -> modelPackage -> supply -> devicePackage -> PSS
+    // -> persist order): the `(period, time_step)` pair iff the PSS
+    // measure toggle is on at save time, parsed by the shared
+    // Simulate PSS parsers -- a blank/invalid field under the toggle
+    // is the named parser error, failing the whole build so nothing
+    // is stored (see the docs above). Toggle off parses nothing and
+    // stores neither key, even over garbage field texts.
+    let pss_pair = || -> Result<Option<(f64, f64)>, String> {
+        parse_experiment_pss_measure(
+            texts.experiment_pss_measure,
+            &texts.simulate_pss_period,
+            &texts.simulate_pss_time_step,
+        )
+    };
     let text = match kind {
         "corners" => {
             let parameter = texts.corners_param.trim();
@@ -33071,6 +33782,17 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_string(&registry)
                     ));
                 }
+            }
+            // PSS inclusion (see the docs above): both keys
+            // together iff the PSS measure toggle is on at save
+            // time (parsed here, after the structural emission and
+            // before `persist` -- the store validator's ordering).
+            if let Some((period, time_step)) = pss_pair()? {
+                text.push_str(&format!(
+                    ",\"pssPeriod\":{},\"pssTimeStep\":{}",
+                    experiment_json_number(period),
+                    experiment_json_number(time_step)
+                ));
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the corners toggle is on at save time;
@@ -33135,6 +33857,17 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_string(&registry)
                     ));
                 }
+            }
+            // PSS inclusion (see the docs above): both keys
+            // together iff the PSS measure toggle is on at save
+            // time (parsed here, after the structural emission and
+            // before `persist` -- the store validator's ordering).
+            if let Some((period, time_step)) = pss_pair()? {
+                text.push_str(&format!(
+                    ",\"pssPeriod\":{},\"pssTimeStep\":{}",
+                    experiment_json_number(period),
+                    experiment_json_number(time_step)
+                ));
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the Monte Carlo toggle is on at save time;
@@ -33203,6 +33936,17 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_string(&registry)
                     ));
                 }
+            }
+            // PSS inclusion (see the docs above): both keys
+            // together iff the PSS measure toggle is on at save
+            // time (parsed here, after the structural emission and
+            // before `persist` -- the store validator's ordering).
+            if let Some((period, time_step)) = pss_pair()? {
+                text.push_str(&format!(
+                    ",\"pssPeriod\":{},\"pssTimeStep\":{}",
+                    experiment_json_number(period),
+                    experiment_json_number(time_step)
+                ));
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the yield toggle is on at save time; toggle
@@ -33306,6 +34050,17 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
+            // PSS inclusion (see the docs above): both keys
+            // together iff the PSS measure toggle is on at save
+            // time (parsed here, after the structural emission and
+            // before `persist` -- the store validator's ordering).
+            if let Some((period, time_step)) = pss_pair()? {
+                text.push_str(&format!(
+                    ",\"pssPeriod\":{},\"pssTimeStep\":{}",
+                    experiment_json_number(period),
+                    experiment_json_number(time_step)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the optimize toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -33384,6 +34139,17 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
+            // PSS inclusion (see the docs above): both keys
+            // together iff the PSS measure toggle is on at save
+            // time (parsed here, after the structural emission and
+            // before `persist` -- the store validator's ordering).
+            if let Some((period, time_step)) = pss_pair()? {
+                text.push_str(&format!(
+                    ",\"pssPeriod\":{},\"pssTimeStep\":{}",
+                    experiment_json_number(period),
+                    experiment_json_number(time_step)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the sensitivity toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -33452,6 +34218,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
 /// pair at `open` first, on every kind; this extraction is the
 /// defensive half exercised by bypassing-store fixtures.
 ///
+/// Every kind, after the structural assignments: the paired
+/// `pssPeriod`/`pssTimeStep` (exact stored number texts), only when
+/// both are present, -> the shared Simulate PSS period/time-step
+/// fields; both absent leaves both fields (and the PSS measure
+/// toggle) untouched, exactly one present or a wrong-typed,
+/// non-finite, or non-positive value is the named load error (see
+/// [`experiment_push_pss_load`]). Through the store the project
+/// validator refuses such a pair at `open` first, on every kind;
+/// this extraction is the defensive half exercised by
+/// bypassing-store fixtures. Like the temperature/supply texts they
+/// ride the ordinary `fields` assignments, so when present they are
+/// part of the history-provenance bound (see
+/// [`LoadedExperimentProvenance`]).
+///
 /// A `persist` member on a spec of any kind is not a field
 /// assignment (the Persist toggles are canvas booleans, not form
 /// fields, so there is nothing here for `set_value` to fill): this
@@ -33504,12 +34284,14 @@ fn experiment_panel_load(
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
             experiment_push_structural_load(stored, &mut load)?;
+            experiment_push_pss_load(stored, &mut load)?;
         }
         "montecarlo" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
             experiment_push_structural_load(stored, &mut load)?;
+            experiment_push_pss_load(stored, &mut load)?;
         }
         "yield" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
@@ -33531,6 +34313,7 @@ fn experiment_panel_load(
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
             experiment_push_structural_load(stored, &mut load)?;
+            experiment_push_pss_load(stored, &mut load)?;
         }
         "optimize" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -33586,6 +34369,7 @@ fn experiment_panel_load(
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
             experiment_push_structural_load(stored, &mut load)?;
+            experiment_push_pss_load(stored, &mut load)?;
         }
         "sensitivity" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -33610,6 +34394,7 @@ fn experiment_panel_load(
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
             experiment_push_structural_load(stored, &mut load)?;
+            experiment_push_pss_load(stored, &mut load)?;
         }
         other => {
             return Err(format!(
@@ -33766,6 +34551,43 @@ fn experiment_structural_scaffold(
                     )
                 })
         }
+    }
+}
+
+/// The PSS-measure toggle restoration one stored experiment's spec
+/// carries: `Some(true)` for a spec of any kind carrying the paired
+/// `pssPeriod`/`pssTimeStep` keys, `None` when it carries neither.
+///
+/// Decision (by the temperature/model-package precedents): a present
+/// pair turns the toggle on when the load applies (see
+/// [`Workbench::apply_loaded_pss_measure`]), while an absent pair
+/// leaves the toggle untouched, exactly as an absent
+/// `temperatureCelsius` leaves its field untouched -- a new form's
+/// toggle starts off, so a queued absent-pair load leaves it off.
+/// `experiment_panel_load` restores the pair's texts as ordinary
+/// `fields` (see [`experiment_push_pss_load`], which runs first in
+/// `show_experiment_inner` and has already checked the pairing,
+/// types, and positivity); this helper is the sole reader of the
+/// toggle half on the load path, and its pairing errors are the
+/// defensive mirror of the push helper's for direct callers. Through
+/// the store an unpaired pair is already refused at `open` by the
+/// project validator before a spec can be shown.
+fn experiment_pss_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    match (stored.spec.get("pssPeriod"), stored.spec.get("pssTimeStep")) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Ok(Some(true)),
+        (Some(_), None) => Err(experiment_load_error(
+            stored,
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        )),
+        (None, Some(_)) => Err(experiment_load_error(
+            stored,
+            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        )),
     }
 }
 
@@ -43069,6 +43891,54 @@ fn pss_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
     ])
 }
 
+/// The corners Persist chip and the shared experiment "PSS measure"
+/// chip (`inspector-experiment-pss-toggle`) on the one micro-row
+/// below the corners row: the PSS chip joins the corners Persist
+/// chip's existing micro-row (which carried that single chip with
+/// spare width at the 288 px inspector), so the row gains no height
+/// and no fold-sensitive test moves -- the corners tests already run
+/// in the taller window for this row and find both chips there (see
+/// their tall-window rationale). The PSS toggle is shared by every
+/// experiment arm (like the supply fields in the corners micro-row
+/// above it, the temperature-field precedent); its placement beside
+/// the corners Persist chip is the measured spare-width home, not a
+/// corners-only scope -- the chip's own tooltip and handler
+/// (`toggle_experiment_pss_measure`) name every arm.
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn corners_persist_and_pss_measure_row(
+    corners_persist: bool,
+    pss_measure: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.xs))
+        .child(simulation_chip(
+            "inspector-simulate-corners-persist-toggle",
+            "Persist",
+            corners_persist,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_simulation_corners_persist(),
+        ))
+        .child(simulation_chip(
+            "inspector-experiment-pss-toggle",
+            "PSS measure",
+            pss_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_pss_measure(),
+        ))
+}
+
 /// Simulation section: the analysis/solver/adaptive controls and
 /// experiment rows for an editable schematic (when present), the
 /// last simulation summary readouts, and the waveform summary
@@ -43490,28 +44360,27 @@ fn simulation_section(
             // Corners Persist toggle (CLI `experiment corners
             // --persist`) on its own micro-row directly below the corners
             // row, in the adaptive-toggle chip pattern (`aria_toggled`,
-            // default off). Joining it onto the corners row was measured
-            // first and does not fit: the row already carries two labelled
+            // default off), joined by the shared experiment "PSS
+            // measure" chip (see
+            // `corners_persist_and_pss_measure_row` for the placement:
+            // joining it onto the corners row was measured first and
+            // does not fit -- the row already carries two labelled
             // fields plus the Corners and Save buttons at their
             // min-content widths, and the extra chip fell outside the
             // 288 px inspector (the headless harness reported it not
             // visible and unclickable) -- the same measured overflow as
-            // the sensitivity Save button's micro-row below. One chip row
-            // is the minimum that stays clickable; the corners tests use
-            // the taller window helper for the added height (see
-            // `corners_workbench`).
-            simulation =
-                simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
-                    simulation_chip(
-                        "inspector-simulate-corners-persist-toggle",
-                        "Persist",
-                        canvas.simulation_corners_persist,
-                        false,
-                        true,
-                        cx,
-                        |workbench| workbench.toggle_simulation_corners_persist(),
-                    ),
-                ));
+            // the sensitivity Save button's micro-row below. One chip
+            // row is the minimum that stays clickable, and this row's
+            // single Persist chip leaves spare width for the PSS chip
+            // at no added height; the corners tests use the taller
+            // window helper for the added height (see
+            // `corners_workbench`). Construction lives in the
+            // `#[inline(never)]` helper (see its docs).
+            simulation = simulation.child(corners_persist_and_pss_measure_row(
+                canvas.simulation_corners_persist,
+                form.experiment_pss_measure,
+                cx,
+            ));
             simulation = simulation.child(
                 div()
                     .flex()
@@ -53369,6 +54238,1266 @@ mod tests {
         assert!(error.contains("'rval=2k'"), "{error}");
     }
 
+    /// PSS-measure parse helper: toggle off parses nothing at all
+    /// (even garbage texts -- the byte-identical legacy path); toggle
+    /// on reuses the shared Simulate PSS parsers verbatim (valid pair,
+    /// blank period/step, and invalid text all named by field).
+    #[test]
+    fn experiment_pss_measure_parse_off_ignores_fields_on_reuses_shared_parsers() {
+        assert_eq!(
+            parse_experiment_pss_measure(false, "", ""),
+            Ok(None),
+            "toggle off + blank fields is absent"
+        );
+        assert_eq!(
+            parse_experiment_pss_measure(false, "abc", "def"),
+            Ok(None),
+            "toggle off never parses the fields, even garbage"
+        );
+        assert_eq!(
+            parse_experiment_pss_measure(true, "1e-3", " 2e-6\t"),
+            Ok(Some((1e-3, 2e-6))),
+            "toggle on parses the shared pair"
+        );
+        let error = parse_experiment_pss_measure(true, "", "2e-6").expect_err("blank period");
+        assert!(
+            error.contains("simulate PSS period is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_pss_measure(true, "1e-3", "abc").expect_err("bad step");
+        assert!(
+            error.contains("simulate PSS time-step") && error.contains("'abc'"),
+            "{error}"
+        );
+        let error = parse_experiment_pss_measure(true, "1e-3", "0").expect_err("zero step");
+        assert!(
+            error.contains("simulate PSS time-step") && error.contains("'0'"),
+            "{error}"
+        );
+    }
+
+    /// PSS descriptor append (every kind): absent leaves the legacy
+    /// descriptor byte-identical; present appends
+    /// `"pssPeriod"`/`"pssTimeStep"` LAST -- after a supply pair when
+    /// one is present -- and hashes distinctly.
+    #[test]
+    fn experiment_pss_descriptor_append_is_presence_keyed_and_last_after_supply_for_every_kind() {
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "corners",
+                simulate_corners_descriptor(
+                    "rcsine",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string()],
+                    "out",
+                    None,
+                ),
+            ),
+            (
+                "montecarlo",
+                experiment_history_montecarlo_descriptor(
+                    "rcsine",
+                    "out",
+                    42,
+                    4,
+                    &[ExperimentHistoryVariation::Uniform {
+                        parameter: "rval".to_string(),
+                        low: 1000.0,
+                        high: 2000.0,
+                    }],
+                ),
+            ),
+            (
+                "yield",
+                experiment_history_yield_descriptor(
+                    "rcsine",
+                    "out",
+                    7,
+                    3,
+                    &[ExperimentHistoryVariation::Uniform {
+                        parameter: "rval".to_string(),
+                        low: 1000.0,
+                        high: 2000.0,
+                    }],
+                    0.4,
+                    0.6,
+                ),
+            ),
+            (
+                "optimize",
+                experiment_history_optimize_descriptor(
+                    "rcsine",
+                    "out",
+                    -0.08,
+                    &["rval=500:3000:1000".to_string()],
+                    1000,
+                    1e-8,
+                ),
+            ),
+            (
+                "sensitivity",
+                experiment_history_sensitivity_descriptor(
+                    "rcsine",
+                    "out",
+                    &BTreeMap::from([("rval".to_string(), 1000.0)]),
+                    1.0,
+                ),
+            ),
+        ];
+        for (kind, legacy) in &cases {
+            assert_eq!(
+                append_pss_to_descriptor(legacy.clone(), None),
+                *legacy,
+                "{kind}: toggle-off descriptor is byte-identical"
+            );
+            let with_supply =
+                append_supply_to_descriptor(legacy.clone(), Some(&("VDD".to_string(), 0.9)));
+            let extended = append_pss_to_descriptor(with_supply.clone(), Some((1e-3, 2e-6)));
+            assert!(
+                extended.ends_with(r#","pssPeriod":0.001,"pssTimeStep":0.000002}"#),
+                "{kind}: pss members appended last after supply: {extended}"
+            );
+            assert_eq!(
+                extended
+                    .strip_suffix(r#","pssPeriod":0.001,"pssTimeStep":0.000002}"#)
+                    .expect("pss suffix"),
+                with_supply.strip_suffix('}').expect("supply brace"),
+                "{kind}: pss appends after the supply pair, before the closing brace"
+            );
+            assert_ne!(
+                experiment_history_input_hash(&extended),
+                experiment_history_input_hash(&with_supply),
+                "{kind}: pss pair hashes distinctly"
+            );
+            assert_ne!(
+                extended, with_supply,
+                "{kind}: pss pair extends the descriptor"
+            );
+        }
+    }
+
+    /// Save-builder PSS emission (every kind): toggle on stores both
+    /// keys (after any `devicePackage`, before `persist`); toggle off
+    /// stores neither key and never parses the fields; toggle on with
+    /// a blank/invalid field fails the build by the shared parser's
+    /// named error (nothing would be stored).
+    #[test]
+    fn experiment_save_spec_emits_pss_pair_for_every_kind_only_when_toggle_on() {
+        let texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("pssPeriod").is_none() && spec.get("pssTimeStep").is_none(),
+                "toggle-off {kind} save stores no pss keys: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field texts still stores nothing.
+        let mut off_garbage = texts.clone();
+        off_garbage.simulate_pss_period = "abc".to_string();
+        let spec = experiment_save_spec("corners", &off_garbage).expect("toggle-off spec");
+        assert!(spec.get("pssPeriod").is_none(), "toggle off: {spec:?}");
+
+        let mut on = texts.clone();
+        on.experiment_pss_measure = true;
+        on.simulate_pss_period = "1e-3".to_string();
+        on.simulate_pss_time_step = "2e-6".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &on)
+                .unwrap_or_else(|error| panic!("{kind} pss spec: {error}"));
+            assert_eq!(
+                spec.get("pssPeriod").and_then(JsonValue::as_f64),
+                Some(1e-3),
+                "{kind} save pssPeriod: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pssTimeStep").and_then(JsonValue::as_f64),
+                Some(2e-6),
+                "{kind} save pssTimeStep: {spec:?}"
+            );
+        }
+        // Emission order: devicePackage, then the pss pair, then
+        // persist (member order is preserved in the parsed spec).
+        let mut ordered = on.clone();
+        ordered.simulate_structural_package = SimulationStructuralPackageChoice::Gf180;
+        ordered.corners_persist = true;
+        let spec = experiment_save_spec("corners", &ordered).expect("ordered corners spec");
+        let debug = format!("{spec:?}");
+        let device_at = debug.find("devicePackage").expect("devicePackage key");
+        let period_at = debug.find("pssPeriod").expect("pssPeriod key");
+        let step_at = debug.find("pssTimeStep").expect("pssTimeStep key");
+        let persist_at = debug.find("persist").expect("persist key");
+        assert!(
+            device_at < period_at && period_at < step_at && step_at < persist_at,
+            "pss pair after devicePackage, before persist: {debug}"
+        );
+
+        for (period, step, needle) in [
+            ("", "2e-6", "simulate PSS period is required"),
+            ("1e-3", "", "simulate PSS time-step is required"),
+            ("abc", "2e-6", "'abc'"),
+            ("1e-3", "0", "'0'"),
+        ] {
+            let mut bad = texts.clone();
+            bad.experiment_pss_measure = true;
+            bad.simulate_pss_period = period.to_string();
+            bad.simulate_pss_time_step = step.to_string();
+            for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+                let error = experiment_save_spec(kind, &bad)
+                    .expect_err("invalid pss fields under the toggle must fail the build");
+                assert!(
+                    error.contains(needle),
+                    "{kind} bad pss ({period},{step}): {error}"
+                );
+            }
+        }
+    }
+
+    /// Panel-load PSS restoration (every kind): a present pair
+    /// becomes the last two assignments in exact stored text; both
+    /// absent produces no assignments (fields and toggle untouched on
+    /// application); exactly one present, a wrong-typed/non-finite
+    /// value, or a non-positive value is the named load error in the
+    /// [`experiment_load_error`] wrapper with no partial load. These
+    /// are in-memory specs bypassing the store (like the
+    /// temperature/supply precedents): `ExperimentStore::open`
+    /// refuses such a pair at show time through the project
+    /// validator (the same named wording, on every kind).
+    #[test]
+    fn experiment_panel_load_restores_pss_pair_only_when_paired_present() {
+        for (name, kind, spec_text) in [
+            (
+                "c-pss",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+            ),
+            (
+                "m-pss",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+            ),
+            (
+                "o-pss",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+            ),
+            (
+                "s-pss",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+            ),
+            (
+                "y-pss",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).as_deref(),
+                Some("0.001"),
+                "{kind} period assignment with exact stored text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulatePssTimeStep).as_deref(),
+                Some("0.000002"),
+                "{kind} time-step assignment with exact stored text"
+            );
+            assert_eq!(
+                load.last(),
+                Some(&(
+                    SimulationPanelField::SimulatePssTimeStep,
+                    "0.000002".to_string()
+                )),
+                "{kind} pss assignments are last"
+            );
+            assert_eq!(
+                experiment_pss_measure(&stored).expect("pss toggle"),
+                Some(true),
+                "{kind} present pair restores the toggle"
+            );
+        }
+        for (kind, spec_text) in [
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}]}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6}}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load("absent-pss", kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert!(
+                experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).is_none()
+                    && experiment_load_text(&load, SimulationPanelField::SimulatePssTimeStep)
+                        .is_none(),
+                "{kind} without the pair assigns nothing"
+            );
+            assert_eq!(
+                experiment_pss_measure(&stored).expect("pss toggle"),
+                None,
+                "{kind} absent pair leaves the toggle untouched"
+            );
+        }
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001}"#,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssTimeStep":0.000002}"#,
+                "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":"fast","pssTimeStep":0.000002}"#,
+                "'pssPeriod' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":null}"#,
+                "'pssTimeStep' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0,"pssTimeStep":0.000002}"#,
+                "'pssPeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":-2}"#,
+                "'pssTimeStep' must be positive, found '-2'",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-pss", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("bad pss pair");
+            assert!(
+                error.starts_with("invalid experiment 'bad-pss': invalid spec for kind 'corners':"),
+                "{error}"
+            );
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    /// The analytic driven steady state of the sine-RC fixture's
+    /// `out` node at the end of one period (tau = T), derived
+    /// in-test: with omega = 2*pi*1k and tau = rval*1uF,
+    /// out(T) = sin(omega*T - atan(omega*tau)) / sqrt(1+(omega*tau)^2).
+    /// Shared by the PSS experiment tests below.
+    fn pss_rc_endpoint_exact(ohms: f64) -> f64 {
+        let omega_tau = 2.0 * std::f64::consts::PI * 1e3 * ohms * 1e-6;
+        let amplitude = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+        (2.0 * std::f64::consts::PI - omega_tau.atan()).sin() * amplitude
+    }
+
+    /// Corners with PSS measure on: the endpoint voltage differs
+    /// from the operating-point readout (0 V for the sine at t=0),
+    /// matches the analytic steady state in the BE band (500
+    /// steps/period, h/tau = 2e-3, band 1e-2 as in the Simulate PSS
+    /// test), and the history descriptor hashes with the trailing
+    /// pss pair. Toggle off first proves the legacy OP readout.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s (the PSS fields'
+    /// micro-row sits above the experiment rows).
+    #[gpui_kit::test]
+    fn simulate_corners_pss_measure_endpoint_differs_from_op_and_hashes_pss(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-pss-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (toggle off): the operating point of the sine
+            // source at t=0 is 0 V at `out` on both corners.
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "pss measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for (name, result) in &baseline.corners {
+                let value = result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-12,
+                    "baseline OP {name} is 0 V, got {value}"
+                );
+            }
+
+            // PSS measure on (shared fields under the PSS chip).
+            window.click("inspector-simulate-analysis-pss", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(true),
+                "pss measure chip toggles on"
+            );
+            assert!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .visible(),
+                "pss chip shares the corners persist micro-row at 288px"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pss corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0]) {
+                let value = *result.as_ref().expect("pss corner ok");
+                let exact = pss_rc_endpoint_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= 1e-2,
+                    "pss {name} endpoint {value} vs analytic {exact} (BE band 1e-2)"
+                );
+                assert!(
+                    (value - 0.0).abs() > 0.05,
+                    "pss {name} endpoint {value} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the pss-extended
+            // hash (pss pair last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcsine",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out",
+                None,
+            ));
+            let pss_hash = experiment_history_input_hash(&append_pss_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcsine",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((1e-3, 2e-6)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(pss_hash.as_str()),
+                "pss run hashes with the trailing pss pair"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Toggle on with blank/invalid shared PSS fields: the named
+    /// shared-parser error in the inspector slot, the previous
+    /// corners readout kept verbatim, and no history line recorded --
+    /// for a blank period, a blank time-step, and invalid text.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pss_toggle_on_blank_or_invalid_fields_keep_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-pss-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, step_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_pss_time_step.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // Toggle on, both fields blank: the period names itself.
+            window.click("inspector-experiment-pss-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            let now = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("kept readout");
+            assert_eq!(now.corners, kept.corners, "blank period keeps the readout");
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after blank period")
+                    .len(),
+                history_len,
+                "blank period records no history"
+            );
+
+            // Valid period, blank time-step: the step names itself.
+            set_input_value(window, cx, &period_state, "1e-3");
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank step error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS time-step is required"),
+                "{error}"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after blank step")
+                    .len(),
+                history_len,
+                "blank step records no history"
+            );
+
+            // Invalid period text: named, echoing the typed text.
+            set_input_value(window, cx, &period_state, "abc");
+            set_input_value(window, cx, &step_state, "2e-6");
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period") && error.contains("'abc'"),
+                "{error}"
+            );
+            let now = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("kept readout");
+            assert_eq!(
+                now.corners, kept.corners,
+                "invalid period keeps the readout"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after invalid period")
+                    .len(),
+                history_len,
+                "invalid period records no history"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with PSS measure on (spot-check): every sample
+    /// measures the driven-PSS endpoint at its drawn resistance,
+    /// matching the analytic steady state in the BE band (200
+    /// steps/period, h/tau <= 5e-3, band 1e-2).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_pss_measure_matches_analytic_endpoints(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-pss-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-pss", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "5e-6");
+            window.click("inspector-experiment-pss-toggle", cx);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("pss monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "pss samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("pss sample ok");
+                let exact = pss_rc_endpoint_exact(draw["rval"]);
+                assert!(
+                    (value - exact).abs() <= 1e-2,
+                    "draw rval={} endpoint {value} vs analytic {exact} (BE band 1e-2)",
+                    draw["rval"]
+                );
+                assert!(
+                    value < -0.07,
+                    "pss endpoint {value} is the driven value, not the OP 0"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with PSS measure on: every objective evaluation (and
+    /// the search) runs driven PSS, reaching a finite objective at a
+    /// finite best point near the analytic optimum for the target
+    /// (the endpoint at rval=2000). The minimizer is capped at 200
+    /// iterations in-test (the field default is 1000; the PSS
+    /// objective's shooting noise keeps the gradient above the
+    /// library tolerance, so the cap is the honest bound -- the
+    /// objective/best assertions are the convergence evidence).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s. 100 steps/period
+    /// keeps each of the ~200-iteration evaluations fast.
+    #[gpui_kit::test]
+    fn simulate_optimize_pss_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-pss-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10}", pss_rc_endpoint_exact(2000.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-simulate-analysis-pss", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "1e-5");
+            window.click("inspector-experiment-pss-toggle", cx);
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("pss optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "pss objective is finite (not the objective-none failure): {readout:?}"
+            );
+            assert!(
+                readout.objective < 1e-6,
+                "pss objective {} reached the target endpoint",
+                readout.objective
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (1800.0..=2200.0).contains(&best),
+                "pss best rval {best} near the analytic 2000 optimum: {readout:?}"
+            );
+            assert!(readout.iterations > 0, "pss optimize iterated: {readout:?}");
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with PSS measure on: the nominal output is the
+    /// PSS endpoint at the declared rval, and the central-difference
+    /// gradient/sensitivity match the analytic endpoint derivative
+    /// (sign and magnitude; BE band at 200 steps/period -- the
+    /// measured agreement is ~1%, asserted at 10% with the sign
+    /// pinned).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_pss_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-pss-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-pss", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "5e-6");
+            window.click("inspector-experiment-pss-toggle", cx);
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("pss sensitivity readout");
+            let exact_nominal = pss_rc_endpoint_exact(1000.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= 1e-2,
+                "pss nominal {} vs analytic {exact_nominal} (BE band 1e-2)",
+                readout.nominal_output
+            );
+            // Analytic central-difference gradient of the endpoint.
+            let h = 1e-3;
+            let analytic_grad =
+                (pss_rc_endpoint_exact(1000.0 + h) - pss_rc_endpoint_exact(1000.0 - h)) / (2.0 * h);
+            let gradient = readout.gradient["rval"];
+            assert!(gradient > 0.0, "endpoint rises with rval: gradient {gradient}");
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "pss gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (positive gradient over negative output): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "pss sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted PSS corners: each successful corner stores a run
+    /// whose manifest analysis is `pss`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s (the Persist and
+    /// PSS chips share the corners micro-row; assertions unchanged).
+    #[gpui_kit::test]
+    fn experiment_persisted_pss_corners_manifest_is_pss_and_auto_collects(cx: &mut TestAppContext) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-pss-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-pss", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("inspector-experiment-pss-toggle", cx);
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pss corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two pss corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("rcsine-pss-"),
+                    "persisted pss run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted pss corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "pss",
+                "persisted run {run_id} manifest analysis is pss"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// Immediate-path PSS load (one kind): showing a corners spec
+    /// carrying the paired keys fills both shared PSS fields with
+    /// their exact stored texts and turns the toggle on; the pair
+    /// (texts + toggle) joins the provenance bound -- a run right
+    /// after the load records the setup name with the PSS-extended
+    /// hash (here every corner fails individually under PSS on the
+    /// divider, which has no periodic source, and the structured
+    /// partial still records), turning the toggle off records
+    /// `setup: null` with the legacy hash, and showing a spec
+    /// without the pair leaves the toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_pss_pair_and_toggle_bounds_provenance(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-pss",
+            &[
+                (
+                    "corner-pss",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+                ),
+                (
+                    "corner-plain",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+                ),
+            ],
+        );
+        let (pss_period_state, pss_step_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_pss_period.clone(),
+                form.simulate_pss_time_step.clone(),
+            )
+        });
+        let root_path = cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .root
+                .clone()
+        });
+        let pss_hash = experiment_history_input_hash(&append_pss_to_descriptor(
+            simulate_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out",
+                None,
+            ),
+            Some((1e-3, 2e-6)),
+        ));
+        let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+            "divider",
+            "rval",
+            &["1k".to_string(), "2k".to_string()],
+            "out",
+            None,
+        ));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "pss toggle starts off"
+            );
+
+            window.click("experiment-show-corner-pss", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(true),
+                "a shown pss pair turns the toggle on"
+            );
+            assert_eq!(pss_period_state.read(cx).value().to_string(), "0.001");
+            assert_eq!(pss_step_state.read(cx).value().to_string(), "0.000002");
+
+            // A run of the loaded fields records the setup name with
+            // the pss-extended hash (the divider has no periodic
+            // source, so each corner fails individually under PSS --
+            // the structured partial still records exactly one line).
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(&root_path).expect("read loaded pss run");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("corner-pss")
+            );
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(pss_hash.as_str())
+            );
+
+            // Turning the toggle off invalidates provenance: the
+            // next run records `setup: null` with the legacy hash.
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false)
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(&root_path).expect("read toggle-off run");
+            assert_eq!(records.len(), 2);
+            assert!(
+                matches!(records[1].get("setup"), Some(JsonValue::Null)),
+                "turning pss measure off invalidates provenance: {:?}",
+                records[1].get("setup")
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+
+            // Absent pair leaves the toggle untouched (still off
+            // here -- showing the plain setup cannot turn it on).
+            window.click("experiment-show-corner-plain", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "an absent pair leaves the toggle untouched"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Queued-path PSS load (one kind is enough -- the queued
+    /// mechanism in `ensure_form` is shared by every kind, and the
+    /// immediate path is covered above): a show clicked with no
+    /// schematic open queues the pair + toggle, and creating the
+    /// next form seeds both PSS fields with the exact stored texts
+    /// and the toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_pss_pair(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-pss",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pss",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pss", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(true),
+                "queued pss pair turns the toggle on at form creation"
+            );
+        })
+        .unwrap();
+
+        let (period_text, step_text, toggle) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_pss_period.read(app).value().to_string(),
+                form.simulate_pss_time_step.read(app).value().to_string(),
+                form.experiment_pss_measure,
+            )
+        });
+        assert_eq!(period_text, "0.001", "queued pssPeriod seeds the field");
+        assert_eq!(step_text, "0.000002", "queued pssTimeStep seeds the field");
+        assert!(toggle, "queued pss pair seeds the toggle on");
+    }
+
+    /// GUI save round-trip (corners, sine fixture): with the toggle
+    /// on, Save stores the pair (parsed values in JSON-number
+    /// spelling); scrambling the fields + toggle off and Showing the
+    /// setup restores the toggle and the stored texts.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pss_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-pss-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, step_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_pss_time_step.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-pss", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("inspector-experiment-pss-toggle", cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "pss-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "pss corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored pair restores both.
+            set_input_value(window, cx, &period_state, "9e-9");
+            set_input_value(window, cx, &step_state, "9e-9");
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-pss-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(true),
+                "shown pss setup restores the toggle on"
+            );
+            assert_eq!(period_state.read(cx).value().to_string(), "0.001");
+            assert_eq!(step_state.read(cx).value().to_string(), "0.000002");
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "pss-corners").expect("open saved pss");
+        assert_eq!(
+            stored.spec.get("pssPeriod").and_then(JsonValue::as_f64),
+            Some(1e-3),
+            "saved pssPeriod: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("pssTimeStep").and_then(JsonValue::as_f64),
+            Some(2e-6),
+            "saved pssTimeStep: {:?}",
+            stored.spec
+        );
+    }
+
     #[test]
     fn simulate_temperature_parses_celsius_to_kelvin_and_blank_is_absent() {
         // Blank (empty or all-whitespace) is absent: the historical
@@ -53994,6 +56123,8 @@ mod tests {
                 false,
                 temperature_k,
                 // Blank supply pair: the legacy nominal point.
+                None,
+                // PSS measure off: the legacy nominal point.
                 None,
                 package,
                 icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
@@ -74361,6 +76492,9 @@ END LIBRARY
             corners_supply_source: "".to_string(),
             corners_supply_volts: "".to_string(),
             simulate_temperature: "".to_string(),
+            simulate_pss_period: "".to_string(),
+            simulate_pss_time_step: "".to_string(),
+            experiment_pss_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
