@@ -1,8 +1,9 @@
 //! Harmonic balance: analytic linear fixtures (RC, RL, current-source
 //! RC, delayed sine), a sine-driven diode detector against driven
-//! PSS, a bare Level-1 MOSFET stage against PSS, the named refusal
-//! of an unbiased rectifier at the harmonic cap, and the named scope
-//! rejections.
+//! PSS, a bare Level-1 MOSFET stage against PSS, charge-bearing
+//! Level-1 and BSIM4-subset stages against driven PSS (phase 2), the
+//! named refusal of an unbiased rectifier at the harmonic cap, and
+//! the named scope rejections.
 //!
 //! Tolerance derivations are recorded at each assertion. HB is a
 //! spectral method: for a linear single-tone circuit its solution is
@@ -595,6 +596,279 @@ fn bare_level1_mosfet_matches_driven_pss() {
     assert!(worst <= BAND, "HB vs PSS sup diff {worst:e}");
 }
 
+/// Charge-bearing Level-1 common-source stage for the phase-2 G3
+/// check: 1.8 V drain supply through 2 k to the output, a discrete
+/// 5 pF load, gate biased at 1.0 V with a 0.05 V sine at 10 MHz, and
+/// a demo-capacitance NMOS card (the `tests/capacitance.rs` pattern,
+/// metres throughout).
+///
+/// Scaling note: against the capacitance.rs geometry (`W = 10 um`,
+/// `kp = 2e-4`) the width here is x100 (`W = 1 mm`) and `kp` is
+/// divided by the same x100 (`2e-6`), so `beta = kp * W/L` — and
+/// hence the bias current, `gm`, and the conduction-only response —
+/// is unchanged, while `Cox * W * L` (and with it every terminal
+/// charge) is x100. At the bare demo geometry and 10 MHz the drain
+/// displacement current would move the output by only ~0.1 mV, far
+/// inside any PSS backward-Euler band, and the G3 comparison would
+/// be vacuous; scaled, the feedthrough displacement
+/// (`dQd/dVg = -0.2 * CoxWL` in saturation, ~3.5 pF here) drives
+/// ~10 uA at the output fundamental, a >10 mV effect the test
+/// measures directly against a bare-card control. The swing stays
+/// in saturation over the cycle (`Vgs` 0.95-1.05 V against
+/// `Vth = 0.4 V`; `Vds` ~0.9-1.2 V against overdrive ~0.55-0.65 V),
+/// so the charge and conduction functions are smooth (polynomial /
+/// square-root junction terms away from their clamps) and the
+/// H = 10 spectrum decays — a moderate-swing CS fixture rather than
+/// an inverter, whose rail-to-rail swing crosses every region
+/// boundary and the charge threshold kink each cycle.
+fn level1_charge_common_source() -> (Circuit, f64) {
+    level1_common_source_with_card(true)
+}
+
+/// Identical stage with a bare (capacitance-free) card of the same
+/// `beta`: the phase-2 control that isolates the charge conversion.
+fn level1_bare_common_source_scaled() -> (Circuit, f64) {
+    level1_common_source_with_card(false)
+}
+
+fn level1_common_source_with_card(demo: bool) -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 1.8);
+    circuit.voltage_waveform(
+        "VIN",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude: 0.05,
+            frequency: 1.0e7,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RD", vdd, output, 2_000.0);
+    circuit.capacitor("CL", output, ground, 5.0e-12);
+    let card = MosfetModel {
+        lambda: 0.02,
+        ..MosfetModel::nmos(0.4, 2.0e-6)
+    };
+    let model = if demo {
+        card.with_demo_capacitances()
+    } else {
+        card
+    };
+    circuit.mosfet("M1", output, input, ground, ground, 1.0e-3, 1.0e-6, model);
+    (circuit, 1.0e-7)
+}
+
+/// G3 sup-error band for the two charge-bearing fixtures below,
+/// derived from the PSS reference's backward-Euler error exactly as
+/// in tests/pss.rs (BE is first order, global error `O(h/tau)`).
+/// Both fixtures share the output network `RD = 2 k` with
+/// `CL = 5 pF` to ground (device drain charges add ~1 pF more, and
+/// the MOSFET output resistance of >100 kohm in parallel with RD
+/// lowers the resistance by <2%), so the output time constant is
+/// `tau >= ~10 ns` at either bias. PSS runs `N = 2000` steps per
+/// 100 ns period, i.e. `h = 50 ps` and `h/tau = 5e-3`. Against a
+/// conservative output-swing scale of 0.2 V (measured fundamentals
+/// are ~0.10 V Level-1 / ~0.06 V BSIM), `O(h/tau)` gives a ~1e-3 V
+/// BE error; allowing the customary factor of a few for the
+/// nonlinear/device-capacitance shortening of the effective tau
+/// (as in the diode-detector band above) gives the asserted
+/// `3e-3`. HB's own Moderate truncation/residual errors are gated
+/// at ~1e-6 relative (~1e-7 V here) and are negligible inside the
+/// band. The printed sup diffs record the actual margin (both
+/// fixtures measured ~1e-4, i.e. >20x inside the band, on the
+/// recorded run), and the Level-1 bare-card control below shows
+/// the charge effect itself (printed, ~2.6e-2) exceeds the band by
+/// ~9x, so the comparison cannot pass vacuously.
+const CHARGE_BAND: f64 = 3.0e-3;
+
+#[test]
+fn charge_level1_common_source_matches_driven_pss() {
+    let (circuit, period) = level1_charge_common_source();
+    let hb = circuit
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Moderate)
+        .unwrap();
+    println!(
+        "level1-charge HB10: newton={} residual={:e} tail={:e}",
+        hb.newton_iterations, hb.residual_ratio, hb.tail_ratio
+    );
+    assert!(hb.residual_ratio <= 1.0, "{hb:?}");
+    assert!(hb.tail_ratio <= 1.0, "{hb:?}");
+    let coeffs = trace_coefficients(&hb, "out");
+    let fundamental = coeffs[1].hypot(coeffs[2]);
+    println!("level1-charge HB10: out fundamental magnitude = {fundamental:e}");
+    assert!(
+        fundamental > 0.01,
+        "gate drive does not move output: {coeffs:?}"
+    );
+
+    // Sensitivity control: the identical stage with a bare card
+    // (same beta, no device charges) must move the HB output by
+    // more than the G3 band, or this fixture cannot distinguish
+    // charge conversion from conduction-only HB.
+    let (bare, _) = level1_bare_common_source_scaled();
+    let bare_hb = bare
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Moderate)
+        .unwrap();
+    let bare_coeffs = trace_coefficients(&bare_hb, "out");
+    let mut charge_effect = 0.0f64;
+    for step in 0..=2000 {
+        let t = period * step as f64 / 2000.0;
+        charge_effect = charge_effect.max(
+            (eval_coefficients(&coeffs, period, t) - eval_coefficients(&bare_coeffs, period, t))
+                .abs(),
+        );
+    }
+    println!(
+        "level1-charge: charge-vs-bare HB sup diff = {charge_effect:e} (band {CHARGE_BAND:e})"
+    );
+    assert!(
+        charge_effect > CHARGE_BAND,
+        "fixture insensitive to charges: {charge_effect:e}"
+    );
+
+    let pss_options = PssOptions {
+        period,
+        time_step: period / 2000.0,
+        ..PssOptions::default()
+    };
+    let pss = circuit
+        .periodic_steady_state(&pss_options, AccuracyMode::Moderate)
+        .unwrap();
+    println!(
+        "level1-charge PSS: shooting={} evals={} residual={:e}",
+        pss.shooting_iterations, pss.period_evaluations, pss.residual_ratio
+    );
+    assert!(pss.residual_ratio <= 1.0, "{pss:?}");
+    let pss_out = pss.trace("out").unwrap();
+    let mut worst = 0.0f64;
+    let mut worst_t = 0.0f64;
+    for (index, &t) in pss.times.iter().enumerate() {
+        let diff = (eval_coefficients(&coeffs, period, t) - pss_out[index]).abs();
+        if diff > worst {
+            worst = diff;
+            worst_t = t;
+        }
+    }
+    println!(
+        "level1-charge: HB10 vs PSS sup diff = {worst:e} at t={worst_t:e} (band {CHARGE_BAND:e})"
+    );
+    assert!(
+        worst <= CHARGE_BAND,
+        "HB vs PSS sup diff {worst:e} at t={worst_t:e}"
+    );
+}
+
+/// BSIM4-subset common-source stage for the phase-2 smoke check:
+/// same topology, bias frequencies, and load as the Level-1 G3
+/// fixture, with the demo BSIM4 card (tests/capacitance.rs) scaled
+/// as documented there: width x500 (2 um -> 1 mm) and `u0` /500
+/// (400 -> 0.8), which keeps `mu * Cox * W/L` — hence bias current
+/// and `gm` — at the demo value while `Cox * W * L` scales x500 so
+/// the subset's terminal charges are resolvable at 10 MHz. Gate
+/// swing 0.85-0.95 V stays well above the subset threshold
+/// (`Vth ~ 0.45 - 0.05 * Vds ~ 0.38 V` at this bias), so no sample
+/// crosses the strong-inversion charge kink
+/// (`Bsim4Subset::terminal_charges` is zero below threshold while
+/// conduction is smooth subthreshold); a threshold-crossing swing
+/// is exactly the case the HB tail guard is expected to refuse
+/// (see the module docs), and is not forced here.
+fn bsim_charge_common_source() -> (Circuit, f64) {
+    bsim_common_source_with_swing(0.9, 0.05)
+}
+
+/// The BSIM fixture above at a caller-chosen gate swing (used by
+/// the threshold-crossing refusal test).
+fn bsim_common_source_with_swing(offset: f64, amplitude: f64) -> (Circuit, f64) {
+    let card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
+        Some(DeviceModel::Bsim4(card)) => *card,
+        other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
+    };
+    let mut card = card;
+    card.width = 1.0e-3;
+    card.u0 = 0.8;
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 1.8);
+    circuit.voltage_waveform(
+        "VIN",
+        input,
+        ground,
+        Waveform::Sine {
+            offset,
+            amplitude,
+            frequency: 1.0e7,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RD", vdd, output, 2_000.0);
+    circuit.capacitor("CL", output, ground, 5.0e-12);
+    circuit.bsim4_mosfet("M1", output, input, ground, ground, card);
+    (circuit, 1.0e-7)
+}
+
+#[test]
+fn charge_bsim_common_source_matches_driven_pss() {
+    let (circuit, period) = bsim_charge_common_source();
+    let hb = circuit
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Moderate)
+        .unwrap();
+    println!(
+        "bsim-charge HB10: newton={} residual={:e} tail={:e}",
+        hb.newton_iterations, hb.residual_ratio, hb.tail_ratio
+    );
+    assert!(hb.residual_ratio <= 1.0, "{hb:?}");
+    assert!(hb.tail_ratio <= 1.0, "{hb:?}");
+    let coeffs = trace_coefficients(&hb, "out");
+    let fundamental = coeffs[1].hypot(coeffs[2]);
+    println!("bsim-charge HB10: out fundamental magnitude = {fundamental:e}");
+    assert!(
+        fundamental > 0.005,
+        "gate drive does not move output: {coeffs:?}"
+    );
+
+    let pss_options = PssOptions {
+        period,
+        time_step: period / 2000.0,
+        ..PssOptions::default()
+    };
+    let pss = circuit
+        .periodic_steady_state(&pss_options, AccuracyMode::Moderate)
+        .unwrap();
+    println!(
+        "bsim-charge PSS: shooting={} evals={} residual={:e}",
+        pss.shooting_iterations, pss.period_evaluations, pss.residual_ratio
+    );
+    assert!(pss.residual_ratio <= 1.0, "{pss:?}");
+    let pss_out = pss.trace("out").unwrap();
+    let mut worst = 0.0f64;
+    let mut worst_t = 0.0f64;
+    for (index, &t) in pss.times.iter().enumerate() {
+        let diff = (eval_coefficients(&coeffs, period, t) - pss_out[index]).abs();
+        if diff > worst {
+            worst = diff;
+            worst_t = t;
+        }
+    }
+    println!(
+        "bsim-charge: HB10 vs PSS sup diff = {worst:e} at t={worst_t:e} (band {CHARGE_BAND:e})"
+    );
+    assert!(
+        worst <= CHARGE_BAND,
+        "HB vs PSS sup diff {worst:e} at t={worst_t:e}"
+    );
+}
+
 fn expect_hb_rejection(circuit: &Circuit, options: &HbOptions, needles: &[&str]) {
     let error = circuit
         .harmonic_balance(options, AccuracyMode::Moderate)
@@ -730,69 +1004,6 @@ fn named_rejections_are_named() {
         );
     }
 
-    // BSIM4 element (demo card, as in tests/capacitance.rs).
-    {
-        let card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
-            Some(DeviceModel::Bsim4(card)) => *card,
-            other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
-        };
-        let mut circuit = Circuit::new();
-        let vdd = circuit.node("vdd");
-        let input = circuit.node("in");
-        let output = circuit.node("out");
-        let ground = circuit.ground();
-        circuit.voltage_source("VDD", vdd, ground, 1.8);
-        circuit.voltage_waveform(
-            "VS",
-            input,
-            ground,
-            Waveform::Sine {
-                offset: 0.9,
-                amplitude: 0.1,
-                frequency: 1.0e3,
-                delay: 0.0,
-                damping: 0.0,
-            },
-        );
-        circuit.resistor("RD", vdd, output, 10_000.0);
-        circuit.bsim4_mosfet("M1", output, input, ground, ground, card);
-        expect_hb_rejection(&circuit, &valid, &["BSIM4", "M1"]);
-    }
-
-    // Capacitance-bearing Level-1 MOSFET (demo capacitances).
-    {
-        let mut circuit = Circuit::new();
-        let vdd = circuit.node("vdd");
-        let input = circuit.node("in");
-        let output = circuit.node("out");
-        let ground = circuit.ground();
-        circuit.voltage_source("VDD", vdd, ground, 1.8);
-        circuit.voltage_waveform(
-            "VS",
-            input,
-            ground,
-            Waveform::Sine {
-                offset: 0.9,
-                amplitude: 0.1,
-                frequency: 1.0e3,
-                delay: 0.0,
-                damping: 0.0,
-            },
-        );
-        circuit.resistor("RD", vdd, output, 2_000.0);
-        circuit.mosfet(
-            "M1",
-            output,
-            input,
-            ground,
-            ground,
-            10.0e-6,
-            1.0e-6,
-            MosfetModel::nmos(0.4, 2.0e-4).with_demo_capacitances(),
-        );
-        expect_hb_rejection(&circuit, &valid, &["Level-1 MOSFET", "M1", "capacitances"]);
-    }
-
     // Verilog-A element (cheap memoryless resistor module).
     {
         const VA_RESISTOR: &str = "\
@@ -826,4 +1037,98 @@ endmodule
         circuit.resistor("R2", output, ground, 1_000.0);
         expect_hb_rejection(&circuit, &valid, &["Verilog-A", "RVA"]);
     }
+}
+
+/// Scaled CMOS inverter for the recorded refusal below: the
+/// `tests/capacitance.rs` inverter geometry scaled x100 in width
+/// with `kp` divided by x100 (same `beta`, x100 charges), sine
+/// driven 0.45..1.35 V at 10 MHz with a 5 pF load.
+fn charge_inverter() -> (Circuit, f64) {
+    let period = 1.0e-7;
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 1.8);
+    circuit.voltage_waveform(
+        "VIN",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 0.9,
+            amplitude: 0.45,
+            frequency: 1.0e7,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    let pmos = MosfetModel {
+        lambda: 0.02,
+        ..MosfetModel::pmos(0.4, 1.0e-6)
+    }
+    .with_demo_capacitances();
+    let nmos = MosfetModel {
+        lambda: 0.02,
+        ..MosfetModel::nmos(0.4, 2.0e-6)
+    }
+    .with_demo_capacitances();
+    circuit.mosfet("MP", output, input, vdd, vdd, 2.0e-3, 1.0e-6, pmos);
+    circuit.mosfet("MN", output, input, ground, ground, 1.0e-3, 1.0e-6, nmos);
+    circuit.capacitor("CL", output, ground, 5.0e-12);
+    (circuit, period)
+}
+
+#[test]
+fn sine_driven_charge_inverter_is_refused_at_the_harmonic_cap() {
+    // Recorded fixture-choice evidence for the G3 Level-1 check
+    // above (which uses the moderate-swing CS stage instead): this
+    // rail-to-rail-ish sine-driven inverter crosses every region
+    // boundary and both charge threshold kinks each cycle, and HB
+    // refuses it at H = 10 rather than returning a truncated
+    // spectrum. Measured on the recorded run: at Liberal the
+    // converged solution's tail_ratio = 22.03 (harmonics truncated);
+    // at Moderate the Newton budget is exhausted first (25
+    // iterations / 35 evaluations, best residual_ratio = 1.53e-5 at
+    // H = 10). Both failures are asserted by name; neither is forced
+    // into a pass by a wider band.
+    let (circuit, period) = charge_inverter();
+    let moderate = circuit
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Moderate)
+        .expect_err("inverter must not converge at H=10 Moderate");
+    let moderate = moderate.to_string();
+    println!("inverter refusal (Moderate): {moderate}");
+    assert!(moderate.contains("did not converge"), "{moderate}");
+
+    let liberal = circuit
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Liberal)
+        .expect_err("inverter must be refused as truncated at H=10 Liberal");
+    let liberal = liberal.to_string();
+    println!("inverter refusal (Liberal): {liberal}");
+    assert!(liberal.contains("harmonics truncated"), "{liberal}");
+    assert!(liberal.contains("tail_ratio"), "{liberal}");
+    assert!(liberal.contains("(raise H)"), "{liberal}");
+}
+
+#[test]
+fn bsim_threshold_crossing_swing_is_refused_at_the_harmonic_cap() {
+    // Recorded kink evidence for the BSIM smoke check above (which
+    // uses a strong-inversion swing): with the gate swinging
+    // 0.1..0.7 V across the subset threshold (`Vth ~ 0.38 V` at
+    // this bias), the intrinsic charge is zero below threshold
+    // and turns on above it, putting a kink in `Q(V(t))` whose
+    // Fourier decay is only algebraic. Measured on the recorded
+    // run at H = 10: tail_ratio = 3.36e3 at Moderate (3.36 at
+    // Liberal), so the tail guard refuses the run by name at both
+    // accuracies instead of returning a silently truncated
+    // spectrum — exactly the behaviour the module docs describe.
+    let (circuit, period) = bsim_common_source_with_swing(0.4, 0.3);
+    let error = circuit
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Moderate)
+        .expect_err("threshold-crossing BSIM swing must be refused at H=10");
+    let message = error.to_string();
+    println!("bsim kink refusal: {message}");
+    assert!(message.contains("harmonics truncated"), "{message}");
+    assert!(message.contains("tail_ratio"), "{message}");
+    assert!(message.contains("(raise H)"), "{message}");
 }

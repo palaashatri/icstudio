@@ -6,16 +6,15 @@
 //! harmonic-balance formulation from public numerical-methods literature
 //! (clean-room: no proprietary formulation is used).
 //!
-//! ## Bounded scope (phase 0+1)
+//! ## Bounded scope (phases 0+1+2)
 //!
 //! Only single-tone (one undamped sine fundamental equal to `1/period`)
 //! driven circuits are supported, with hand-rolled DFT/IDFT conversion
 //! between `H` harmonics and `M = 3 * (2H + 1)` time samples. Devices in
-//! scope: linear R/C/L, independent sources, the Shockley diode, and
-//! capacitance-free (bare) Level-1 MOSFET conduction. There are no
-//! device charges in this phase, so no displacement terms enter the
-//! balance; circuits that would need them are rejected by name (see
-//! below) rather than silently approximated.
+//! scope: linear R/C/L, independent sources, the Shockley diode,
+//! Level-1 MOSFETs (conduction, plus terminal charges when the card
+//! carries capacitances), and BSIM4-subset MOSFETs (conduction plus
+//! the subset card's terminal charges).
 //!
 //! ## Formulation
 //!
@@ -24,39 +23,97 @@
 //! voltage-source/inductor branch currents, in [`Circuit::unknowns`]
 //! order). A waveform is
 //! `x(t) = X0 + sum_k (Xkc cos(k w0 t) + Xks sin(k w0 t))`.
-//! The residual is `L_k X_k + DFT_k(I_nl(x(t_m))) - B_k = 0` per harmonic
-//! block, where `L_k` is the linear stamp at `k * w0` (R: `G`, C:
-//! `j k w0 C`, L: branch with `j k w0 L`, source branch constraints and
-//! the `GMIN` shunt on every harmonic), `I_nl` is the per-sample
-//! nonlinear device current (diode / bare Level-1 conduction only,
-//! evaluated by the existing pure evaluators at the circuit
-//! temperature), and `B_k` are the analytic source harmonic
-//! coefficients. The Newton Jacobian is `L + DFT * blockdiag(J_m) *
-//! IDFT` over the `M` samples; for the diode, `J_m` uses the
-//! evaluator's conductance, and zero where the evaluator's
-//! exponential cap is active (there the capped current's true
-//! derivative is zero, and the Jacobian must be the derivative of
-//! the residual actually evaluated). Acceptance is the weighted max residual
-//! ratio at most one (row term scales `sum |J_ij x_j| + |rhs_i|` in the
-//! engine's Newton pattern), plus a tail guard and an alias
-//! self-check (see [`Circuit::harmonic_balance`]).
+//! The residual is `L_k X_k + DFT_k(I_nl(x(t_m))) + I^disp_k - B_k = 0`
+//! per harmonic block, where `L_k` is the linear stamp at `k * w0`
+//! (R: `G`, C: `j k w0 C`, L: branch with `j k w0 L`, source branch
+//! constraints and the `GMIN` shunt on every harmonic), `I_nl` is the
+//! per-sample nonlinear conduction current (diode / Level-1 / BSIM4
+//! subset, evaluated by the existing pure evaluators at the circuit
+//! temperature), `I^disp_k = j k w0 Qhat_k` is the displacement
+//! harmonic (see below), and `B_k` are the analytic source harmonic
+//! coefficients. In cos/sin coefficients `j k w0` acts as
+//! `(Qkc, Qks) -> (k w0 Qks, -k w0 Qkc)` (and `0` at DC), the same
+//! rotation the linear capacitor stamp uses. The Newton Jacobian is
+//! `L + DFT * blockdiag(J_m) * IDFT` over the `M` samples for the
+//! conduction part, plus, per harmonic row `k`, the charge block
+//! `j k w0 * DFT * diag(dQ/dV at each sample) * IDFT` (the DC row is
+//! zero); for the diode, `J_m` uses the evaluator's conductance, and
+//! zero where the evaluator's exponential cap is active (there the
+//! capped current's true derivative is zero, and the Jacobian must be
+//! the derivative of the residual actually evaluated). Acceptance is
+//! the weighted max residual ratio at most one (row term scales
+//! `sum |J_ij x_j| + |rhs_i|` in the engine's Newton pattern), plus a
+//! tail guard and an alias self-check (see
+//! [`Circuit::harmonic_balance`]).
+//!
+//! ## Charge conversion (phase 2)
+//!
+//! Device charges are converted by sampling charge, never by sampling
+//! `C(V) * vdot`: at every oversampled sample the terminal charges
+//! `Q(V_m)` are evaluated by the pure model evaluators (Level-1 via
+//! `MosfetModel::terminal_charges_at_temperature` at
+//! `effective_temperature_k()`, with the same `forward_frame`
+//! polarity permutation the transient charge stamp applies; BSIM4 via
+//! the temperature-adjusted card's `terminal_charges`), the charge
+//! samples are DFT'd to `Qhat_k`, and `j k w0 Qhat_k` is added to the
+//! conduction harmonics. Q-sampling is the only honest conversion
+//! here because the identities that make a displacement current
+//! physical then hold algebraically, whatever the truncation:
+//! the model charges satisfy `sum_k Q_k(V) == 0` identically at every
+//! sample, so `sum_k Qhat_k == 0` for every `k` and therefore
+//! `sum_k I^disp_k == 0` for every `k` automatically; and the DC
+//! displacement harmonic is `j * 0 * w0 * Qhat_0 == 0` identically
+//! (a periodic charge pumps no net DC). Sampling `C(V) * vdot`
+//! instead would differentiate the truncated voltage waveform and
+//! multiply by a bias-dependent matrix: the result would not be the
+//! derivative of any single-valued terminal charge, and both
+//! identities above would depend on the consistency/accuracy of the
+//! sampled capacitance matrix rather than following from `sum Q == 0`.
+//!
+//! Jacobians of the charge blocks: Level-1 uses the capacitance
+//! matrix `dQ/dV` returned in `MosfetCharges` (the models crate
+//! evaluates that matrix by its documented central finite
+//! differences of the charge functions); BSIM4-subset charge
+//! derivatives in this module are central finite differences of the
+//! card's charge evaluator over the terminal voltages, with step
+//! `1e-6 * max(|V_terminal|, 0.1 V)` (the models crate's documented
+//! derivative convention). Both are therefore finite-difference
+//! (quasi-Newton) Jacobians for the charge part: the residual itself
+//! always uses the exact sampled charges, so a converged solution is
+//! unaffected by the Jacobian approximation — only the Newton path
+//! (convergence rate/robustness) sees it.
+//!
+//! Two inherited model caveats apply. First, the BSIM4 subset's
+//! intrinsic charge is strong-inversion only — zero below its
+//! threshold even though its conduction is a smooth subthreshold
+//! current there (`icstudio-models` `Bsim4Subset::terminal_charges`) —
+//! so a swing crossing that threshold puts a kink in `Q(V(t))` whose
+//! Fourier decay is only algebraic; the tail guard at `H <= 10` is
+//! what catches that slow decay and refuses the run by name rather
+//! than returning a silently truncated spectrum. Second,
+//! charge-inclusive HB follows the transient charge model, so at high
+//! frequency it will NOT match the engine's conductive-only AC
+//! analysis for a capacitated device — that discrepancy is the
+//! documented AC limitation (see `icstudio-models` Level-1 charge
+//! documentation: a `jw * dQ/dV` AC stamp has a nonphysical
+//! high-frequency asymptote for this charge partition), not an HB
+//! error. HB-vs-PSS agreement (both solve the same charge-bearing
+//! transient equations) is the meaningful cross-check.
 //!
 //! ## Named rejections
 //!
 //! Pulse/PWL/damped-sine sources, sine sources whose frequency is not
 //! `1/period`, AC-phasor-only drive, circuits with no periodic source
-//! (autonomous circuits belong to PSS), Verilog-A elements, BSIM4
-//! elements (their charges arrive in a later phase), and Level-1
-//! MOSFETs carrying capacitances are all rejected by name before any
-//! solve.
+//! (autonomous circuits belong to PSS), and Verilog-A elements are
+//! rejected by name before any solve.
 
 use std::collections::BTreeMap;
 
 use crate::{
-    AccuracyMode, AccuracySettings, Circuit, Complex, Element, GMIN, SimError, Waveform,
-    diode_current_at_temperature, invalid,
+    AccuracyMode, AccuracySettings, Bsim4Subset, Circuit, Complex, Element, GMIN, SimError,
+    Waveform, bsim4_operating_point, diode_current_at_temperature, forward_frame, invalid,
     linalg::{Matrix, solve_real},
-    mosfet_operating_point_at_temperature,
+    mosfet_operating_point_at_temperature, physical_charges,
 };
 
 /// Hard cap on the harmonic block size `(2H + 1) * n` (circuit unknowns
@@ -213,6 +270,11 @@ struct HbContext {
     linear_susc: Matrix<f64>,
     source_rhs: Vec<f64>,
     has_nonlinear: bool,
+    /// At least one device carries terminal charges (a capacitance-
+    /// bearing Level-1 card or any BSIM4-subset device), so the
+    /// charge-sampling conversion runs. Bare Level-1 cards evaluate
+    /// to identically zero charges and skip it.
+    has_charge: bool,
 }
 
 impl HbContext {
@@ -236,7 +298,7 @@ impl HbContext {
 /// `F0 = (1/M) sum_m f_m`, `Fkc = (2/M) sum_m f_m cos(k theta_m)`,
 /// `Fks = (2/M) sum_m f_m sin(k theta_m)`. The tables store the
 /// per-block coefficients of both directions.
-struct DftTables {
+pub(crate) struct DftTables {
     samples: usize,
     cos: Vec<Vec<f64>>,
     sin: Vec<Vec<f64>>,
@@ -339,11 +401,113 @@ fn dft_from_samples(
     coefficients
 }
 
+/// Applies the displacement operator `j k w0` to harmonic-major
+/// coefficients (flat `blocks * count`): block `k >= 1` rotates
+/// `(cos, sin) -> k w0 * (sin, -cos)` and the DC block maps to zero.
+/// This is the same rotation the linear susceptance stamp applies.
+fn apply_displacement_operator(
+    coefficients: &[f64],
+    harmonics: usize,
+    count: usize,
+    omega0: f64,
+) -> Vec<f64> {
+    let mut result = vec![0.0; coefficients.len()];
+    for k in 1..=harmonics {
+        let factor = k as f64 * omega0;
+        let cos_block = (2 * k - 1) * count;
+        let sin_block = (2 * k) * count;
+        for i in 0..count {
+            result[cos_block + i] = factor * coefficients[sin_block + i];
+            result[sin_block + i] = -factor * coefficients[cos_block + i];
+        }
+    }
+    result
+}
+
+/// Displacement harmonics `j k w0 Qhat_k` of one device's terminal
+/// charge samples: `charge_samples[m]` is `[Qd, Qg, Qs, Qb]` (physical
+/// frame) at sample `m` of `tables`, and the result is one
+/// `[d, g, s, b]` entry per harmonic block in harmonic-major order
+/// (`DC, 1cos, 1sin, ...`).
+///
+/// Because the model charges satisfy `sum Q == 0` at every sample,
+/// the returned DC block is exactly zero and the four terminal
+/// entries sum to zero in every block (see the module docs); both
+/// identities are exercised directly by the unit tests.
+#[allow(dead_code)]
+pub(crate) fn hb_displacement_harmonics(
+    charge_samples: &[[f64; 4]],
+    harmonics: usize,
+    omega0: f64,
+    tables: &DftTables,
+) -> Vec<[f64; 4]> {
+    assert_eq!(
+        charge_samples.len(),
+        tables.samples,
+        "charge sample count must match the DFT table"
+    );
+    let mut flat = vec![0.0; tables.samples * 4];
+    for (m, charges) in charge_samples.iter().enumerate() {
+        flat[m * 4..(m + 1) * 4].copy_from_slice(charges);
+    }
+    let charge_harmonics = dft_from_samples(&flat, harmonics, 4, tables);
+    let displacement = apply_displacement_operator(&charge_harmonics, harmonics, 4, omega0);
+    let blocks = HbContext::blocks(harmonics);
+    (0..blocks)
+        .map(|block| {
+            let base = block * 4;
+            [
+                displacement[base],
+                displacement[base + 1],
+                displacement[base + 2],
+                displacement[base + 3],
+            ]
+        })
+        .collect()
+}
+
+/// Physical-frame terminal charges `[Qd, Qg, Qs, Qb]` of a BSIM4-subset
+/// card at terminal voltages `[Vd, Vg, Vs, Vb]` (n-channel frame, the
+/// card's own reverse mode inside `terminal_charges`).
+fn bsim_terminal_charges(card: &Bsim4Subset, voltages: [f64; 4]) -> [f64; 4] {
+    let charges = card.terminal_charges(
+        voltages[1] - voltages[2],
+        voltages[0] - voltages[2],
+        voltages[3] - voltages[2],
+    );
+    [charges.qd, charges.qg, charges.qs, charges.qb]
+}
+
+/// `dQ/dV` of a BSIM4-subset card by central finite differences of its
+/// charge evaluator over the terminal voltages `[Vd, Vg, Vs, Vb]`,
+/// step `1e-6 * max(|V_terminal|, 0.1)` per column (the models
+/// crate's documented derivative convention). This is a
+/// finite-difference (quasi-Newton) Jacobian for the charge block;
+/// the residual always uses the exact sampled charges. Returns the
+/// matrix in `[row terminal][column terminal]` order.
+fn bsim_charge_capacitance_fd(card: &Bsim4Subset, voltages: [f64; 4]) -> [[f64; 4]; 4] {
+    let mut capacitance = [[0.0; 4]; 4];
+    for column in 0..4 {
+        let step = 1.0e-6 * voltages[column].abs().max(0.1);
+        let mut raised = voltages;
+        raised[column] += step;
+        let mut lowered = voltages;
+        lowered[column] -= step;
+        let plus = bsim_terminal_charges(card, raised);
+        let minus = bsim_terminal_charges(card, lowered);
+        for row in 0..4 {
+            capacitance[row][column] = (plus[row] - minus[row]) / (2.0 * step);
+        }
+    }
+    capacitance
+}
+
 /// One harmonic-balance residual evaluation: the residual vector, its
-/// Jacobian (`L + DFT * blockdiag(J_m) * IDFT`), and the linearised
+/// Jacobian (`L + DFT * blockdiag(J_m) * IDFT` for conduction, plus
+/// the `j k w0`-rotated charge blocks), and the linearised
 /// right-hand side that the engine's Newton row scales are computed
-/// against (`B - DFT(I_nl - J_m x_m)` per sample, so that
-/// `J X - rhs_equiv` is the residual).
+/// against (`B - (F_nl - J_nl X)`, so that `J X - rhs_equiv` is the
+/// residual).
 struct HbEvaluation {
     residual: Vec<f64>,
     jacobian: Matrix<f64>,
@@ -356,6 +520,71 @@ fn sample_node_voltage(x: &[f64], node_count: usize, node: usize) -> f64 {
         0.0
     } else {
         x[node - 1]
+    }
+}
+
+/// Stamps one device's sampled terminal charges into the per-sample
+/// charge vectors and capacitance matrix at sample `m`: node row
+/// `terminals[t]` receives `Q_t` and `Q_t - sum_l C[t][l] V_l`
+/// (ground rows are dropped, as every node row in the unknown vector
+/// is), and `cm` accumulates `C[t][l]` on `(terminals[t], terminals[l])`.
+#[allow(clippy::too_many_arguments)]
+fn stamp_charge_samples(
+    charge_samples: &mut [f64],
+    charge_minus_cx: &mut [f64],
+    cm: &mut Matrix<f64>,
+    m: usize,
+    n: usize,
+    node_count: usize,
+    terminals: [usize; 4],
+    voltages: [f64; 4],
+    charges: [f64; 4],
+    capacitance: [[f64; 4]; 4],
+) {
+    for row in 0..4 {
+        let row_node = terminals[row];
+        if row_node == 0 || row_node >= node_count {
+            continue;
+        }
+        let row_index = row_node - 1;
+        let cx: f64 = (0..4)
+            .map(|column| capacitance[row][column] * voltages[column])
+            .sum();
+        charge_samples[m * n + row_index] += charges[row];
+        charge_minus_cx[m * n + row_index] += charges[row] - cx;
+        for column in 0..4 {
+            let column_node = terminals[column];
+            if column_node > 0 && column_node < node_count {
+                cm.add(row_index, column_node - 1, capacitance[row][column]);
+            }
+        }
+    }
+}
+
+/// Stamps one MOSFET's conduction current and terminal derivatives
+/// (`point` in the `stamp_mosfet` pattern) into the per-sample
+/// current vector and Jacobian.
+fn stamp_mosfet_conduction(
+    current: &mut [f64],
+    jm: &mut Matrix<f64>,
+    node_count: usize,
+    terminals: [usize; 4],
+    point_current: f64,
+    derivatives: [f64; 4],
+) {
+    for (row_node, sign, value) in [
+        (terminals[0], 1.0, point_current),
+        (terminals[2], -1.0, -point_current),
+    ] {
+        if row_node == 0 || row_node >= node_count {
+            continue;
+        }
+        current[row_node - 1] += value;
+        for (terminal, derivative) in terminals.iter().zip(derivatives.iter()) {
+            if *terminal > 0 && *terminal < node_count {
+                jm.add(row_node - 1, *terminal - 1, sign * derivative);
+            }
+        }
     }
 }
 
@@ -380,11 +609,22 @@ fn hb_evaluate(
     let mut nonlinear_samples = vec![0.0; tables.samples * n];
     let mut nonlinear_minus_jx = vec![0.0; tables.samples * n];
     let mut sample_jacobians: Vec<Matrix<f64>> = Vec::new();
+    // Charge samples (physical node rows) and their linearised
+    // companion `Q_m - C_m x_m`, plus the per-sample capacitance
+    // matrices `C_m = dQ/dV` over the unknowns. Allocated only when a
+    // charge-bearing device is present.
+    let mut charge_samples = vec![0.0; tables.samples * n];
+    let mut charge_minus_cx = vec![0.0; tables.samples * n];
+    let mut sample_charge_jacobians: Vec<Matrix<f64>> = Vec::new();
     if context.has_nonlinear {
         sample_jacobians.reserve(tables.samples);
+        if context.has_charge {
+            sample_charge_jacobians.reserve(tables.samples);
+        }
         for m in 0..tables.samples {
             let xm = &samples[m * n..(m + 1) * n];
             let mut jm: Matrix<f64> = Matrix::zeros(n);
+            let mut cm: Matrix<f64> = Matrix::zeros(n);
             let mut current = vec![0.0; n];
             for element in circuit.elements() {
                 match element {
@@ -446,10 +686,9 @@ fn hb_evaluate(
                         model,
                         ..
                     } => {
-                        // Bare Level-1 conduction only (capacitance
-                        // cards were rejected up front): the drain
-                        // current and its terminal derivatives come
-                        // from the existing pure evaluator, whose
+                        // Level-1 conduction: the drain current and
+                        // its terminal derivatives come from the
+                        // existing pure evaluator, whose
                         // polarity/reverse swap is the forward-frame
                         // mirror the DC/transient stamps use. Gate and
                         // bulk conduction currents are exactly zero.
@@ -457,6 +696,7 @@ fn hb_evaluate(
                         let vg = sample_node_voltage(xm, node_count, *gate);
                         let vs = sample_node_voltage(xm, node_count, *source);
                         let vb = sample_node_voltage(xm, node_count, *bulk);
+                        let terminals = [*drain, *gate, *source, *bulk];
                         let point = mosfet_operating_point_at_temperature(
                             vd,
                             vg,
@@ -473,20 +713,103 @@ fn hb_evaluate(
                             -(point.gm + point.gds + point.gmb),
                             point.gmb,
                         ];
+                        stamp_mosfet_conduction(
+                            &mut current,
+                            &mut jm,
+                            node_count,
+                            terminals,
+                            point.current,
+                            derivatives,
+                        );
+                        // Terminal charges (only a card carrying
+                        // capacitances has any): the same
+                        // `forward_frame` polarity permutation and
+                        // `physical_charges` mirror as
+                        // `stamp_level1_charges`, evaluated at the
+                        // circuit temperature. The capacitance matrix
+                        // is taken from `MosfetCharges` unchanged —
+                        // mirroring both charges and voltages by the
+                        // polarity sign cancels (sign squared), as
+                        // documented at that stamp.
+                        if context.has_charge && model.has_capacitances() {
+                            let (sign, vgs, vds, vbs) = forward_frame(model.kind, (vd, vg, vs, vb));
+                            let charges = model.terminal_charges_at_temperature(
+                                vgs,
+                                vds,
+                                vbs,
+                                *width,
+                                *length,
+                                context.temperature_k,
+                            );
+                            stamp_charge_samples(
+                                &mut charge_samples,
+                                &mut charge_minus_cx,
+                                &mut cm,
+                                m,
+                                n,
+                                node_count,
+                                terminals,
+                                [vd, vg, vs, vb],
+                                physical_charges(&charges, sign),
+                                charges.capacitance,
+                            );
+                        }
+                    }
+                    Element::Bsim4Mosfet {
+                        drain,
+                        gate,
+                        source,
+                        bulk,
+                        card,
+                        ..
+                    } => {
+                        // BSIM4-subset conduction: the card is
+                        // n-channel only and handles reverse mode
+                        // internally, so its derivatives stamp
+                        // directly in the `stamp_mosfet` pattern (as
+                        // in the DC/transient stamps), at the
+                        // temperature-adjusted card. Charges use the
+                        // same card (there is no separate temperature
+                        // variant of `terminal_charges`).
+                        let vd = sample_node_voltage(xm, node_count, *drain);
+                        let vg = sample_node_voltage(xm, node_count, *gate);
+                        let vs = sample_node_voltage(xm, node_count, *source);
+                        let vb = sample_node_voltage(xm, node_count, *bulk);
                         let terminals = [*drain, *gate, *source, *bulk];
-                        for (row_node, sign, value) in [
-                            (*drain, 1.0, point.current),
-                            (*source, -1.0, -point.current),
-                        ] {
-                            if row_node == 0 || row_node >= node_count {
-                                continue;
-                            }
-                            current[row_node - 1] += value;
-                            for (terminal, derivative) in terminals.iter().zip(derivatives.iter()) {
-                                if *terminal > 0 && *terminal < node_count {
-                                    jm.add(row_node - 1, *terminal - 1, sign * derivative);
-                                }
-                            }
+                        let card = circuit.bsim4_card_at_temperature(card);
+                        let point = bsim4_operating_point(vd, vg, vs, vb, &card);
+                        let derivatives = [
+                            point.gds,
+                            point.gm,
+                            -(point.gm + point.gds + point.gmb),
+                            point.gmb,
+                        ];
+                        stamp_mosfet_conduction(
+                            &mut current,
+                            &mut jm,
+                            node_count,
+                            terminals,
+                            point.current,
+                            derivatives,
+                        );
+                        if context.has_charge {
+                            let voltages = [vd, vg, vs, vb];
+                            // Sign `+1` physical frame, exactly as
+                            // `stamp_bsim4_charges`.
+                            let charges = bsim_terminal_charges(&card, voltages);
+                            let capacitance = bsim_charge_capacitance_fd(&card, voltages);
+                            stamp_charge_samples(
+                                &mut charge_samples,
+                                &mut charge_minus_cx,
+                                &mut cm,
+                                m,
+                                n,
+                                node_count,
+                                terminals,
+                                voltages,
+                                charges,
+                                capacitance,
+                            );
                         }
                     }
                     _ => {}
@@ -502,16 +825,42 @@ fn hb_evaluate(
                 nonlinear_minus_jx[m * n + i] = current[i] - jx;
             }
             sample_jacobians.push(jm);
+            if context.has_charge {
+                sample_charge_jacobians.push(cm);
+            }
         }
     }
 
     let nonlinear_harmonics = dft_from_samples(&nonlinear_samples, harmonics, n, tables);
-    let diff_harmonics = dft_from_samples(&nonlinear_minus_jx, harmonics, n, tables);
+    let mut diff_harmonics = dft_from_samples(&nonlinear_minus_jx, harmonics, n, tables);
 
-    // Residual: linear blocks plus nonlinear DFT minus source RHS.
+    // Displacement conversion: DFT the sampled charges, apply
+    // `j k w0` per harmonic row, and fold the charge companion
+    // `Q_m - C_m x_m` through the same operator so `rhs_equiv`
+    // matches the full (conduction + charge) Jacobian assembled
+    // below. Both vectors are identically zero when no
+    // charge-bearing device is present. Note the DC block of the
+    // operator is zero, so DC displacement is exactly zero.
+    let displacement_harmonics = if context.has_charge {
+        let charge_harmonics = dft_from_samples(&charge_samples, harmonics, n, tables);
+        let displacement =
+            apply_displacement_operator(&charge_harmonics, harmonics, n, context.omega0);
+        let charge_diff_harmonics = dft_from_samples(&charge_minus_cx, harmonics, n, tables);
+        let charge_diff =
+            apply_displacement_operator(&charge_diff_harmonics, harmonics, n, context.omega0);
+        for (entry, extra) in diff_harmonics.iter_mut().zip(charge_diff.iter()) {
+            *entry += extra;
+        }
+        displacement
+    } else {
+        vec![0.0; size]
+    };
+
+    // Residual: linear blocks plus nonlinear DFT and displacement
+    // harmonics minus source RHS.
     let mut residual = vec![0.0; size];
     for index in 0..size {
-        residual[index] = nonlinear_harmonics[index] - rhs[index];
+        residual[index] = nonlinear_harmonics[index] + displacement_harmonics[index] - rhs[index];
     }
     let g = &context.linear_g;
     let s = &context.linear_susc;
@@ -585,6 +934,49 @@ fn hb_evaluate(
                                     scale * value,
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Charge Jacobian blocks: per harmonic row `k`, `j k w0` times
+    // `DFT * diag(C_m) * IDFT`. In cos/sin rows `j k w0` rotates the
+    // DFT row: the cos row takes `+k w0` times the sin DFT row and
+    // the sin row takes `-k w0` times the cos DFT row; the DC row is
+    // zero. Level-1 `C_m` is the `MosfetCharges` capacitance matrix;
+    // BSIM4 `C_m` is the central-FD matrix over terminal voltages
+    // (quasi-Newton — see the module docs).
+    if context.has_charge {
+        for (m, cm) in sample_charge_jacobians.iter().enumerate() {
+            for k in 1..=harmonics {
+                let factor = k as f64 * context.omega0;
+                let cos_block = 2 * k - 1;
+                let sin_block = 2 * k;
+                let cos_scale = factor * tables.dft_coeff(sin_block, m);
+                let sin_scale = -factor * tables.dft_coeff(cos_block, m);
+                for column_block in 0..blocks {
+                    let idft = tables.idft_coeff(column_block, m);
+                    if idft == 0.0 {
+                        continue;
+                    }
+                    for i in 0..n {
+                        for j in 0..n {
+                            let value = cm.get(i, j);
+                            if value == 0.0 {
+                                continue;
+                            }
+                            jacobian.add(
+                                cos_block * n + i,
+                                column_block * n + j,
+                                cos_scale * idft * value,
+                            );
+                            jacobian.add(
+                                sin_block * n + i,
+                                column_block * n + j,
+                                sin_scale * idft * value,
+                            );
                         }
                     }
                 }
@@ -861,6 +1253,7 @@ impl Circuit {
         let mut branch = 0usize;
         let mut periodic_sources = 0usize;
         let mut has_nonlinear = false;
+        let mut has_charge = false;
 
         for element in self.elements() {
             match element {
@@ -933,25 +1326,16 @@ impl Circuit {
                 Element::Diode { .. } => {
                     has_nonlinear = true;
                 }
-                Element::Mosfet { name, model, .. } => {
-                    if model.has_capacitances() {
-                        return Err(invalid(format!(
-                            "HB does not support Level-1 MOSFET '{name}' with \
-                             capacitances: its terminal charges are not part of \
-                             this conduction-only HB phase (dropping the charges \
-                             would be dishonest); use a capacitance-free card, \
-                             or PSS/transient for charge-bearing devices"
-                        )));
-                    }
+                Element::Mosfet { model, .. } => {
                     has_nonlinear = true;
+                    // A capacitance-bearing card enters through the
+                    // charge-sampling conversion (module docs); a
+                    // bare card's charges are identically zero.
+                    has_charge |= model.has_capacitances();
                 }
-                Element::Bsim4Mosfet { name, .. } => {
-                    return Err(invalid(format!(
-                        "HB does not support BSIM4 element '{name}': BSIM4 \
-                         charges are not part of this conduction-only HB phase \
-                         (they arrive in a later phase); use PSS/transient for \
-                         BSIM4 devices"
-                    )));
+                Element::Bsim4Mosfet { .. } => {
+                    has_nonlinear = true;
+                    has_charge = true;
                 }
                 Element::VerilogA { name, .. } => {
                     return Err(invalid(format!(
@@ -986,6 +1370,7 @@ impl Circuit {
             linear_susc,
             source_rhs,
             has_nonlinear,
+            has_charge,
         })
     }
 
@@ -1545,5 +1930,275 @@ mod tests {
                 "pmos={pmos} worst relative diff {worst_rel:e}"
             );
         }
+    }
+
+    /// Capacitance-bearing Level-1 stage for the charge Jacobian
+    /// check, in either polarity, metres throughout (the
+    /// `tests/capacitance.rs` pattern). `kp` is scaled down with the
+    /// wide geometry so `beta = kp * W/L` stays at the usual
+    /// demo-card bias current while `Cox * W * L` is large enough
+    /// that the displacement Jacobian is comparable to conduction
+    /// at the 10 MHz test period (at 1 kHz with micron widths the
+    /// charge entries would be ~1e-9 S and a wrong charge Jacobian
+    /// would hide under the `1 + |fd|` scale of `fd_worst`).
+    /// Node order is vdd, in, out.
+    fn charge_mosfet_circuit(pmos: bool) -> Circuit {
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", vdd, ground, 1.8);
+        circuit.voltage_waveform(
+            "VIN",
+            input,
+            ground,
+            Waveform::Sine {
+                offset: if pmos { 0.8 } else { 1.0 },
+                amplitude: 0.1,
+                frequency: 1.0e7,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        if pmos {
+            let model = crate::MosfetModel {
+                lambda: 0.02,
+                ..crate::MosfetModel::pmos(0.4, 1.0e-6)
+            }
+            .with_demo_capacitances();
+            circuit.mosfet("M1", output, input, vdd, vdd, 1.0e-3, 1.0e-6, model);
+        } else {
+            let model = crate::MosfetModel {
+                lambda: 0.02,
+                ..crate::MosfetModel::nmos(0.4, 2.0e-6)
+            }
+            .with_demo_capacitances();
+            circuit.mosfet("M1", output, input, ground, ground, 1.0e-3, 1.0e-6, model);
+        }
+        circuit.resistor("RD", vdd, output, 10_000.0);
+        if pmos {
+            circuit.resistor("R1", output, ground, 1_000.0);
+        }
+        circuit
+    }
+
+    /// BSIM4-subset stage for the charge Jacobian check. The demo
+    /// card's width is scaled x500 (2 um -> 1 mm) and `u0` divided by
+    /// the same factor, which keeps `beta ~ mu * Cox * W/L` (and
+    /// hence the bias current) at the demo value while `Cox * W * L`
+    /// — and therefore every charge Jacobian entry at the 10 MHz
+    /// test period — scales x500 into visibility for `fd_worst`.
+    /// Node order is vdd, in, out.
+    fn charge_bsim_circuit() -> Circuit {
+        let card = match icstudio_models::DeviceModelPackage::open_demo_bsim4().device("nmos") {
+            Some(icstudio_models::DeviceModel::Bsim4(card)) => *card,
+            other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
+        };
+        let mut card = card;
+        card.width = 1.0e-3;
+        card.u0 = 0.8;
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", vdd, ground, 1.8);
+        circuit.voltage_waveform(
+            "VIN",
+            input,
+            ground,
+            Waveform::Sine {
+                offset: 0.9,
+                amplitude: 0.1,
+                frequency: 1.0e7,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("RD", vdd, output, 10_000.0);
+        circuit.bsim4_mosfet("M1", output, input, ground, ground, card);
+        circuit
+    }
+
+    /// Deterministic evaluation point for the charge Jacobian
+    /// checks: DC node coefficients `dc_nodes` (node order of the
+    /// builders above), 0.01-scale harmonic coefficients and
+    /// 2e-4-scale branch coefficients, as in
+    /// `mosfet_jacobian_matches_finite_differences`. Every sample
+    /// stays in strong-inversion saturation (overdrive ~0.5-0.6 V,
+    /// all samples at least ~0.25 V from the threshold kink and from
+    /// the triode boundary), where both charge models are smooth.
+    fn charge_eval_point(context: &HbContext, dc_nodes: [f64; 3]) -> Vec<f64> {
+        let harmonics = 2;
+        let n = context.unknowns;
+        let mut x = vec![0.0; HbContext::blocks(harmonics) * n];
+        for block in 0..HbContext::blocks(harmonics) {
+            for (unknown, slot) in x[block * n..(block + 1) * n].iter_mut().enumerate() {
+                let index = block * n + unknown;
+                *slot = if unknown < context.voltage_unknowns {
+                    if block == 0 {
+                        dc_nodes.get(unknown).copied().unwrap_or(0.0)
+                    } else {
+                        0.01 * (1.7 * index as f64 + 0.3).sin()
+                    }
+                } else {
+                    2.0e-4 * (0.9 * index as f64).cos()
+                };
+            }
+        }
+        x
+    }
+
+    #[test]
+    fn charge_level1_jacobian_matches_finite_differences() {
+        // G0 extension (phase 2): the full HB Jacobian — conduction
+        // plus `jk w0 * DFT * diag(dQ/dV) * IDFT` charge blocks,
+        // with the PMOS `forward_frame` mirror — against central
+        // finite differences of the HB residual, at the same
+        // `1e-6` relative band as the conduction-only checks.
+        // Band derivation: the Level-1 capacitance matrix is the
+        // models crate's central FD of the charge functions
+        // (step `1e-6 * max(|bias|, 0.1)`), and `fd_worst`
+        // perturbs harmonic coefficients by
+        // `1e-6 * max(|x|, 0.1)`; at this smooth (saturation,
+        // away-from-kink) evaluation point both are
+        // `O(h^2)`-accurate approximations of the same analytic
+        // derivative with rounding amplified by only `1/h ~ 1e6`
+        // against charge/displacement scales that are O(1) in the
+        // `|diff| / (1 + |fd|)` metric, so the conduction-only
+        // `1e-6` band carries over. The printed worst values
+        // record the actual margin.
+        for pmos in [false, true] {
+            let circuit = charge_mosfet_circuit(pmos);
+            let options = HbOptions {
+                period: 1.0e-7,
+                harmonics: 2,
+                ..HbOptions::default()
+            };
+            let context = circuit.hb_context(&options).unwrap();
+            assert!(context.has_charge, "fixture must be charge-bearing");
+            let dc_nodes = if pmos {
+                [1.8, 0.8, 0.9]
+            } else {
+                [1.8, 1.0, 1.6]
+            };
+            let x = charge_eval_point(&context, dc_nodes);
+            let (worst_rel, worst_abs) = fd_worst(&circuit, &context, &x, 2);
+            println!(
+                "hb charge level1 (pmos={pmos}) jacobian fd: worst_rel = {worst_rel:e}, worst_abs = {worst_abs:e}"
+            );
+            assert!(
+                worst_rel < 1e-6,
+                "pmos={pmos} worst relative diff {worst_rel:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn charge_bsim_jacobian_matches_finite_differences() {
+        // G0 extension (phase 2) for the BSIM4 subset. This circuit's
+        // HB Jacobian charge blocks are central finite differences
+        // of the card charge evaluator over terminal voltages
+        // (step `1e-6 * max(|V_term|, 0.1)`), and its conduction
+        // derivatives are the card's own central FDs, so the
+        // comparison against `fd_worst`'s central FD of the residual
+        // is FD-against-FD. Band derivation: at the smooth
+        // strong-inversion evaluation point (Vgs ~0.9 V against
+        // Vth ~0.4 V, Vds ~1.6 V; no sample crosses the subset's
+        // charge threshold kink at Vgs = Vth, and no conduction
+        // region boundary) both FDs approximate the same analytic
+        // derivatives with `O(h^2)` truncation at `h ~ 1e-6` and
+        // rounding amplified by `1/h ~ 1e6` on O(1)-scale currents/
+        // charges — the same error budget as the Level-1 charge
+        // check, so the asserted band is again `1e-6`. The printed
+        // worst value records the actual margin; if a future card
+        // change forces a wider band it must be derived here, not
+        // silently widened.
+        let circuit = charge_bsim_circuit();
+        let options = HbOptions {
+            period: 1.0e-7,
+            harmonics: 2,
+            ..HbOptions::default()
+        };
+        let context = circuit.hb_context(&options).unwrap();
+        assert!(context.has_charge, "fixture must be charge-bearing");
+        let x = charge_eval_point(&context, [1.8, 0.9, 1.6]);
+        let (worst_rel, worst_abs) = fd_worst(&circuit, &context, &x, 2);
+        println!(
+            "hb charge bsim jacobian fd: worst_rel = {worst_rel:e}, worst_abs = {worst_abs:e}"
+        );
+        assert!(worst_rel < 1e-6, "worst relative diff {worst_rel:e}");
+    }
+
+    #[test]
+    fn displacement_harmonics_conserve_charge_and_have_zero_dc() {
+        // Conservation identities of the Q-sampling conversion, on a
+        // real Level-1 fixture (demo capacitances, micron geometry):
+        // per-sample `sum Q == 0` must give DC displacement exactly
+        // zero and `sum_terminals I^disp_k == 0` for every block k.
+        // Tolerances are relative to the largest displacement entry
+        // (rounding in the model telescoping sum and the DFT);
+        // the DC block is asserted exactly zero because the
+        // displacement operator annihilates it by construction.
+        let model = crate::MosfetModel::nmos(0.4, 2.0e-4).with_demo_capacitances();
+        let harmonics = 3;
+        let samples = 3 * (2 * harmonics + 1);
+        let tables = DftTables::new(samples, harmonics);
+        let omega0 = 2.0 * std::f64::consts::PI / 1.0e-3;
+        let mut charge_samples: Vec<[f64; 4]> = Vec::with_capacity(samples);
+        let mut q_scale = 0.0f64;
+        let mut worst_q_sum = 0.0f64;
+        for m in 0..samples {
+            let theta = 2.0 * std::f64::consts::PI * m as f64 / samples as f64;
+            let vd = 1.2 + 0.25 * theta.sin();
+            let vg = 0.9 + 0.3 * (2.0 * theta + 0.4).sin();
+            let vs = 0.05 + 0.02 * theta.cos();
+            let vb = 0.1 * (theta + 1.0).cos();
+            let charges = model.terminal_charges_at_temperature(
+                vg - vs,
+                vd - vs,
+                vb - vs,
+                10.0e-6,
+                1.0e-6,
+                icstudio_models::NOMINAL_TEMPERATURE_K,
+            );
+            let physical = physical_charges(&charges, 1.0);
+            q_scale = q_scale.max(physical.iter().map(|q| q.abs()).fold(0.0, f64::max));
+            worst_q_sum = worst_q_sum.max(physical.iter().sum::<f64>().abs());
+            charge_samples.push(physical);
+        }
+        println!("charge conservation: worst |sum Q| = {worst_q_sum:e} at q_scale = {q_scale:e}");
+        assert!(q_scale > 0.0, "fixture charges must be nonzero");
+        assert!(
+            worst_q_sum <= 1e-12 * q_scale,
+            "per-sample charge sum {worst_q_sum:e} over 1e-12 * {q_scale:e}"
+        );
+
+        let displacement = hb_displacement_harmonics(&charge_samples, harmonics, omega0, &tables);
+        assert_eq!(displacement.len(), 2 * harmonics + 1);
+        for (terminal, value) in displacement[0].iter().enumerate() {
+            assert_eq!(
+                *value, 0.0,
+                "DC displacement terminal {terminal} must be exactly 0"
+            );
+        }
+        let scale = displacement
+            .iter()
+            .flatten()
+            .map(|v| v.abs())
+            .fold(0.0, f64::max);
+        let mut worst_sum = 0.0f64;
+        for entries in displacement.iter() {
+            worst_sum = worst_sum.max(entries.iter().sum::<f64>().abs());
+        }
+        println!(
+            "displacement conservation: worst |sum I^disp_k| = {worst_sum:e} at scale = {scale:e}"
+        );
+        assert!(scale > 0.0, "fixture displacement must be nonzero");
+        assert!(
+            worst_sum <= 1e-12 * scale,
+            "terminal displacement sum {worst_sum:e} over 1e-12 * {scale:e}"
+        );
     }
 }
