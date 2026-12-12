@@ -47,10 +47,11 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   pss: --period S --time-step S\n\
+\x20   pss-auto: --period S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1036,7 +1037,7 @@ fn commit_manager_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto ...`
 ///
 /// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
 /// netlist file, for example the PEX back-annotated `backannotated.spice`) is
@@ -1114,7 +1115,8 @@ fn commit_manager_mutation(
 ///
 /// Analysis parameters: `--source/--start/--stop/--step` (dc; `--source`
 /// accepts either the schematic instance name or the netlisted name),
-/// `--stop-time/--time-step` (tran), `--period/--time-step` (pss),
+/// `--stop-time/--time-step` (tran), `--period/--time-step` (pss and
+/// pss-auto; for pss-auto `--period` is the initial period guess),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1123,9 +1125,10 @@ fn commit_manager_mutation(
 /// shared spice shooting solver (fixed-step backward-Euler period map,
 /// residual-verified, no adaptive stepping) solves for the discrete
 /// periodic solution over the supplied `--period`/`--time-step`, which are
-/// required iff the analysis is `pss` and are validated here (finite and
-/// positive, named usage errors echoing the input) before any schematic
-/// is loaded or any run starts. Passing `--period` (or `--time-step`) with
+/// required iff the analysis is `pss` (or `pss-auto`, below) and are
+/// validated here (finite and positive, named usage errors echoing the
+/// input) before any schematic is loaded or any run starts. Passing
+/// `--period` (or `--time-step`) with
 /// any other analysis instead leaves the flag unconsumed, so it is
 /// rejected as an unexpected argument by the same `require_empty` check
 /// that rejects tran-only flags (for example `--time-step`) with `op`
@@ -1146,10 +1149,50 @@ fn commit_manager_mutation(
 /// PSS runs, and a persisted PSS run's manifest is `analysis == "pss"`.
 /// Autonomous circuits (no periodic source, needing a period plus a phase
 /// condition), PWL and damped-sine sources, single-shot pulses, and
-/// Verilog-A elements are not reinterpreted here -- the spice period
-/// detection rejects each by name at run time, as does a `--period` that
-/// is not an integer multiple of a source fundamental or of
-/// `--time-step`.
+/// Verilog-A elements are not reinterpreted by driven `pss` -- the spice
+/// period detection rejects each by name at run time, as does a
+/// `--period` that is not an integer multiple of a source fundamental or
+/// of `--time-step`.
+///
+/// PSS-AUTO (`--analysis pss-auto`) is bounded autonomous periodic
+/// steady state for free-running oscillators (no periodic source): the
+/// shared spice shooting solver solves over `(state, period)`, so the
+/// *solved* period -- not the `--period` initial guess -- is reported
+/// in the `pss` summary block. `--period`/`--time-step` are required
+/// iff the analysis is `pss-auto` (the same `required_positive_number`
+/// validation as driven `pss`: missing, unparseable, non-finite, or
+/// `<= 0` values are named usage errors echoing the flag and input,
+/// before any schematic is loaded or run starts), and the fixed step
+/// count is `steps_per_period = round(period / time_step)` as `u32`,
+/// where `round` is `f64::round` (half away from zero). The raw ratio
+/// `period / time_step` must be finite and `>= 2` -- the core validation
+/// requires at least two steps per period -- and the rounded count must
+/// fit in `u32`; a ratio `< 2`, a non-finite ratio, or a rounded count
+/// above `u32::MAX` is a named usage error echoing both values, before
+/// any run. Passing `--period` (or `--time-step`, which remains shared
+/// with `tran`/`pss`) with any other analysis leaves the flag
+/// unconsumed, so `require_empty` rejects it as an unexpected argument,
+/// exactly as for driven `pss`. A stored-schematic PSS-AUTO run is
+/// built through `SimulationRequest::pss_autonomous(...)` chained with
+/// the same setters as driven `pss` (model and structural device
+/// packages, persist, solver, adaptive flag, temperature);
+/// the `--param` flattened and `--netlist` paths thread
+/// `Analysis::PssAutonomous` through the unified netlist entry at the
+/// same hardcoded `Moderate` accuracy. `--adaptive` with `pss-auto` is
+/// rejected by the existing tran-only guard
+/// (`adaptive is only supported for tran analysis`) before any run.
+/// There is no phase-condition (or shooting-budget) knob on this
+/// surface: the phase condition is internal to the spice solver, its
+/// defaults apply, and a persisted PSS-AUTO run's manifest is
+/// `analysis == "pss-auto"`. Bounded scope: a circuit with a periodic
+/// source (for example a driven sine) is rejected by name at run time
+/// (`periodic source ... use driven PSS`) -- use driven `pss` for such
+/// circuits; a lossless LC tank, whose family of orbits cannot satisfy
+/// the discrete shooting equations, fails by name inside the spice
+/// budget (singular / non-convergence naming the residual), never as a
+/// success; a one-shot kick pulse is allowed only as a seed
+/// perturbation already finished before the shooting window, exactly as
+/// the spice layer defines it.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1319,6 +1362,14 @@ fn simulate_command(
             period: required_positive_number(args, "--period")?,
             time_step: required_positive_number(args, "--time-step")?,
         },
+        "pss-auto" => {
+            let period = required_positive_number(args, "--period")?;
+            let time_step = required_positive_number(args, "--time-step")?;
+            icstudio_spice::Analysis::PssAutonomous {
+                initial_period: period,
+                steps_per_period: pss_autonomous_steps_per_period(period, time_step)?,
+            }
+        }
         "ac" => icstudio_spice::Analysis::Ac {
             start_frequency: required_number(args, "--start-frequency")?,
             stop_frequency: required_number(args, "--stop-frequency")?,
@@ -1353,7 +1404,7 @@ fn simulate_command(
         }
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', or 'pss'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', or 'pss-auto'"
             )));
         }
     };
@@ -1404,14 +1455,16 @@ fn simulate_command(
             )
         }
         (Some(name), None, None) => {
-            // PSS goes through the `SimulationRequest::pss` builder with
-            // the same chaining setters applied afterwards (the builder's
-            // defaults are overwritten by every field the struct-literal
-            // arm sets, so the request -- and its run id -- is the one the
-            // literal would build); every other analysis keeps the literal
-            // byte-identically. `run_simulation_with_device_package`
-            // below hardcodes `Moderate` exactly as the tran arm does, and
-            // `run_bound` threads that accuracy into every PSS inner solve.
+            // PSS goes through the `SimulationRequest::pss` builder and
+            // PSS-AUTO through `SimulationRequest::pss_autonomous`, each
+            // with the same chaining setters applied afterwards (the
+            // builders' defaults are overwritten by every field the
+            // struct-literal arm sets, so the request -- and its run id
+            // -- is the one the literal would build); every other
+            // analysis keeps the literal byte-identically.
+            // `run_simulation_with_device_package` below hardcodes
+            // `Moderate` exactly as the tran arm does, and `run_bound`
+            // threads that accuracy into every PSS inner solve.
             let request = match analysis {
                 icstudio_spice::Analysis::Pss { period, time_step } => {
                     icstudio_spice::SimulationRequest::pss(name.clone(), period, time_step)
@@ -1422,6 +1475,20 @@ fn simulate_command(
                         .with_adaptive(adaptive)
                         .with_temperature_k(temperature_k)
                 }
+                icstudio_spice::Analysis::PssAutonomous {
+                    initial_period,
+                    steps_per_period,
+                } => icstudio_spice::SimulationRequest::pss_autonomous(
+                    name.clone(),
+                    initial_period,
+                    steps_per_period,
+                )
+                .with_device_package(device_package_binding.clone())
+                .with_model_package(package)
+                .with_persist(persist)
+                .with_solver(solver)
+                .with_adaptive(adaptive)
+                .with_temperature_k(temperature_k),
                 other => icstudio_spice::SimulationRequest {
                     schematic_name: name.clone(),
                     analysis: other,
@@ -13273,10 +13340,11 @@ fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> 
     Ok(value)
 }
 
-/// A finite, strictly positive numeric option value (PSS `--period` /
-/// `--time-step`): the `required_number` wording for a missing, unparseable,
-/// or non-finite value, plus a named usage error echoing the input for a
-/// zero or negative one -- all before any schematic is loaded or run starts.
+/// A finite, strictly positive numeric option value (PSS/PSS-AUTO
+/// `--period` / `--time-step`): the `required_number` wording for a
+/// missing, unparseable, or non-finite value, plus a named usage error
+/// echoing the input for a zero or negative one -- all before any
+/// schematic is loaded or run starts.
 fn required_positive_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> {
     let text =
         take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
@@ -13294,6 +13362,36 @@ fn required_positive_number(args: &mut Vec<String>, name: &str) -> Result<f64, C
         )));
     }
     Ok(value)
+}
+
+/// The fixed step count per period for `--analysis pss-auto`:
+/// `round(period / time_step)` as `u32`, where `round` is `f64::round`
+/// (half away from zero). The raw ratio must be finite and `>= 2` -- the
+/// core autonomous-PSS validation requires at least two steps per
+/// period, so a ratio below 2 is rejected here by name even when it
+/// would round to 2 -- and the rounded count must fit in `u32`. A
+/// ratio `< 2`, a non-finite ratio, or a rounded count above
+/// `u32::MAX` is a named usage error echoing both `--period` and
+/// `--time-step` values (and the ratio), before any run starts.
+/// `period`/`time_step` themselves have already passed
+/// [`required_positive_number`], so each is finite and positive.
+fn pss_autonomous_steps_per_period(period: f64, time_step: f64) -> Result<u32, CliError> {
+    let ratio = period / time_step;
+    if !ratio.is_finite() || ratio < 2.0 {
+        return Err(usage(format!(
+            "simulate --analysis pss-auto requires a finite --period/--time-step ratio >= 2 (at least 2 steps per period), found --period '{period}' and --time-step '{time_step}' (ratio {ratio})"
+        )));
+    }
+    let rounded = ratio.round();
+    if rounded > f64::from(u32::MAX) {
+        return Err(usage(format!(
+            "simulate --analysis pss-auto requires --period/--time-step of at most {} steps per period, found --period '{period}' and --time-step '{time_step}' (ratio {ratio})",
+            u32::MAX
+        )));
+    }
+    // `ratio >= 2` implies `rounded >= 2`, so the cast cannot truncate
+    // below the core minimum and cannot overflow `u32`.
+    Ok(rounded as u32)
 }
 
 /// A non-negative integer option value.
@@ -13497,8 +13595,9 @@ mod tests {
         }
         // The simulate entry documents its analyses, DC source and transfer curve.
         for text in [
-            "--analysis op|dc|tran|ac|noise|pss",
+            "--analysis op|dc|tran|ac|noise|pss|pss-auto",
             "pss: --period S --time-step S",
+            "pss-auto: --period S --time-step S",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -14615,6 +14714,132 @@ mod tests {
         directory
     }
 
+    /// A project root holding a stored three-inverter ring-oscillator
+    /// schematic (the `icstudio-spice` PSS-AUTO fixture shape): a 1.8 V
+    /// rail, three CMOS inverters closed into a loop with 10 pF loads,
+    /// and a one-shot current kick that breaks the symmetric metastable
+    /// point. Schematic mode is used for the PSS-AUTO tests because the
+    /// stored-schematic builder can express the ring directly (as the
+    /// spice tests do), so no netlist-mode substitute is needed; the
+    /// kick is a single-shot pulse finished before the shooting window,
+    /// which the core autonomous entry allows.
+    fn pss_auto_ring_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pss-auto-ring-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pss-auto-ring-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let mut schematic = Schematic::new("ring")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap();
+        let nodes = ["n1", "n2", "n3"];
+        for index in 0..3 {
+            let input = nodes[index];
+            let output = nodes[(index + 1) % 3];
+            schematic = schematic
+                .with_instance(
+                    Instance::primitive(
+                        format!("MN{index}"),
+                        DeviceKind::Mosfet,
+                        nets(&[output, input, "0", "0"]),
+                        "nmos",
+                    )
+                    .unwrap()
+                    .with_parameter("w", "1u")
+                    .unwrap()
+                    .with_parameter("l", "0.15u")
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        format!("MP{index}"),
+                        DeviceKind::Mosfet,
+                        nets(&[output, input, "vdd", "vdd"]),
+                        "pmos",
+                    )
+                    .unwrap()
+                    .with_parameter("w", "2u")
+                    .unwrap()
+                    .with_parameter("l", "0.15u")
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        format!("CL{index}"),
+                        DeviceKind::Capacitor,
+                        nets(&[output, "0"]),
+                        "10p",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        schematic = schematic
+            .with_instance(
+                Instance::primitive("KICK", DeviceKind::CurrentSource, nets(&["n1", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "pulse:0,100u,0,0,2n,0")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &schematic).expect("save schematic");
+        directory
+    }
+
+    /// Linearly interpolated upward crossings of `level` (the
+    /// modules.rs / spice PSS-AUTO ring-estimate machinery).
+    fn pss_auto_rising_crossings(times: &[f64], values: &[f64], level: f64) -> Vec<f64> {
+        let mut crossings = Vec::new();
+        for index in 1..values.len() {
+            if values[index - 1] < level && values[index] >= level {
+                let span = values[index] - values[index - 1];
+                let fraction = if span > 0.0 {
+                    (level - values[index - 1]) / span
+                } else {
+                    0.0
+                };
+                crossings.push(times[index - 1] + fraction * (times[index] - times[index - 1]));
+            }
+        }
+        crossings
+    }
+
+    /// Settled crossing-estimated period of the stored ring schematic,
+    /// computed in-test from a fine fixed-step transient on the loaded
+    /// circuit (2 ps step to 200 ns, last upward crossings of `n1` at
+    /// half-rail 0.9 V), mirroring the spice PSS-AUTO test.
+    fn pss_auto_ring_crossing_estimate(root: &Path) -> f64 {
+        let circuit = icstudio_spice::load_circuit(
+            root,
+            "ring",
+            icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+            icstudio_spice::DEFAULT_MODEL_PACKAGE,
+        )
+        .expect("load ring circuit");
+        let tran = circuit.transient(2.0e-12, 2.0e-7).expect("ring transient");
+        let crossings = pss_auto_rising_crossings(&tran.times, tran.trace("n1").unwrap(), 0.9);
+        assert!(crossings.len() >= 3, "schematic ring does not oscillate");
+        let tail = &crossings[crossings.len() - 4..];
+        (tail.last().unwrap() - tail.first().unwrap()) / (tail.len() - 1) as f64
+    }
+
     /// The `last` value of one named sweep signal in a summary.
     fn signal_last(parsed: &icstudio_platform::json::JsonValue, name: &str) -> f64 {
         parsed
@@ -15458,6 +15683,289 @@ mod tests {
         assert!(err.contains("--period"), "{err}");
 
         // No rejected invocation started a run: nothing was persisted.
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_auto_ring_oscillator_prints_solved_period_and_persists() {
+        let root = pss_auto_ring_project();
+        let path = root.to_string_lossy().to_string();
+        // Crossing estimate computed in-test (see
+        // `pss_auto_ring_crossing_estimate`); 200 steps per period at
+        // the estimate is the spice fixture's resolution.
+        let estimated = pss_auto_ring_crossing_estimate(&root);
+        let time_step = estimated / 200.0;
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pss-auto",
+            "--period",
+            &format!("{estimated:e}"),
+            "--time-step",
+            &format!("{time_step:e}"),
+        ];
+        let (status, out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pss-auto")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert!(run_id.starts_with("ring-pss-auto-"), "{run_id}");
+        assert_eq!(
+            parsed
+                .get("accuracy")
+                .and_then(|value| value.get("mode"))
+                .and_then(|value| value.as_str()),
+            Some("moderate")
+        );
+        // The PSS block carries the *solved* period; backward Euler is
+        // first order, so (as in the spice tests) the solved period is
+        // asserted inside a 20% band around the crossing estimate, not
+        // against a closed form.
+        let pss = parsed.get("pss").expect("pss block");
+        let period = pss
+            .get("period")
+            .and_then(|value| value.as_f64())
+            .expect("pss period");
+        assert!(
+            ((period - estimated) / estimated).abs() < 0.2,
+            "solved period {period} vs crossing estimate {estimated}"
+        );
+        assert_ne!(period, estimated, "reported period is the solved period");
+        let evaluations = pss
+            .get("periodEvaluations")
+            .and_then(|value| value.as_i64())
+            .expect("periodEvaluations");
+        assert!(
+            evaluations > 0 && evaluations <= 1_000,
+            "periodEvaluations {evaluations}"
+        );
+        let residual = pss
+            .get("residualRatio")
+            .and_then(|value| value.as_f64())
+            .expect("residualRatio");
+        assert!(
+            (0.0..=1.0 + 1e-6).contains(&residual),
+            "residualRatio {residual}"
+        );
+
+        // Identical configuration, identical id and text.
+        let (status, again, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again, out);
+
+        // Persistence stores the result set with manifest analysis
+        // `pss-auto`.
+        let mut persist_args: Vec<&str> = base.to_vec();
+        persist_args.push("--persist");
+        let (status, out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        assert_eq!(
+            persisted
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pss-auto manifest");
+        assert_eq!(stored.manifest().analysis, "pss-auto");
+        assert_eq!(stored.manifest().run_id, run_id);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_auto_steps_round_half_away_from_zero_and_require_two() {
+        // The exact CLI rule: steps = round(period / time_step) with
+        // `f64::round` (half away from zero), raw ratio must be >= 2.
+        assert_eq!(pss_autonomous_steps_per_period(1e-3, 5e-6).unwrap(), 200);
+        assert_eq!(pss_autonomous_steps_per_period(5.0, 2.0).unwrap(), 3);
+        // Ratio 1.5 would round to 2, but the raw ratio is < 2: the
+        // core requires at least 2 steps, rejected here by name.
+        let error = pss_autonomous_steps_per_period(3.0, 2.0).unwrap_err();
+        let text = format!("{error:?}");
+        assert!(text.contains("--period '3'"), "{text}");
+        assert!(text.contains("--time-step '2'"), "{text}");
+        assert!(text.contains("ratio >= 2"), "{text}");
+        // Ratio above `u32::MAX`, and a non-finite ratio by overflow.
+        let error = pss_autonomous_steps_per_period(1.0, 1e-12).unwrap_err();
+        let text = format!("{error:?}");
+        assert!(text.contains("--period '1'"), "{text}");
+        assert!(text.contains("--time-step '0.000000000001'"), "{text}");
+        assert!(text.contains(&format!("at most {}", u32::MAX)), "{text}");
+        let error = pss_autonomous_steps_per_period(1e308, 1e-308).unwrap_err();
+        let text = format!("{error:?}");
+        assert!(text.contains("ratio >= 2"), "{text}");
+        assert!(text.contains("inf"), "{text}");
+    }
+
+    #[test]
+    fn simulate_pss_auto_rejects_missing_invalid_ratio_and_adaptive_before_any_run() {
+        let root = pss_auto_ring_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pss-auto",
+        ];
+
+        // Missing `--period` names the missing flag; with `--period`
+        // given, a missing `--time-step` names that flag instead.
+        let (status, out, err) = run_capture(&base);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --period"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "8e-9"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --time-step"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Present-but-invalid `--period` values (zero, negative,
+        // unparseable, non-finite) are named usage errors echoing the
+        // value, before loading or running.
+        for value in ["0", "-1", "abc", "inf"] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--period", value, "--time-step", "4e-11"]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--period"), "{value}: {err}");
+            assert!(err.contains(&format!("'{value}'")), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // The same validation applies to `--time-step`.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "8e-9", "--time-step", "0"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--time-step"), "{err}");
+        assert!(err.contains("'0'"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Ratio < 2: named usage error echoing both values, before any
+        // run (the CLI's clearer wording for the core minimum).
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3", "--time-step", "1e-3"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--analysis pss-auto"), "{err}");
+        assert!(err.contains("--period '0.001'"), "{err}");
+        assert!(err.contains("--time-step '0.001'"), "{err}");
+        assert!(err.contains("ratio >= 2"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Ratio above `u32::MAX` steps: same named shape.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1", "--time-step", "1e-12"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--period '1'"), "{err}");
+        assert!(err.contains("--time-step '0.000000000001'"), "{err}");
+        assert!(err.contains(&format!("at most {}", u32::MAX)), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Validation precedes loading: an invalid ratio with an unknown
+        // schematic still reports the ratio, not the schematic.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "missing",
+            "--analysis",
+            "pss-auto",
+            "--period",
+            "1e-3",
+            "--time-step",
+            "1e-3",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("ratio >= 2"), "{err}");
+        assert!(!err.contains("cannot read schematic"), "{err}");
+
+        // `--adaptive` keeps its tran-only rejection for `pss-auto`,
+        // with the same wording driven `pss` gets.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "8e-9", "--time-step", "4e-11", "--adaptive"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("adaptive is only supported for tran"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // `--period` with another analysis mirrors the driven-pss
+        // precedent: left unconsumed, it is an unexpected argument
+        // (`--time-step` is likewise only consumed by tran/pss/pss-auto).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "op",
+            "--period",
+            "8e-9",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments"), "{err}");
+        assert!(err.contains("--period"), "{err}");
+
+        // No rejected invocation started a run: nothing was persisted.
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_auto_rejects_driven_sine_circuit_by_name() {
+        // The driven sine RC fixture through autonomous PSS: the core
+        // rejects periodic sources by name and points at driven PSS.
+        let root = pss_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "pss-auto",
+            "--period",
+            "1e-3",
+            "--time-step",
+            "5e-6",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("periodic source"), "{err}");
+        assert!(err.contains("driven PSS"), "{err}");
         assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
     }
