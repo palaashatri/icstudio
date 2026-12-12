@@ -165,15 +165,26 @@
 //! (including `ANY` or other tokens; only the router-direction helpers
 //! below map `HORIZONTAL`/`VERTICAL` and drop the rest), `WIDTH` and
 //! `SPACING` micrometres, and the first `PITCH` value in micrometres —
-//! with `None` wherever the source declared no such statement. This is
-//! preservation only: the canonical `icstudio-pdk` side gains the same
-//! fields (populated from this view by its `from_lef_technology`
-//! bridge), but nothing consumes them yet — the router still refines its
-//! stack by reading this [`LefLibrary`] directly through
+//! with `None` wherever the source declared no such statement. The
+//! canonical `icstudio-pdk` side gains the same fields (populated
+//! from this view by its `from_lef_technology` bridge), and those
+//! canonical fields are now consumed for router stack attributes
+//! by the CLI `layout route` refinement -- placed in the CLI crate
+//! because `icstudio-pdk` depends on this crate, so this crate
+//! cannot import the canonical type, while the CLI depends on
+//! both. Precedence there is: attached-LEF refinement first (this
+//! [`LefLibrary`] read directly through
 //! `preferred_directions_for_stack`/`widths_for_stack`/
-//! `clearances_for_stack` (via `TechnologyStore`-opened LEF), not through
-//! a canonical PDK `Technology`. Consuming the canonical fields in the
-//! router is a later slice.
+//! `clearances_for_stack` via `TechnologyStore`-opened LEF,
+//! byte-identical to before, CUT-derived via sizes included),
+//! then attached-canonical refinement (directions/widths/
+//! clearances from the canonical technology, via sizes left
+//! synthesized because the canonical type carries no CUT
+//! geometry, `pitch_um` unconsumed on either path -- the router
+//! consumes no pitch), then the legacy synthesized stack. MCP and
+//! GUI route parity on the canonical fields remains a follow-up
+//! non-consumer; the GUI LSW already consumes layer purposes from
+//! this local mirror view, unchanged.
 //!
 //! An attached technology can also refine an existing router stack without
 //! replacing it: [`LefLibrary::preferred_directions_for_stack`],

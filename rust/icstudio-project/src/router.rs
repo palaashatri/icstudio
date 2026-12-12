@@ -56,6 +56,14 @@
 //!   keeps single-layer behaviour unchanged.
 //! - A via resets the travel direction, so the step after a via is not a
 //!   bend.
+//! - Per-layer overrides on the stack are surface-supplied
+//!   refinements only: a surface may derive them from an attached
+//!   LEF library (directions, widths, clearances and CUT-derived
+//!   via sizes) or, when no LEF is attached, from a canonical PDK
+//!   technology (directions, widths and clearances; via sizes stay
+//!   synthesized and pitch is not consumed). The router core here
+//!   consumes only the resulting `RoutingLayer`/`ViaSpec` values
+//!   and is unchanged by either source.
 //!
 //! # Determinism
 //!
