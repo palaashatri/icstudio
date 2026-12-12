@@ -3,6 +3,7 @@
 //! `project` reads the shared on-disk project model read-only; `workbench` is a
 //! gpui-kit presentation layer. Neither owns authoritative engineering state.
 
+pub mod console_log;
 pub mod cross_probe;
 pub mod design_system;
 pub mod draw_list;

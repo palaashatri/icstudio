@@ -6,6 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::console_log::{
+    ConsoleLogEntry, ConsoleLogRecord, ConsoleLogStore, serialize_entries as console_log_serialize,
+};
 use crate::markers::{
     Marker, MarkerAnchor, MarkerDb, MarkerFilter, MarkerGeometry, MarkerId, MarkerSource,
     RunProvenance, Severity,
@@ -4000,6 +4003,137 @@ fn record_simulate_history(
     Ok(())
 }
 
+/// Maximum entries shown by the Session log panel readout: the same
+/// 16-entry GUI display cap as the experiment History readout (see
+/// [`MAX_SIMULATE_HISTORY_ENTRIES`]), with the exact
+/// `showing last 16 of N entries` note when the cap cuts entries.
+const MAX_CONSOLE_LOG_PANEL_ENTRIES: usize = 16;
+
+/// Maximum chars kept of one session-log `summary`
+/// ([`Workbench::record_console_action`]): the summary is one line
+/// by construction -- control characters (including newlines) become
+/// spaces, the text is trimmed, and anything past 200 chars is cut
+/// (no ellipsis: the bound is exact). A summary is a human-readable
+/// outcome token (a run id, an error message, a readout line), never
+/// a payload, so 200 chars is generous headroom.
+const MAX_CONSOLE_SUMMARY_CHARS: usize = 200;
+
+/// Maximum chars kept of one field text inside a session-log
+/// `params` value ([`console_params_json`]): each typed field
+/// contributes at most this much (control characters become spaces,
+/// then trim, then cut), so a params object built from a handful of
+/// fields stays far under the store's 64 KiB entry cap
+/// (`MAX_CONSOLE_LOG_ENTRY_BYTES` in `crate::console_log`) -- the
+/// store cap remains the named backstop for a caller that builds a
+/// large params object itself.
+const MAX_CONSOLE_PARAM_TEXT_CHARS: usize = 256;
+
+/// Last refreshed Session log panel readout
+/// (`Workbench::refresh_console_log`): the most recent
+/// [`MAX_CONSOLE_LOG_PANEL_ENTRIES`] entries (see
+/// [`console_log_readout`]) plus the exact total.
+///
+/// Session-only UI state on the workbench: never persisted, and the
+/// experiment History/other readouts are never touched by a Refresh.
+/// A failed Refresh (a corrupt or unreadable log) keeps the previous
+/// readout untouched, mirroring the History readout's guard; only a
+/// successful read replaces it. Between refreshes, a newly recorded
+/// action extends a present readout incrementally (see
+/// [`Workbench::record_console_action`]).
+#[derive(Debug, Clone, PartialEq)]
+struct ConsoleLogReadout {
+    /// `(seq, rendered line)` in log order for the shown entries:
+    /// `seq` renders the element id (`inspector-console-log-<seq>`)
+    /// and `line` is `#<seq> <kind> <outcome> <summary>` (see
+    /// [`console_log_line`]).
+    lines: Vec<(String, String)>,
+    /// Exact number of log entries, including any beyond the cap.
+    total: usize,
+}
+
+/// Builds the Session log readout from every entry of the log (in
+/// log order): keeps the most recent
+/// [`MAX_CONSOLE_LOG_PANEL_ENTRIES`] entries with the exact `total`
+/// riding along for the truncation note -- the
+/// [`simulate_history_readout`] shape, minus its schematic filter
+/// (the session log is project-wide, not per-schematic).
+fn console_log_readout(entries: &[ConsoleLogEntry]) -> ConsoleLogReadout {
+    let total = entries.len();
+    let start = total.saturating_sub(MAX_CONSOLE_LOG_PANEL_ENTRIES);
+    let lines = entries[start..]
+        .iter()
+        .map(|entry| (entry.seq.to_string(), console_log_line(entry)))
+        .collect();
+    ConsoleLogReadout { lines, total }
+}
+
+/// One rendered Session log line: `#<seq> <kind> <outcome> <summary>`
+/// (the summary omitted entirely when empty, so the line never
+/// trails a space).
+fn console_log_line(entry: &ConsoleLogEntry) -> String {
+    if entry.summary.is_empty() {
+        format!("#{} {} {}", entry.seq, entry.kind, entry.outcome)
+    } else {
+        format!(
+            "#{} {} {} {}",
+            entry.seq, entry.kind, entry.outcome, entry.summary
+        )
+    }
+}
+
+/// One-line form of a session-log summary: control characters
+/// (newlines included) become spaces, the result is trimmed, and at
+/// most [`MAX_CONSOLE_SUMMARY_CHARS`] chars are kept.
+fn console_summary_text(text: &str) -> String {
+    let one_line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line
+        .trim()
+        .chars()
+        .take(MAX_CONSOLE_SUMMARY_CHARS)
+        .collect()
+}
+
+/// One-line, length-bounded form of one field text contributed to a
+/// session-log `params` value: control characters become spaces,
+/// the result is trimmed, and at most
+/// [`MAX_CONSOLE_PARAM_TEXT_CHARS`] chars are kept.
+fn console_param_text(text: &str) -> String {
+    let one_line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line
+        .trim()
+        .chars()
+        .take(MAX_CONSOLE_PARAM_TEXT_CHARS)
+        .collect()
+}
+
+/// Builds the bounded `params` JSON object string handed to
+/// [`Workbench::record_console_action`] from `(key, field text)`
+/// pairs the caller has already read: each text passes through
+/// [`console_param_text`], keys are the callers' static ASCII names,
+/// and the result is one compact JSON object (possibly `{}`).
+/// Keeping params to already-read field texts (never re-reading or
+/// re-parsing a field to build them) is the callers' contract; the
+/// store's entry cap is the backstop.
+fn console_params_json(pairs: &[(&str, &str)]) -> String {
+    let members: Vec<String> = pairs
+        .iter()
+        .map(|(key, text)| {
+            format!(
+                "\"{}\":\"{}\"",
+                icstudio_platform::json::escape(key),
+                icstudio_platform::json::escape(&console_param_text(text))
+            )
+        })
+        .collect();
+    format!("{{{}}}", members.join(","))
+}
+
 /// Runs one simulation with run-only parameter `overrides` applied to the
 /// current session copy of a stored schematic, mirroring the CLI/MCP
 /// overridden path (`overridden_flattened` in `icstudio-cli`, the
@@ -7652,6 +7786,32 @@ pub struct Workbench {
     multi_error: Option<String>,
     /// Last schematic or layout edit failure, shown in the inspector.
     last_error: Option<String>,
+    /// GUI session-log (phase 1) in-memory mirror
+    /// (`Workbench::record_console_action`): every entry recorded
+    /// this session, replaced wholesale by a successful
+    /// `refresh_console_log` read of the on-disk log. It is the
+    /// panel/export source when no project root is open
+    /// (ephemeral actions never touch disk), and the seq source for
+    /// those ephemeral entries. GUI session state only: never
+    /// persisted to the workspace file.
+    console_log_memory: Vec<ConsoleLogEntry>,
+    /// Last refreshed Session log panel readout (see
+    /// [`ConsoleLogReadout`]); `None` until the panel's Refresh
+    /// button is clicked. A corrupt-log Refresh keeps it (see
+    /// [`Workbench::refresh_console_log`]).
+    console_log_readout: Option<ConsoleLogReadout>,
+    /// Session log export path entry of the Session log panel,
+    /// created on first render. Typed-but-unsent text is
+    /// session-only UI state.
+    console_log_export_path: Option<Entity<InputState>>,
+    /// Confirmation of the last successful session-log export,
+    /// rendered in the Session log section; cleared by the next
+    /// failed export.
+    console_log_export_confirmation: Option<String>,
+    /// Last session-log export failure, rendered as
+    /// `error: <message>` in the Session log section; cleared by
+    /// the next successful export. Failed exports write nothing.
+    console_log_export_error: Option<String>,
     /// Last cross-probe derived from a canvas selection.
     cross_probe: Option<CrossProbe>,
     /// Docked panel layout of this session.
@@ -8557,6 +8717,11 @@ impl Workbench {
             multi_signature: String::new(),
             multi_error: None,
             last_error: None,
+            console_log_memory: Vec::new(),
+            console_log_readout: None,
+            console_log_export_path: None,
+            console_log_export_confirmation: None,
+            console_log_export_error: None,
             cross_probe: None,
             workspace: Workspace::default_layout(),
             saved_workspaces: BTreeMap::new(),
@@ -13041,6 +13206,25 @@ impl Workbench {
     /// the probed net, which is exactly the existing hiding rule for flight
     /// lines (they paint only while the probed net is held by a group).
     fn route_selected_net(&mut self) -> Result<(), String> {
+        // Session-log params captured before the handler runs (the
+        // probed net is released on success): every exit of this
+        // handler records exactly one `route.net` entry -- here in
+        // the handler, never also at the Route net button site, so a
+        // button click (which re-parses the Routing fields first and
+        // only then calls this handler) still records one entry.
+        let console_net = self.probed_net.clone().unwrap_or_default();
+        let console_cell = self.layout_current_cell().unwrap_or_default();
+        let console_layer = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.active_layer)
+            .map(|(layer, datatype)| format!("{layer}/{datatype}"))
+            .unwrap_or_default();
+        let console_params = console_params_json(&[
+            ("net", &console_net),
+            ("cell", &console_cell),
+            ("layer", &console_layer),
+        ]);
         let prepared = (|| -> Result<(String, String, Vec<LayoutShape>), String> {
             let canvas = self
                 .layout
@@ -13164,10 +13348,18 @@ impl Workbench {
             Ok(prepared) => prepared,
             Err(message) => {
                 self.last_error = Some(message.clone());
+                self.record_console_action("route.net", &console_params, "error", &message);
                 return Err(message);
             }
         };
-        self.commit_layout_operation(LayoutOperation::AddShapes { cell, shapes })?;
+        if let Err(message) =
+            self.commit_layout_operation(LayoutOperation::AddShapes { cell, shapes })
+        {
+            // `commit_layout_operation` already recorded the failure
+            // in `last_error`; the session-log entry records it too.
+            self.record_console_action("route.net", &console_params, "error", &message);
+            return Err(message);
+        }
         // The committed route replaces the net's flight lines: drop the
         // net from its highlight group and as the probed net, which is the
         // existing flight-line hiding rule.
@@ -13177,6 +13369,12 @@ impl Workbench {
         if self.probed_net.as_deref() == Some(net.as_str()) {
             self.probed_net = None;
         }
+        self.record_console_action(
+            "route.net",
+            &console_params,
+            "ok",
+            &format!("routed net '{net}'"),
+        );
         Ok(())
     }
 
@@ -13271,6 +13469,19 @@ impl Workbench {
     /// error is that summary, whose first failed entry names the
     /// first failed net and its router reason.
     fn route_all_nets(&mut self) -> Result<(), String> {
+        // Session-log params captured before the handler runs
+        // (routed nets are released on success): every exit of this
+        // handler records exactly one `route.all` entry -- here in
+        // the handler, never also at the Route all nets button site.
+        let console_cell = self.layout_current_cell().unwrap_or_default();
+        let console_layer = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.active_layer)
+            .map(|(layer, datatype)| format!("{layer}/{datatype}"))
+            .unwrap_or_default();
+        let console_params =
+            console_params_json(&[("cell", &console_cell), ("layer", &console_layer)]);
         let prepared = (|| -> Result<RouteAllPrepared, String> {
             let canvas = self
                 .layout
@@ -13439,10 +13650,18 @@ impl Workbench {
             Ok(prepared) => prepared,
             Err(message) => {
                 self.last_error = Some(message.clone());
+                self.record_console_action("route.all", &console_params, "error", &message);
                 return Err(message);
             }
         };
-        self.commit_layout_operation(LayoutOperation::AddShapes { cell, shapes })?;
+        if let Err(message) =
+            self.commit_layout_operation(LayoutOperation::AddShapes { cell, shapes })
+        {
+            // `commit_layout_operation` already recorded the failure
+            // in `last_error`; the session-log entry records it too.
+            self.record_console_action("route.all", &console_params, "error", &message);
+            return Err(message);
+        }
         // Each routed net's flight lines are replaced by its
         // committed route (the single-net hiding rule, per routed
         // net); failed nets are untouched and keep theirs.
@@ -13457,9 +13676,16 @@ impl Workbench {
         {
             self.probed_net = None;
         }
+        let console_summary = summary.clone();
         if announce {
             self.last_error = Some(summary);
         }
+        // A committed batch is an `ok` entry even when it is partial
+        // (some nets failed or were skipped): the summary line
+        // (`routed X of Y nets ...`, also the `last_error` text when
+        // announced) carries the partial counts; only a handler
+        // error (nothing committed) records `error`.
+        self.record_console_action("route.all", &console_params, "ok", &console_summary);
         Ok(())
     }
 
@@ -14393,8 +14619,30 @@ impl Workbench {
     /// engine/annotation computation finishes before any file is
     /// created, so a failed run writes nothing.
     fn run_signoff_with_rules_path(&mut self, rules_path: &str) {
+        // Session-log params/kind captured before the run (the
+        // engine and layout name are read from the open canvas the
+        // run itself uses): both exits below record exactly one
+        // `signoff.<tool>` entry.
+        let console_tool = self
+            .layout
+            .as_ref()
+            .map(|canvas| canvas.signoff_tool)
+            .unwrap_or_default();
+        let console_layout = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| session.name.clone())
+            .unwrap_or_default();
+        let console_params = console_params_json(&[
+            ("tool", console_tool.cli_name()),
+            ("layout", &console_layout),
+            ("rules", rules_path),
+        ]);
         match self.execute_signoff(rules_path) {
             Ok(readout) => {
+                let console_kind = format!("signoff.{}", readout.tool.cli_name());
+                let console_summary = readout.summary.clone();
                 let persisted = readout.persisted_run.is_some();
                 if let Some(canvas) = self.layout.as_mut() {
                     canvas.signoff_readout = Some(readout);
@@ -14406,9 +14654,16 @@ impl Workbench {
                     // open it like any CLI/MCP-produced run.
                     self.refresh_stored();
                 }
+                self.record_console_action(&console_kind, &console_params, "ok", &console_summary);
             }
             Err(message) => {
-                self.last_error = Some(message);
+                self.last_error = Some(message.clone());
+                self.record_console_action(
+                    &format!("signoff.{}", console_tool.cli_name()),
+                    &console_params,
+                    "error",
+                    &message,
+                );
             }
         }
     }
@@ -14720,12 +14975,22 @@ impl Workbench {
             })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
+            // Session-log hook (every exit of this handler records
+            // exactly one `simulate` entry; see
+            // `record_console_action` for the ordering contract).
+            self.record_console_action("simulate", "{}", "error", "no editable schematic is open");
             return;
         };
+        let console_params = console_params_json(&[
+            ("schematic", &name),
+            ("params", &params_text),
+            ("temperature", &temperature_text),
+        ]);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
             Ok(overrides) => overrides,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("simulate", &console_params, "error", &error);
                 return;
             }
         };
@@ -14736,7 +15001,8 @@ impl Workbench {
         let temperature_k = match parse_simulate_temperature_celsius(&temperature_text) {
             Ok(temperature_k) => temperature_k,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("simulate", &console_params, "error", &error);
                 return;
             }
         };
@@ -14755,6 +15021,7 @@ impl Workbench {
         };
         match result {
             Ok(summary) => {
+                let console_summary = format!("run: {}", summary.run_id());
                 let voltages: BTreeMap<String, f64> =
                     summary.node_voltages().iter().cloned().collect();
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -14764,9 +15031,11 @@ impl Workbench {
                     canvas.simulation = Some(summary);
                 }
                 self.last_error = None;
+                self.record_console_action("simulate", &console_params, "ok", &console_summary);
             }
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("simulate", &console_params, "error", &error);
             }
         }
     }
@@ -14896,27 +15165,51 @@ impl Workbench {
         })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
+            self.record_console_action(
+                "experiment.corners",
+                "{}",
+                "error",
+                "no editable schematic is open",
+            );
             return;
         };
+        // Session-log params from the already-read field texts:
+        // every exit below -- whole-action input failures included,
+        // the documented divergence from experiment history, which
+        // records nothing on input failure -- records exactly one
+        // `experiment.corners` entry (see `record_console_action`).
+        let console_params = console_params_json(&[
+            ("schematic", &name),
+            ("param", &parameter_text),
+            ("values", &values_text),
+            ("measure", &measure_text),
+            ("temperature", &temperature_text),
+            ("supplySource", &supply_source_text),
+            ("supplyVolts", &supply_volts_text),
+        ]);
         // Whole-action validation, in the CLI's order: non-empty param and
         // measure, then the values list, then (inside the runner) the
         // declared-parameter check before any simulation. Any failure
         // keeps the previous readout (see the docs above).
         let parameter = parameter_text.trim();
         if parameter.is_empty() {
-            self.last_error = Some("simulate corners requires a non-empty param value".to_string());
+            let message = "simulate corners requires a non-empty param value".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("experiment.corners", &console_params, "error", &message);
             return;
         }
         let measure = measure_text.trim();
         if measure.is_empty() {
-            self.last_error =
-                Some("simulate corners requires a non-empty measure value".to_string());
+            let message = "simulate corners requires a non-empty measure value".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("experiment.corners", &console_params, "error", &message);
             return;
         }
         let values = match parse_simulate_corner_values(&values_text) {
             Ok(values) => values,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.corners", &console_params, "error", &error);
                 return;
             }
         };
@@ -14928,7 +15221,8 @@ impl Workbench {
         let temperature = match parse_simulate_corners_temperature(&temperature_text) {
             Ok(temperature) => temperature,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.corners", &console_params, "error", &error);
                 return;
             }
         };
@@ -14940,7 +15234,8 @@ impl Workbench {
         let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
             Ok(supply) => supply,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.corners", &console_params, "error", &error);
                 return;
             }
         };
@@ -15000,13 +15295,23 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                let console_summary = readout.summary_line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_corners = Some(readout);
                 }
                 self.last_error = recording.err();
+                // Beside the history recording above: exactly one
+                // session-log entry for this completed run.
+                self.record_console_action(
+                    "experiment.corners",
+                    &console_params,
+                    "ok",
+                    &console_summary,
+                );
             }
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.corners", &console_params, "error", &error);
             }
         }
     }
@@ -15146,8 +15451,29 @@ impl Workbench {
         })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
+            self.record_console_action(
+                "experiment.montecarlo",
+                "{}",
+                "error",
+                "no editable schematic is open",
+            );
             return;
         };
+        // Session-log params from the already-read field texts:
+        // every exit below -- whole-action input failures included,
+        // the documented divergence from experiment history, which
+        // records nothing on input failure -- records exactly one
+        // `experiment.montecarlo` entry (see `record_console_action`).
+        let console_params = console_params_json(&[
+            ("schematic", &name),
+            ("seed", &seed_text),
+            ("samples", &samples_text),
+            ("variations", &variations_text),
+            ("measure", &measure_text),
+            ("temperature", &temperature_text),
+            ("supplySource", &supply_source_text),
+            ("supplyVolts", &supply_volts_text),
+        ]);
         // Whole-action validation, in the CLI's order: non-empty
         // measure, then the seed, then the samples count, then the
         // variations grammar, then (inside the runner) the
@@ -15155,28 +15481,47 @@ impl Workbench {
         // keeps the previous readout (see the docs above).
         let measure = measure_text.trim();
         if measure.is_empty() {
-            self.last_error =
-                Some("simulate monte carlo requires a non-empty measure value".to_string());
+            let message = "simulate monte carlo requires a non-empty measure value".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("experiment.montecarlo", &console_params, "error", &message);
             return;
         }
         let seed = match parse_simulate_seed(&seed_text, "monte carlo") {
             Ok(seed) => seed,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
         let samples_count = match parse_simulate_samples(&samples_text, "monte carlo") {
             Ok(samples) => samples,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
         let variations = match parse_simulate_montecarlo_variations(&variations_text) {
             Ok(variations) => variations,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
@@ -15187,7 +15532,13 @@ impl Workbench {
         let temperature = match parse_simulate_corners_temperature(&temperature_text) {
             Ok(temperature) => temperature,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
@@ -15199,7 +15550,13 @@ impl Workbench {
         let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
             Ok(supply) => supply,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
@@ -15259,13 +15616,28 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                let console_summary = readout.summary_line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_monte_carlo = Some(readout);
                 }
                 self.last_error = recording.err();
+                // Beside the history recording above: exactly one
+                // session-log entry for this completed run.
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "ok",
+                    &console_summary,
+                );
             }
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
             }
         }
     }
@@ -15413,8 +15785,30 @@ impl Workbench {
         })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
+            self.record_console_action(
+                "experiment.yield",
+                "{}",
+                "error",
+                "no editable schematic is open",
+            );
             return;
         };
+        // Session-log params from the already-read field texts:
+        // every exit below -- whole-action input failures included,
+        // the documented divergence from experiment history, which
+        // records nothing on input failure -- records exactly one
+        // `experiment.yield` entry (see `record_console_action`).
+        let console_params = console_params_json(&[
+            ("schematic", &name),
+            ("seed", &seed_text),
+            ("samples", &samples_text),
+            ("variations", &variations_text),
+            ("spec", &spec_text),
+            ("measure", &measure_text),
+            ("temperature", &temperature_text),
+            ("supplySource", &supply_source_text),
+            ("supplyVolts", &supply_volts_text),
+        ]);
         // Whole-action validation, in the CLI's order: non-empty
         // measure, then the seed, then the samples count, then the
         // variations grammar, then the spec grammar, then (inside the
@@ -15422,34 +15816,40 @@ impl Workbench {
         // Any failure keeps the previous readout (see the docs above).
         let measure = measure_text.trim();
         if measure.is_empty() {
-            self.last_error = Some("simulate yield requires a non-empty measure value".to_string());
+            let message = "simulate yield requires a non-empty measure value".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("experiment.yield", &console_params, "error", &message);
             return;
         }
         let seed = match parse_simulate_seed(&seed_text, "yield") {
             Ok(seed) => seed,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
                 return;
             }
         };
         let samples_count = match parse_simulate_samples(&samples_text, "yield") {
             Ok(samples) => samples,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
                 return;
             }
         };
         let variations = match parse_simulate_yield_variations(&variations_text) {
             Ok(variations) => variations,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
                 return;
             }
         };
         let spec = match parse_simulate_yield_spec(&spec_text) {
             Ok(spec) => spec,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
                 return;
             }
         };
@@ -15460,7 +15860,8 @@ impl Workbench {
         let temperature = match parse_simulate_corners_temperature(&temperature_text) {
             Ok(temperature) => temperature,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
                 return;
             }
         };
@@ -15472,7 +15873,8 @@ impl Workbench {
         let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
             Ok(supply) => supply,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
                 return;
             }
         };
@@ -15538,13 +15940,23 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                let console_summary = readout.line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_yield = Some(readout);
                 }
                 self.last_error = recording.err();
+                // Beside the history recording above: exactly one
+                // session-log entry for this completed run.
+                self.record_console_action(
+                    "experiment.yield",
+                    &console_params,
+                    "ok",
+                    &console_summary,
+                );
             }
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
             }
         }
     }
@@ -15701,8 +16113,30 @@ impl Workbench {
         })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
+            self.record_console_action(
+                "experiment.optimize",
+                "{}",
+                "error",
+                "no editable schematic is open",
+            );
             return;
         };
+        // Session-log params from the already-read field texts:
+        // every exit below -- whole-action input failures included,
+        // the documented divergence from experiment history, which
+        // records nothing on input failure -- records exactly one
+        // `experiment.optimize` entry (see `record_console_action`).
+        let console_params = console_params_json(&[
+            ("schematic", &name),
+            ("params", &params_text),
+            ("target", &target_text),
+            ("maxIterations", &max_iterations_text),
+            ("tolerance", &tolerance_text),
+            ("measure", &measure_text),
+            ("temperature", &temperature_text),
+            ("supplySource", &supply_source_text),
+            ("supplyVolts", &supply_volts_text),
+        ]);
         // Whole-action validation, in the CLI's order: non-empty
         // measure, then the finite target, then max-iterations and
         // tolerance (blank means the library defaults), then the specs
@@ -15711,35 +16145,40 @@ impl Workbench {
         // readout (see the docs above).
         let measure = measure_text.trim();
         if measure.is_empty() {
-            self.last_error =
-                Some("simulate optimize requires a non-empty measure value".to_string());
+            let message = "simulate optimize requires a non-empty measure value".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("experiment.optimize", &console_params, "error", &message);
             return;
         }
         let target = match parse_simulate_optimize_target(&target_text) {
             Ok(target) => target,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
                 return;
             }
         };
         let max_iterations = match parse_simulate_optimize_max_iterations(&max_iterations_text) {
             Ok(value) => value,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
                 return;
             }
         };
         let tolerance = match parse_simulate_optimize_tolerance(&tolerance_text) {
             Ok(value) => value,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
                 return;
             }
         };
         let specs = match parse_simulate_optimize_parameters(&params_text) {
             Ok(specs) => specs,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
                 return;
             }
         };
@@ -15750,7 +16189,8 @@ impl Workbench {
         let temperature = match parse_simulate_corners_temperature(&temperature_text) {
             Ok(temperature) => temperature,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
                 return;
             }
         };
@@ -15762,7 +16202,8 @@ impl Workbench {
         let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
             Ok(supply) => supply,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
                 return;
             }
         };
@@ -15835,13 +16276,23 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                let console_summary = readout.line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_optimize = Some(readout);
                 }
                 self.last_error = recording.err();
+                // Beside the history recording above: exactly one
+                // session-log entry for this completed run.
+                self.record_console_action(
+                    "experiment.optimize",
+                    &console_params,
+                    "ok",
+                    &console_summary,
+                );
             }
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
             }
         }
     }
@@ -15992,8 +16443,29 @@ impl Workbench {
         })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
+            self.record_console_action(
+                "experiment.sensitivity",
+                "{}",
+                "error",
+                "no editable schematic is open",
+            );
             return;
         };
+        // Session-log params from the already-read field texts:
+        // every exit below -- whole-action input failures included,
+        // the documented divergence from experiment history, which
+        // records nothing on input failure -- records exactly one
+        // `experiment.sensitivity` entry (see
+        // `record_console_action`).
+        let console_params = console_params_json(&[
+            ("schematic", &name),
+            ("params", &params_text),
+            ("stepScale", &step_scale_text),
+            ("measure", &measure_text),
+            ("temperature", &temperature_text),
+            ("supplySource", &supply_source_text),
+            ("supplyVolts", &supply_volts_text),
+        ]);
         // Whole-action validation, in the CLI's order: non-empty
         // measure, then the step scale (blank means the default 1.0),
         // then the params list (empties/duplicates), then (inside the
@@ -16002,21 +16474,39 @@ impl Workbench {
         // readout (see the docs above).
         let measure = measure_text.trim();
         if measure.is_empty() {
-            self.last_error =
-                Some("simulate sensitivity requires a non-empty measure value".to_string());
+            let message = "simulate sensitivity requires a non-empty measure value".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action(
+                "experiment.sensitivity",
+                &console_params,
+                "error",
+                &message,
+            );
             return;
         }
         let step_scale = match parse_simulate_sensitivity_step_scale(&step_scale_text) {
             Ok(value) => value,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
         let parameters = match parse_simulate_sensitivity_params(&params_text) {
             Ok(parameters) => parameters,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
@@ -16027,7 +16517,13 @@ impl Workbench {
         let temperature = match parse_simulate_corners_temperature(&temperature_text) {
             Ok(temperature) => temperature,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
@@ -16039,7 +16535,13 @@ impl Workbench {
         let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
             Ok(supply) => supply,
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
                 return;
             }
         };
@@ -16097,14 +16599,285 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                let console_summary = readout.nominal_line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_sensitivity = Some(readout);
                 }
                 self.last_error = recording.err();
+                // Beside the history recording above: exactly one
+                // session-log entry for this completed run.
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "ok",
+                    &console_summary,
+                );
             }
             Err(error) => {
-                self.last_error = Some(error);
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
             }
+        }
+    }
+
+    /// Project root for the GUI session log: the open project's
+    /// root, else the open schematic session's root, else the open
+    /// layout session's root. `None` is the ephemeral/no-root case
+    /// (recorded in memory only -- see
+    /// [`Workbench::record_console_action`]).
+    fn console_log_root(&self) -> Option<PathBuf> {
+        self.project_root
+            .clone()
+            .or_else(|| {
+                self.schematic
+                    .as_ref()
+                    .and_then(|canvas| canvas.session.as_ref())
+                    .map(|session| session.root.clone())
+            })
+            .or_else(|| {
+                self.layout
+                    .as_ref()
+                    .and_then(|canvas| canvas.session.as_ref())
+                    .map(|session| session.root.clone())
+            })
+    }
+
+    /// Records exactly one GUI session-log entry for the user action
+    /// that just ran, through [`ConsoleLogStore`] when a project
+    /// root is present (`<root>/.icstudio/console.jsonl`).
+    ///
+    /// Kinds are the call sites' documented names: `simulate`,
+    /// `experiment.corners` / `experiment.montecarlo` /
+    /// `experiment.optimize` / `experiment.sensitivity` /
+    /// `experiment.yield`, `route.net`, `route.all`, and
+    /// `signoff.drc` / `signoff.lvs` / `signoff.pex`. `outcome` is
+    /// `"ok"` or `"error"`; `params_json` is the bounded JSON object
+    /// string from [`console_params_json`], built by the caller from
+    /// field texts it already read; `summary` is one-lined and cut
+    /// to [`MAX_CONSOLE_SUMMARY_CHARS`] chars by
+    /// [`console_summary_text`] (no control chars or newlines ever
+    /// reach the log).
+    ///
+    /// Exactly one entry per user action is the call sites'
+    /// contract, and the placement rules that keep it true are
+    /// documented at each hook: a handler logs at its own exits
+    /// (never also at its button site, and never also in
+    /// `menu_action` -- the menu's Simulate routes to
+    /// `simulate_open_schematic`, which logs). The experiment
+    /// runners are the deliberate divergence from experiment history:
+    /// a whole-action input failure DOES record an `error` entry
+    /// here, where history records nothing (history keeps its
+    /// completed-runs-only contract; the session log is a record of
+    /// what the user did, failures included).
+    ///
+    /// Ordering and failure semantics (mirroring
+    /// [`record_simulate_history`]'s best-effort recording): call
+    /// this AFTER the action's own `last_error` assignment is final.
+    /// A successful append leaves `last_error` untouched. A failure
+    /// (an invalid params object -- a caller bug -- or the store's
+    /// named error: an over-cap entry, an unreadable/obstructed log
+    /// path, an io failure) replaces `last_error` with
+    /// `console log recording failed: <reason>` and never fails the
+    /// action it records: readouts already produced stay produced.
+    /// (When an action already failed AND recording also fails, the
+    /// recording failure wins the slot -- the one documented case
+    /// where the action's own error is replaced.)
+    ///
+    /// With no project root (ephemeral/no-root workbench) nothing
+    /// touches disk: the entry joins [`Workbench::console_log_memory`]
+    /// with the next in-memory `seq`, so the Session log panel and
+    /// its export still work for the session. A present panel
+    /// readout is extended incrementally by the new entry either
+    /// way; a Refresh re-reads the file (or replays the memory) and
+    /// rebuilds it exactly.
+    fn record_console_action(
+        &mut self,
+        kind: &str,
+        params_json: &str,
+        outcome: &str,
+        summary: &str,
+    ) {
+        let params = match icstudio_platform::json::parse(params_json) {
+            Ok(value @ JsonValue::Object(_)) => value,
+            Ok(_) => {
+                self.last_error = Some(
+                    "console log recording failed: 'params' must be a JSON object".to_string(),
+                );
+                return;
+            }
+            Err(error) => {
+                self.last_error = Some(format!(
+                    "console log recording failed: invalid params: {error}"
+                ));
+                return;
+            }
+        };
+        let record = ConsoleLogRecord {
+            kind: kind.to_string(),
+            params,
+            outcome: outcome.to_string(),
+            summary: console_summary_text(summary),
+        };
+        let entry = match self.console_log_root() {
+            Some(root) => match ConsoleLogStore::append(&root, &record) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.last_error = Some(format!("console log recording failed: {error}"));
+                    return;
+                }
+            },
+            None => {
+                // Ephemeral/no-root: memory only, next in-memory seq.
+                let seq = self
+                    .console_log_memory
+                    .iter()
+                    .map(|existing| existing.seq)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                ConsoleLogEntry {
+                    seq,
+                    kind: record.kind.clone(),
+                    params: record.params.clone(),
+                    outcome: record.outcome.clone(),
+                    summary: record.summary.clone(),
+                }
+            }
+        };
+        self.console_log_memory.push(entry.clone());
+        if let Some(readout) = self.console_log_readout.as_mut() {
+            readout.total += 1;
+            readout
+                .lines
+                .push((entry.seq.to_string(), console_log_line(&entry)));
+            let excess = readout
+                .lines
+                .len()
+                .saturating_sub(MAX_CONSOLE_LOG_PANEL_ENTRIES);
+            if excess > 0 {
+                readout.lines.drain(0..excess);
+            }
+        }
+    }
+
+    /// Re-reads the GUI session log for the Session log panel's
+    /// Refresh button (`inspector-console-log-refresh-button`):
+    /// with a project root, the on-disk log through
+    /// [`ConsoleLogStore::read`]; without one, the in-memory entries.
+    ///
+    /// On a successful read the readout (see [`ConsoleLogReadout`])
+    /// replaces any previous one with the most recent
+    /// [`MAX_CONSOLE_LOG_PANEL_ENTRIES`] lines
+    /// (`inspector-console-log-<seq>` each, plus the exact
+    /// `showing last 16 of N entries` note when truncated), the
+    /// in-memory mirror is replaced by the file's entries, and
+    /// `last_error` is cleared. A missing log file is an empty log,
+    /// not an error (the store's contract, like history).
+    ///
+    /// Failures keep any previous readout (and mirror) untouched,
+    /// mirroring the History readout's guard: a corrupt or
+    /// unreadable log lands the store's named error verbatim in
+    /// `last_error` (for a corrupt line it names the 1-based
+    /// physical line, e.g. `invalid console log line 2 in
+    /// '.../console.jsonl': ...`).
+    fn refresh_console_log(&mut self) {
+        match self.console_log_root() {
+            Some(root) => match ConsoleLogStore::read(&root) {
+                Ok(entries) => {
+                    self.console_log_readout = Some(console_log_readout(&entries));
+                    self.console_log_memory = entries;
+                    self.last_error = None;
+                }
+                Err(error) => {
+                    // The store error verbatim (it names the corrupt
+                    // line); the previous readout is kept (see above).
+                    self.last_error = Some(error.to_string());
+                }
+            },
+            None => {
+                let readout = console_log_readout(&self.console_log_memory);
+                self.console_log_readout = Some(readout);
+                self.last_error = None;
+            }
+        }
+    }
+
+    /// Exports the session log to the path typed into the Session
+    /// log panel (`inspector-console-log-export-path-input`): every
+    /// entry currently in the log (freshly read from disk with a
+    /// project root, else the in-memory entries), serialized to
+    /// JSONL text fully BEFORE any parent directory is created or
+    /// the file is written (the house serialize-before-write export
+    /// pattern), so a refused export -- a blank path, a corrupt or
+    /// unreadable log, an unwritable destination -- touches nothing
+    /// on disk. Each entry is already bounded by the store's 64 KiB
+    /// cap, so the export is a bounded-entries file by construction.
+    /// Success and failure land in the section's own
+    /// confirmation/error slots (the waveform-export pattern), never
+    /// in `last_error`, and neither touches the panel readout.
+    fn export_console_log(&mut self, cx: &mut Context<Self>) {
+        let path_text = self
+            .console_log_export_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default();
+        if path_text.trim().is_empty() {
+            self.console_log_export_confirmation = None;
+            self.console_log_export_error = Some("enter a session log export path".to_string());
+            return;
+        }
+        let entries = match self.console_log_root() {
+            Some(root) => match ConsoleLogStore::read(&root) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    self.console_log_export_confirmation = None;
+                    self.console_log_export_error = Some(error.to_string());
+                    return;
+                }
+            },
+            None => self.console_log_memory.clone(),
+        };
+        // Serialize fully before creating parents or writing.
+        let text = console_log_serialize(&entries);
+        let path = PathBuf::from(path_text.trim());
+        let named = |error: std::io::Error| {
+            format!("cannot export session log '{}': {error}", path.display())
+        };
+        let outcome = (|| -> Result<String, String> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(named)?;
+            }
+            std::fs::write(&path, &text).map_err(named)?;
+            Ok(format!(
+                "exported session log '{}' ({} entries)",
+                path.display(),
+                entries.len()
+            ))
+        })();
+        match outcome {
+            Ok(confirmation) => {
+                self.console_log_export_confirmation = Some(confirmation);
+                self.console_log_export_error = None;
+            }
+            Err(message) => {
+                self.console_log_export_confirmation = None;
+                self.console_log_export_error = Some(message);
+            }
+        }
+    }
+
+    /// Creates the Session log export path entry on first render; an
+    /// [`InputState`] needs a window.
+    fn ensure_console_log_export_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.console_log_export_path.is_none() {
+            self.console_log_export_path = Some(cx.new(|cx| InputState::new(window, cx)));
         }
     }
 
@@ -19107,6 +19880,11 @@ impl Workbench {
             MenuAction::PresetVerification => self.apply_activity(Activity::Verification),
             MenuAction::PresetWaveform => self.apply_activity(Activity::Waveform),
             MenuAction::ResetLayout => self.workspace = Workspace::default_layout(),
+            // Session log dedup: menu Simulate is logged by
+            // `simulate_open_schematic` at its own exits, never here
+            // -- logging in both places would record one user action
+            // twice. This wrapper therefore has no Simulate arm of
+            // its own.
             MenuAction::Simulate => self.simulate_open_schematic(cx),
             MenuAction::ShowHelp => self.help_open = true,
         }
@@ -23952,6 +24730,7 @@ impl Render for Workbench {
         self.ensure_review_path(window, cx);
         self.ensure_multi_inputs(window, cx);
         self.ensure_waveform_inputs(window, cx);
+        self.ensure_console_log_export_input(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
         self.canvas_size = (
@@ -31669,6 +32448,12 @@ fn dock_content(
                         let source = workbench.schematic_source()?;
                         canvas.wire_selection_text(&source)
                     }),
+                    console_log_readout: workbench.console_log_readout.as_ref(),
+                    console_log_export_path: workbench.console_log_export_path.as_ref(),
+                    console_log_export_confirmation: workbench
+                        .console_log_export_confirmation
+                        .as_deref(),
+                    console_log_export_error: workbench.console_log_export_error.as_deref(),
                 },
                 cx,
             ));
@@ -36898,6 +37683,14 @@ struct InspectorPanels<'a> {
     /// Wire-selection text of the schematic canvas (Select or Wire
     /// mode), if a graphical wire is selected.
     selected_wire: Option<String>,
+    /// Last refreshed Session log readout, when Refresh was clicked.
+    console_log_readout: Option<&'a ConsoleLogReadout>,
+    /// Session log export path entry, created on first render.
+    console_log_export_path: Option<&'a Entity<InputState>>,
+    /// Confirmation of the last successful session-log export.
+    console_log_export_confirmation: Option<&'a str>,
+    /// Last session-log export failure.
+    console_log_export_error: Option<&'a str>,
 }
 
 /// Hierarchy labels of a layout canvas's primary selection: a shape's
@@ -36940,6 +37733,10 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         selected_label,
         pin_selection,
         selected_wire,
+        console_log_readout,
+        console_log_export_path,
+        console_log_export_confirmation,
+        console_log_export_error,
     } = panels;
 
     let mut panel = div()
@@ -38950,6 +39747,127 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         && canvas.session.is_some()
     {
         panel = panel.child(inspector_section("Signoff", signoff_panel(canvas, cx)));
+    }
+
+    // --- Session log (phase 1) ---
+    //
+    // GUI-only record of workbench actions (see
+    // `crate::console_log` and `Workbench::record_console_action`):
+    // rendered last, after Signoff, so it pushes no existing control
+    // down -- the tall-window test helpers already cover the
+    // controls above it, and this section's own clicks (Refresh /
+    // Export in the new tests) use the same helpers. The readout
+    // renders only after a Refresh click (the History readout's
+    // shape); a failed Refresh keeps it untouched. The scope copy
+    // states plainly what this log cannot see: CLI/MCP experiment
+    // runs live in `experiments/history.jsonl`, and external
+    // MCP-host calls never reach a GUI process.
+    {
+        let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        section = section.child(info_row("inspector-console-log-scope", "GUI actions only"));
+        section = section.child(info_row(
+            "inspector-console-log-scope-external",
+            "CLI/MCP experiment runs are in experiments/history.jsonl; \
+             external MCP-host calls are not visible to GUI",
+        ));
+        section = section.child(
+            Button::new("inspector-console-log-refresh-button")
+                .label("Refresh")
+                .compact()
+                .tooltip(
+                    "Re-read the GUI session log (.icstudio/console.jsonl) and show \
+                     the most recent 16 entries; a corrupt log keeps the previous \
+                     readout and names the error",
+                )
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.refresh_console_log();
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(input) = console_log_export_path {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-console-log-export-path-input",
+                        "session log export path",
+                        input,
+                    ))
+                    .child(
+                        Button::new("inspector-console-log-export-button")
+                            .label("Export")
+                            .compact()
+                            .tooltip(
+                                "Write every session log entry as JSONL to the typed \
+                                 path (serialized fully before writing)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.export_console_log(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+        }
+        if let Some(confirmation) = console_log_export_confirmation {
+            section = section.child(info_row(
+                "inspector-console-log-export-confirmation",
+                confirmation.to_string(),
+            ));
+        }
+        if let Some(error) = console_log_export_error {
+            section = section.child(
+                Label::new(format!("error: {error}"))
+                    .id("inspector-console-log-export-error")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.error)),
+            );
+        }
+        if let Some(readout) = console_log_readout {
+            let mut readout_div = div()
+                .id("inspector-console-log-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline));
+            if readout.lines.is_empty() {
+                readout_div = readout_div.child(info_row(
+                    "inspector-console-log-empty",
+                    "no session log entries",
+                ));
+            } else {
+                for (seq, line) in &readout.lines {
+                    readout_div = readout_div.child(info_row(
+                        format!("inspector-console-log-{seq}"),
+                        line.clone(),
+                    ));
+                }
+                if readout.total > readout.lines.len() {
+                    readout_div = readout_div.child(info_row(
+                        "inspector-console-log-truncation-note",
+                        format!(
+                            "showing last {} of {} entries",
+                            readout.lines.len(),
+                            readout.total
+                        ),
+                    ));
+                }
+            }
+            section = section.child(readout_div);
+        }
+        panel = panel.child(inspector_section("Session log", section));
     }
 
     panel
@@ -54391,6 +55309,536 @@ mod tests {
         })
         .unwrap();
         assert!(history_path.is_dir());
+    }
+
+    // --- GUI session log (phase 1) ---
+    //
+    // Tall-window rationale for the panel tests below: the Session
+    // log section renders last in the inspector (after Signoff), so
+    // its Refresh/Export controls and readout sit below every other
+    // section; the panel tests use `open_extra_tall_workbench`
+    // (2400 px, vs the shared tall helper's 1800) on a layout-only
+    // workbench, whose inspector (Properties + layout editor +
+    // Signoff + Session log) is the shortest form of the panel --
+    // assertions unchanged, only the fold moves.
+
+    /// Every entry of the session log under `root`, in log order.
+    fn console_entries(root: &Path) -> Vec<crate::console_log::ConsoleLogEntry> {
+        crate::console_log::ConsoleLogStore::read(root).expect("read session log")
+    }
+
+    /// Seeds one `ok` session-log entry directly through the store.
+    fn seed_console_entry(root: &Path, kind: &str, summary: &str) {
+        crate::console_log::ConsoleLogStore::append(
+            root,
+            &crate::console_log::ConsoleLogRecord {
+                kind: kind.to_string(),
+                params: icstudio_platform::json::parse("{}").expect("params"),
+                outcome: "ok".to_string(),
+                summary: summary.to_string(),
+            },
+        )
+        .expect("seed session log entry");
+    }
+
+    /// The `simulate_params` field state of the open session form.
+    fn simulate_params_state(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> Entity<InputState> {
+        cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .simulate_params
+                .clone()
+        })
+    }
+
+    /// Like [`open_tall_workbench`] in a 2400 px window (see the
+    /// tall-window rationale above).
+    fn open_extra_tall_workbench(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::EDITOR.0), px(2400.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open extra-tall test window")
+        })
+    }
+
+    /// Temp project holding one saved layout, opened layout-only in
+    /// the extra-tall window, for the Session log panel tests.
+    fn console_log_layout_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout("drcchip", 1e-9, vec![rectangle(1, 0, 0, 0, 5, 100)]),
+        )
+        .expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = open_extra_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = project;
+        (root, window, content)
+    }
+
+    #[test]
+    fn console_summary_and_params_text_are_one_line_and_bounded() {
+        // Control characters (newlines included) become spaces and
+        // the 200-char summary bound is exact.
+        let long = format!("a\nb\t{}", "x".repeat(300));
+        let one_line = console_summary_text(&long);
+        assert!(!one_line.contains('\n') && !one_line.contains('\t'));
+        assert_eq!(one_line.chars().count(), MAX_CONSOLE_SUMMARY_CHARS);
+
+        // Params values are field texts, one-lined and bounded, and
+        // the object parses back with the bounded value.
+        let json = console_params_json(&[("measure", "out\nvoltage   "), ("seed", "42")]);
+        let parsed = icstudio_platform::json::parse(&json).expect("params object");
+        assert_eq!(
+            parsed.get("measure").and_then(JsonValue::as_str),
+            Some("out voltage")
+        );
+        assert_eq!(parsed.get("seed").and_then(JsonValue::as_str), Some("42"));
+    }
+
+    #[gpui_kit::test]
+    fn console_log_simulate_click_appends_exactly_one_entry(cx: &mut TestAppContext) {
+        let (root, window, _content) = history_workbench(cx, "console-log-simulate");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-run").is_some());
+
+            // Exactly one session-log entry for the one click.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].seq, 1);
+            assert_eq!(entries[0].kind, "simulate");
+            assert_eq!(entries[0].outcome, "ok");
+            assert_eq!(
+                entries[0]
+                    .params
+                    .get("schematic")
+                    .and_then(JsonValue::as_str),
+                Some("divider")
+            );
+            assert!(
+                entries[0].params.get("timestamp").is_none(),
+                "no timestamp field: {:?}",
+                entries[0].params
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_experiment_run_appends_one_entry_beside_history(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "console-log-experiment");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // The experiment still records exactly one history line,
+            // and now also exactly one session-log entry.
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history")
+                    .len(),
+                1
+            );
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "experiment.corners");
+            assert_eq!(entries[0].outcome, "ok");
+            assert_eq!(
+                entries[0].params.get("param").and_then(JsonValue::as_str),
+                Some("rval")
+            );
+            assert_eq!(
+                entries[0].params.get("values").and_then(JsonValue::as_str),
+                Some("1k,2k")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_whole_action_failure_records_error_and_keeps_readout(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "console-log-simulate-failure");
+        let params_state = simulate_params_state(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // A good run lands its readout and one `ok` entry.
+            window.click("simulate-schematic", cx);
+            let good_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            assert_eq!(console_entries(root.path()).len(), 1);
+
+            // Invalid simulate params: the whole-action failure DOES
+            // record an `error` session-log entry (the documented
+            // divergence from experiment history, pinned here), the
+            // named error lands in the slot, and the previous
+            // readout is kept untouched.
+            set_input_value(window, cx, &params_state, "not-a-pair");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("params error")
+                .to_string();
+            assert!(
+                error.contains("invalid simulate parameter 'not-a-pair'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_run),
+                "the previous simulate readout is kept"
+            );
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[1].seq, 2);
+            assert_eq!(entries[1].kind, "simulate");
+            assert_eq!(entries[1].outcome, "error");
+            assert!(
+                entries[1].summary.contains("not-a-pair"),
+                "{:?}",
+                entries[1]
+            );
+            assert_eq!(
+                entries[1].params.get("params").and_then(JsonValue::as_str),
+                Some("not-a-pair")
+            );
+            // Experiment history still records nothing for the failure.
+            assert!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history")
+                    .is_empty()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_write_failure_names_error_and_the_action_still_succeeds(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, _content) = history_workbench(cx, "console-log-write-failure");
+
+        // Obstruct the session-log path with a directory: recording
+        // must fail by name without failing the action.
+        let log_path = crate::console_log::ConsoleLogStore::path(root.path());
+        std::fs::create_dir_all(log_path.parent().expect("state directory"))
+            .expect("create state directory");
+        std::fs::create_dir(&log_path).expect("log path as directory");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("simulate-schematic", cx);
+
+            // The simulate readout lands...
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            assert!(run.starts_with("run: divider-op-"), "{run}");
+            // ...and the recording failure is named in the error slot.
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("console recording failure")
+                .to_string();
+            assert!(error.contains("console log recording failed:"), "{error}");
+            assert!(error.contains("cannot read console log"), "{error}");
+            assert!(error.contains("console.jsonl"), "{error}");
+        })
+        .unwrap();
+        assert!(log_path.is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn console_log_route_net_click_appends_one_entry_not_two(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        // The taller window: the Route-net click needs the headroom
+        // (see `route_net_commits_one_revision_detouring_the_obstacle`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            // Click through the button (which re-parses the Routing
+            // fields, then calls the handler): the handler records
+            // exactly one entry -- no double via button + handler.
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "route.net");
+            assert_eq!(entries[0].outcome, "ok");
+            assert_eq!(
+                entries[0].params.get("net").and_then(JsonValue::as_str),
+                Some("out")
+            );
+            assert_eq!(
+                entries[0].params.get("layer").and_then(JsonValue::as_str),
+                Some("1/0")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_signoff_run_appends_one_entry(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, _content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-signoff-readout").is_some());
+
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "signoff.drc");
+            assert_eq!(entries[0].outcome, "ok");
+            assert_eq!(
+                entries[0].params.get("tool").and_then(JsonValue::as_str),
+                Some("drc")
+            );
+            assert_eq!(
+                entries[0].params.get("rules").and_then(JsonValue::as_str),
+                Some(deck.as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_panel_refresh_shows_last_16_with_exact_truncation_note(cx: &mut TestAppContext) {
+        let (root, window, _content) =
+            console_log_layout_workbench(cx, "console-log-panel-truncated");
+        for index in 1..=17 {
+            seed_console_entry(root.path(), "simulate", &format!("entry {index}"));
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The scope copy states plainly what the log cannot see.
+            assert_eq!(
+                window.find("inspector-console-log-scope").value(),
+                Some("GUI actions only")
+            );
+            let external = window
+                .find("inspector-console-log-scope-external")
+                .value()
+                .expect("scope copy")
+                .to_string();
+            assert!(external.contains("experiments/history.jsonl"), "{external}");
+            assert!(external.contains("not visible to GUI"), "{external}");
+            // No readout until Refresh is clicked (the History shape).
+            assert!(window.try_find("inspector-console-log-readout").is_none());
+
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-console-log-truncation-note").value(),
+                Some("showing last 16 of 17 entries")
+            );
+            assert!(
+                window.try_find("inspector-console-log-1").is_none(),
+                "the oldest entry is beyond the panel cap"
+            );
+            assert!(window.try_find("inspector-console-log-2").is_some());
+            assert_eq!(
+                window
+                    .find("inspector-console-log-17")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some("#17 simulate ok entry 17".to_string())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_panel_corrupt_refresh_names_error_and_keeps_readout(cx: &mut TestAppContext) {
+        let (root, window, _content) =
+            console_log_layout_workbench(cx, "console-log-panel-corrupt");
+        seed_console_entry(root.path(), "simulate", "first");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("inspector-console-log-refresh-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-console-log-1")
+                .value()
+                .expect("seq 1 session log line")
+                .to_string();
+            assert_eq!(good_line, "#1 simulate ok first");
+
+            // Corrupt the log's second line by hand, then Refresh:
+            // the named error lands in the slot and the previous
+            // panel content is kept (the History readout's guard).
+            let log_path = crate::console_log::ConsoleLogStore::path(root.path());
+            let mut text = std::fs::read_to_string(&log_path).expect("session log text");
+            text.push_str("not json\n");
+            std::fs::write(&log_path, text).expect("corrupt session log");
+            window.click("inspector-console-log-refresh-button", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("corrupt-log error")
+                .to_string();
+            assert!(error.contains("invalid console log line 2"), "{error}");
+            assert!(error.contains("console.jsonl"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-console-log-1")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line),
+                "the previous session log readout is kept on a corrupt refresh"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_log_export_writes_parseable_jsonl_entries(cx: &mut TestAppContext) {
+        let (root, window, _content) = console_log_layout_workbench(cx, "console-log-export");
+        seed_console_entry(root.path(), "simulate", "first");
+        seed_console_entry(root.path(), "route.net", "second");
+        let destination = root.path().join("exported/session.jsonl");
+        let destination_text = destination.display().to_string();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A blank path is the named error and writes nothing.
+            window.click("inspector-console-log-export-button", cx);
+            let error = window
+                .find("inspector-console-log-export-error")
+                .value()
+                .expect("blank export path error")
+                .to_string();
+            assert!(error.contains("enter a session log export path"), "{error}");
+            assert!(!destination.exists());
+
+            type_into(
+                window,
+                cx,
+                "inspector-console-log-export-path-input",
+                &destination_text,
+            );
+            window.click("inspector-console-log-export-button", cx);
+            let confirmation = window
+                .find("inspector-console-log-export-confirmation")
+                .value()
+                .expect("export confirmation")
+                .to_string();
+            assert!(
+                confirmation.contains("exported session log"),
+                "{confirmation}"
+            );
+            assert!(confirmation.contains("2 entries"), "{confirmation}");
+        })
+        .unwrap();
+
+        // The exported file is the entries as JSONL, parseable line
+        // by line, byte-identical to serializing the read-back log.
+        let text = std::fs::read_to_string(&destination).expect("exported session log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        for (index, line) in lines.iter().enumerate() {
+            let parsed = icstudio_platform::json::parse(line).expect("exported entry JSON");
+            assert_eq!(
+                parsed.get("seq").and_then(JsonValue::as_i64),
+                Some(index as i64 + 1)
+            );
+            assert!(
+                parsed.get("kind").and_then(JsonValue::as_str).is_some(),
+                "entry kind: {line}"
+            );
+        }
+        assert_eq!(
+            text,
+            crate::console_log::serialize_entries(&console_entries(root.path()))
+        );
     }
 
     #[gpui_kit::test]
@@ -70870,7 +72318,10 @@ END LIBRARY
     /// assertions. The taller window keeps the fit stable without
     /// touching those assertions; every other `schematic_window`
     /// test still runs at the default height (see also
-    /// `editable_tall_window`).
+    /// `editable_tall_window`). The Session log section (rendered
+    /// last in the inspector) shifted the fit the same way, so the
+    /// three routed-bend window-drag tests joined this helper too,
+    /// assertions unchanged.
     fn schematic_tall_window(
         cx: &mut TestAppContext,
         schematic: Schematic,
@@ -73931,7 +75382,11 @@ END LIBRARY
         let (from_pin, to_pin, bend) = first_routed_bend(&fixture);
         let target = ScenePoint::new(bend.x + 100.0, bend.y + 100.0);
         let expected_via = canvas_position_to_ir(target);
-        let (root, window) = schematic_window(cx, fixture);
+        // Tall window: the Session log section (last in the
+        // inspector) shifted the headless canvas fit at the default
+        // height enough to break this drag's coordinate assertions
+        // (see `schematic_tall_window`); assertions unchanged.
+        let (root, window) = schematic_tall_window(cx, fixture);
         let reopen = |revision: u64| {
             let stored = SchematicStore::open(root.path(), "bend").expect("reopen schematic");
             assert_eq!(stored.revision(), revision, "durable revision");
@@ -74045,7 +75500,9 @@ END LIBRARY
         let fixture = routed_bend_fixture();
         let (_, _, bend) = first_routed_bend(&fixture);
         let target = ScenePoint::new(bend.x + 100.0, bend.y + 100.0);
-        let (root, window) = schematic_window(cx, fixture);
+        // Tall window for the Session log section's fit shift (see
+        // `schematic_tall_window`); assertions unchanged.
+        let (root, window) = schematic_tall_window(cx, fixture);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -74228,7 +75685,9 @@ END LIBRARY
         let mut expected_via = bends_ir.clone();
         expected_via[dragged_index] = canvas_position_to_ir(target);
 
-        let (root, window) = schematic_window(cx, fixture);
+        // Tall window for the Session log section's fit shift (see
+        // `schematic_tall_window`); assertions unchanged.
+        let (root, window) = schematic_tall_window(cx, fixture);
         let reopen = |revision: u64| {
             let stored = SchematicStore::open(root.path(), "bend").expect("reopen schematic");
             assert_eq!(stored.revision(), revision, "durable revision");
