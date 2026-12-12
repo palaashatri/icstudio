@@ -210,7 +210,7 @@ impl HbOptions {
     }
 
     /// Number of time samples `M = 3 * (2H + 1)` for these options.
-    fn samples(&self) -> usize {
+    pub(crate) fn samples(&self) -> usize {
         3 * (2 * self.harmonics + 1)
     }
 }
@@ -259,27 +259,27 @@ impl HbSolution {
 /// `GMIN` shunt contribute to `G`). `source_rhs` holds the analytic
 /// source harmonic coefficients in harmonic-major order at the target
 /// harmonic count; smaller continuation stages use its prefix.
-struct HbContext {
-    period: f64,
-    omega0: f64,
-    unknowns: usize,
-    voltage_unknowns: usize,
-    node_count: usize,
-    temperature_k: f64,
-    linear_g: Matrix<f64>,
-    linear_susc: Matrix<f64>,
-    source_rhs: Vec<f64>,
-    has_nonlinear: bool,
+pub(crate) struct HbContext {
+    pub(crate) period: f64,
+    pub(crate) omega0: f64,
+    pub(crate) unknowns: usize,
+    pub(crate) voltage_unknowns: usize,
+    pub(crate) node_count: usize,
+    pub(crate) temperature_k: f64,
+    pub(crate) linear_g: Matrix<f64>,
+    pub(crate) linear_susc: Matrix<f64>,
+    pub(crate) source_rhs: Vec<f64>,
+    pub(crate) has_nonlinear: bool,
     /// At least one device carries terminal charges (a capacitance-
     /// bearing Level-1 card or any BSIM4-subset device), so the
     /// charge-sampling conversion runs. Bare Level-1 cards evaluate
     /// to identically zero charges and skip it.
-    has_charge: bool,
+    pub(crate) has_charge: bool,
 }
 
 impl HbContext {
     /// Harmonic blocks `2H + 1` for a stage of `harmonics` harmonics.
-    fn blocks(harmonics: usize) -> usize {
+    pub(crate) fn blocks(harmonics: usize) -> usize {
         2 * harmonics + 1
     }
 
@@ -299,13 +299,13 @@ impl HbContext {
 /// `Fks = (2/M) sum_m f_m sin(k theta_m)`. The tables store the
 /// per-block coefficients of both directions.
 pub(crate) struct DftTables {
-    samples: usize,
-    cos: Vec<Vec<f64>>,
-    sin: Vec<Vec<f64>>,
+    pub(crate) samples: usize,
+    pub(crate) cos: Vec<Vec<f64>>,
+    pub(crate) sin: Vec<Vec<f64>>,
 }
 
 impl DftTables {
-    fn new(samples: usize, harmonics: usize) -> Self {
+    pub(crate) fn new(samples: usize, harmonics: usize) -> Self {
         let mut cos = Vec::with_capacity(samples);
         let mut sin = Vec::with_capacity(samples);
         for m in 0..samples {
@@ -334,7 +334,7 @@ impl DftTables {
     }
 
     /// DFT coefficient of `block` at sample `m`.
-    fn dft_coeff(&self, block: usize, m: usize) -> f64 {
+    pub(crate) fn dft_coeff(&self, block: usize, m: usize) -> f64 {
         let (k, is_sine) = Self::block_parts(block);
         if k == 0 {
             1.0 / self.samples as f64
@@ -346,7 +346,7 @@ impl DftTables {
     }
 
     /// IDFT coefficient of `block` at sample `m`.
-    fn idft_coeff(&self, block: usize, m: usize) -> f64 {
+    pub(crate) fn idft_coeff(&self, block: usize, m: usize) -> f64 {
         let (k, is_sine) = Self::block_parts(block);
         if k == 0 {
             1.0
@@ -359,7 +359,7 @@ impl DftTables {
 }
 
 /// Evaluates `x(t_m)` (flat `M * n`) from harmonic-major coefficients.
-fn idft_to_samples(
+pub(crate) fn idft_to_samples(
     coefficients: &[f64],
     harmonics: usize,
     unknowns: usize,
@@ -381,7 +381,7 @@ fn idft_to_samples(
 
 /// Evaluates harmonic-major coefficients from time samples (flat
 /// `M * n`).
-fn dft_from_samples(
+pub(crate) fn dft_from_samples(
     samples: &[f64],
     harmonics: usize,
     unknowns: usize,
@@ -588,6 +588,220 @@ fn stamp_mosfet_conduction(
     }
 }
 
+/// Per-sample nonlinear device terms at one time sample: conduction
+/// currents, the conduction Jacobian `J_m`, the charge capacitance
+/// matrix `C_m = dQ/dV` over the unknowns, and the stamped terminal
+/// charges `Q_m` together with their linearised companion
+/// `Q_m - C_m x_m` (node-row vectors). `xm` is the sample's full
+/// unknown vector; only its node-voltage prefix is read, exactly as
+/// the per-sample loop in [`hb_evaluate`] read it. The diode
+/// exponential-cap zero-Jacobian rule and both charge stamps are
+/// carried verbatim from that loop.
+pub(crate) type SampleDeviceTerms = (Vec<f64>, Matrix<f64>, Matrix<f64>, Vec<f64>, Vec<f64>);
+
+pub(crate) fn sample_device_terms(
+    circuit: &Circuit,
+    context: &HbContext,
+    xm: &[f64],
+) -> SampleDeviceTerms {
+    let n = context.unknowns;
+    let node_count = context.node_count;
+    let mut jm: Matrix<f64> = Matrix::zeros(n);
+    let mut cm: Matrix<f64> = Matrix::zeros(n);
+    let mut current = vec![0.0; n];
+    let mut charge_samples = vec![0.0; n];
+    let mut charge_minus_cx = vec![0.0; n];
+    for element in circuit.elements() {
+        match element {
+            Element::Diode {
+                anode,
+                cathode,
+                model,
+                ..
+            } => {
+                let v = sample_node_voltage(xm, node_count, *anode)
+                    - sample_node_voltage(xm, node_count, *cathode);
+                let (value, conductance) =
+                    diode_current_at_temperature(v, model, context.temperature_k);
+                // The evaluator caps its exponential at a
+                // critical voltage (and floors the exponent
+                // argument); outside the uncapped region the
+                // returned conductance is the stamp
+                // linearisation, not the derivative of the
+                // returned (capped) current. The residual
+                // Jacobian is the derivative of the residual
+                // actually evaluated (the G0 check is a
+                // finite-difference derivative), so the
+                // Jacobian conductance is zero where the cap
+                // is active and the returned conductance
+                // elsewhere.
+                let saturation = model.saturation_current_at_temperature(context.temperature_k);
+                let vt = model.emission * model.thermal_voltage;
+                let jac_conductance = if saturation > 0.0 && vt > 0.0 {
+                    let vcrit = vt * (vt / (2.0_f64.sqrt() * saturation)).ln();
+                    if v > vcrit || v < -100.0 * vt {
+                        0.0
+                    } else {
+                        conductance
+                    }
+                } else {
+                    conductance
+                };
+                for (row_node, sign) in [(*anode, 1.0), (*cathode, -1.0)] {
+                    if row_node == 0 || row_node >= node_count {
+                        continue;
+                    }
+                    current[row_node - 1] += sign * value;
+                    if *anode > 0 && *anode < node_count {
+                        jm.add(row_node - 1, *anode - 1, sign * jac_conductance);
+                    }
+                    if *cathode > 0 && *cathode < node_count {
+                        jm.add(row_node - 1, *cathode - 1, -sign * jac_conductance);
+                    }
+                }
+            }
+            Element::Mosfet {
+                drain,
+                gate,
+                source,
+                bulk,
+                width,
+                length,
+                model,
+                ..
+            } => {
+                // Level-1 conduction: the drain current and
+                // its terminal derivatives come from the
+                // existing pure evaluator, whose
+                // polarity/reverse swap is the forward-frame
+                // mirror the DC/transient stamps use. Gate and
+                // bulk conduction currents are exactly zero.
+                let vd = sample_node_voltage(xm, node_count, *drain);
+                let vg = sample_node_voltage(xm, node_count, *gate);
+                let vs = sample_node_voltage(xm, node_count, *source);
+                let vb = sample_node_voltage(xm, node_count, *bulk);
+                let terminals = [*drain, *gate, *source, *bulk];
+                let point = mosfet_operating_point_at_temperature(
+                    vd,
+                    vg,
+                    vs,
+                    vb,
+                    *width,
+                    *length,
+                    model,
+                    context.temperature_k,
+                );
+                let derivatives = [
+                    point.gds,
+                    point.gm,
+                    -(point.gm + point.gds + point.gmb),
+                    point.gmb,
+                ];
+                stamp_mosfet_conduction(
+                    &mut current,
+                    &mut jm,
+                    node_count,
+                    terminals,
+                    point.current,
+                    derivatives,
+                );
+                // Terminal charges (only a card carrying
+                // capacitances has any): the same
+                // `forward_frame` polarity permutation and
+                // `physical_charges` mirror as
+                // `stamp_level1_charges`, evaluated at the
+                // circuit temperature. The capacitance matrix
+                // is taken from `MosfetCharges` unchanged —
+                // mirroring both charges and voltages by the
+                // polarity sign cancels (sign squared), as
+                // documented at that stamp.
+                if context.has_charge && model.has_capacitances() {
+                    let (sign, vgs, vds, vbs) = forward_frame(model.kind, (vd, vg, vs, vb));
+                    let charges = model.terminal_charges_at_temperature(
+                        vgs,
+                        vds,
+                        vbs,
+                        *width,
+                        *length,
+                        context.temperature_k,
+                    );
+                    stamp_charge_samples(
+                        &mut charge_samples,
+                        &mut charge_minus_cx,
+                        &mut cm,
+                        0,
+                        n,
+                        node_count,
+                        terminals,
+                        [vd, vg, vs, vb],
+                        physical_charges(&charges, sign),
+                        charges.capacitance,
+                    );
+                }
+            }
+            Element::Bsim4Mosfet {
+                drain,
+                gate,
+                source,
+                bulk,
+                card,
+                ..
+            } => {
+                // BSIM4-subset conduction: the card is
+                // n-channel only and handles reverse mode
+                // internally, so its derivatives stamp
+                // directly in the `stamp_mosfet` pattern (as
+                // in the DC/transient stamps), at the
+                // temperature-adjusted card. Charges use the
+                // same card (there is no separate temperature
+                // variant of `terminal_charges`).
+                let vd = sample_node_voltage(xm, node_count, *drain);
+                let vg = sample_node_voltage(xm, node_count, *gate);
+                let vs = sample_node_voltage(xm, node_count, *source);
+                let vb = sample_node_voltage(xm, node_count, *bulk);
+                let terminals = [*drain, *gate, *source, *bulk];
+                let card = circuit.bsim4_card_at_temperature(card);
+                let point = bsim4_operating_point(vd, vg, vs, vb, &card);
+                let derivatives = [
+                    point.gds,
+                    point.gm,
+                    -(point.gm + point.gds + point.gmb),
+                    point.gmb,
+                ];
+                stamp_mosfet_conduction(
+                    &mut current,
+                    &mut jm,
+                    node_count,
+                    terminals,
+                    point.current,
+                    derivatives,
+                );
+                if context.has_charge {
+                    let voltages = [vd, vg, vs, vb];
+                    // Sign `+1` physical frame, exactly as
+                    // `stamp_bsim4_charges`.
+                    let charges = bsim_terminal_charges(&card, voltages);
+                    let capacitance = bsim_charge_capacitance_fd(&card, voltages);
+                    stamp_charge_samples(
+                        &mut charge_samples,
+                        &mut charge_minus_cx,
+                        &mut cm,
+                        0,
+                        n,
+                        node_count,
+                        terminals,
+                        voltages,
+                        charges,
+                        capacitance,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    (current, jm, cm, charge_samples, charge_minus_cx)
+}
+
 /// Evaluates the HB residual and Jacobian at harmonic coefficients
 /// `x` for a stage of `harmonics` harmonics on the sample grid of
 /// `tables`.
@@ -601,7 +815,6 @@ fn hb_evaluate(
     let n = context.unknowns;
     let blocks = HbContext::blocks(harmonics);
     let size = blocks * n;
-    let node_count = context.node_count;
     let rhs = context.rhs_prefix(harmonics);
 
     // Time samples and per-sample nonlinear currents/Jacobians.
@@ -623,198 +836,8 @@ fn hb_evaluate(
         }
         for m in 0..tables.samples {
             let xm = &samples[m * n..(m + 1) * n];
-            let mut jm: Matrix<f64> = Matrix::zeros(n);
-            let mut cm: Matrix<f64> = Matrix::zeros(n);
-            let mut current = vec![0.0; n];
-            for element in circuit.elements() {
-                match element {
-                    Element::Diode {
-                        anode,
-                        cathode,
-                        model,
-                        ..
-                    } => {
-                        let v = sample_node_voltage(xm, node_count, *anode)
-                            - sample_node_voltage(xm, node_count, *cathode);
-                        let (value, conductance) =
-                            diode_current_at_temperature(v, model, context.temperature_k);
-                        // The evaluator caps its exponential at a
-                        // critical voltage (and floors the exponent
-                        // argument); outside the uncapped region the
-                        // returned conductance is the stamp
-                        // linearisation, not the derivative of the
-                        // returned (capped) current. The residual
-                        // Jacobian is the derivative of the residual
-                        // actually evaluated (the G0 check is a
-                        // finite-difference derivative), so the
-                        // Jacobian conductance is zero where the cap
-                        // is active and the returned conductance
-                        // elsewhere.
-                        let saturation =
-                            model.saturation_current_at_temperature(context.temperature_k);
-                        let vt = model.emission * model.thermal_voltage;
-                        let jac_conductance = if saturation > 0.0 && vt > 0.0 {
-                            let vcrit = vt * (vt / (2.0_f64.sqrt() * saturation)).ln();
-                            if v > vcrit || v < -100.0 * vt {
-                                0.0
-                            } else {
-                                conductance
-                            }
-                        } else {
-                            conductance
-                        };
-                        for (row_node, sign) in [(*anode, 1.0), (*cathode, -1.0)] {
-                            if row_node == 0 || row_node >= node_count {
-                                continue;
-                            }
-                            current[row_node - 1] += sign * value;
-                            if *anode > 0 && *anode < node_count {
-                                jm.add(row_node - 1, *anode - 1, sign * jac_conductance);
-                            }
-                            if *cathode > 0 && *cathode < node_count {
-                                jm.add(row_node - 1, *cathode - 1, -sign * jac_conductance);
-                            }
-                        }
-                    }
-                    Element::Mosfet {
-                        drain,
-                        gate,
-                        source,
-                        bulk,
-                        width,
-                        length,
-                        model,
-                        ..
-                    } => {
-                        // Level-1 conduction: the drain current and
-                        // its terminal derivatives come from the
-                        // existing pure evaluator, whose
-                        // polarity/reverse swap is the forward-frame
-                        // mirror the DC/transient stamps use. Gate and
-                        // bulk conduction currents are exactly zero.
-                        let vd = sample_node_voltage(xm, node_count, *drain);
-                        let vg = sample_node_voltage(xm, node_count, *gate);
-                        let vs = sample_node_voltage(xm, node_count, *source);
-                        let vb = sample_node_voltage(xm, node_count, *bulk);
-                        let terminals = [*drain, *gate, *source, *bulk];
-                        let point = mosfet_operating_point_at_temperature(
-                            vd,
-                            vg,
-                            vs,
-                            vb,
-                            *width,
-                            *length,
-                            model,
-                            context.temperature_k,
-                        );
-                        let derivatives = [
-                            point.gds,
-                            point.gm,
-                            -(point.gm + point.gds + point.gmb),
-                            point.gmb,
-                        ];
-                        stamp_mosfet_conduction(
-                            &mut current,
-                            &mut jm,
-                            node_count,
-                            terminals,
-                            point.current,
-                            derivatives,
-                        );
-                        // Terminal charges (only a card carrying
-                        // capacitances has any): the same
-                        // `forward_frame` polarity permutation and
-                        // `physical_charges` mirror as
-                        // `stamp_level1_charges`, evaluated at the
-                        // circuit temperature. The capacitance matrix
-                        // is taken from `MosfetCharges` unchanged —
-                        // mirroring both charges and voltages by the
-                        // polarity sign cancels (sign squared), as
-                        // documented at that stamp.
-                        if context.has_charge && model.has_capacitances() {
-                            let (sign, vgs, vds, vbs) = forward_frame(model.kind, (vd, vg, vs, vb));
-                            let charges = model.terminal_charges_at_temperature(
-                                vgs,
-                                vds,
-                                vbs,
-                                *width,
-                                *length,
-                                context.temperature_k,
-                            );
-                            stamp_charge_samples(
-                                &mut charge_samples,
-                                &mut charge_minus_cx,
-                                &mut cm,
-                                m,
-                                n,
-                                node_count,
-                                terminals,
-                                [vd, vg, vs, vb],
-                                physical_charges(&charges, sign),
-                                charges.capacitance,
-                            );
-                        }
-                    }
-                    Element::Bsim4Mosfet {
-                        drain,
-                        gate,
-                        source,
-                        bulk,
-                        card,
-                        ..
-                    } => {
-                        // BSIM4-subset conduction: the card is
-                        // n-channel only and handles reverse mode
-                        // internally, so its derivatives stamp
-                        // directly in the `stamp_mosfet` pattern (as
-                        // in the DC/transient stamps), at the
-                        // temperature-adjusted card. Charges use the
-                        // same card (there is no separate temperature
-                        // variant of `terminal_charges`).
-                        let vd = sample_node_voltage(xm, node_count, *drain);
-                        let vg = sample_node_voltage(xm, node_count, *gate);
-                        let vs = sample_node_voltage(xm, node_count, *source);
-                        let vb = sample_node_voltage(xm, node_count, *bulk);
-                        let terminals = [*drain, *gate, *source, *bulk];
-                        let card = circuit.bsim4_card_at_temperature(card);
-                        let point = bsim4_operating_point(vd, vg, vs, vb, &card);
-                        let derivatives = [
-                            point.gds,
-                            point.gm,
-                            -(point.gm + point.gds + point.gmb),
-                            point.gmb,
-                        ];
-                        stamp_mosfet_conduction(
-                            &mut current,
-                            &mut jm,
-                            node_count,
-                            terminals,
-                            point.current,
-                            derivatives,
-                        );
-                        if context.has_charge {
-                            let voltages = [vd, vg, vs, vb];
-                            // Sign `+1` physical frame, exactly as
-                            // `stamp_bsim4_charges`.
-                            let charges = bsim_terminal_charges(&card, voltages);
-                            let capacitance = bsim_charge_capacitance_fd(&card, voltages);
-                            stamp_charge_samples(
-                                &mut charge_samples,
-                                &mut charge_minus_cx,
-                                &mut cm,
-                                m,
-                                n,
-                                node_count,
-                                terminals,
-                                voltages,
-                                charges,
-                                capacitance,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let (current, jm, cm, charge_m, charge_minus_cx_m) =
+                sample_device_terms(circuit, context, xm);
             for i in 0..n {
                 nonlinear_samples[m * n + i] = current[i];
                 let jx: f64 = xm
@@ -826,6 +849,8 @@ fn hb_evaluate(
             }
             sample_jacobians.push(jm);
             if context.has_charge {
+                charge_samples[m * n..(m + 1) * n].copy_from_slice(&charge_m);
+                charge_minus_cx[m * n..(m + 1) * n].copy_from_slice(&charge_minus_cx_m);
                 sample_charge_jacobians.push(cm);
             }
         }
@@ -1230,7 +1255,7 @@ fn hb_budget_error(options: &HbOptions, counters: &HbCounters, harmonics: usize)
 impl Circuit {
     /// Builds the HB context: validates options, applies the named
     /// rejections, and stamps the linear blocks and source harmonics.
-    fn hb_context(&self, options: &HbOptions) -> Result<HbContext, SimError> {
+    pub(crate) fn hb_context(&self, options: &HbOptions) -> Result<HbContext, SimError> {
         let voltage_unknowns = self.node_names().len() - 1;
         let branch_count = self
             .elements()
