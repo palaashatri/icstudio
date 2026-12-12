@@ -23,6 +23,14 @@
 //! ([`crate::TechnologyStore`]): `[A-Za-z0-9_.-]`, 1..=128 bytes, never
 //! `.` or `..`.
 //!
+//! [`effective_technology_for_layout`] resolves a stored layout's
+//! effective technology by the precedence sidecar > per-library
+//! registry (via reverse view-link lookup) > workspace name; see its
+//! documentation for the full chain, the no-fallback-on-a-broken-rung
+//! rule, and the ambiguity policy. **An unlinked layout — the common
+//! case — has no library rung at all and falls silently through to
+//! the workspace name.**
+//!
 //! # Crash window and branch semantics
 //!
 //! This registry is **not transactional** with the authoritative project
@@ -39,14 +47,14 @@
 //! is not branch-scoped: branches carry only `project.icst`, while
 //! `library-technology.json` stays with the working project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use icstudio_platform::json::{JsonValue, escape, parse};
 
-use crate::ProjectNames;
 use crate::store::{ProjectStore, replace_atomic};
+use crate::{LayoutStore, LayoutStoreError, LinkKind, Project, ProjectNames, ViewLinks};
 
 /// File name of the persisted library-technology registry inside `.icstudio`.
 pub const LIBRARY_TECHNOLOGY_FILE: &str = "library-technology.json";
@@ -407,9 +415,204 @@ impl LibraryTechnologies {
     }
 }
 
+/// Error resolving a layout's effective technology with
+/// [`effective_technology_for_layout`].
+///
+/// Surfaces propagate this error's `Display` verbatim into their own
+/// error channels, so both wordings are stable contracts.
+#[derive(Debug)]
+pub enum EffectiveTechnologyError {
+    /// The layout's technology sidecar (`.icstudio/layouts/<layout>.tech`)
+    /// is corrupt or unreadable. `Display` is the inner
+    /// [`LayoutStoreError`]'s wording verbatim. Resolution never falls
+    /// back past a broken sidecar: neither the library rung nor the
+    /// workspace name is consulted on this path.
+    Sidecar(LayoutStoreError),
+    /// The layout is linked (kind `layout`) from two or more libraries
+    /// in `project` whose registry assignments name *different*
+    /// technologies, so no single effective technology exists.
+    /// Resolution never falls back to the workspace name (or picks a
+    /// winner) on this path either.
+    ///
+    /// `libraries` holds one `<library>=<technology>` entry per
+    /// conflicting assignment, sorted by library. `Display` is
+    /// exactly:
+    /// `layout '<layout>' is linked from multiple libraries with different attached technologies: <lib1>=<tech1>, <lib2>=<tech2>`
+    /// with the entries joined by `, `.
+    Ambiguous {
+        layout: String,
+        libraries: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for EffectiveTechnologyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EffectiveTechnologyError::Sidecar(error) => write!(f, "{error}"),
+            EffectiveTechnologyError::Ambiguous { layout, libraries } => write!(
+                f,
+                "layout '{layout}' is linked from multiple libraries with different \
+                 attached technologies: {}",
+                libraries.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EffectiveTechnologyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EffectiveTechnologyError::Sidecar(error) => Some(error),
+            EffectiveTechnologyError::Ambiguous { .. } => None,
+        }
+    }
+}
+
+impl From<LayoutStoreError> for EffectiveTechnologyError {
+    fn from(error: LayoutStoreError) -> Self {
+        EffectiveTechnologyError::Sidecar(error)
+    }
+}
+
+/// Resolves the effective stored-technology name for layout
+/// `layout_name` in the project rooted at `project_root`.
+///
+/// This is the single shared implementation of the precedence its
+/// surfaces (CLI, MCP, GUI) previously duplicated as
+/// sidecar > workspace, now with the per-library rung inserted:
+///
+/// 1. **Layout sidecar** — [`LayoutStore::technology`]
+///    (`<project_root>/.icstudio/layouts/<layout_name>.tech`). A
+///    present name wins outright. Only syntax is checked: whether
+///    the named technology exists is the caller's open-time concern,
+///    exactly as before this helper existed.
+/// 2. **Per-library registry, via reverse view-link lookup** —
+///    entries of `view_links` with kind `layout` whose artifact name
+///    is exactly `layout_name` are reverse-looked-up: each distinct
+///    linked library that exists in `project` contributes its
+///    [`LibraryTechnologies::get`] assignment, if any. Exactly one
+///    distinct assigned technology wins (several libraries sharing
+///    it still resolve to it); zero falls through to rung 3; more
+///    than one distinct technology is
+///    [`EffectiveTechnologyError::Ambiguous`].
+/// 3. **Workspace name** — the caller-supplied `workspace_name`,
+///    already extracted from the workspace session by the caller.
+///
+/// **Unlinked layouts are the common case and skip rung 2 silently.**
+/// A layout no view links to (or whose linked libraries are all
+/// stale, absent from `project`, or unassigned in `registry`) simply
+/// falls through to the workspace name: no error, no ambiguity, and
+/// no record of which rung supplied the result.
+///
+/// # No fallback past a broken rung
+///
+/// Resolution is strictly first-hit. A corrupt sidecar (non-UTF-8,
+/// or content that is not a valid technology name) is
+/// [`EffectiveTechnologyError::Sidecar`] with the store's wording
+/// verbatim, and neither rung below is consulted — mirroring the
+/// pre-existing surfaces, where a present-but-broken sidecar naming
+/// a deleted technology likewise never fell back. Ambiguity on rung
+/// 2 is likewise an error, never a silent pick and never a fallback
+/// to the workspace name. Only a sidecar that reads as *absent*
+/// (missing file, or blank/whitespace-only content, which
+/// [`LayoutStore::technology`] reports as `None`) falls through.
+///
+/// # Stale entries
+///
+/// View links naming libraries the authoritative `project` snapshot
+/// does not contain are ignored on rung 2 (the snapshot decides
+/// which libraries exist; the separate, non-transactional
+/// `view-links.json` / `library-technology.json` files can lag it
+/// after a crash). Stale libraries therefore never manufacture an
+/// ambiguity and never supply a technology.
+///
+/// # Workspace name handling
+///
+/// `workspace_name` is the caller's already-extracted workspace
+/// attachment (CLI/MCP extraction maps a missing file, key, or
+/// blank string to `None`, and errors on a malformed file, before
+/// this point; this helper never reads the workspace file). As a
+/// defensive match to every existing rung — CLI/MCP extraction and
+/// the GUI's `technology_attached` field alike — a whitespace-only
+/// `Some("")`-style value counts as no attachment (`None`), while a
+/// non-blank name is returned **verbatim** (not trimmed).
+///
+/// # DEF import is excluded
+///
+/// DEF import happens *pre-link*: the imported layout exists before
+/// any view link can point at it, so there is nothing for rung 2 to
+/// reverse-look-up on that path. This resolver is for resolving
+/// already-stored (and possibly linked) layouts; the DEF-import
+/// fallback keeps its existing sidecar > workspace behaviour and
+/// does not use the library rung.
+pub fn effective_technology_for_layout(
+    project_root: &Path,
+    layout_name: &str,
+    project: &Project,
+    view_links: &ViewLinks,
+    registry: &LibraryTechnologies,
+    workspace_name: Option<&str>,
+) -> Result<Option<String>, EffectiveTechnologyError> {
+    // Rung 1: the per-layout sidecar. `?` propagates a corrupt or
+    // unreadable sidecar as `Sidecar` with no fallback; a missing or
+    // blank sidecar reads as `None` and falls through.
+    if let Some(name) = LayoutStore::technology(project_root, layout_name)? {
+        return Ok(Some(name));
+    }
+
+    // Rung 2: per-library registry via reverse view-link lookup.
+    // Keyed by library (a `BTreeMap`, so sorted by library): distinct
+    // libraries only, stale libraries (absent from the snapshot)
+    // ignored, libraries with no assignment contributing nothing.
+    let mut assigned: BTreeMap<String, String> = BTreeMap::new();
+    for entry in view_links.list() {
+        if entry.kind() != LinkKind::Layout || entry.name() != layout_name {
+            continue;
+        }
+        if !project.libraries.contains_key(&entry.library) {
+            continue;
+        }
+        if let Some(technology) = registry.get(&entry.library) {
+            assigned
+                .entry(entry.library.clone())
+                .or_insert_with(|| technology.to_string());
+        }
+    }
+    let distinct: BTreeSet<&str> = assigned.values().map(String::as_str).collect();
+    match distinct.len() {
+        0 => {}
+        1 => {
+            let technology = distinct
+                .into_iter()
+                .next()
+                .expect("one distinct technology checked above");
+            return Ok(Some(technology.to_string()));
+        }
+        _ => {
+            return Err(EffectiveTechnologyError::Ambiguous {
+                layout: layout_name.to_string(),
+                libraries: assigned
+                    .iter()
+                    .map(|(library, technology)| format!("{library}={technology}"))
+                    .collect(),
+            });
+        }
+    }
+
+    // Rung 3: the workspace name passed in. Whitespace-only counts as
+    // no attachment (matching the existing extraction/filter rungs);
+    // a non-blank name is returned verbatim.
+    match workspace_name {
+        Some(name) if !name.trim().is_empty() => Ok(Some(name.to_string())),
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::{ObjectId, Revision};
 
     static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -671,5 +874,347 @@ mod tests {
         assert!(registry.copy_library("analog", "").is_err());
         assert!(registry.drop_library("a/b").is_err());
         assert_eq!(registry, before);
+    }
+
+    const LAYOUT: &str = "inv_layout";
+
+    fn project_with_libraries(names: &[&str]) -> Project {
+        let mut project =
+            Project::restore(ObjectId::new(1, 2), "demo", Revision::ZERO, BTreeMap::new()).unwrap();
+        for name in names {
+            project = project.with_library_added(*name).unwrap();
+        }
+        project
+    }
+
+    fn registry_with(assignments: &[(&str, &str)]) -> LibraryTechnologies {
+        let mut registry = LibraryTechnologies::new();
+        for (library, technology) in assignments {
+            registry.set(library, technology).unwrap();
+        }
+        registry
+    }
+
+    /// View links built from JSON (entries are library, cell, kind,
+    /// artifact name; the view is always `layout`), so a stale library
+    /// absent from the snapshot can be expressed exactly as a lagging
+    /// persisted `view-links.json` would present it.
+    fn links_with(entries: &[(&str, &str, LinkKind, &str)]) -> ViewLinks {
+        let items: Vec<String> = entries
+            .iter()
+            .map(|(library, cell, kind, name)| {
+                format!(
+                    "{{\"library\":\"{library}\",\"cell\":\"{cell}\",\"view\":\"layout\",\"kind\":\"{}\",\"name\":\"{name}\"}}",
+                    kind.as_str()
+                )
+            })
+            .collect();
+        ViewLinks::from_json(&format!(
+            "{{\"schemaVersion\":1,\"links\":[{}]}}",
+            items.join(",")
+        ))
+        .unwrap()
+    }
+
+    fn write_sidecar_bytes(root: &Path, layout: &str, bytes: &[u8]) {
+        let path = LayoutStore::technology_path(root, layout).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn effective_sidecar_wins_over_library_and_workspace() {
+        let root = temporary("effective-sidecar-wins");
+        LayoutStore::set_technology(&root, LAYOUT, Some("tech_sidecar")).unwrap();
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_sidecar".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_corrupt_sidecar_errors_without_fallback() {
+        let root = temporary("effective-corrupt-sidecar");
+        write_sidecar_bytes(&root, LAYOUT, b"not a tech!");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        // The inner store wording, verbatim.
+        let expected = LayoutStore::technology(&root, LAYOUT)
+            .unwrap_err()
+            .to_string();
+        let error = effective_technology_for_layout(
+            &root,
+            LAYOUT,
+            &project,
+            &links,
+            &registry,
+            Some("tech_workspace"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, EffectiveTechnologyError::Sidecar(_)),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), expected);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_missing_sidecar_returns_library_technology() {
+        let root = temporary("effective-missing-sidecar");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(&root, LAYOUT, &project, &links, &registry, None)
+                .unwrap(),
+            Some("tech_a".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_library_beats_workspace() {
+        let root = temporary("effective-library-beats-workspace");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_a".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_unlinked_layout_falls_to_workspace() {
+        let root = temporary("effective-unlinked");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_workspace".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_linked_but_registry_empty_falls_to_workspace() {
+        let root = temporary("effective-registry-empty");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = LibraryTechnologies::new();
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_workspace".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_stale_library_is_ignored() {
+        let root = temporary("effective-stale-library");
+        // `analog` is linked and assigned, but absent from the snapshot.
+        let project = project_with_libraries(&["digital"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_workspace".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_two_libraries_same_technology_resolve_to_it() {
+        let root = temporary("effective-same-technology");
+        let project = project_with_libraries(&["analog", "digital"]);
+        let links = links_with(&[
+            ("analog", "inv", LinkKind::Layout, LAYOUT),
+            ("digital", "nand", LinkKind::Layout, LAYOUT),
+        ]);
+        let registry = registry_with(&[("analog", "tech_a"), ("digital", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_a".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_two_libraries_different_technologies_are_ambiguous() {
+        let root = temporary("effective-ambiguous");
+        let project = project_with_libraries(&["analog", "digital"]);
+        // Inserted digital-first; the report is sorted by library.
+        let links = links_with(&[
+            ("digital", "nand", LinkKind::Layout, LAYOUT),
+            ("analog", "inv", LinkKind::Layout, LAYOUT),
+        ]);
+        let registry = registry_with(&[("analog", "tech_a"), ("digital", "tech_d")]);
+        let error = effective_technology_for_layout(
+            &root,
+            LAYOUT,
+            &project,
+            &links,
+            &registry,
+            Some("tech_workspace"),
+        )
+        .unwrap_err();
+        match &error {
+            EffectiveTechnologyError::Ambiguous { layout, libraries } => {
+                assert_eq!(layout, LAYOUT);
+                assert_eq!(
+                    libraries,
+                    &vec!["analog=tech_a".to_string(), "digital=tech_d".to_string()]
+                );
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "layout 'inv_layout' is linked from multiple libraries with different \
+             attached technologies: analog=tech_a, digital=tech_d"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_whitespace_workspace_is_none_and_nonblank_is_verbatim() {
+        let root = temporary("effective-workspace-blank");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[]);
+        let registry = LibraryTechnologies::new();
+        for blank in ["", "  \t "] {
+            assert_eq!(
+                effective_technology_for_layout(
+                    &root,
+                    LAYOUT,
+                    &project,
+                    &links,
+                    &registry,
+                    Some(blank),
+                )
+                .unwrap(),
+                None,
+                "workspace {blank:?}"
+            );
+        }
+        // A non-blank name is returned verbatim, matching the existing
+        // CLI/MCP extraction and GUI filter rungs.
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some(" tech_workspace "),
+            )
+            .unwrap(),
+            Some(" tech_workspace ".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_blank_sidecar_file_falls_through_to_library() {
+        let root = temporary("effective-blank-sidecar");
+        write_sidecar_bytes(&root, LAYOUT, b"  \n");
+        let project = project_with_libraries(&["analog"]);
+        let links = links_with(&[("analog", "inv", LinkKind::Layout, LAYOUT)]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_a".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_non_layout_links_are_ignored() {
+        let root = temporary("effective-non-layout-links");
+        let project = project_with_libraries(&["analog"]);
+        // A schematic link to the same artifact name, and a layout
+        // link to a different artifact: neither counts for rung 2.
+        let links = links_with(&[
+            ("analog", "inv", LinkKind::Schematic, LAYOUT),
+            ("analog", "amp", LinkKind::Layout, "other_layout"),
+        ]);
+        let registry = registry_with(&[("analog", "tech_a")]);
+        assert_eq!(
+            effective_technology_for_layout(
+                &root,
+                LAYOUT,
+                &project,
+                &links,
+                &registry,
+                Some("tech_workspace"),
+            )
+            .unwrap(),
+            Some("tech_workspace".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

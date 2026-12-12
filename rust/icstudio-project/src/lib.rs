@@ -80,8 +80,9 @@ pub use view_links::{
 
 mod library_technology;
 pub use library_technology::{
-    LIBRARY_TECHNOLOGY_FILE, LIBRARY_TECHNOLOGY_SCHEMA_VERSION, LIBRARY_TECHNOLOGY_TEMP_FILE,
-    LibraryTechnologies, LibraryTechnologiesError, LibraryTechnologyError,
+    EffectiveTechnologyError, LIBRARY_TECHNOLOGY_FILE, LIBRARY_TECHNOLOGY_SCHEMA_VERSION,
+    LIBRARY_TECHNOLOGY_TEMP_FILE, LibraryTechnologies, LibraryTechnologiesError,
+    LibraryTechnologyError, effective_technology_for_layout,
 };
 
 mod store;
