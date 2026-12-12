@@ -205,6 +205,12 @@ impl From<icstudio_project::LibraryTechnologiesError> for CliError {
     }
 }
 
+impl From<icstudio_project::EffectiveTechnologyError> for CliError {
+    fn from(error: icstudio_project::EffectiveTechnologyError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
 impl From<icstudio_results::ResultError> for CliError {
     fn from(error: icstudio_results::ResultError) -> Self {
         CliError::Failure(error.to_string())
@@ -7435,33 +7441,173 @@ struct LayoutRouteOutcome {
     shapes_added: usize,
 }
 
-/// The effective stored-technology name for layout `layout_name`:
-/// the per-layout sidecar attachment
-/// `.icstudio/layouts/<layout_name>.tech` (written by
-/// `layout attach-technology` and by the DEF-import attached
-/// fallback) wins over the workspace session attachment
-/// (`attachedTechnology` via [`attached_technology_name`]).
+/// An empty, never-persisted project model for the library rung of
+/// [`effective_technology_name`]: the snapshot-less case below, and
+/// the sidecar-only probe's lower-rung inputs. Only `libraries` is
+/// consulted by the shared resolver
+/// ([`icstudio_project::effective_technology_for_layout`] ignores
+/// linked libraries the project does not contain), so an empty map
+/// makes the per-library rung find nothing and fall through,
+/// exactly as an unlinked layout does. The remaining fields are
+/// inert placeholders (the resolver reads no other field) and the
+/// value is never saved.
+fn snapshot_less_project() -> icstudio_project::Project {
+    icstudio_project::Project {
+        id: icstudio_project::ObjectId::ZERO,
+        name: "project".to_string(),
+        revision: icstudio_project::Revision::ZERO,
+        libraries: std::collections::BTreeMap::new(),
+    }
+}
+
+/// The project model the per-library rung resolves against: the
+/// authoritative snapshot at `project` (`ProjectStore::open_snapshot`,
+/// the same read `project link-view`/`require_known_library` use,
+/// converted field-for-field to a [`icstudio_project::Project`]),
+/// or `None` when no snapshot file exists at all.
 ///
-/// Resolution is strictly first-hit with no fallback past a broken
-/// sidecar: a corrupt sidecar (non-UTF-8, or content that is not a
-/// valid technology name) propagates the
-/// [`icstudio_project::LayoutStoreError`] verbatim as a named
-/// [`CliError::Failure`] -- the workspace attachment is never
-/// consulted on that path, mirroring how a sidecar naming a deleted
-/// technology surfaces below. Only a missing or whitespace-only
-/// sidecar reads as `None` from
-/// [`icstudio_project::LayoutStore::technology`] and falls through
-/// to the workspace attachment; absent in both places is `None`
-/// (legacy behaviour, byte-identical). A workspace-side present
-/// name reuses [`attached_technology_name`] verbatim -- same
-/// malformed-session semantics and named errors.
+/// Snapshot-absent is *not* an error: `layout route` and DRC load
+/// layouts through `LayoutStore` directly and never required a
+/// snapshot before the library rung existed (every pre-existing
+/// route fixture does create one via `ProjectStore::create`, but a
+/// bare layout directory with only stored layouts/schematics must
+/// keep routing). With no snapshot there is no hierarchy, hence no
+/// library a layout could be linked from, so the caller skips the
+/// library rung entirely (empty project/links/registry) and the
+/// shared resolver falls through from the sidecar to the workspace
+/// name, byte-identical to the pre-library-rung behaviour. A
+/// snapshot that exists but does not decode (or cannot be read for
+/// any reason other than absence) is a named
+/// [`CliError::Failure`] carrying the store's wording and never
+/// falls back: with the sidecar absent (the caller checks it
+/// first), a malformed hierarchy must not silently route on the
+/// workspace technology when a per-library assignment may have
+/// been intended.
+fn project_model_for_effective_technology(
+    project: &Path,
+) -> Result<Option<icstudio_project::Project>, CliError> {
+    match icstudio_project::ProjectStore::open_snapshot(project) {
+        Ok(snapshot) => Ok(Some(icstudio_project::Project {
+            id: snapshot.project_id,
+            name: snapshot.name,
+            revision: snapshot.revision,
+            libraries: snapshot.libraries,
+        })),
+        Err(icstudio_project::ProjectStoreError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(CliError::Failure(error.to_string())),
+    }
+}
+
+/// The effective stored-technology name for layout `layout_name`,
+/// resolved by the shared
+/// [`icstudio_project::effective_technology_for_layout`] (the
+/// single implementation the CLI/MCP/GUI surfaces share): per-layout
+/// sidecar (`.icstudio/layouts/<layout_name>.tech`, written by
+/// `layout attach-technology` and by the DEF-import attached
+/// fallback) > per-library registry via reverse view-link lookup >
+/// workspace session attachment (`attachedTechnology` via
+/// [`attached_technology_name`], extracted here and handed to the
+/// resolver as its workspace rung). DEF import does not use this
+/// helper: it resolves pre-link and keeps its workspace-only
+/// fallback (see the `layout import` arm).
+///
+/// This wrapper only loads the resolver's inputs, in rung order,
+/// and preserves the pre-helper error precedence the resolver
+/// documents (a present or corrupt sidecar wins outright and no
+/// lower rung is consulted):
+///
+/// * A sidecar-only probe call (empty project/links/registry, no
+///   workspace name) resolves rung 1 alone: a present sidecar
+///   returns here without the snapshot, view-links, registry, or
+///   workspace files being read at all, and a corrupt sidecar
+///   (non-UTF-8, or not a valid technology name) propagates the
+///   [`icstudio_project::LayoutStoreError`] wording verbatim as a
+///   named [`CliError::Failure`] with no fallback -- exactly as
+///   before this helper existed, when those files were never read
+///   on the route/DRC path. Only a missing or whitespace-only
+///   sidecar (which `LayoutStore::technology` reports as `None`)
+///   falls through.
+/// * With no sidecar, the library rung's inputs load eagerly: the
+///   snapshot via [`project_model_for_effective_technology`]
+///   (absent snapshot = library rung skipped, see there; malformed
+///   snapshot = named error, no fallback), then
+///   [`ViewLinks::load`] and [`LibraryTechnologies::load`] (each a
+///   missing file = empty, per their load semantics; a malformed
+///   file = that loader's named error verbatim, no fallback to the
+///   workspace name). An unlinked layout, or one whose linked
+///   libraries are stale/unassigned, then falls silently through
+///   inside the resolver, as before.
+/// * The workspace extraction error is deferred until the resolver
+///   has run: an ambiguous library rung (two linked libraries with
+///   different assigned technologies, the resolver's named
+///   `EffectiveTechnologyError::Ambiguous`) and a library hit both
+///   outrank a malformed workspace session, mirroring library >
+///   workspace precedence; the deferred error surfaces only when
+///   no higher rung supplied a name. With no higher rung hit and a
+///   well-formed session it is the workspace name verbatim (or
+///   `None`, the legacy absent-in-every-place behaviour,
+///   byte-identical).
+///
+/// Absent in every place is `None`. Callers load this exactly once
+/// per invocation, after typed-option resolution on the route path
+/// (see [`layout_route_command`] for the preserved ordering).
 fn effective_technology_name(
     project: &Path,
     layout_name: &str,
 ) -> Result<Option<String>, CliError> {
-    match icstudio_project::LayoutStore::technology(project, layout_name)? {
+    // Rung 1 probe: empty lower-rung inputs make the shared
+    // resolver return a present sidecar, propagate a corrupt one,
+    // or report the sidecar absent (`None`) without any lower-rung
+    // file being read.
+    if let Some(name) = icstudio_project::effective_technology_for_layout(
+        project,
+        layout_name,
+        &snapshot_less_project(),
+        &ViewLinks::new(),
+        &LibraryTechnologies::new(),
+        None,
+    )? {
+        return Ok(Some(name));
+    }
+    // No sidecar: load the library rung's inputs. A snapshot-less
+    // project skips the rung (empty inputs); a malformed snapshot,
+    // view-links, or registry file is a named error with no
+    // fallback to the workspace name.
+    let (project_model, view_links, registry) =
+        match project_model_for_effective_technology(project)? {
+            Some(model) => (
+                model,
+                ViewLinks::load(project)?,
+                LibraryTechnologies::load(project)?,
+            ),
+            None => (
+                snapshot_less_project(),
+                ViewLinks::new(),
+                LibraryTechnologies::new(),
+            ),
+        };
+    // The workspace rung is last: defer its extraction error until
+    // the resolver has had its say, so a library hit or an
+    // ambiguous-library error outranks a malformed session file.
+    let workspace_name = attached_technology_name(project);
+    let workspace_argument = workspace_name.as_ref().ok().and_then(|name| name.clone());
+    match icstudio_project::effective_technology_for_layout(
+        project,
+        layout_name,
+        &project_model,
+        &view_links,
+        &registry,
+        workspace_argument.as_deref(),
+    )? {
         Some(name) => Ok(Some(name)),
-        None => attached_technology_name(project),
+        // No higher rung supplied a name and the workspace rung
+        // supplied none either: surface the deferred extraction
+        // error, if any, else the legacy absent `None`.
+        None => workspace_name.map(|_| None),
     }
 }
 
@@ -7469,14 +7615,17 @@ fn effective_technology_name(
 /// from [`effective_technology_name`] opened with
 /// [`icstudio_project::TechnologyStore::open`].
 ///
-/// `None` when neither the per-layout sidecar nor the workspace
-/// session attaches a technology: callers then use their legacy
+/// `None` when no rung of [`effective_technology_name`] attaches a
+/// technology (no sidecar, no linked library assignment, and no
+/// workspace attachment): callers then use their legacy
 /// synthesized behaviour, byte-identical to having no attachment
 /// support at all. An attached-but-deleted technology -- whether
-/// named by the sidecar or by the workspace -- surfaces the
-/// store's named `unknown technology '<name>'` error verbatim, and
-/// a sidecar naming a deleted technology never falls back to a
-/// valid workspace attachment. Routing loads this exactly once per
+/// named by the sidecar, by a linked library's registry assignment,
+/// or by the workspace -- surfaces the store's named
+/// `unknown technology '<name>'` error verbatim here (the shared
+/// resolver checks syntax only, never existence), and a sidecar
+/// naming a deleted technology never falls back to a valid
+/// lower-rung attachment. Routing loads this exactly once per
 /// invocation, after typed-option resolution (see
 /// [`layout_route_command`] for the documented ordering), and
 /// applies its overrides to the one shared stack/options the batch
@@ -7569,18 +7718,28 @@ fn effective_technology_library(
 /// [`icstudio_project::LefLibrary::widths_for_stack`] and
 /// [`icstudio_project::LefLibrary::clearances_for_stack`].
 /// Effective attachment resolves per layout, in
-/// [`effective_technology_name`] order: the layout's own
+/// [`effective_technology_name`] order (the shared
+/// `effective_technology_for_layout` resolver): the layout's own
 /// `.icstudio/layouts/<layout>.tech` sidecar (written by
 /// `layout attach-technology` or recorded by a DEF-import attached
-/// fallback) wins over the workspace session attachment
-/// (`attachedTechnology` in `<path>/.icstudio/workspace.json`).
-/// The attachment is opt-in by its presence alone: absent in both
-/// places (missing/blank sidecar, and an absent, null, or blank
-/// workspace attachment or a missing workspace file) routes exactly
-/// as before -- byte-identical legacy routing with the synthesized
-/// direction alternation, via size equal to the typed width and
-/// every stack entry's `width`/`clearance` left `None` -- because
-/// no overrides are applied at all.
+/// fallback) wins over the per-library registry assignment of a
+/// library linked to this layout (reverse view-link lookup over
+/// `<path>/.icstudio/view-links.json` into
+/// `<path>/.icstudio/library-technology.json`, with the libraries
+/// taken from the authoritative snapshot), which in turn wins over
+/// the workspace session attachment (`attachedTechnology` in
+/// `<path>/.icstudio/workspace.json`). An unlinked layout skips the
+/// library rung silently, and a snapshot-less project directory
+/// has no library rung at all (see [`effective_technology_name`]
+/// for the load/error semantics of each input file). The
+/// attachment is opt-in by its presence alone: absent everywhere
+/// (missing/blank sidecar, no linked library assignment, and an
+/// absent, null, or blank workspace attachment or a missing
+/// workspace file) routes exactly as before -- byte-identical
+/// legacy routing with the synthesized direction alternation, via
+/// size equal to the typed width and every stack entry's
+/// `width`/`clearance` left `None` -- because no overrides are
+/// applied at all.
 ///
 /// Ordering: the effective library is loaded once per invocation,
 /// after the typed-option resolution above (explicit flag >
@@ -7593,15 +7752,19 @@ fn effective_technology_library(
 /// is reported before any attachment error, even though the
 /// workspace attachment lives in the same session file and a
 /// corrupt sidecar is read by the same load. The load reuses
-/// [`attached_technology_name`] for the workspace fallback (same
+/// [`attached_technology_name`] for the workspace rung (same
 /// missing/malformed semantics and named errors, e.g. a non-string
 /// `attachedTechnology`) and propagates a corrupt sidecar's named
 /// [`icstudio_project::LayoutStoreError`] verbatim, and opens the
 /// winning name with [`icstudio_project::TechnologyStore::open`],
 /// so an attached-but-deleted technology is the store's named
-/// `unknown technology '<name>'` error. A broken sidecar -- corrupt
-/// content, or a name whose technology was deleted -- is a named
-/// error and never falls back to a valid workspace attachment. On
+/// `unknown technology '<name>'` error. A broken rung -- a corrupt
+/// sidecar or a sidecar/library name whose technology was deleted
+/// -- is a named error and never falls back to a valid lower-rung
+/// attachment, and neither does an ambiguous library rung (the
+/// layout linked from two libraries assigned different
+/// technologies), which is the resolver's named ambiguous error
+/// with nothing routed. On
 /// any of these failures nothing is routed and the layout revision
 /// is unchanged: the error surfaces before `execute_layout_route`
 /// runs any routing or commit.
@@ -7667,7 +7830,8 @@ fn effective_technology_library(
 /// byte-identical when no workspace session file supplies defaults,
 /// and when workspace defaults do apply the routed shapes committed
 /// to disk carry the effective values instead. The same precedent
-/// covers effective-technology overrides (sidecar or workspace):
+/// covers effective-technology overrides (sidecar, library, or
+/// workspace):
 /// the output gains no provenance/source member for them either --
 /// the committed routed shapes are the record, and an absent
 /// attachment leaves the output byte-identical to legacy routing.
@@ -7707,14 +7871,16 @@ fn layout_route_command(
     let options =
         resolve_layout_route_options(path, width, clearance, grid, via_cost, ripup_iterations)?;
     // The effective technology for this layout (per-layout sidecar
-    // > workspace attachment) is loaded exactly once per invocation
-    // (single-net and `--all` alike), after typed-option resolution
-    // above so a malformed `routerOptions` record keeps its
-    // validation precedence over attachment errors, and before any
-    // routing or commit so a corrupt or deleted attachment routes
-    // nothing (see the handler docs). `None` (no attachment in
-    // either place) leaves `execute_layout_route` on the legacy
-    // synthesized values.
+    // > linked library's registry assignment > workspace
+    // attachment, via the shared resolver; see
+    // `effective_technology_name`) is loaded exactly once per
+    // invocation (single-net and `--all` alike), after
+    // typed-option resolution above so a malformed `routerOptions`
+    // record keeps its validation precedence over attachment
+    // errors, and before any routing or commit so a corrupt or
+    // deleted attachment routes nothing (see the handler docs).
+    // `None` (no attachment at any rung) leaves
+    // `execute_layout_route` on the legacy synthesized values.
     let attached_library = effective_technology_library(path, &layout_name)?;
     let outcome = execute_layout_route(
         path,
@@ -9963,19 +10129,24 @@ const MAX_DRC_VIOLATIONS: usize = 32;
 /// With the flag, the stored layout is loaded first (existing order),
 /// then the effective library for that layout is loaded once through
 /// [`effective_technology_library`] -- the layout's sidecar
-/// (`.icstudio/layouts/<layout>.tech`) first, then the workspace
-/// session attachment, exactly the resolution routing uses -- so a
-/// missing/blank attachment in both places is the named
-/// [`CliError::Failure`] `--rules-from-attached requires an attached
-/// technology` (Failure, following the existing store-error
-/// conversion in this command: attached-but-deleted surfaces the
-/// store's `unknown technology '<name>'` verbatim as a Failure;
-/// malformed workspace sessions keep [`attached_technology_name`]'s
-/// named errors; and a corrupt sidecar propagates its named
+/// (`.icstudio/layouts/<layout>.tech`) first, then a linked
+/// library's registry assignment (reverse view-link lookup), then
+/// the workspace session attachment, exactly the resolution
+/// routing uses (see [`effective_technology_name`] for the shared
+/// resolver and each input file's missing/malformed semantics,
+/// including the snapshot-less case) -- so a missing/blank
+/// attachment at every rung is the named [`CliError::Failure`]
+/// `--rules-from-attached requires an attached technology`
+/// (Failure, following the existing store-error conversion in this
+/// command: attached-but-deleted surfaces the store's
+/// `unknown technology '<name>'` verbatim as a Failure; malformed
+/// workspace sessions keep [`attached_technology_name`]'s named
+/// errors; and a corrupt sidecar propagates its named
 /// [`icstudio_project::LayoutStoreError`] verbatim and never falls
-/// back to a valid workspace attachment, just as a sidecar naming a
-/// deleted technology reports `unknown technology '<name>'` for the
-/// sidecar's name). [`icstudio_project::layout_dbu_per_micron`]
+/// back to a valid lower-rung attachment, just as a sidecar naming
+/// a deleted technology reports `unknown technology '<name>'` for
+/// the sidecar's name; an ambiguous library rung is the shared
+/// resolver's named ambiguous error, likewise with no fallback). [`icstudio_project::layout_dbu_per_micron`]
 /// then derives the layout's exact integer DBU-per-micron (a
 /// non-integer derivation is a named Failure) and
 /// [`icstudio_project::LefLibrary::drc_deck_text`] generates the deck
@@ -32464,6 +32635,58 @@ END LIBRARY
         );
     }
 
+    /// Adds `library` with cell `inv` and its `layout` view to the
+    /// authoritative snapshot at `root` through the project model
+    /// (`ProjectStore` open/save), so a view link can bind that
+    /// view. `new_commands_project` snapshots start library-less.
+    fn add_library_layout_view_for_test(root: &Path, library: &str) {
+        let mut store = icstudio_project::ProjectStore::open(root).expect("open snapshot");
+        let project = store
+            .project()
+            .clone()
+            .with_library_added(library)
+            .expect("add library")
+            .with_cell_added(library, "inv")
+            .expect("add cell")
+            .with_view_added(library, "inv", "layout", "layout")
+            .expect("add layout view");
+        store.save(project).expect("save snapshot");
+    }
+
+    /// Links `(library/inv/layout)` to the stored layout
+    /// `layout_name` and assigns `technology` to `library` in the
+    /// per-library registry: the stored state the effective
+    /// resolver's library rung reverse-looks-up. The caller stores
+    /// the layout and the technology first.
+    fn link_layout_to_library_for_test(
+        root: &Path,
+        library: &str,
+        technology: &str,
+        layout_name: &str,
+    ) {
+        add_library_layout_view_for_test(root, library);
+        let snapshot = icstudio_project::ProjectStore::open_snapshot(root).expect("snapshot");
+        let mut links = icstudio_project::ViewLinks::load(root).expect("load links");
+        links
+            .link(
+                &snapshot,
+                library,
+                "inv",
+                "layout",
+                icstudio_project::ViewLink {
+                    kind: icstudio_project::LinkKind::Layout,
+                    name: layout_name.to_string(),
+                },
+            )
+            .expect("link layout view");
+        icstudio_project::ViewLinks::save(root, &links).expect("save links");
+        let mut registry = LibraryTechnologies::load(root).expect("load registry");
+        registry
+            .set(library, technology)
+            .expect("assign library technology");
+        LibraryTechnologies::save(root, &registry).expect("save registry");
+    }
+
     #[test]
     fn layout_route_sidecar_technology_beats_workspace_attachment() {
         // Precedence: sidecar tech A (via size 80, metal2
@@ -32738,6 +32961,436 @@ END LIBRARY
             2,
             "nothing routed: {err}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_library_technology_applies_without_sidecar_or_workspace() {
+        // Library rung alone: the layout is linked (kind `layout`)
+        // from library `analog`, whose registry assignment is
+        // `techa` (CUT-derived via size 80). No sidecar and no
+        // workspace file exist, so the committed via rectangles
+        // can only come from the library rung.
+        let root = layout_route_project(
+            "cliroutelibraryonly",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        link_layout_to_library_for_test(&root, "analog", "techa", "route");
+        assert!(
+            !layout_tech_sidecar_path_for_test(&root, "route").exists(),
+            "this case must have no sidecar"
+        );
+        assert!(
+            !root.join(".icstudio").join("workspace.json").exists(),
+            "this case must have no workspace attachment"
+        );
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "library-rung via rectangles at 80x80: {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_library_technology_beats_workspace_attachment() {
+        // Library rung (techa, via 80) beats the workspace
+        // attachment (techb, via 20): the tall-wall route via-hops
+        // under both, so the 80x80 via rectangles prove the library
+        // assignment supplied the technology.
+        let root = layout_route_project(
+            "cliroutelibrarybeats",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        link_layout_to_library_for_test(&root, "analog", "techa", "route");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "library tech A (80) must beat workspace tech B (20): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_sidecar_technology_beats_library_registry() {
+        // Sidecar (techa, via 80) beats the linked library's
+        // registry assignment (techb, via 20).
+        let root = layout_route_project(
+            "cliroutesidecarbeatslibrary",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        link_layout_to_library_for_test(&root, "analog", "techb", "route");
+        attach_layout_technology_for_test(&root, "route", "techa");
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "sidecar tech A (80) must beat library tech B (20): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_ambiguous_library_technologies_error_without_routing() {
+        // Two libraries link the same layout with different
+        // assigned technologies: the shared resolver's named
+        // ambiguous error, with no fallback to the (valid)
+        // workspace attachment and nothing routed.
+        let root = layout_route_project(
+            "clirouteambiguous",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        link_layout_to_library_for_test(&root, "analog", "techa", "route");
+        link_layout_to_library_for_test(&root, "digital", "techb", "route");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techa"}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "layout 'route' is linked from multiple libraries with different \
+                 attached technologies: analog=techa, digital=techb"
+            ),
+            "named ambiguous-library error: {err}"
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 1, "revision unchanged: {err}");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            2,
+            "nothing routed: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_unlinked_layout_skips_library_registry_to_workspace() {
+        // `analog` exists and is assigned techa (via 20) in the
+        // registry, but no view links to `route`: the library rung
+        // is skipped silently and the workspace attachment (techb,
+        // via 80) applies -- the pre-existing unlinked behaviour.
+        let root = layout_route_project(
+            "clirouteunlinked",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(
+            &root,
+            "techa",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        store_def_import_technology(&root, "techb", &route_attached_lef("HORIZONTAL"));
+        add_library_layout_view_for_test(&root, "analog");
+        let mut registry = LibraryTechnologies::load(&root).expect("load registry");
+        registry.set("analog", "techa").expect("assign library");
+        LibraryTechnologies::save(&root, &registry).expect("save registry");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "unlinked layout uses workspace tech (80), not the \
+             unlinked library assignment (20): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_without_project_snapshot_still_routes() {
+        // Snapshot-less project directories (a bare layout dir with
+        // stored layouts/schematics/technologies but no
+        // `project.icst`) routed before the library rung existed
+        // and must keep routing: the library rung is skipped (no
+        // hierarchy to link from), while the sidecar/workspace
+        // rungs apply unchanged and no snapshot is created.
+        let route_tall_wall = |root: &Path| {
+            let path = root.to_string_lossy().to_string();
+            run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+                "--via-cost",
+                "5",
+            ])
+        };
+
+        // Workspace-attached, snapshot-less: the workspace rung
+        // still supplies the LEF (via 80).
+        let root = layout_route_project(
+            "cliroutesnapshotless",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        attach_route_lef(&root, &route_attached_lef("HORIZONTAL"));
+        let snapshot = icstudio_project::ProjectStore::snapshot_path(&root);
+        std::fs::remove_file(&snapshot).expect("remove snapshot");
+        assert!(!snapshot.exists(), "setup must be snapshot-less");
+        let (status, _out, err) = route_tall_wall(&root);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "snapshot-less workspace rung applies (80): {extents:?} in {routed:?}"
+        );
+        assert!(
+            !snapshot.exists(),
+            "routing must not create a snapshot: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+
+        // No attachment anywhere, snapshot-less: legacy routing
+        // (via size = typed width 20), exactly as before.
+        let root = layout_route_project(
+            "cliroutesnapshotlesslegacy",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        let snapshot = icstudio_project::ProjectStore::snapshot_path(&root);
+        std::fs::remove_file(&snapshot).expect("remove snapshot");
+        assert!(!snapshot.exists(), "setup must be snapshot-less");
+        let (status, _out, err) = route_tall_wall(&root);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (20, 20)),
+            "snapshot-less legacy vias at typed width 20: {extents:?} in {routed:?}"
+        );
+        assert!(
+            !snapshot.exists(),
+            "routing must not create a snapshot: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_malformed_snapshot_and_view_links_error_without_a_sidecar() {
+        // Malformed lower-rung inputs (snapshot, view-links) are
+        // named errors with no workspace fallback when the sidecar
+        // is absent; with a sidecar present they are never
+        // consulted (rung 1 wins outright, as before the library
+        // rung existed) and routing applies the sidecar.
+        let route_tall_wall = |root: &Path| {
+            let path = root.to_string_lossy().to_string();
+            run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+                "--via-cost",
+                "5",
+            ])
+        };
+        let assert_unchanged = |root: &Path, err: &str| {
+            let (on_disk, revision) =
+                icstudio_project::LayoutStore::open(root, "route").expect("reopen");
+            assert_eq!(revision, 1, "revision unchanged after: {err}");
+            assert_eq!(
+                on_disk.cells["TOP"].shapes.len(),
+                2,
+                "nothing routed after: {err}"
+            );
+        };
+        let assert_sidecar_routes = |root: &Path, err: &str| {
+            let (on_disk, revision) =
+                icstudio_project::LayoutStore::open(root, "route").expect("reopen");
+            assert_eq!(revision, 2, "sidecar route commits one revision: {err}");
+            let routed = &on_disk.cells["TOP"].shapes[2..];
+            let extents = route_via_extents(routed);
+            assert!(
+                !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+                "sidecar via rectangles at 80x80: {extents:?} in {routed:?}"
+            );
+        };
+
+        // Malformed snapshot.
+        let root = layout_route_project(
+            "cliroutesnapshotmalformed",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techa"}"#);
+        std::fs::write(
+            icstudio_project::ProjectStore::snapshot_path(&root),
+            "not a project",
+        )
+        .expect("write malformed snapshot");
+        let (status, out, err) = route_tall_wall(&root);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid project"), "named error: {err}");
+        assert_unchanged(&root, &err);
+        attach_layout_technology_for_test(&root, "route", "techa");
+        let (status, _out, err) = route_tall_wall(&root);
+        assert_eq!(status, 0, "sidecar must not consult the snapshot: {err}");
+        assert_sidecar_routes(&root, &err);
+        let _ = std::fs::remove_dir_all(root);
+
+        // Malformed view-links.
+        let root = layout_route_project(
+            "clirouteviewlinksmalformed",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techa"}"#);
+        std::fs::write(icstudio_project::ViewLinks::file_path(&root), "not json")
+            .expect("write malformed view-links");
+        let (status, out, err) = route_tall_wall(&root);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("invalid view-links JSON"),
+            "named error: {err}"
+        );
+        assert_unchanged(&root, &err);
+        attach_layout_technology_for_test(&root, "route", "techa");
+        let (status, _out, err) = route_tall_wall(&root);
+        assert_eq!(status, 0, "sidecar must not consult view-links: {err}");
+        assert_sidecar_routes(&root, &err);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -33223,6 +33876,80 @@ END LIBRARY
         assert!(
             err.contains("is not a valid technology name"),
             "corrupt sidecar named: {err}"
+        );
+        assert!(
+            !root.join(".icstudio/drc").exists(),
+            "failure persisted a report: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drc_run_rules_from_library_technology_generates_deck_and_rejects_ambiguous() {
+        // DRC `--rules-from-attached` resolves through the same
+        // shared resolver as routing: with only a linked library's
+        // registry assignment (no sidecar, no workspace file) the
+        // generated deck is tech1's, identical to the
+        // workspace-attached run; a second linked library with a
+        // different assignment is the named ambiguous error and
+        // persists nothing.
+        let root = new_commands_project("drclibrarytech");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &drc_attached_demo_layout(1e-9))
+            .expect("save layout");
+        store_def_import_technology(&root, "tech1", DRC_ATTACHED_LEF);
+        link_layout_to_library_for_test(&root, "analog", "tech1", "drc_attached_demo");
+        assert!(
+            !layout_tech_sidecar_path_for_test(&root, "drc_attached_demo").exists(),
+            "this case must have no sidecar"
+        );
+        assert!(
+            !root.join(".icstudio").join("workspace.json").exists(),
+            "this case must have no workspace attachment"
+        );
+
+        let arguments = [
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3),
+            "library tech1 deck applies: {out}"
+        );
+        assert_eq!(
+            parsed
+                .get("violationCount")
+                .and_then(|value| value.as_i64()),
+            Some(2),
+            "library tech1 deck applies: {out}"
+        );
+
+        // Ambiguous: a second library links the same layout with a
+        // different assignment. Named error, nothing persisted.
+        let other = DRC_ATTACHED_LEF.replace("WIDTH 0.10 ;", "WIDTH 0.04 ;");
+        assert_ne!(other, DRC_ATTACHED_LEF);
+        store_def_import_technology(&root, "techb", &other);
+        link_layout_to_library_for_test(&root, "digital", "techb", "drc_attached_demo");
+        let mut persist_arguments = arguments.to_vec();
+        persist_arguments.push("--persist");
+        let (status, out, err) = run_capture(&persist_arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "layout 'drc_attached_demo' is linked from multiple libraries with \
+                 different attached technologies: analog=tech1, digital=techb"
+            ),
+            "named ambiguous-library error: {err}"
         );
         assert!(
             !root.join(".icstudio/drc").exists(),
