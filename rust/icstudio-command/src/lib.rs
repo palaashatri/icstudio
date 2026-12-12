@@ -159,9 +159,14 @@ impl ManagerOperation {
     }
 
     /// Applies the corresponding [`LibraryTechnologies`] fix-up verb
-    /// to `registry`. That registry is keyed by library only, so the
-    /// cell operations are no-ops here (the registry is then
-    /// unchanged and is not re-saved).
+    /// to `registry`. Library operations act on the library rung
+    /// (`cell == None`); cell operations act on the per-cell rung
+    /// (`cell == Some(..)`) via `rename_cell` / `drop_cell` /
+    /// `copy_cell`. Like the library verbs, the cell verbs check
+    /// destination collisions before mutating and are idempotent:
+    /// a rename/drop with no source entry and a copy onto an
+    /// identical destination return `0` and leave the registry
+    /// unchanged (so the commit path does not re-save it).
     fn apply_library_technologies_fixup(
         &self,
         registry: &mut LibraryTechnologies,
@@ -176,9 +181,26 @@ impl ManagerOperation {
             ManagerOperation::DeleteLibrary { name, .. } => {
                 registry.drop_library(name)?;
             }
-            ManagerOperation::CopyCell { .. }
-            | ManagerOperation::RenameCell { .. }
-            | ManagerOperation::DeleteCell { .. } => {}
+            ManagerOperation::CopyCell {
+                source_library,
+                source_cell,
+                dest_library,
+                dest_cell,
+            } => {
+                registry.copy_cell(source_library, source_cell, dest_library, dest_cell)?;
+            }
+            ManagerOperation::RenameCell {
+                library,
+                old_name,
+                new_name,
+            } => {
+                registry.rename_cell(library, old_name, new_name)?;
+            }
+            ManagerOperation::DeleteCell {
+                library, cell_name, ..
+            } => {
+                registry.drop_cell(library, cell_name)?;
+            }
         }
         Ok(())
     }
@@ -454,9 +476,10 @@ impl TransactionalProjectService {
     /// that are keyed by library/cell names in step with the snapshot:
     /// `view-links.json` ([`ViewLinks`] fix-ups for every operation)
     /// and `library-technology.json` ([`LibraryTechnologies`] fix-ups
-    /// for the library operations; the registry is keyed by library
-    /// only, so cell operations leave it unchanged and it is not
-    /// re-saved).
+    /// for every operation: library operations move/copy/drop the
+    /// library-rung entry, cell operations move/copy/drop the
+    /// per-cell entry). A registry is re-saved only when its fix-up
+    /// changed it (see step 4).
     ///
     /// Orchestration, under the same exclusive commit lock as
     /// [`TransactionalProjectService::commit`].
@@ -472,18 +495,27 @@ impl TransactionalProjectService {
     /// [`ProjectDiff`]), applies the operation via its S0 model op,
     /// and dry-runs the fix-ups on clones of both registries. A
     /// fix-up collision discovered here (for example a stale view
-    /// link or technology assignment already sitting at the
-    /// destination) is also a named pre-write error: no journal
-    /// record, snapshot, or registry file has been touched yet.
+    /// link or technology assignment — library-rung or per-cell —
+    /// already sitting at the destination) is also a named pre-write
+    /// error: no journal record, snapshot, or registry file has been
+    /// touched yet.
     ///
     /// Step 3 journal-publishes and saves the snapshot, exactly as
     /// `commit` does. The revision increments exactly once.
     ///
     /// Step 4 atomically saves each registry whose fix-up changed it
     /// (the already-validated clones are persisted as-is; the
-    /// fix-ups are not re-applied). A save failure here is
-    /// *post-commit*: the snapshot (and the other registry, if it
-    /// saved) is already durable, so the error is
+    /// fix-ups are not re-applied). Changed detection is the
+    /// pre-existing before/after comparison: a registry is re-saved
+    /// only when its validated clone differs from the originally
+    /// loaded registry. That covers the cell verbs without tracking
+    /// their returned counts separately — a `rename_cell` /
+    /// `drop_cell` / `copy_cell` returning `1` changes the entries
+    /// (clone differs, so the file is re-saved), while one returning
+    /// `0` (no source entry, or a copy onto an identical destination)
+    /// leaves the clone equal and nothing is re-saved. A save failure
+    /// here is *post-commit*: the snapshot (and the other registry,
+    /// if it saved) is already durable, so the error is
     /// [`CommandError::ManagerOperationCommittedButFixupsFailed`],
     /// which names the committed revision. Both registries are
     /// attempted so one failure does not block the other's fix-up.
@@ -503,6 +535,11 @@ impl TransactionalProjectService {
     /// original operation's names converges the registries, and a
     /// later manager operation touching those keys operates on the
     /// converged state without duplicating or resurrecting entries.
+    /// Cell fix-ups converge exactly like the library ones: a
+    /// replayed `copy_cell` onto a destination cell already holding
+    /// the identical technology is skipped, and a replayed
+    /// `rename_cell` / `drop_cell` with no source cell entry affects
+    /// nothing.
     pub fn commit_manager_operation(
         &mut self,
         expected_revision: Revision,
@@ -565,7 +602,10 @@ impl TransactionalProjectService {
         self.project = next.clone();
 
         // Step 4: persist each changed registry from the validated
-        // clones. Attempt both, collecting failures, so one failed
+        // clones. Changed detection is clone != original (see the
+        // method docs): a cell verb returning 1 changes the entries,
+        // one returning 0 leaves them equal and is not re-saved.
+        // Attempt both, collecting failures, so one failed
         // save does not block the other's fix-up.
         let mut fixup_failures: Vec<String> = Vec::new();
         if fixed_view_links != view_links

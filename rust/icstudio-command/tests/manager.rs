@@ -1041,3 +1041,266 @@ fn fixup_save_failure_after_snapshot_commit_is_named_post_commit_error() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Seeds one per-cell technology assignment on top of the library-rung
+/// assignments from `setup`.
+fn seed_cell_technology(root: &Path, library: &str, cell: &str, technology: &str) {
+    let mut technologies = load_technologies(root);
+    technologies.set_cell(library, cell, technology).unwrap();
+    technologies.save_to(root).unwrap();
+}
+
+#[test]
+fn rename_cell_rekeys_per_cell_technology_entry() {
+    let (root, mut svc) = setup("rename-cell-technology");
+    seed_cell_technology(&root, "analog", "inv", "tech_cell");
+    let cell_id = svc.snapshot().libraries["analog"].cells["inv"].id;
+
+    let revision = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-rename-cell-tech",
+            "agent",
+            &ManagerOperation::RenameCell {
+                library: "analog".into(),
+                old_name: "inv".into(),
+                new_name: "inverter".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4));
+    let snapshot = svc.snapshot();
+    assert_eq!(
+        snapshot.libraries["analog"].cells["inverter"].id, cell_id,
+        "rename keeps the cell id"
+    );
+    assert!(!snapshot.libraries["analog"].cells.contains_key("inv"));
+
+    // Per-cell fix-up: the cell entry is rekeyed; the library-rung
+    // entry for `analog` is a separate entry and stays intact.
+    let technologies = load_technologies(&root);
+    assert_eq!(
+        technologies.get_cell("analog", "inverter"),
+        Some("tech_cell")
+    );
+    assert_eq!(technologies.get_cell("analog", "inv"), None);
+    assert_eq!(technologies.get("analog"), Some("tech_a"));
+    assert_eq!(technologies.get("digital"), Some("tech_d"));
+
+    // Exact persisted bytes (sorted by (library, cell), library rung first).
+    let expected = r#"{
+  "schemaVersion": 2,
+  "libraries": [
+    {
+      "library": "analog",
+      "cell": null,
+      "technology": "tech_a"
+    },
+    {
+      "library": "analog",
+      "cell": "inverter",
+      "technology": "tech_cell"
+    },
+    {
+      "library": "digital",
+      "cell": null,
+      "technology": "tech_d"
+    }
+  ]
+}
+"#;
+    assert_eq!(
+        technologies_bytes(&root).as_slice(),
+        expected.as_bytes(),
+        "library-technology file bytes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delete_cell_cascade_drops_per_cell_technology_entry() {
+    let (root, mut svc) = setup("delete-cell-technology");
+    seed_cell_technology(&root, "analog", "inv", "tech_cell");
+    seed_cell_technology(&root, "analog", "amp", "tech_amp");
+
+    let revision = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-delete-cell-tech",
+            "agent",
+            &ManagerOperation::DeleteCell {
+                library: "analog".into(),
+                cell_name: "inv".into(),
+                cascade: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4));
+    let snapshot = svc.snapshot();
+    assert!(!snapshot.libraries["analog"].cells.contains_key("inv"));
+    assert!(snapshot.libraries["analog"].cells.contains_key("amp"));
+
+    // Per-cell fix-up: only the `analog/inv` entry is dropped; the
+    // library-rung entry and the sibling cell entry stay intact.
+    let technologies = load_technologies(&root);
+    assert_eq!(technologies.get_cell("analog", "inv"), None);
+    assert_eq!(technologies.get_cell("analog", "amp"), Some("tech_amp"));
+    assert_eq!(technologies.get("analog"), Some("tech_a"));
+    assert_eq!(technologies.get("digital"), Some("tech_d"));
+
+    let expected = r#"{
+  "schemaVersion": 2,
+  "libraries": [
+    {
+      "library": "analog",
+      "cell": null,
+      "technology": "tech_a"
+    },
+    {
+      "library": "analog",
+      "cell": "amp",
+      "technology": "tech_amp"
+    },
+    {
+      "library": "digital",
+      "cell": null,
+      "technology": "tech_d"
+    }
+  ]
+}
+"#;
+    assert_eq!(
+        technologies_bytes(&root).as_slice(),
+        expected.as_bytes(),
+        "library-technology file bytes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copy_cell_duplicates_per_cell_technology_and_rerun_skips_identical() {
+    let (root, mut svc) = setup("copy-cell-technology");
+    seed_cell_technology(&root, "analog", "inv", "tech_cell");
+
+    let revision = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-copy-cell-tech",
+            "agent",
+            &ManagerOperation::CopyCell {
+                source_library: "analog".into(),
+                source_cell: "inv".into(),
+                dest_library: "digital".into(),
+                dest_cell: "inv_copy".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4));
+    assert!(
+        svc.snapshot().libraries["digital"]
+            .cells
+            .contains_key("inv_copy")
+    );
+
+    // Per-cell fix-up: the destination cell duplicates the source
+    // assignment; source cell and both library-rung entries intact.
+    let technologies = load_technologies(&root);
+    assert_eq!(technologies.get_cell("analog", "inv"), Some("tech_cell"));
+    assert_eq!(
+        technologies.get_cell("digital", "inv_copy"),
+        Some("tech_cell")
+    );
+    assert_eq!(technologies.get("analog"), Some("tech_a"));
+    assert_eq!(technologies.get("digital"), Some("tech_d"));
+    assert_eq!(technologies.len(), 4);
+
+    let expected = r#"{
+  "schemaVersion": 2,
+  "libraries": [
+    {
+      "library": "analog",
+      "cell": null,
+      "technology": "tech_a"
+    },
+    {
+      "library": "analog",
+      "cell": "inv",
+      "technology": "tech_cell"
+    },
+    {
+      "library": "digital",
+      "cell": null,
+      "technology": "tech_d"
+    },
+    {
+      "library": "digital",
+      "cell": "inv_copy",
+      "technology": "tech_cell"
+    }
+  ]
+}
+"#;
+    assert_eq!(
+        technologies_bytes(&root).as_slice(),
+        expected.as_bytes(),
+        "library-technology file bytes"
+    );
+
+    // Identical-skip on rerun: replaying the cell fix-up (the crash
+    // re-run path) inserts nothing and converges.
+    let mut rerun = load_technologies(&root);
+    assert_eq!(
+        rerun
+            .copy_cell("analog", "inv", "digital", "inv_copy")
+            .unwrap(),
+        0,
+        "identical destination is skipped"
+    );
+    assert_eq!(rerun, technologies);
+    assert_eq!(rerun.len(), 4);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cell_technology_destination_collision_aborts_before_any_write() {
+    let (root, mut svc) = setup("cell-technology-collision");
+    seed_cell_technology(&root, "analog", "inv", "tech_cell");
+    // Stale per-cell assignment at the copy destination, different
+    // from the source's. The snapshot has no `digital/inv_copy` cell
+    // and view-links have no entry there, so the cell technology
+    // dry-run is the one that must abort.
+    seed_cell_technology(&root, "digital", "inv_copy", "tech_other");
+
+    let before = (
+        snapshot_bytes(&root),
+        view_links_bytes(&root),
+        technologies_bytes(&root),
+    );
+    let error = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-cell-tech-collision",
+            "agent",
+            &ManagerOperation::CopyCell {
+                source_library: "analog".into(),
+                source_cell: "inv".into(),
+                dest_library: "digital".into(),
+                dest_cell: "inv_copy".into(),
+            },
+        )
+        .unwrap_err();
+    match &error {
+        CommandError::LibraryTechnologies(LibraryTechnologiesError::DestinationExists(m)) => {
+            assert!(
+                m.contains("library technology destination cell 'digital/inv_copy'"),
+                "{m}"
+            );
+        }
+        other => panic!("expected library-technology destination error, got {other}"),
+    }
+    assert_eq!(svc.snapshot().revision, Revision(3));
+    assert_eq!(snapshot_bytes(&root), before.0, "no snapshot write");
+    assert_eq!(view_links_bytes(&root), before.1, "no registry write");
+    assert_eq!(technologies_bytes(&root), before.2, "no registry write");
+    let _ = std::fs::remove_dir_all(&root);
+}
