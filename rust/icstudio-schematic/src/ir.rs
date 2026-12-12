@@ -40,7 +40,7 @@ pub const MAX_NAME_BYTES: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Master {
     /// A primitive structural device (resistor, capacitor, voltage source,
-    /// current source, MOSFET).
+    /// current source, diode, MOSFET).
     Primitive(DeviceKind),
     /// A schematic referenced by name from the netlister library.
     Subcircuit(String),
@@ -79,6 +79,15 @@ impl Master {
                 // source (see the spice binder), and the GUI palette in
                 // `icstudio-ui` offers one (DevicePalette::CurrentSource).
                 "current_source" => DeviceKind::CurrentSource,
+                // `diode` extends the device list beyond the frozen
+                // `schemas/schematic-v1.txt` enumeration exactly as
+                // `current_source` does (see the `DeviceKind` doc in
+                // `icstudio-netlist`); the schema cannot change here, so
+                // the extension is documented at both sites. A diode
+                // instance carries its model name as the model-or-value
+                // and may carry an `area=<value>` parameter (the spice
+                // binder scales the saturation current by it).
+                "diode" => DeviceKind::Diode,
                 "mosfet" => DeviceKind::Mosfet,
                 other => {
                     return Err(SchematicError(format!(
@@ -100,16 +109,19 @@ impl Master {
 
 /// Maps a PDK primitive-device kind to the schematic primitive kind an
 /// instance of that device carries: both MOSFET polarities map to
-/// [`DeviceKind::Mosfet`], resistor to [`DeviceKind::Resistor`], and
-/// capacitor to [`DeviceKind::Capacitor`]. Diode devices map to `None`:
-/// the schematic device kinds have no diode kind, so a diode device can
-/// never be kind-compatible with a schematic primitive instance.
+/// [`DeviceKind::Mosfet`], resistor to [`DeviceKind::Resistor`], capacitor
+/// to [`DeviceKind::Capacitor`], and diode to [`DeviceKind::Diode`] (the
+/// schematic diode kind added alongside `CurrentSource` as a documented
+/// extension beyond the frozen schema enumeration; see [`Master::parse`]).
+/// Every PDK primitive kind now maps to a schematic kind, so this returns
+/// `Some` for every input; the `Option` is retained for callers that
+/// pattern-match on compatibility.
 pub fn schematic_kind_for_primitive_device(kind: PrimitiveDeviceKind) -> Option<DeviceKind> {
     match kind {
         PrimitiveDeviceKind::Nmos | PrimitiveDeviceKind::Pmos => Some(DeviceKind::Mosfet),
         PrimitiveDeviceKind::Resistor => Some(DeviceKind::Resistor),
         PrimitiveDeviceKind::Capacitor => Some(DeviceKind::Capacitor),
-        PrimitiveDeviceKind::Diode => None,
+        PrimitiveDeviceKind::Diode => Some(DeviceKind::Diode),
     }
 }
 
@@ -733,7 +745,8 @@ fn primitive_terminal_count(kind: DeviceKind) -> Option<usize> {
         DeviceKind::Resistor
         | DeviceKind::Capacitor
         | DeviceKind::VoltageSource
-        | DeviceKind::CurrentSource => Some(2),
+        | DeviceKind::CurrentSource
+        | DeviceKind::Diode => Some(2),
         DeviceKind::Mosfet => Some(4),
         DeviceKind::Subcircuit => None,
     }
@@ -743,7 +756,7 @@ fn primitive_terminal_count(kind: DeviceKind) -> Option<usize> {
 ///
 /// Terminals are positional net names: for a subcircuit, terminal `i` binds to
 /// port `i` of the master. For primitives the count must match the SPICE
-/// device (two for R/C/V/I, four for M). A terminal stored as `""` carries
+/// device (two for R/C/V/I/D, four for M). A terminal stored as `""` carries
 /// no net name of its own: it is connected only through wires (and,
 /// through them, a label or another named terminal).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2372,9 +2385,11 @@ impl Schematic {
     /// primitive kind (see `schematic_kind_for_primitive_device`): since
     /// this tightening, a `Capacitor` instance resolving to a `res`
     /// (resistor) device is rejected on kind rather than passing on
-    /// terminal count alone, and a diode device is always an error (there
-    /// is no schematic diode kind). No production callers relied on the
-    /// looser behaviour. The merged parameters (device defaults under
+    /// terminal count alone. A diode device resolves to the schematic
+    /// diode kind, so only a diode instance is kind-compatible with one
+    /// (a MOSFET instance resolving to a diode device is a kind mismatch
+    /// like any other). No production callers relied on the looser
+    /// behaviour. The merged parameters (device defaults under
     /// instance parameters) are then validated against the device's
     /// `parameter_defs` with the same messages as
     /// [`validate_instance_parameters`]: parameters with no definition
@@ -2398,13 +2413,6 @@ impl Schematic {
                 )));
             };
             match schematic_kind_for_primitive_device(device.kind) {
-                None => {
-                    return Err(SchematicError(format!(
-                        "instance '{name}' model '{model}' resolves to diode device '{}' \
-                         but the schematic has no primitive kind for diode devices",
-                        device.name
-                    )));
-                }
                 Some(expected) if expected != instance_kind => {
                     let mut message = format!(
                         "instance '{name}' of kind '{}' does not match device '{}' of kind '{}' \

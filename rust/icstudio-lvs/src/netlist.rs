@@ -4,9 +4,17 @@
 //!
 //! Voltage sources and subcircuit instances are not physical devices: sources
 //! are stimuli and subcircuits must already be flattened by the netlister, so
-//! both are skipped. Resistors and capacitors keep their two terminals and
-//! their value, parsed with the SPICE SI rules ([`parse_si`]). MOSFET
-//! parameters are read case-insensitively as SPICE SI values.
+//! both are skipped. Diodes are skipped for now as well, like the sources:
+//! diode matching is polarity-sensitive (anode/cathode are not
+//! interchangeable), and the matcher's two-terminal alignment treats
+//! resistor/capacitor terminals symmetrically, so including diodes before
+//! polarity-sensitive matching exists would silently symmetric-match them.
+//! Diode comparison is deferred until the matcher can honour polarity; the
+//! exclusion is documented here so LVS stays subset-honest rather than
+//! claiming a diode match it did not check. Resistors and capacitors keep
+//! their two terminals and their value, parsed with the SPICE SI rules
+//! ([`parse_si`]). MOSFET parameters are read case-insensitively as SPICE
+//! SI values.
 
 use std::collections::BTreeMap;
 
@@ -135,7 +143,15 @@ impl ExpectedGraph {
                         value: parse_si(&instance.model_or_value),
                     });
                 }
-                DeviceKind::VoltageSource | DeviceKind::CurrentSource | DeviceKind::Subcircuit => {}
+                // Sources are stimuli and subcircuits must be flattened
+                // already. Diodes are excluded with them, deliberately:
+                // their matching is polarity-sensitive and deferred (see
+                // the module doc), so they never enter the expected graph
+                // and can never be silently symmetric-matched as R/C are.
+                DeviceKind::VoltageSource
+                | DeviceKind::CurrentSource
+                | DeviceKind::Diode
+                | DeviceKind::Subcircuit => {}
             }
         }
         Ok(ExpectedGraph {
@@ -228,6 +244,23 @@ mod tests {
         assert_eq!(parse_si("1.5e3"), Some(1500.0));
         assert_eq!(parse_si("nope"), None);
         assert_eq!(parse_si(""), None);
+    }
+
+    #[test]
+    fn diode_is_excluded_from_the_expected_graph() {
+        // Deferred polarity-sensitive matching (see the module doc): a
+        // diode never enters the expected graph, while a resistor on the
+        // same nets still does.
+        let text = "t\n.subckt top out 0\nD1 out 0 dmod\nR1 out 0 1k\n.ends top\n";
+        let netlist = icstudio_netlist::SpiceParser::parse(text).unwrap();
+        let graph = ExpectedGraph::from_netlist(&netlist).unwrap();
+        let names: Vec<&str> = graph
+            .devices
+            .iter()
+            .map(|device| device.name.as_str())
+            .collect();
+        assert_eq!(names, ["R1"]);
+        assert_eq!(graph.devices[0].kind, DeviceKind::Resistor);
     }
 
     #[test]

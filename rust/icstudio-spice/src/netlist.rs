@@ -257,16 +257,19 @@ fn is_netlist_pwl(text: &str) -> bool {
 /// solvable circuit.
 ///
 /// The netlist's top circuit must contain only primitive instances (flatten it
-/// first with the schematic netlister); `X` instances are rejected.
+/// first with the schematic netlister); `X` instances are rejected. Diode
+/// (`D`) instances are looked up by model name in `diode_models` exactly as
+/// MOSFET instances are looked up in `mosfet_models` (see [`bind_diode`]):
+/// an unknown name is a named error, never a default card.
 pub fn from_netlist(
     netlist: &Netlist,
     mosfet_models: &BTreeMap<String, MosfetModel>,
     diode_models: &BTreeMap<String, DiodeModel>,
 ) -> Result<Circuit, SimError> {
-    let _ = diode_models;
     build_circuit(
         netlist,
         |circuit, instance| bind_level1_mosfet(circuit, instance, mosfet_models),
+        diode_models,
         &BTreeMap::new(),
     )
 }
@@ -279,6 +282,14 @@ pub fn from_netlist(
 /// override the card dimensions for BSIM4 devices (Level-1 keeps the
 /// historical default of 1.0 when they are absent). An unknown model name is
 /// an error, never a default.
+///
+/// Diode instances cannot bind through this entry point yet: a
+/// [`DeviceModelPackage`] carries only MOSFET cards today (whether a
+/// future `DeviceModel::Diode` variant or deck extraction supplies diode
+/// cards is a pending Slice-B decision), so this entry point passes an
+/// empty diode-model map and a `D` instance fails at bind time with the
+/// named `unknown diode model '<name>' for instance '<instance>'` error
+/// rather than silently defaulting.
 pub fn from_netlist_with_model_package(
     netlist: &Netlist,
     models: &DeviceModelPackage,
@@ -286,6 +297,7 @@ pub fn from_netlist_with_model_package(
     build_circuit(
         netlist,
         |circuit, instance| bind_package_mosfet(circuit, instance, models),
+        &BTreeMap::new(),
         &BTreeMap::new(),
     )
 }
@@ -318,7 +330,9 @@ pub fn from_netlist_with_model_package(
 /// structural parser), so a bound Verilog-A instance always uses the
 /// module's declared parameter defaults. An empty registry reproduces
 /// [`from_netlist_with_model_package`] exactly; both existing entry
-/// points delegate with an empty registry.
+/// points delegate with an empty registry. Like the package entry point,
+/// this one passes an empty diode-model map (see its diode bound), so a
+/// `D` instance fails with the named `unknown diode model ...` error.
 pub fn from_netlist_with_verilog_a(
     netlist: &Netlist,
     models: &DeviceModelPackage,
@@ -327,6 +341,7 @@ pub fn from_netlist_with_verilog_a(
     build_circuit(
         netlist,
         |circuit, instance| bind_package_mosfet(circuit, instance, models),
+        &BTreeMap::new(),
         registry,
     )
 }
@@ -334,6 +349,7 @@ pub fn from_netlist_with_verilog_a(
 fn build_circuit(
     netlist: &Netlist,
     bind_mosfet: impl Fn(&mut Circuit, &Instance) -> Result<(), SimError>,
+    diode_models: &BTreeMap<String, DiodeModel>,
     verilog_a_registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<Circuit, SimError> {
     netlist
@@ -345,7 +361,13 @@ fn build_circuit(
         .ok_or_else(|| SimError(format!("top circuit '{}' does not exist", netlist.top())))?;
     let mut circuit = Circuit::new();
     for instance in top.instances().values() {
-        bind_instance(&mut circuit, instance, &bind_mosfet, verilog_a_registry)?;
+        bind_instance(
+            &mut circuit,
+            instance,
+            &bind_mosfet,
+            diode_models,
+            verilog_a_registry,
+        )?;
     }
     Ok(circuit)
 }
@@ -354,6 +376,7 @@ fn bind_instance(
     circuit: &mut Circuit,
     instance: &Instance,
     bind_mosfet: &impl Fn(&mut Circuit, &Instance) -> Result<(), SimError>,
+    diode_models: &BTreeMap<String, DiodeModel>,
     verilog_a_registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<(), SimError> {
     let mut terminal = |index: usize| -> Result<usize, SimError> {
@@ -423,6 +446,7 @@ fn bind_instance(
                 }
             }
         }
+        DeviceKind::Diode => bind_diode(circuit, instance, diode_models)?,
         DeviceKind::Mosfet => bind_mosfet(circuit, instance)?,
         DeviceKind::Subcircuit => {
             // Companion-file binding (see `from_netlist_with_verilog_a`):
@@ -453,6 +477,95 @@ fn bind_instance(
         }
     }
     Ok(())
+}
+
+/// Binds one `D` instance: anode/cathode are terminals 0/1 (SPICE order),
+/// the model is looked up by instance model name with the same named
+/// error wording as the MOSFET lookup, and an optional `area` instance
+/// parameter scales the saturation current on a copy of the card.
+///
+/// Area scaling is exact for this crate's Shockley subset: the diode
+/// current is `Isat * (exp(Vd / (N * Vt)) - 1)` (below the Newton limiter),
+/// linear in `Isat`, so a device of area `A` is a card whose
+/// `saturation_current` is multiplied by `A`; and because the `XTI` law
+/// multiplies `saturation_current` by `(T / TNOM)^xti`, the area factor
+/// commutes with temperature scaling. `Element::Diode` has no area field,
+/// so the scaled copy is what is bound. The `area` value must be a finite
+/// positive SPICE number; anything else is a named error echoing the
+/// instance, as for the BSIM4 dimension check. Parameters other than
+/// `area` are ignored, following this binder's precedent for the other
+/// kinds (only the parameters a kind consumes are read -- `waveform`
+/// for sources, `w`/`l` for MOSFETs -- and the rest pass through).
+fn bind_diode(
+    circuit: &mut Circuit,
+    instance: &Instance,
+    diode_models: &BTreeMap<String, DiodeModel>,
+) -> Result<(), SimError> {
+    let (anode, cathode) = diode_terminals(circuit, instance)?;
+    let model = diode_models.get(&instance.model_or_value).ok_or_else(|| {
+        SimError(format!(
+            "unknown diode model '{}' for instance '{}'",
+            instance.model_or_value, instance.name
+        ))
+    })?;
+    let mut model = *model;
+    if let Some(raw_area) = diode_area(instance) {
+        let area = parse_spice_value(raw_area).map_err(|error| {
+            SimError(format!(
+                "instance '{}' diode parameter 'area' value '{raw_area}' is invalid: {error}",
+                instance.name
+            ))
+        })?;
+        if !area.is_finite() || area <= 0.0 {
+            return Err(SimError(format!(
+                "instance '{}' diode parameter 'area' must be finite and positive, got '{raw_area}'",
+                instance.name
+            )));
+        }
+        model.saturation_current *= area;
+        if !model.saturation_current.is_finite() || model.saturation_current <= 0.0 {
+            return Err(SimError(format!(
+                "instance '{}' diode parameter 'area' '{raw_area}' scales the saturation \
+                 current to a non-finite or non-positive value ({})",
+                instance.name, model.saturation_current
+            )));
+        }
+    }
+    circuit.diode(&instance.name, anode, cathode, model);
+    Ok(())
+}
+
+/// The raw `area` parameter of a diode instance, if present. The lookup is
+/// case-insensitive (SPICE parameter names are), with an exact `area` key
+/// winning over a differently-cased duplicate.
+fn diode_area(instance: &Instance) -> Option<&str> {
+    instance
+        .parameters
+        .get("area")
+        .map(String::as_str)
+        .or_else(|| {
+            instance
+                .parameters
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("area"))
+                .map(|(_, value)| value.as_str())
+        })
+}
+
+fn diode_terminals(circuit: &mut Circuit, instance: &Instance) -> Result<(usize, usize), SimError> {
+    let mut terminal = |index: usize| -> Result<usize, SimError> {
+        instance
+            .terminals
+            .get(index)
+            .map(|name| circuit_node(circuit, name))
+            .ok_or_else(|| {
+                SimError(format!(
+                    "instance '{}' is missing terminal {index}",
+                    instance.name
+                ))
+            })
+    };
+    Ok((terminal(0)?, terminal(1)?))
 }
 
 fn bind_level1_mosfet(
@@ -924,5 +1037,215 @@ mod tests {
         assert!(parse_diode_model_card(".model dmod NPN (IS=1e-14)").is_err());
         assert!(parse_diode_model_card(".model dmod D (IS=-1e-14)").is_err());
         assert!(parse_diode_model_card(".model dmod D (N=0)").is_err());
+    }
+
+    fn diode_model_map() -> BTreeMap<String, DiodeModel> {
+        let (_, card) = parse_diode_model_card(".model dmod D (IS=1e-14 N=1)").unwrap();
+        BTreeMap::from([("dmod".to_string(), card)])
+    }
+
+    /// The default-accuracy Newton band for a voltage of this magnitude:
+    /// the moderate mode's `vntol + reltol * |v|` step tolerance
+    /// (`AccuracyMode::Moderate`: 1e-9 V + 1e-6 relative).
+    fn newton_band(volts: f64) -> f64 {
+        1e-9 + 1e-6 * volts.abs()
+    }
+
+    /// Closed-form diode voltage for a forced total current with a
+    /// parallel resistor: KCL at the output node gives the diode current
+    /// `Id = I_src - Vd/Rp`, and inverting the Shockley law gives
+    /// `Vd = N*Vt*ln(Id/Is + 1)`. Solved by fixed-point iteration (the
+    /// contraction factor `Vt/(Rp*Id)` is ~1e-5 here, so a few rounds
+    /// settle it to machine precision).
+    fn expected_diode_voltage(is: f64, vt: f64, i_src: f64, rp: f64) -> f64 {
+        let mut vd = vt * (i_src / is + 1.0).ln();
+        for _ in 0..10 {
+            vd = vt * ((i_src - vd / rp) / is + 1.0).ln();
+        }
+        vd
+    }
+
+    /// Operating point of the bound detector: a 1 mA current source into
+    /// the diode, with a 1 Mohm parallel resistor.
+    ///
+    /// The parallel resistor is a Newton aid, recorded deliberately: a
+    /// bare current-source/diode node has no conductance but the diode's
+    /// vanishing conductance at zero bias and the 1e-12 gmin shunt, so
+    /// the first Newton step is ~I/gmin (~1e9 V at 1 mA) and the engine's
+    /// relative voltage tolerance falsely accepts it (measured vd =
+    /// 7.2e8 V for the bare topology) instead of falling back to gmin
+    /// stepping. With 1 Mohm in parallel the direct attempt fails
+    /// cleanly and the gmin ladder tracks the operating point; the
+    /// resistor draws ~0.65 uA (0.065% of the forced current), which
+    /// [`expected_diode_voltage`] accounts for exactly.
+    fn detector_voltage(diode_line: &str) -> f64 {
+        let text = format!(
+            "diode detector\n.subckt top out 0\nI1 out 0 1m\n{diode_line}\nR1 out 0 1meg\n.ends top\n"
+        );
+        let netlist = icstudio_netlist::SpiceParser::parse(&text).unwrap();
+        let circuit = from_netlist(&netlist, &BTreeMap::new(), &diode_model_map()).unwrap();
+        circuit.operating_point().unwrap().voltage("out").unwrap()
+    }
+
+    #[test]
+    fn netlist_diode_operating_point_matches_the_shockley_closed_form() {
+        let vd = detector_voltage("D1 out 0 dmod");
+
+        let model = DiodeModel::default();
+        let vt = model.emission * model.thermal_voltage;
+        let expected = expected_diode_voltage(model.saturation_current, vt, 1e-3, 1e6);
+        // The closed form is the un-limited exponential, so the solution
+        // must sit below the limiter's critical voltage for it to apply.
+        let vcrit = vt * (vt / (2.0_f64.sqrt() * model.saturation_current)).ln();
+        assert!(vd < vcrit, "vd {vd} must be below vcrit {vcrit}");
+        assert!(
+            (vd - expected).abs() <= newton_band(expected),
+            "vd {vd} vs closed form {expected} outside the Newton band"
+        );
+    }
+
+    #[test]
+    fn netlist_diode_transient_matches_the_direct_circuit() {
+        // The same circuit built by hand with `Circuit::diode` must trace
+        // the bound one sample for sample.
+        let text = "diode tran\n.subckt top in out 0\n\
+                    V1 in 0 PWL(0,0,1u,5,2u,5)\nR1 in out 1k\nD1 out 0 dmod\nC1 out 0 1p\n\
+                    .ends top\n";
+        let netlist = icstudio_netlist::SpiceParser::parse(text).unwrap();
+        let bound = from_netlist(&netlist, &BTreeMap::new(), &diode_model_map()).unwrap();
+
+        let mut reference = Circuit::new();
+        let input = reference.node("in");
+        let output = reference.node("out");
+        let ground = reference.ground();
+        reference.voltage_waveform(
+            "V1",
+            input,
+            ground,
+            Waveform::pwl(vec![(0.0, 0.0), (1e-6, 5.0), (2e-6, 5.0)]).unwrap(),
+        );
+        reference.resistor("R1", input, output, 1000.0);
+        reference.diode("D1", output, ground, DiodeModel::default());
+        reference.capacitor("C1", output, ground, 1e-12);
+
+        let bound_solution = bound.transient(0.05e-6, 2e-6).unwrap();
+        let reference_solution = reference.transient(0.05e-6, 2e-6).unwrap();
+        assert_eq!(bound_solution.times, reference_solution.times);
+        for node in ["in", "out"] {
+            let bound_trace = &bound_solution.traces[node];
+            let reference_trace = &reference_solution.traces[node];
+            assert_eq!(bound_trace.len(), reference_trace.len(), "{node}");
+            for (index, (&actual, &expected)) in bound_trace.iter().zip(reference_trace).enumerate()
+            {
+                assert!(
+                    (actual - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+                    "{node} sample {index} (t={}): bound {actual} vs direct {expected}",
+                    bound_solution.times[index]
+                );
+            }
+        }
+        // The trace is not a constant: the diode-clamped node rises toward
+        // the clamped voltage over the ramp.
+        let out = &bound_solution.traces["out"];
+        assert!(out[out.len() - 1] > out[0], "diode node must rise: {out:?}");
+    }
+
+    #[test]
+    fn netlist_diode_area_scales_the_saturation_current() {
+        // area=2 doubles Is, so at the same forced current the diode
+        // voltage drops by N*Vt*ln(2) (up to the parallel resistor's
+        // ~1e-5 relative correction and the negligible `+1` in the
+        // closed form at these currents; see `detector_voltage`).
+        let plain = detector_voltage("D1 out 0 dmod");
+        let doubled = detector_voltage("D1 out 0 dmod area=2");
+
+        let model = DiodeModel::default();
+        let vt = model.emission * model.thermal_voltage;
+        let expected_plain = expected_diode_voltage(model.saturation_current, vt, 1e-3, 1e6);
+        let expected_doubled =
+            expected_diode_voltage(2.0 * model.saturation_current, vt, 1e-3, 1e6);
+        assert!(
+            (plain - expected_plain).abs() <= newton_band(expected_plain),
+            "plain vd {plain} vs {expected_plain}"
+        );
+        assert!(
+            (doubled - expected_doubled).abs() <= newton_band(expected_doubled),
+            "area=2 vd {doubled} vs {expected_doubled}"
+        );
+        let shift = plain - doubled;
+        let expected_shift = vt * 2.0_f64.ln();
+        // The vt*ln2 figure neglects the parallel resistor: the exact
+        // shift of the two closed-form roots differs from it by about
+        // `Vt * Vt/(Rp*Id)` (the resistor takes a slightly larger share
+        // at the lower doubled-area voltage). The band covers both
+        // operating points' Newton bands plus that derived correction.
+        let approx_correction = vt * (vt / (1e6 * 1e-3));
+        let shift_band = 2.0 * newton_band(expected_plain) + approx_correction;
+        assert!(
+            (shift - expected_shift).abs() <= shift_band,
+            "area shift {shift} vs N*Vt*ln2 {expected_shift} (band {shift_band})"
+        );
+    }
+
+    #[test]
+    fn netlist_diode_unknown_model_and_invalid_area_are_named() {
+        let detector = |diode_line: &str| {
+            let text = format!(
+                "diode detector\n.subckt top out 0\nI1 out 0 1m\n{diode_line}\n.ends top\n"
+            );
+            let netlist = icstudio_netlist::SpiceParser::parse(&text).unwrap();
+            from_netlist(&netlist, &BTreeMap::new(), &diode_model_map())
+        };
+
+        // Unknown model name: the MOSFET lookup's named-error wording.
+        let error = detector("D1 out 0 nosuch").unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("unknown diode model 'nosuch' for instance 'D1'"),
+            "{error}"
+        );
+
+        // Invalid areas name the instance and the `area` parameter.
+        for raw in ["0", "-1", "abc"] {
+            let error = detector(&format!("D1 out 0 dmod area={raw}")).unwrap_err();
+            assert!(
+                error.0.contains("instance 'D1'") && error.0.contains("'area'"),
+                "area={raw}: {error}"
+            );
+            assert!(error.0.contains(raw), "area={raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn package_entry_points_name_the_missing_diode_model() {
+        // Slice-B bound: `DeviceModelPackage` carries no diode cards yet,
+        // so the package entry point passes an empty diode map and a diode
+        // fails at bind time by name rather than defaulting.
+        let text = "diode detector\n.subckt top out 0\nI1 out 0 1m\nD1 out 0 dmod\n.ends top\n";
+        let netlist = icstudio_netlist::SpiceParser::parse(text).unwrap();
+        let models = icstudio_models::DeviceModelPackage::new(
+            "pkg",
+            false,
+            vec![(
+                "nmos".to_string(),
+                icstudio_models::DeviceModel::Level1(MosfetModel::nmos(0.4, 1e-3)),
+            )],
+        )
+        .unwrap();
+        let error = from_netlist_with_model_package(&netlist, &models).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("unknown diode model 'dmod' for instance 'D1'"),
+            "{error}"
+        );
+        let error = from_netlist_with_verilog_a(&netlist, &models, &BTreeMap::new()).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("unknown diode model 'dmod' for instance 'D1'"),
+            "{error}"
+        );
     }
 }

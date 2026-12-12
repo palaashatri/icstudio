@@ -700,7 +700,12 @@ fn primitive_binding_resistor_ok_and_capacitor_kind_mismatch() {
 }
 
 #[test]
-fn primitive_binding_rejects_diode_device() {
+fn primitive_binding_admits_diode_instance_and_rejects_mosfet_instance_for_diode_device() {
+    // Revised legacy test (`primitive_binding_rejects_diode_device`): a
+    // diode device used to be refused outright because the schematic had
+    // no diode kind. The kind mapping now admits a diode instance, so the
+    // remaining refusal for a diode device is the ordinary kind mismatch
+    // against a non-diode instance.
     let symbol = primitive_symbol("diode", &["p", "n"]);
     let device = primitive_device(
         "diode",
@@ -709,12 +714,30 @@ fn primitive_binding_rejects_diode_device() {
         BTreeMap::new(),
         Vec::new(),
     );
-    let instance = mosfet_instance("M1", "diode");
 
+    let diode = Instance::primitive("D1", DeviceKind::Diode, nets(&["a", "b"]), "diode").unwrap();
+    let binding = symbol.bind_primitive(&diode, &device).unwrap();
+    let pairs: Vec<(&str, &str)> = binding
+        .assignments()
+        .iter()
+        .map(|assignment| (assignment.pin(), assignment.terminal()))
+        .collect();
+    assert_eq!(pairs, [("p", "a"), ("n", "b")]);
+
+    let instance = mosfet_instance("M1", "diode");
     let error = symbol.bind_primitive(&instance, &device).unwrap_err();
-    assert!(error.0.contains("diode"), "{}", error.0);
-    assert!(error.0.contains("device 'diode'"), "{}", error.0);
+    assert!(error.0.contains("of kind 'mosfet'"), "{}", error.0);
+    assert!(
+        error.0.contains("device 'diode' of kind 'diode'"),
+        "{}",
+        error.0
+    );
     assert!(error.0.contains("instance 'M1'"), "{}", error.0);
+    assert!(
+        !error.0.contains("no schematic primitive kind"),
+        "{}",
+        error.0
+    );
 }
 
 #[test]
@@ -921,20 +944,50 @@ fn bind_package_capacitor_instance_res_device_kind_error() {
 }
 
 #[test]
-fn bind_package_diode_device_is_named_error() {
+fn bind_package_diode_device_rejects_mosfet_instance_on_kind_and_admits_diode_instance() {
+    // Revised legacy test (`bind_package_diode_device_is_named_error`): a
+    // diode device no longer has no schematic kind, so a MOSFET instance
+    // resolving to one fails on the ordinary kind mismatch (still naming
+    // the instance and device), while a diode instance binds and merges
+    // the device defaults under its own parameters.
     let device = primitive_device(
         "diode1",
         PrimitiveDeviceKind::Diode,
         &["p", "n"],
-        BTreeMap::new(),
+        BTreeMap::from([("area".to_string(), "1".to_string())]),
         Vec::new(),
     );
     let package = package_with(device);
+
     let schematic = Schematic::new("top")
         .unwrap()
         .with_instance(mosfet_instance("MN", "diode1"))
         .unwrap();
     let error = schematic.bind_package(&package).unwrap_err();
-    assert!(error.0.contains("diode"), "{}", error.0);
+    assert!(error.0.contains("of kind 'mosfet'"), "{}", error.0);
+    assert!(
+        error.0.contains("device 'diode1' of kind 'diode'"),
+        "{}",
+        error.0
+    );
     assert!(error.0.contains("instance 'MN'"), "{}", error.0);
+    assert!(
+        !error.0.contains("no primitive kind for diode"),
+        "{}",
+        error.0
+    );
+
+    let diode = Instance::primitive("D1", DeviceKind::Diode, nets(&["a", "b"]), "diode1")
+        .unwrap()
+        .with_parameter("area", "2")
+        .unwrap();
+    let schematic = Schematic::new("top").unwrap().with_instance(diode).unwrap();
+    let bound = schematic.bind_package(&package).unwrap();
+    assert_eq!(
+        bound.instances()["D1"]
+            .parameters()
+            .get("area")
+            .map(String::as_str),
+        Some("2")
+    );
 }

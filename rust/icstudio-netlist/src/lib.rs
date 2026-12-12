@@ -45,12 +45,25 @@ fn invalid(message: impl Into<String>) -> NetlistError {
 /// The GUI device palette in `icstudio-ui` offers a current source
 /// (`DevicePalette::CurrentSource`); instances can equally be created
 /// through the structural/schematic IRs directly.
+///
+/// `Diode` (`D`, canonical name `diode`) is a further extension of exactly
+/// the same kind, likewise documented here rather than in the frozen
+/// schema: the SPICE parser accepts `D<name> anode cathode <model>` with
+/// two terminals and an optional `area=<value>` instance parameter (a bare
+/// positional area token is rejected by the shared `key=value` parameter
+/// rule, a deliberate divergence from textbook SPICE). The CDL/Spectre
+/// subsets deliberately do not gain a `D` designator -- Spectre spells the
+/// diode differently -- so the shared CDL/Spectre helper rejects `D` as
+/// before; the diode spelling is SPICE-only. The parser carries `area`
+/// as a string parameter like every other parameter; scaling the model
+/// is the spice binder's job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
     Resistor,
     Capacitor,
     VoltageSource,
     CurrentSource,
+    Diode,
     Mosfet,
     Subcircuit,
 }
@@ -62,6 +75,7 @@ impl DeviceKind {
             DeviceKind::Capacitor => "capacitor",
             DeviceKind::VoltageSource => "voltage_source",
             DeviceKind::CurrentSource => "current_source",
+            DeviceKind::Diode => "diode",
             DeviceKind::Mosfet => "mosfet",
             DeviceKind::Subcircuit => "subcircuit",
         }
@@ -249,11 +263,14 @@ fn validate_name(kind: &str, value: &str) -> Result<(), NetlistError> {
 
 /// Bounded structural SPICE parser for the M1 scaffold.
 ///
-/// Supports one level of `.subckt`/`.ends`, `.param`, and the R, C, V, I, M,
-/// and X device designators. Values remain strings; no units, device
+/// Supports one level of `.subckt`/`.ends`, `.param`, and the R, C, V, I, D,
+/// M, and X device designators. Values remain strings; no units, device
 /// equations, or model semantics. `I<name> n+ n- <value>` mirrors `V`: two
 /// terminals plus a value token (a single-token `PWL(...)` literal, with no
 /// spaces, also survives as the value token, exactly as for `V`).
+/// `D<name> anode cathode <model>` likewise takes two terminals plus a
+/// model token; an instance area is accepted only as `area=<value>` (see
+/// [`DeviceKind`]).
 pub struct SpiceParser;
 
 impl SpiceParser {
@@ -313,6 +330,7 @@ fn parse_instance(tokens: &[&str], line_number: usize) -> Result<Instance, Netli
         'C' => (DeviceKind::Capacitor, 2, 3),
         'V' => (DeviceKind::VoltageSource, 2, 3),
         'I' => (DeviceKind::CurrentSource, 2, 3),
+        'D' => (DeviceKind::Diode, 2, 3),
         'M' => (DeviceKind::Mosfet, 4, 5),
         'X' => {
             if tokens.len() < 4 {
@@ -451,7 +469,11 @@ fn at_line(error: NetlistError, line_number: usize) -> NetlistError {
 
 /// Structural device kind for the CDL/Spectre subsets, from the instance-name
 /// designator. `None` terminal count marks a subcircuit (`X`) instance, whose
-/// terminal count is taken from the source line.
+/// terminal count is taken from the source line. This helper is deliberately
+/// SPICE-subset-only in reverse: there is no `D` arm, because the diode
+/// spelling is SPICE-only (Spectre spells it differently, and CDL has no
+/// diode primitive here), so a `D` instance in CDL/Spectre input is rejected
+/// as an unsupported designator exactly as before.
 pub(crate) fn device_kind(
     name: &str,
     format: &str,
@@ -775,6 +797,84 @@ M1 out in vdd vdd pmos w=2u l=0.15u\nM2 out in vss vss nmos w=1u l=0.15u\n.ends 
         assert!(
             emitted.contains("I1 out 0 PWL(0,0,1u,1m) ; kind=current_source"),
             "{emitted}"
+        );
+    }
+
+    #[test]
+    fn parses_and_emits_a_diode() {
+        let text = "diode\n.subckt top out 0\nD1 out 0 dmod area=2\n.ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let circuit = netlist.circuits().get("top").unwrap();
+        let diode = circuit.instances().get("D1").unwrap();
+        assert_eq!(diode.kind, DeviceKind::Diode);
+        assert_eq!(diode.kind.canonical_name(), "diode");
+        assert_eq!(diode.terminals, ["out", "0"]);
+        assert_eq!(diode.model_or_value, "dmod");
+        assert_eq!(diode.parameters.get("area").unwrap(), "2");
+        let emitted = SpiceWriter::canonical_text(&netlist).unwrap();
+        assert!(
+            emitted.contains("D1 out 0 dmod area=2 ; kind=diode\n"),
+            "{emitted}"
+        );
+        // Same writer caveat as every other kind: the `; kind=` annotation
+        // is not accepted back by `SpiceParser`, so the round-trip
+        // asserted here is parse -> emit producing the canonical line.
+    }
+
+    #[test]
+    fn parses_a_diode_case_insensitively_and_rejects_a_bare_positional_area() {
+        // Lower-case designator folds to `D`, exactly like its neighbours.
+        let text = "diode\n.subckt top out 0\nd1 out 0 dmod\n.ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let diode = netlist
+            .circuits()
+            .get("top")
+            .unwrap()
+            .instances()
+            .get("d1")
+            .unwrap();
+        assert_eq!(diode.kind, DeviceKind::Diode);
+        assert!(diode.parameters.is_empty());
+
+        // A bare positional area token is not a `key=value` parameter and
+        // stays rejected (the documented divergence from textbook SPICE).
+        let bare = SpiceParser::parse("diode\n.subckt top out 0\nD1 out 0 dmod 2\n.ends top\n")
+            .unwrap_err();
+        assert!(
+            bare.0.contains("invalid instance parameter '2'") && bare.0.ends_with("at line 3"),
+            "{bare}"
+        );
+    }
+
+    #[test]
+    fn incomplete_diode_instances_report_the_source_line() {
+        for line in ["D1 out\n", "D1 out 0\n"] {
+            let text = format!("diode\n.subckt top out 0\n{line}.ends top\n");
+            let error = SpiceParser::parse(&text).unwrap_err();
+            assert!(
+                error.0.contains("is incomplete") && error.0.ends_with("at line 3"),
+                "{line:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cdl_and_spectre_subsets_reject_the_spice_only_diode_designator() {
+        // The diode spelling is SPICE-only: the shared CDL/Spectre helper
+        // has no `D` arm, so both subsets reject it by name and line.
+        let cdl = parse_cdl("* t\n*.SUBCKT top out 0\nD1 out 0 dmod\n*.ENDS top\n").unwrap_err();
+        assert!(
+            cdl.0.contains("unsupported CDL device designator 'D'") && cdl.0.ends_with("at line 3"),
+            "{cdl}"
+        );
+        let spectre =
+            parse_spectre("subckt top ( out 0 )\nD1 ( out 0 ) dmod\nends top\n").unwrap_err();
+        assert!(
+            spectre
+                .0
+                .contains("unsupported Spectre device designator 'D'")
+                && spectre.0.ends_with("at line 2"),
+            "{spectre}"
         );
     }
 

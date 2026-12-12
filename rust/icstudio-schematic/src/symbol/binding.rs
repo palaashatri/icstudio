@@ -127,8 +127,7 @@ impl Symbol {
     /// subcircuit instance is directed to [`bind_instance`](Symbol::bind_instance));
     /// the device kind must be compatible with the instance's primitive
     /// kind (`Nmos`/`Pmos` to `Mosfet`, `Resistor` to `Resistor`,
-    /// `Capacitor` to `Capacitor`; a diode device has no schematic
-    /// primitive kind and is always an error); the symbol name must equal
+    /// `Capacitor` to `Capacitor`, `Diode` to `Diode`); the symbol name must equal
     /// the device name; for MOSFET devices the instance's model or value
     /// must equal the device name; the symbol pin count, device terminal
     /// count, and instance terminal count must all agree; and the pin
@@ -159,15 +158,6 @@ impl Symbol {
         };
         let instance_kind = *instance_kind;
         match schematic_kind_for_primitive_device(device.kind) {
-            None => {
-                return Err(SymbolError(format!(
-                    "device '{}' of kind 'diode' has no schematic primitive kind for \
-                     instance '{}' of symbol '{}'",
-                    device.name,
-                    instance.name(),
-                    self.name()
-                )));
-            }
             Some(expected) if expected != instance_kind => {
                 return Err(SymbolError(format!(
                     "instance '{}' of kind '{}' does not match device '{}' of kind '{}' \
