@@ -30,6 +30,17 @@
 //! and the previous state. Both are revision checked and journaled like a
 //! save, so recovery treats them as ordinary commits and revisions only ever
 //! move forward.
+//!
+//! A layout may also have a technology sidecar `<name>.tech` holding the
+//! stored technology name (exact bytes, no newline) it is attached to. The
+//! sidecar is orthogonal to the stream, revision, history, and journal:
+//! `save_at`, `save`, undo/redo, and [`LayoutStore::recover`] never read or
+//! write it, and [`LayoutStore::set_technology`] never bumps the revision. A
+//! missing or blank sidecar reads as no attachment
+//! ([`LayoutStore::technology`] returns `None`), whereas a corrupt one is a
+//! named error. Only syntax is checked here: whether the named technology
+//! exists in [`crate::TechnologyStore`] is the attach entry points' concern,
+//! not this store's.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,6 +58,8 @@ pub const GDS_EXTENSION: &str = "gds";
 pub const REVISION_EXTENSION: &str = "rev";
 /// File extension of the bounded undo/redo history.
 pub const HISTORY_EXTENSION: &str = "history";
+/// File extension of a stored layout's technology sidecar.
+pub const TECHNOLOGY_EXTENSION: &str = "tech";
 /// Directory under the layouts directory holding the write-ahead journal.
 pub const JOURNAL_DIRECTORY: &str = "journal";
 /// Maximum number of states retained by one layout's undo/redo history.
@@ -72,6 +85,8 @@ pub enum LayoutStoreError {
     },
     /// The revision sidecar is unreadable as an unsigned 64-bit integer.
     InvalidRevision(String),
+    /// The technology sidecar is unreadable as a stored technology name.
+    InvalidTechnology(String),
     /// The history or journal file is unreadable or inconsistent.
     InvalidHistory(String),
     /// There is no earlier state to restore.
@@ -102,6 +117,7 @@ impl std::fmt::Display for LayoutStoreError {
                 )
             }
             LayoutStoreError::InvalidRevision(message) => f.write_str(message),
+            LayoutStoreError::InvalidTechnology(message) => f.write_str(message),
             LayoutStoreError::InvalidHistory(message) => f.write_str(message),
             LayoutStoreError::NothingToUndo(name) => {
                 write!(f, "nothing to undo for layout '{name}'")
@@ -175,6 +191,26 @@ impl LayoutStore {
         Ok(checked)
     }
 
+    /// Validated technology name stored in a layout's sidecar.
+    ///
+    /// Mirrors `TechnologyStore::checked_name` in `tech_store` (that helper
+    /// is private there, so the rule is mirrored here): the same restricted
+    /// component (`[A-Za-z0-9_.-]`, 1..=128 bytes, never `.` or `..`).
+    fn checked_technology_name(name: &str) -> Result<String, LayoutStoreError> {
+        Self::valid_technology_name(name).map_err(LayoutStoreError::InvalidName)
+    }
+
+    /// [`LayoutStore::checked_technology_name`] with the rejection reason as
+    /// a plain message, for reuse by the sidecar reader.
+    fn valid_technology_name(name: &str) -> Result<String, String> {
+        let checked = ProjectNames::component("technology", name.to_string())
+            .map_err(|error| error.to_string())?;
+        if checked == "." || checked == ".." {
+            return Err(format!("technology name '{checked}' is not a file name"));
+        }
+        Ok(checked)
+    }
+
     /// Path of the stored layout `name`, validating the name first.
     pub fn path(project: &Path, name: &str) -> Result<PathBuf, LayoutStoreError> {
         let checked = Self::checked_name(name)?;
@@ -191,6 +227,12 @@ impl LayoutStore {
     pub fn history_path(project: &Path, name: &str) -> Result<PathBuf, LayoutStoreError> {
         let checked = Self::checked_name(name)?;
         Ok(Self::root(project).join(format!("{checked}.{HISTORY_EXTENSION}")))
+    }
+
+    /// Path of the technology sidecar of the stored layout `name`.
+    pub fn technology_path(project: &Path, name: &str) -> Result<PathBuf, LayoutStoreError> {
+        let checked = Self::checked_name(name)?;
+        Ok(Self::root(project).join(format!("{checked}.{TECHNOLOGY_EXTENSION}")))
     }
 
     /// Directory holding the write-ahead journal of `name`.
@@ -217,6 +259,80 @@ impl LayoutStore {
     /// Current revision of a stored layout (`0` when no sidecar exists).
     pub fn revision(project: &Path, name: &str) -> Result<u64, LayoutStoreError> {
         Self::stored_revision(&Self::revision_path(project, name)?)
+    }
+
+    /// Stored technology name attached to a layout (`None` when unattached).
+    ///
+    /// Reads `<name>.tech`: a missing file, or one holding only whitespace,
+    /// is `None`; surrounding whitespace in a hand-edited file is trimmed.
+    /// Non-UTF-8 content, or content that is not a valid technology name, is
+    /// [`LayoutStoreError::InvalidTechnology`] naming the layout. The named
+    /// technology's existence is not checked here.
+    pub fn technology(
+        project: &Path,
+        layout_name: &str,
+    ) -> Result<Option<String>, LayoutStoreError> {
+        let path = Self::technology_path(project, layout_name)?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            LayoutStoreError::InvalidTechnology(format!(
+                "layout '{layout_name}' technology file '{}' is not valid UTF-8: {error}",
+                path.display()
+            ))
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let checked = Self::valid_technology_name(trimmed).map_err(|reason| {
+            LayoutStoreError::InvalidTechnology(format!(
+                "layout '{layout_name}' technology file '{}' is not a valid technology name: {reason}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(checked))
+    }
+
+    /// Attaches `technology` to a layout, or detaches it with `None`.
+    ///
+    /// `Some(name)` validates the technology name (same rule as
+    /// [`crate::TechnologyStore`] names) and writes it atomically -- a synced
+    /// temporary sibling renamed onto `<layout>.tech`, exact bytes, no
+    /// newline. No journal is written: a crash before the rename leaves the
+    /// previous sidecar (or none) in place, which reads back as the old
+    /// attachment or `None` (the workspace fallback), never as a torn name.
+    /// `None` removes the sidecar if present and is idempotent. Only syntax
+    /// is checked: whether the technology exists in
+    /// [`crate::TechnologyStore`] is for attach entry points to verify.
+    /// This never touches the stream, revision, history, or journal, so it
+    /// does not bump the layout revision.
+    pub fn set_technology(
+        project: &Path,
+        layout_name: &str,
+        technology: Option<&str>,
+    ) -> Result<(), LayoutStoreError> {
+        let destination = Self::technology_path(project, layout_name)?;
+        let Some(technology) = technology else {
+            return match std::fs::remove_file(&destination) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+        };
+        // Validate before any file or directory is touched.
+        let checked = Self::checked_technology_name(technology)?;
+        std::fs::create_dir_all(Self::root(project))?;
+        let temporary = temporary_sibling(&destination, TECHNOLOGY_EXTENSION);
+        write_synced(&temporary, checked.as_bytes())?;
+        if let Err(error) = replace_atomic(&temporary, &destination) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Writes `layout` at the currently stored revision; returns the stored path.
@@ -1320,6 +1436,294 @@ mod tests {
         std::fs::copy(LayoutStore::root(&root).join("alpha.gds"), &stored).unwrap();
         let error = LayoutStore::open(&root, "alias").unwrap_err();
         assert!(error.to_string().contains("contains GDSII library 'alpha'"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // --- Technology sidecar ------------------------------------------------
+
+    #[test]
+    fn a_missing_or_blank_technology_sidecar_reads_as_none() {
+        let root = temporary("tech-missing");
+        // No layouts directory at all.
+        assert_eq!(LayoutStore::technology(&root, "alpha").unwrap(), None);
+        LayoutStore::save(&root, &sample("alpha")).unwrap();
+        let sidecar = LayoutStore::technology_path(&root, "alpha").unwrap();
+        assert_eq!(LayoutStore::technology(&root, "alpha").unwrap(), None);
+
+        std::fs::write(&sidecar, b"").unwrap();
+        assert_eq!(LayoutStore::technology(&root, "alpha").unwrap(), None);
+        std::fs::write(&sidecar, b"  \n\t ").unwrap();
+        assert_eq!(LayoutStore::technology(&root, "alpha").unwrap(), None);
+        // Surrounding whitespace in a hand-edited file is trimmed.
+        std::fs::write(&sidecar, b"  tech1 \n").unwrap();
+        assert_eq!(
+            LayoutStore::technology(&root, "alpha").unwrap(),
+            Some("tech1".to_string())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn technology_sidecar_round_trips_exact_bytes_and_detach_is_idempotent() {
+        let root = temporary("tech-round-trip");
+        LayoutStore::save(&root, &sample("alpha")).unwrap();
+        let sidecar = LayoutStore::technology_path(&root, "alpha").unwrap();
+        assert_eq!(
+            sidecar,
+            root.join(".icstudio").join("layouts").join("alpha.tech")
+        );
+
+        LayoutStore::set_technology(&root, "alpha", Some("tech-1_v2")).unwrap();
+        assert_eq!(
+            LayoutStore::technology(&root, "alpha").unwrap(),
+            Some("tech-1_v2".to_string())
+        );
+        // Exact stored name only: no newline, no decoration.
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"tech-1_v2");
+
+        // Re-attaching replaces the stored name.
+        LayoutStore::set_technology(&root, "alpha", Some("other")).unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"other");
+        assert_eq!(
+            LayoutStore::technology(&root, "alpha").unwrap(),
+            Some("other".to_string())
+        );
+
+        // Detach removes the file; detaching again (or an absent layout's
+        // sidecar, or a project with no layouts directory) stays Ok.
+        LayoutStore::set_technology(&root, "alpha", None).unwrap();
+        assert!(!sidecar.exists());
+        assert_eq!(LayoutStore::technology(&root, "alpha").unwrap(), None);
+        LayoutStore::set_technology(&root, "alpha", None).unwrap();
+        LayoutStore::set_technology(&root, "ghost", None).unwrap();
+        let fresh = temporary("tech-detach-fresh");
+        LayoutStore::set_technology(&fresh, "alpha", None).unwrap();
+        assert!(!LayoutStore::root(&fresh).exists());
+        std::fs::remove_dir_all(fresh).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_technology_names_are_rejected_at_set_without_touching_the_file() {
+        let root = temporary("tech-invalid-set");
+        LayoutStore::save(&root, &sample("alpha")).unwrap();
+        let sidecar = LayoutStore::technology_path(&root, "alpha").unwrap();
+        LayoutStore::set_technology(&root, "alpha", Some("tech1")).unwrap();
+        let before = std::fs::read(&sidecar).unwrap();
+
+        let overlong = "a".repeat(129);
+        for name in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "tech 1",
+            "téch1",
+            overlong.as_str(),
+        ] {
+            let error = LayoutStore::set_technology(&root, "alpha", Some(name)).unwrap_err();
+            assert!(
+                matches!(error, LayoutStoreError::InvalidName(_)),
+                "name '{name}': {error}"
+            );
+            assert!(
+                error.to_string().contains("technology name"),
+                "name '{name}': {error}"
+            );
+            assert_eq!(std::fs::read(&sidecar).unwrap(), before, "name '{name}'");
+            assert_eq!(
+                LayoutStore::technology(&root, "alpha").unwrap(),
+                Some("tech1".to_string())
+            );
+        }
+        assert_eq!(
+            LayoutStore::set_technology(&root, "alpha", Some(".."))
+                .unwrap_err()
+                .to_string(),
+            "technology name '..' is not a file name"
+        );
+
+        // A rejected set on a fresh project creates nothing at all.
+        let fresh = temporary("tech-invalid-fresh");
+        assert!(LayoutStore::set_technology(&fresh, "alpha", Some("a/b")).is_err());
+        assert!(!LayoutStore::root(&fresh).exists());
+        std::fs::remove_dir_all(fresh).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_technology_sidecar_is_a_named_error() {
+        let root = temporary("tech-corrupt");
+        LayoutStore::save(&root, &sample("alpha")).unwrap();
+        let sidecar = LayoutStore::technology_path(&root, "alpha").unwrap();
+
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (vec![0xff, 0xfe], "is not valid UTF-8"),
+            (b"bad name!".to_vec(), "is not a valid technology name"),
+            (vec![b'a'; 129], "is not a valid technology name"),
+            (b"..".to_vec(), "is not a valid technology name"),
+            (b"tech1\ntech2".to_vec(), "is not a valid technology name"),
+        ];
+        for (contents, reason) in cases {
+            std::fs::write(&sidecar, &contents).unwrap();
+            let error = LayoutStore::technology(&root, "alpha").unwrap_err();
+            assert!(
+                matches!(error, LayoutStoreError::InvalidTechnology(_)),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("layout 'alpha'"),
+                "message must name the layout: {error}"
+            );
+            assert!(
+                error.to_string().contains("technology file"),
+                "message must name the sidecar: {error}"
+            );
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn technology_paths_validate_the_layout_name_like_every_other_path() {
+        let root = Path::new("/tmp/project");
+        for name in ["", ".", "..", "a/b", "a\\b", "a b"] {
+            let expected = LayoutStore::path(root, name).unwrap_err().to_string();
+            assert_eq!(
+                LayoutStore::technology_path(root, name)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "name '{name}'"
+            );
+            assert_eq!(
+                LayoutStore::technology(root, name).unwrap_err().to_string(),
+                expected,
+                "name '{name}'"
+            );
+            assert_eq!(
+                LayoutStore::set_technology(root, name, Some("tech1"))
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "name '{name}'"
+            );
+            assert_eq!(
+                LayoutStore::set_technology(root, name, None)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "name '{name}'"
+            );
+        }
+        assert_eq!(
+            LayoutStore::technology_path(root, "top").unwrap(),
+            Path::new("/tmp/project/.icstudio/layouts/top.tech")
+        );
+    }
+
+    #[test]
+    fn set_technology_never_changes_the_revision_or_the_stream() {
+        let root = temporary("tech-orthogonal");
+        LayoutStore::save(&root, &sample("alpha")).unwrap();
+        let gds_before = std::fs::read(LayoutStore::path(&root, "alpha").unwrap()).unwrap();
+        let rev_before =
+            std::fs::read(LayoutStore::revision_path(&root, "alpha").unwrap()).unwrap();
+        let history_before =
+            std::fs::read(LayoutStore::history_path(&root, "alpha").unwrap()).unwrap();
+        assert_eq!(LayoutStore::revision(&root, "alpha").unwrap(), 1);
+
+        LayoutStore::set_technology(&root, "alpha", Some("tech1")).unwrap();
+        LayoutStore::set_technology(&root, "alpha", None).unwrap();
+        LayoutStore::set_technology(&root, "alpha", Some("tech2")).unwrap();
+
+        assert_eq!(LayoutStore::revision(&root, "alpha").unwrap(), 1);
+        assert_eq!(
+            std::fs::read(LayoutStore::path(&root, "alpha").unwrap()).unwrap(),
+            gds_before
+        );
+        assert_eq!(
+            std::fs::read(LayoutStore::revision_path(&root, "alpha").unwrap()).unwrap(),
+            rev_before
+        );
+        assert_eq!(
+            std::fs::read(LayoutStore::history_path(&root, "alpha").unwrap()).unwrap(),
+            history_before
+        );
+        assert_eq!(LayoutStore::open(&root, "alpha").unwrap().1, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_ignores_technology_sidecars_and_save_at_leaves_them_intact() {
+        let root = temporary("tech-list-save");
+        let first = sample("alpha");
+        assert_eq!(LayoutStore::save_at(&root, 0, &first).unwrap(), 1);
+        LayoutStore::save(&root, &sample("beta")).unwrap();
+        LayoutStore::set_technology(&root, "alpha", Some("tech1")).unwrap();
+        // An orphan sidecar with no layout is ignored too.
+        std::fs::write(LayoutStore::root(&root).join("orphan.tech"), "tech1").unwrap();
+        assert_eq!(LayoutStore::list(&root).unwrap(), ["alpha", "beta"]);
+
+        let second = with_extra_shape(first.clone(), 10);
+        assert_eq!(LayoutStore::save_at(&root, 1, &second).unwrap(), 2);
+        assert_eq!(
+            LayoutStore::technology(&root, "alpha").unwrap(),
+            Some("tech1".to_string())
+        );
+        assert_eq!(
+            std::fs::read(LayoutStore::technology_path(&root, "alpha").unwrap()).unwrap(),
+            b"tech1"
+        );
+        assert_eq!(LayoutStore::open(&root, "alpha").unwrap(), (second, 2));
+        assert_eq!(LayoutStore::list(&root).unwrap(), ["alpha", "beta"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_and_history_steps_leave_the_technology_sidecar_alone() {
+        let root = temporary("tech-recover");
+        let first = sample("alpha");
+        assert_eq!(LayoutStore::save_at(&root, 0, &first).unwrap(), 1);
+        LayoutStore::set_technology(&root, "alpha", Some("tech1")).unwrap();
+        let sidecar = LayoutStore::technology_path(&root, "alpha").unwrap();
+        let sidecar_before = std::fs::read(&sidecar).unwrap();
+
+        // A crashed save is replayed by `recover` without touching the sidecar.
+        let second = with_extra_shape(first.clone(), 10);
+        set_failpoint(Some(Failpoint::AfterJournalReady));
+        assert!(matches!(
+            LayoutStore::save_at(&root, 1, &second).unwrap_err(),
+            LayoutStoreError::InjectedTermination(_)
+        ));
+        set_failpoint(None);
+        LayoutStore::recover(&root).unwrap();
+        assert_eq!(
+            LayoutStore::open(&root, "alpha").unwrap(),
+            (second.clone(), 2)
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+        assert_eq!(
+            LayoutStore::technology(&root, "alpha").unwrap(),
+            Some("tech1".to_string())
+        );
+
+        // Undo and redo likewise never touch it.
+        assert_eq!(
+            LayoutStore::undo_layout(&root, "alpha", 2).unwrap(),
+            (first.clone(), 3)
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+        assert_eq!(
+            LayoutStore::redo_layout(&root, "alpha", 3).unwrap(),
+            (second, 4)
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+        assert_eq!(
+            LayoutStore::technology(&root, "alpha").unwrap(),
+            Some("tech1".to_string())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

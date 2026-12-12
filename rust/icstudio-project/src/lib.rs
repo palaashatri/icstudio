@@ -47,7 +47,9 @@ pub use router::{
 };
 
 mod layout_store;
-pub use layout_store::{GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError};
+pub use layout_store::{
+    GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError, TECHNOLOGY_EXTENSION,
+};
 
 mod tech_store;
 pub use tech_store::{

@@ -154,6 +154,17 @@ Names are project components (1..=128 bytes of [A-Za-z0-9_-.]), never `.` or
   "{text}"` (the text is debug-quoted). `save_at` requires the stored revision
   to equal the expected one (`revision conflict: expected {n}, current {m}`)
   and stores revision n+1; overflow is `layout revision overflow`.
+- `<name>.tech`: the per-layout attached stored-technology name (no newline;
+  surrounding whitespace trimmed on read). A missing or whitespace-only
+  sidecar reads as no attachment; content that is not a valid technology
+  name (1..=128 bytes of [A-Za-z0-9_-.], never `.` or `..`) or is not UTF-8
+  fails with `layout '{name}' technology file '{path}' is not a valid
+  technology name: {reason}` (the UTF-8 case reads `is not valid UTF-8:
+  {error}`). Writing is atomic (temp sibling, synced, renamed) and does
+  not change the revision; detaching removes the file. The sidecar is
+  orthogonal metadata: `save_at`, history, journal recovery, undo/redo
+  neither read nor write it, and the stream formats (GDS/OASIS/DEF) do
+  not carry it — export loses the attachment by design.
 - `<name>.history` (at most 64 states), a byte-oriented file whose text lines
   are UTF-8:
   `ICSTUDIO_LAYOUT_HISTORY 1`, `cursor {n}`, `entries {n}`, then per entry
