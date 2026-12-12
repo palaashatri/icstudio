@@ -8,17 +8,28 @@
 //!
 //! ## Bounded scope
 //!
-//! Driven circuits only. A circuit with no periodic source is rejected by
-//! name (autonomous PSS would need a period plus a phase condition, which
-//! is not supported); so are damped sines, PWL sources, single-shot pulses,
-//! and Verilog-A elements (whose `idt` committed state is not part of the
-//! shooting unknown `y`). The user period must be an integer multiple of
-//! every source fundamental and of the fixed time step, so the integration
-//! schedule inside one period is a fixed, precomputed grid (with
-//! deterministic breakpoint subdivision) and never adapts to the trajectory
-//! -- an adaptive step choice would make `Phi` nonsmooth and break the
-//! finite-difference Jacobian. Each inner step is one direct Newton solve
-//! (no gmin ladder); an inner failure aborts the period evaluation.
+//! Driven circuits only for [`Circuit::periodic_steady_state`]: a circuit
+//! with no periodic source is rejected by name there; so are damped sines,
+//! PWL sources, single-shot pulses, and Verilog-A elements (whose `idt`
+//! committed state is not part of the shooting unknown `y`). The user period
+//! must be an integer multiple of every source fundamental and of the fixed
+//! time step, so the integration schedule inside one period is a fixed,
+//! precomputed grid (with deterministic breakpoint subdivision) and never
+//! adapts to the trajectory -- an adaptive step choice would make `Phi`
+//! nonsmooth and break the finite-difference Jacobian. Each inner step is
+//! one direct Newton solve (no gmin ladder); an inner failure aborts the
+//! period evaluation.
+//!
+//! [`Circuit::periodic_steady_state_autonomous`] is the autonomous
+//! (free-running oscillator) counterpart: the unknowns are `(y, T)` with
+//! `T` the unknown period, and one extra phase-condition equation fixes
+//! the phase that the period freedom would otherwise leave singular. The
+//! step count `N` per period is fixed and `h = T / N` varies smoothly with
+//! `T`. Circuits with periodic sources are rejected by name there (use the
+//! driven entry), as are Verilog-A elements and PWL sources; a single-shot
+//! pulse is allowed only as a seed perturbation that is already finished
+//! before the shooting window starts. Acceptance is only ever via the full
+//! weighted residual (including the phase equation) reaching one.
 //!
 //! The unknowns `y` are the full MNA vector in the engine's existing order
 //! (node voltages excluding ground, then branch currents). The seed is the
@@ -121,18 +132,130 @@ impl PssOptions {
     }
 }
 
+/// Options for [`Circuit::periodic_steady_state_autonomous`].
+///
+/// The caller supplies a first period guess only: the solved period is an
+/// output (the returned [`PssSolution::period`]), and every period iterate
+/// must stay within `[initial_period / 4, 4 * initial_period]` or the run
+/// fails by name as diverged. The step count per period is fixed; the
+/// integration step inside one period is `h = T / steps_per_period`, so the
+/// schedule varies smoothly with the period iterate (the shooting window
+/// contains no source breakpoints: see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutonomousPssOptions {
+    /// First period guess in seconds (the seed trajectory spans several
+    /// multiples of it, and the solved period is refined from there).
+    pub initial_period: f64,
+    /// Fixed number of integration steps per period. The step inside a
+    /// period evaluation is `T / steps_per_period` for the current period
+    /// iterate `T`.
+    pub steps_per_period: usize,
+    /// Cap on shooting Newton iterations (accepted updates). Warmup Picard
+    /// sweeps are not counted here.
+    pub max_shooting_iterations: usize,
+    /// Cap on period-map evaluations (`Phi_T` calls: warmup sweeps, base
+    /// evaluations, finite-difference columns, and backtracking trials all
+    /// count). The seed trajectory is not a period-map evaluation and is
+    /// capped separately (see [`AutonomousPssOptions::validate`]).
+    pub max_period_evaluations: usize,
+    /// Picard warmup sweeps `y <- Phi_T(y)` at the seed period estimate
+    /// before Newton iteration, with early stop on the full residual
+    /// criterion (phase equation included). Zero skips the warmup.
+    pub warmup_periods: usize,
+}
+
+impl Default for AutonomousPssOptions {
+    /// Defaults: `initial_period = 1 ms` and `steps_per_period = 1000` are
+    /// placeholders a caller normally overrides;
+    /// `max_shooting_iterations = 25`, `max_period_evaluations = 1000`,
+    /// `warmup_periods = 2`.
+    fn default() -> Self {
+        AutonomousPssOptions {
+            initial_period: 1.0e-3,
+            steps_per_period: 1_000,
+            max_shooting_iterations: 25,
+            max_period_evaluations: 1_000,
+            warmup_periods: 2,
+        }
+    }
+}
+
+/// Seed-trajectory length in initial periods, and the hard cap on seed
+/// integration steps. The seed spans
+/// `min(AUTONOMOUS_SEED_PERIODS, AUTONOMOUS_MAX_SEED_STEPS /
+/// steps_per_period)` initial periods (at least two, or validation fails):
+/// long enough for a dissipative limit cycle to settle and for its period
+/// to be re-estimated from settled crossings, bounded so a huge
+/// `steps_per_period` cannot make the seed dominate the run.
+const AUTONOMOUS_SEED_PERIODS: usize = 8;
+const AUTONOMOUS_MAX_SEED_STEPS: usize = 200_000;
+
+/// A settled seed segment is flat when its best peak-to-peak nodal swing is
+/// at most this many weighted tolerances: below that the trajectory carries
+/// no usable oscillation at the requested accuracy.
+const AUTONOMOUS_FLAT_FACTOR: f64 = 100.0;
+
+impl AutonomousPssOptions {
+    /// Validates the scalar options. The seed step cap needs at least two
+    /// initial periods of seed trajectory, so `steps_per_period` above
+    /// half the cap is rejected by name.
+    fn validate(&self) -> Result<(), SimError> {
+        if !self.initial_period.is_finite() || self.initial_period <= 0.0 {
+            return Err(invalid(format!(
+                "autonomous PSS initial_period must be finite and positive \
+                 (seconds), got {:e}",
+                self.initial_period
+            )));
+        }
+        if self.steps_per_period < 2 {
+            return Err(invalid(format!(
+                "autonomous PSS steps_per_period must be at least 2, got {}",
+                self.steps_per_period
+            )));
+        }
+        if self.max_shooting_iterations == 0 {
+            return Err(invalid(
+                "autonomous PSS max_shooting_iterations must be positive",
+            ));
+        }
+        if self.max_period_evaluations == 0 {
+            return Err(invalid(
+                "autonomous PSS max_period_evaluations must be positive",
+            ));
+        }
+        if self.steps_per_period > AUTONOMOUS_MAX_SEED_STEPS / 2 {
+            return Err(invalid(format!(
+                "autonomous PSS steps_per_period {} exceeds the seed step cap \
+                 ({AUTONOMOUS_MAX_SEED_STEPS} steps for at least 2 seeded \
+                 periods); reduce steps_per_period",
+                self.steps_per_period
+            )));
+        }
+        Ok(())
+    }
+
+    /// Number of initial periods the seed trajectory spans (see
+    /// [`AUTONOMOUS_SEED_PERIODS`]).
+    fn seed_periods(&self) -> usize {
+        AUTONOMOUS_SEED_PERIODS.min(AUTONOMOUS_MAX_SEED_STEPS / self.steps_per_period)
+    }
+}
+
 /// Result of a converged periodic-steady-state run.
 ///
 /// `times` are phase-relative (`tau` in `[0, period]`, starting at the phase
-/// time `t_phase = max(delay)` over the periodic sources) and `traces` has
-/// one entry per node (ground included as all-zero), exactly like
-/// [`crate::TransientSolution`]; the samples are the accepted final period
-/// evaluation, so the first and last samples are the converged periodic
-/// pair. `shooting_iterations` counts accepted shooting Newton updates
-/// (warmup Picard sweeps excluded), `period_evaluations` counts every
-/// period-map evaluation spent, `newton_iterations` counts inner Newton
-/// iterations across all of them, and `residual_ratio` is the final weighted
-/// max ratio (at most one on success).
+/// time: `t_phase = max(delay)` over the periodic sources for driven PSS,
+/// the seed-trajectory crossing time for autonomous PSS, whose `period` is
+/// then the *solved* period) and `traces` has one entry per node (ground
+/// included as all-zero), exactly like [`crate::TransientSolution`]; the
+/// samples are the accepted final period evaluation, so the first and last
+/// samples are the converged periodic pair. `shooting_iterations` counts
+/// accepted shooting Newton updates (warmup Picard sweeps excluded),
+/// `period_evaluations` counts every period-map evaluation spent,
+/// `newton_iterations` counts inner Newton iterations across all of them
+/// (plus the autonomous seed trajectory's), and `residual_ratio` is the
+/// final weighted max ratio -- for autonomous PSS including the phase
+/// equation -- (at most one on success).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PssSolution {
     pub times: Vec<f64>,
@@ -153,6 +276,21 @@ impl PssSolution {
             .map(Vec::as_slice)
             .ok_or_else(|| invalid(format!("unknown node '{node}'")))
     }
+}
+
+/// The settled seed candidate for autonomous PSS: a full unknown vector on
+/// (near) the limit cycle at an upward crossing of the phase component,
+/// the crossing's absolute time, and the period estimate from settled
+/// crossing intervals.
+struct AutonomousSeed {
+    state: Vec<f64>,
+    phase_time: f64,
+    period_estimate: f64,
+    /// Phase component index into the unknown vector (a node voltage).
+    component: usize,
+    /// Crossing value fixed by the phase condition.
+    level: f64,
+    newton_iterations: usize,
 }
 
 /// One periodic source's fundamental period and delay, from period
@@ -454,6 +592,627 @@ impl Circuit {
         }
     }
 
+    /// Autonomous (free-running oscillator) periodic steady state by
+    /// shooting Newton iteration over the unknowns `(y, T)`.
+    ///
+    /// Solves `Phi_T(y) - y = 0` (`n` equations) plus one phase condition
+    /// `y_k = c0`, where `k` is the node-voltage component with the largest
+    /// peak-to-peak variation over the settled half of a long seed
+    /// transient and `c0` is its mid-swing level (the value at its upward
+    /// crossings). The component is chosen among node voltages only:
+    /// ground is identically zero, a rail node pinned by an ideal source
+    /// has no variation to lock to, and branch currents are slaved to the
+    /// voltages through the MNA constraints, so fixing a voltage fixes the
+    /// phase without excluding any shooting freedom. Branch currents
+    /// remain unknowns of `y` and follow the voltages.
+    ///
+    /// The seed is a long fixed-step transient from the operating point
+    /// over several `initial_period`s (see [`AutonomousPssOptions`]),
+    /// integrated with the historical robust step -- it only has to reach
+    /// the cycle, so it need not be a smooth function of anything. The
+    /// shooting map `Phi_T` itself uses one direct Newton solve per step
+    /// on a fixed `N`-step grid (`h = T / N`, breakpoint-subdivided), so
+    /// it is a deterministic smooth function of `(y, T)`: the shooting
+    /// window starts after every allowed (single-shot) source has become
+    /// constant, hence contains no source breakpoints at all.
+    /// `warmup_periods` Picard sweeps at the seed period estimate run
+    /// first (early stop on the full residual criterion, phase equation
+    /// included), then FD-Newton over `(y, T)` with backtracking on that
+    /// same full weighted residual. Acceptance is only via the full
+    /// residual reaching one; the returned [`PssSolution::period`] is the
+    /// solved period. A lossless oscillator has a whole family of orbits
+    /// (one per amplitude) satisfying the equations, so its Jacobian is
+    /// singular along the family and the run fails by name (singular,
+    /// diverged, line-search, or budget) rather than converging -- no
+    /// special case is made for it.
+    pub fn periodic_steady_state_autonomous(
+        &self,
+        options: &AutonomousPssOptions,
+        accuracy: AccuracyMode,
+    ) -> Result<PssSolution, SimError> {
+        options.validate()?;
+        self.autonomous_source_check()?;
+        let seed = self.autonomous_seed(options, accuracy)?;
+        let settings = accuracy.settings();
+        let voltage_unknowns = self.node_names().len() - 1;
+        let size = seed.state.len();
+        let mut y = seed.state;
+        let mut period = seed.period_estimate;
+        let mut period_evaluations = 0usize;
+        let mut newton_iterations = seed.newton_iterations;
+        let mut best_ratio = f64::INFINITY;
+
+        autonomous_period_bounds(
+            period,
+            options.initial_period,
+            0,
+            period_evaluations,
+            best_ratio,
+        )?;
+
+        // Warmup Picard sweeps at the seed period, with early stop on the
+        // full criterion. A dissipative seed trajectory is already near
+        // the cycle, so these sweeps only polish the amplitude; any phase
+        // drift they introduce is removed by the Newton phase equation.
+        for _ in 0..options.warmup_periods {
+            if period_evaluations >= options.max_period_evaluations {
+                return Err(autonomous_budget_error(
+                    options,
+                    0,
+                    period_evaluations,
+                    best_ratio,
+                ));
+            }
+            let evaluation = self.autonomous_period_evaluation(
+                &y,
+                seed.phase_time,
+                period,
+                options.steps_per_period,
+                accuracy,
+                true,
+            )?;
+            period_evaluations += 1;
+            newton_iterations += evaluation.newton_iterations;
+            let ratio = autonomous_residual_ratio(
+                &y,
+                &evaluation,
+                seed.component,
+                seed.level,
+                voltage_unknowns,
+                &settings,
+            );
+            best_ratio = best_ratio.min(ratio);
+            if ratio <= 1.0 {
+                return Ok(pss_solution(
+                    evaluation,
+                    period,
+                    seed.phase_time,
+                    0,
+                    period_evaluations,
+                    newton_iterations,
+                    ratio,
+                ));
+            }
+            y = evaluation.x_end;
+        }
+
+        // Shooting Newton over (y, T) with a finite-difference Jacobian,
+        // refreshed every iteration, and backtracking on the full
+        // (phase-inclusive) residual ratio.
+        let mut shooting_iterations = 0usize;
+        loop {
+            if period_evaluations >= options.max_period_evaluations {
+                return Err(autonomous_budget_error(
+                    options,
+                    shooting_iterations,
+                    period_evaluations,
+                    best_ratio,
+                ));
+            }
+            let base = self.autonomous_period_evaluation(
+                &y,
+                seed.phase_time,
+                period,
+                options.steps_per_period,
+                accuracy,
+                true,
+            )?;
+            period_evaluations += 1;
+            newton_iterations += base.newton_iterations;
+            let ratio = autonomous_residual_ratio(
+                &y,
+                &base,
+                seed.component,
+                seed.level,
+                voltage_unknowns,
+                &settings,
+            );
+            best_ratio = best_ratio.min(ratio);
+            if ratio <= 1.0 {
+                return Ok(pss_solution(
+                    base,
+                    period,
+                    seed.phase_time,
+                    shooting_iterations,
+                    period_evaluations,
+                    newton_iterations,
+                    ratio,
+                ));
+            }
+            if shooting_iterations >= options.max_shooting_iterations {
+                return Err(autonomous_budget_error(
+                    options,
+                    shooting_iterations,
+                    period_evaluations,
+                    best_ratio,
+                ));
+            }
+
+            // Finite-difference Jacobian of the full residual over (y, T):
+            // forward differences in y at the current T (same perturbation
+            // scale as driven PSS), then one forward difference in T.
+            let system_size = size + 1;
+            let mut jac = Matrix::zeros(system_size);
+            for column in 0..size {
+                if period_evaluations >= options.max_period_evaluations {
+                    return Err(autonomous_budget_error(
+                        options,
+                        shooting_iterations,
+                        period_evaluations,
+                        best_ratio,
+                    ));
+                }
+                let tol = if column < voltage_unknowns {
+                    settings.vntol
+                } else {
+                    settings.abstol
+                };
+                let floor_scale = (tol / settings.reltol).max(tol);
+                let eps = f64::EPSILON.sqrt() * y[column].abs().max(floor_scale);
+                let mut y_perturbed = y.clone();
+                y_perturbed[column] += eps;
+                let perturbed = self.autonomous_period_evaluation(
+                    &y_perturbed,
+                    seed.phase_time,
+                    period,
+                    options.steps_per_period,
+                    accuracy,
+                    false,
+                )?;
+                period_evaluations += 1;
+                newton_iterations += perturbed.newton_iterations;
+                for row in 0..size {
+                    jac.set(row, column, (perturbed.x_end[row] - base.x_end[row]) / eps);
+                }
+            }
+            if period_evaluations >= options.max_period_evaluations {
+                return Err(autonomous_budget_error(
+                    options,
+                    shooting_iterations,
+                    period_evaluations,
+                    best_ratio,
+                ));
+            }
+            let eps_period = f64::EPSILON.sqrt() * period;
+            let perturbed_period = self.autonomous_period_evaluation(
+                &y,
+                seed.phase_time,
+                period + eps_period,
+                options.steps_per_period,
+                accuracy,
+                false,
+            )?;
+            period_evaluations += 1;
+            newton_iterations += perturbed_period.newton_iterations;
+            for row in 0..size {
+                jac.set(
+                    row,
+                    size,
+                    (perturbed_period.x_end[row] - base.x_end[row]) / eps_period,
+                );
+            }
+            // Residual Jacobian: `J_Phi - I` over y, the T column as
+            // computed, and the phase row `e_k^T` (independent of T).
+            for index in 0..size {
+                let diagonal = jac.get(index, index);
+                jac.set(index, index, diagonal - 1.0);
+            }
+            jac.set(size, seed.component, 1.0);
+            let mut residual: Vec<f64> = base
+                .x_end
+                .iter()
+                .zip(y.iter())
+                .map(|(phi, yi)| phi - yi)
+                .collect();
+            residual.push(y[seed.component] - seed.level);
+            let step = match solve_real(&jac, &residual) {
+                Ok(step) => step,
+                Err(message) => {
+                    return Err(invalid(format!(
+                        "autonomous PSS shooting Jacobian is singular after \
+                         shooting_iterations = {shooting_iterations}, \
+                         period_evaluations = {period_evaluations}, best \
+                         residual_ratio = {best_ratio:e}: {message}"
+                    )));
+                }
+            };
+            if step.iter().any(|value| !value.is_finite()) {
+                return Err(invalid(format!(
+                    "autonomous PSS shooting Jacobian is singular: Newton \
+                     step is non-finite after shooting_iterations = \
+                     {shooting_iterations}, period_evaluations = \
+                     {period_evaluations}, best residual_ratio = {best_ratio:e}"
+                )));
+            }
+
+            // Backtracking: halve lambda until the full residual ratio
+            // strictly decreases; only then is the step accepted. A period
+            // iterate outside the sane bounds is a named divergence, not a
+            // backtrackable trial (the map is not even defined sensibly
+            // there).
+            let mut lambda = 1.0f64;
+            let mut accepted = false;
+            for _ in 0..=20 {
+                if period_evaluations >= options.max_period_evaluations {
+                    return Err(autonomous_budget_error(
+                        options,
+                        shooting_iterations,
+                        period_evaluations,
+                        best_ratio,
+                    ));
+                }
+                let y_trial: Vec<f64> = y
+                    .iter()
+                    .zip(step.iter())
+                    .map(|(yi, step_i)| yi - lambda * step_i)
+                    .collect();
+                let period_trial = period - lambda * step[size];
+                autonomous_period_bounds(
+                    period_trial,
+                    options.initial_period,
+                    shooting_iterations,
+                    period_evaluations,
+                    best_ratio,
+                )?;
+                if y_trial.iter().any(|value| !value.is_finite()) {
+                    lambda *= 0.5;
+                    continue;
+                }
+                let trial = self.autonomous_period_evaluation(
+                    &y_trial,
+                    seed.phase_time,
+                    period_trial,
+                    options.steps_per_period,
+                    accuracy,
+                    true,
+                )?;
+                period_evaluations += 1;
+                newton_iterations += trial.newton_iterations;
+                let trial_ratio = autonomous_residual_ratio(
+                    &y_trial,
+                    &trial,
+                    seed.component,
+                    seed.level,
+                    voltage_unknowns,
+                    &settings,
+                );
+                best_ratio = best_ratio.min(trial_ratio);
+                if trial_ratio < ratio {
+                    shooting_iterations += 1;
+                    if trial_ratio <= 1.0 {
+                        return Ok(pss_solution(
+                            trial,
+                            period_trial,
+                            seed.phase_time,
+                            shooting_iterations,
+                            period_evaluations,
+                            newton_iterations,
+                            trial_ratio,
+                        ));
+                    }
+                    y = y_trial;
+                    period = period_trial;
+                    accepted = true;
+                    break;
+                }
+                lambda *= 0.5;
+            }
+            if !accepted {
+                return Err(invalid(format!(
+                    "autonomous PSS shooting Newton line search did not \
+                     converge: no backtracked step decreased the residual \
+                     after shooting_iterations = {shooting_iterations}, \
+                     period_evaluations = {period_evaluations}, best \
+                     residual_ratio = {best_ratio:e} \
+                     (max_shooting_iterations = {}, max_period_evaluations \
+                     = {})",
+                    options.max_shooting_iterations, options.max_period_evaluations
+                )));
+            }
+        }
+    }
+
+    /// Named rejections for autonomous PSS before any seed work: periodic
+    /// sources belong to the driven entry, Verilog-A committed state is
+    /// outside the shooting unknown, and a PWL source varies in time over
+    /// any window. A single-shot pulse (non-positive period) is allowed:
+    /// it can only perturb the seed transient, and the seed candidate
+    /// check verifies it is finished before the shooting window starts.
+    fn autonomous_source_check(&self) -> Result<(), SimError> {
+        for element in self.elements() {
+            match element {
+                Element::VerilogA { name, .. } => {
+                    return Err(invalid(format!(
+                        "autonomous PSS does not support Verilog-A element \
+                         '{name}': its idt committed state is not part of \
+                         the shooting unknown vector"
+                    )));
+                }
+                Element::VoltageSource { name, waveform, .. }
+                | Element::CurrentSource { name, waveform, .. } => {
+                    let Some(waveform) = waveform else {
+                        continue;
+                    };
+                    match waveform {
+                        Waveform::Sine { damping, .. } => {
+                            let kind = if *damping == 0.0 {
+                                "periodic sine"
+                            } else {
+                                "damped sine"
+                            };
+                            return Err(invalid(format!(
+                                "autonomous PSS rejects circuit with \
+                                 periodic source '{name}' ({kind}): use \
+                                 driven PSS (Circuit::periodic_steady_state) \
+                                 for circuits with periodic sources"
+                            )));
+                        }
+                        Waveform::Pulse { period, .. } => {
+                            if *period > 0.0 {
+                                return Err(invalid(format!(
+                                    "autonomous PSS rejects circuit with \
+                                     periodic source '{name}' (pulse with \
+                                     period {period:e} s): use driven PSS \
+                                     (Circuit::periodic_steady_state) for \
+                                     circuits with periodic sources"
+                                )));
+                            }
+                        }
+                        Waveform::Pwl { .. } => {
+                            return Err(invalid(format!(
+                                "autonomous PSS does not support PWL source \
+                                 '{name}': a time-varying pwl waveform is \
+                                 not autonomous over a shooting window"
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The long seed transient and the settled crossing candidate derived
+    /// from it. See [`Circuit::periodic_steady_state_autonomous`] for the
+    /// component/level rule; the candidate state is the linearly
+    /// interpolated full unknown vector at the latest upward crossing of
+    /// the level in the settled half of the seed (its phase component is
+    /// then set to the level exactly), and the period estimate is the mean
+    /// interval between settled upward crossings (the user
+    /// `initial_period` when only one crossing is available).
+    fn autonomous_seed(
+        &self,
+        options: &AutonomousPssOptions,
+        accuracy: AccuracyMode,
+    ) -> Result<AutonomousSeed, SimError> {
+        let settings = accuracy.settings();
+        let voltage_unknowns = self.node_names().len() - 1;
+        if voltage_unknowns == 0 {
+            return Err(invalid(
+                "autonomous PSS has no limit-cycle candidate: the circuit \
+                 has no non-ground node voltage to phase-lock",
+            ));
+        }
+        let seed_periods = options.seed_periods();
+        let seed_steps = seed_periods * options.steps_per_period;
+        let h_seed = options.initial_period / options.steps_per_period as f64;
+        let seed_stop = seed_periods as f64 * options.initial_period;
+        let operating = self
+            .operating_point_with_accuracy(accuracy)
+            .map_err(|failure| failure.error)?
+            .solution
+            .x();
+        // Historical robust integration for the seed only (the fixed-step
+        // transient path): reaching the cycle is all that is asked of it.
+        let breakpoints = self.source_breakpoints_until(seed_stop);
+        let mut output_times: Vec<f64> =
+            (1..=seed_steps).map(|step| step as f64 * h_seed).collect();
+        if let Some(last) = output_times.last_mut() {
+            *last = seed_stop;
+        }
+        let schedule = fixed_window_schedule(0.0, &output_times, &breakpoints);
+        let committed_start = vec![None; self.elements().len()];
+        let mut times: Vec<f64> = vec![0.0];
+        let mut states: Vec<Vec<f64>> = vec![operating.clone()];
+        let outcome = self.integrate_window(
+            &operating,
+            &committed_start,
+            &schedule,
+            accuracy,
+            WindowNumerics::LegacyRobust,
+            |target, x| {
+                times.push(target);
+                states.push(x.to_vec());
+            },
+        )?;
+
+        // Settled half: component ranges and crossings are read there, so
+        // an initial transient (or a decay that has already died out) does
+        // not masquerade as the cycle.
+        let settled_start = seed_stop * 0.5;
+        let settled: Vec<usize> = times
+            .iter()
+            .enumerate()
+            .filter(|(_, time)| **time >= settled_start)
+            .map(|(index, _)| index)
+            .collect();
+        let mut mins = vec![f64::INFINITY; voltage_unknowns];
+        let mut maxs = vec![f64::NEG_INFINITY; voltage_unknowns];
+        for &index in &settled {
+            for ((value, min), max) in states[index][..voltage_unknowns]
+                .iter()
+                .zip(mins.iter_mut())
+                .zip(maxs.iter_mut())
+            {
+                *min = min.min(*value);
+                *max = max.max(*value);
+            }
+        }
+        let mut component = 0usize;
+        let mut best_span = f64::NEG_INFINITY;
+        let mut best_min = 0.0f64;
+        let mut best_max = 0.0f64;
+        for (candidate, (&min, &max)) in mins.iter().zip(maxs.iter()).enumerate() {
+            if max - min > best_span {
+                component = candidate;
+                best_span = max - min;
+                best_min = min;
+                best_max = max;
+            }
+        }
+        let scale = best_min.abs().max(best_max.abs());
+        let flat_bound = AUTONOMOUS_FLAT_FACTOR * (settings.vntol + settings.reltol * scale);
+        if best_span.partial_cmp(&flat_bound) != Some(std::cmp::Ordering::Greater) {
+            return Err(invalid(format!(
+                "autonomous PSS has no limit-cycle candidate: seed \
+                 trajectory is flat on every node voltage in its settled \
+                 half (largest peak-to-peak swing {best_span:e} on node \
+                 '{}' is within {AUTONOMOUS_FLAT_FACTOR} weighted \
+                 tolerances {flat_bound:e}); the circuit decays to a \
+                 fixed point instead of oscillating",
+                self.node_names()[component + 1]
+            )));
+        }
+        let level = 0.5 * (best_min + best_max);
+
+        // Upward crossings of the level in the settled half, by the same
+        // linear interpolation as the ring-oscillator period estimate.
+        let mut crossings: Vec<(f64, usize, f64)> = Vec::new();
+        for index in 1..states.len() {
+            if times[index - 1] < settled_start {
+                continue;
+            }
+            let before = states[index - 1][component];
+            let after = states[index][component];
+            if before < level && after >= level {
+                let span = after - before;
+                let fraction = if span > 0.0 {
+                    (level - before) / span
+                } else {
+                    0.0
+                };
+                crossings.push((
+                    times[index - 1] + fraction * (times[index] - times[index - 1]),
+                    index,
+                    fraction,
+                ));
+            }
+        }
+        let Some(&(crossing_time, upper, fraction)) = crossings.last() else {
+            return Err(invalid(format!(
+                "autonomous PSS has no limit-cycle candidate: no upward \
+                 crossing of node '{}' at its settled mid-swing level \
+                 {level:e} in the seed trajectory (no limit cycle found; \
+                 the circuit is flat or decaying/non-oscillating)",
+                self.node_names()[component + 1]
+            )));
+        };
+        let period_estimate = if crossings.len() >= 2 {
+            let intervals: Vec<f64> = crossings
+                .windows(2)
+                .map(|pair| pair[1].0 - pair[0].0)
+                .collect();
+            intervals.iter().sum::<f64>() / intervals.len() as f64
+        } else {
+            options.initial_period
+        };
+
+        // The shooting window must be autonomous for every period iterate:
+        // no allowed source may still vary inside it. Only single-shot
+        // pulses remain (everything else was rejected up front and DC
+        // sources are constant), so this is a finished-kick check.
+        let window_end = crossing_time + 4.0 * options.initial_period;
+        for element in self.elements() {
+            let (name, waveform) = match element {
+                Element::VoltageSource { name, waveform, .. }
+                | Element::CurrentSource { name, waveform, .. } => (name, waveform),
+                _ => continue,
+            };
+            let Some(waveform) = waveform else {
+                continue;
+            };
+            if let Some(breakpoint) = waveform
+                .breakpoints_until(window_end)
+                .into_iter()
+                .find(|breakpoint| *breakpoint > crossing_time)
+            {
+                return Err(invalid(format!(
+                    "autonomous PSS shooting window starting at \
+                     t = {crossing_time:e} s is not autonomous: source \
+                     '{name}' still varies (breakpoint at {breakpoint:e} \
+                     s inside the maximum window); a time-varying source \
+                     over the window belongs to driven PSS or transient, \
+                     not autonomous PSS"
+                )));
+            }
+        }
+
+        let mut state: Vec<f64> = states[upper - 1]
+            .iter()
+            .zip(states[upper].iter())
+            .map(|(before, after)| before + fraction * (after - before))
+            .collect();
+        state[component] = level;
+        Ok(AutonomousSeed {
+            state,
+            phase_time: crossing_time,
+            period_estimate,
+            component,
+            level,
+            newton_iterations: outcome.iterations,
+        })
+    }
+
+    /// Evaluates `Phi_T(y)` for autonomous PSS: `N` steps of `h = T / N`
+    /// from the phase (crossing) time, deterministically subdivided at
+    /// source breakpoints in `(t_phase, t_phase + T]`. The seed check
+    /// guarantees no allowed source varies inside the window, so in
+    /// practice the schedule is the plain `N`-step grid and the map is
+    /// smooth in `(y, T)`; the subdivision is kept so the evaluation is
+    /// the same fixed-window machinery the driven map uses. Phases in the
+    /// emitted traces are relative to `t_phase`.
+    fn autonomous_period_evaluation(
+        &self,
+        y: &[f64],
+        t_phase: f64,
+        period: f64,
+        steps_per_period: usize,
+        accuracy: AccuracyMode,
+        emit: bool,
+    ) -> Result<PeriodEvaluation, SimError> {
+        let h = period / steps_per_period as f64;
+        let mut output_times: Vec<f64> = (1..=steps_per_period)
+            .map(|step| t_phase + step as f64 * h)
+            .collect();
+        if let Some(last) = output_times.last_mut() {
+            *last = t_phase + period;
+        }
+        let breakpoints = self.source_breakpoints_until(t_phase + period);
+        let schedule = fixed_window_schedule(t_phase, &output_times, &breakpoints);
+        self.pss_period_evaluation(y, &schedule, t_phase, accuracy, emit)
+    }
+
     /// Period detection over the circuit elements: the periodic sources and
     /// their fundamentals, or a named rejection. DC sources (`waveform:
     /// None`) are periodic for any period and contribute no fundamental; a
@@ -660,6 +1419,84 @@ fn pss_budget_error(
 ) -> SimError {
     invalid(format!(
         "PSS shooting did not converge: budget exhausted after \
+         period_evaluations = {period_evaluations} \
+         (max_period_evaluations = {}), shooting_iterations = \
+         {shooting_iterations} (max_shooting_iterations = {}), best \
+         residual_ratio = {best_ratio:e}",
+        options.max_period_evaluations, options.max_shooting_iterations
+    ))
+}
+
+/// Weighted max autonomous shooting residual ratio: the driven criterion
+/// over `Phi_T(y) - y` (branch scales from the evaluation's final step,
+/// exactly as driven PSS) maximized with the phase-equation ratio
+/// `|y_k - c0| / (vntol + reltol * max(|y_k|, |c0|))`. Convergence is a
+/// ratio at most one -- phase equation included.
+fn autonomous_residual_ratio(
+    y: &[f64],
+    evaluation: &PeriodEvaluation,
+    component: usize,
+    level: f64,
+    voltage_unknowns: usize,
+    settings: &crate::AccuracySettings,
+) -> f64 {
+    let base = pss_residual_ratio(
+        y,
+        &evaluation.x_end,
+        &evaluation.branch_scales,
+        voltage_unknowns,
+        settings,
+    );
+    let phase_diff = (y[component] - level).abs();
+    let denominator = settings.vntol + settings.reltol * y[component].abs().max(level.abs());
+    let phase_ratio = if !phase_diff.is_finite() {
+        f64::INFINITY
+    } else if denominator > 0.0 {
+        phase_diff / denominator
+    } else if phase_diff == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    base.max(phase_ratio)
+}
+
+/// A period iterate is sane only inside
+/// `[initial_period / 4, 4 * initial_period]`; outside (or non-finite) the
+/// run fails by name as diverged, with the counters spent so far.
+fn autonomous_period_bounds(
+    period: f64,
+    initial_period: f64,
+    shooting_iterations: usize,
+    period_evaluations: usize,
+    best_ratio: f64,
+) -> Result<(), SimError> {
+    let lower = initial_period * 0.25;
+    let upper = initial_period * 4.0;
+    if !period.is_finite() || period < lower || period > upper {
+        return Err(invalid(format!(
+            "autonomous PSS period iterate diverged: T = {period:e} s is \
+             outside the sane bounds [{lower:e}, {upper:e}] s \
+             (initial_period = {initial_period:e} s) after \
+             shooting_iterations = {shooting_iterations}, \
+             period_evaluations = {period_evaluations}, best \
+             residual_ratio = {best_ratio:e}"
+        )));
+    }
+    Ok(())
+}
+
+/// The named budget-exhausted / did-not-converge autonomous PSS failure,
+/// listing the shooting iterations, period evaluations, and best
+/// (phase-inclusive) residual ratio seen.
+fn autonomous_budget_error(
+    options: &AutonomousPssOptions,
+    shooting_iterations: usize,
+    period_evaluations: usize,
+    best_ratio: f64,
+) -> SimError {
+    invalid(format!(
+        "autonomous PSS shooting did not converge: budget exhausted after \
          period_evaluations = {period_evaluations} \
          (max_period_evaluations = {}), shooting_iterations = \
          {shooting_iterations} (max_shooting_iterations = {}), best \

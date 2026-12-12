@@ -27,8 +27,8 @@ use icstudio_schematic::{
 };
 
 use crate::{
-    AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, PssOptions,
-    SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
+    AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, Element, MosfetModel,
+    NoiseResult, PssOptions, SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
     from_netlist_with_model_package,
 };
 
@@ -81,6 +81,22 @@ pub enum Analysis {
         /// Fixed integration step in seconds within the period.
         time_step: f64,
     },
+    /// Autonomous (free-running oscillator) periodic steady state by
+    /// shooting over `(state, period)`: the period is solved, not given.
+    ///
+    /// The step count per period is fixed at
+    /// [`Self::PssAutonomous::steps_per_period`] and the integration step
+    /// inside a period evaluation is `T / steps_per_period`, so there is
+    /// no fixed `time_step` to store. Surfaces that take a period plus a
+    /// time step (a later CLI surface) compute the count as
+    /// `round(period / time_step)` at request build and carry the count
+    /// here.
+    PssAutonomous {
+        /// First period guess in seconds.
+        initial_period: f64,
+        /// Fixed number of integration steps per period.
+        steps_per_period: u32,
+    },
     /// Small-signal AC sweep, logarithmically spaced.
     Ac {
         /// First frequency in hertz.
@@ -114,6 +130,7 @@ impl Analysis {
             Analysis::Dc { .. } => "dc",
             Analysis::Tran { .. } => "tran",
             Analysis::Pss { .. } => "pss",
+            Analysis::PssAutonomous { .. } => "pss-auto",
             Analysis::Ac { .. } => "ac",
             Analysis::Noise { .. } => "noise",
         }
@@ -146,6 +163,14 @@ impl Analysis {
                 "analysis: pss period={} time-step={}\n",
                 canonical_number(*period),
                 canonical_number(*time_step)
+            ),
+            Analysis::PssAutonomous {
+                initial_period,
+                steps_per_period,
+            } => format!(
+                "analysis: pss-auto initial-period={} steps={}\n",
+                canonical_number(*initial_period),
+                steps_per_period
             ),
             Analysis::Ac {
                 start_frequency,
@@ -357,6 +382,23 @@ impl SimulationRequest {
     /// A periodic-steady-state (driven shooting PSS) request.
     pub fn pss(schematic_name: impl Into<String>, period: f64, time_step: f64) -> Self {
         Self::new(schematic_name, Analysis::Pss { period, time_step })
+    }
+
+    /// An autonomous periodic-steady-state (free-running oscillator
+    /// shooting PSS) request: `initial_period` is the first period guess
+    /// in seconds and `steps_per_period` the fixed step count per period.
+    pub fn pss_autonomous(
+        schematic_name: impl Into<String>,
+        initial_period: f64,
+        steps_per_period: u32,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::PssAutonomous {
+                initial_period,
+                steps_per_period,
+            },
+        )
     }
 
     /// A noise-sweep request with the default output node and input source.
@@ -659,7 +701,8 @@ pub struct AdaptiveSummary {
 /// sweep summary and, when persisted, in the result set).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PssSummary {
-    /// Stimulus period in seconds.
+    /// Period in seconds: the stimulus period for driven PSS, the solved
+    /// period for autonomous PSS (`pss-auto`).
     pub period: f64,
     /// Accepted shooting Newton updates (warmup Picard sweeps excluded).
     pub shooting_iterations: usize,
@@ -688,7 +731,7 @@ pub struct SimulationSummary {
 }
 
 impl SimulationSummary {
-    /// Analysis name (`op`, `dc`, `tran`, `pss`, `ac`, or `noise`).
+    /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `ac`, or `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -1947,6 +1990,40 @@ fn run_bound(
                 ..PssOptions::default()
             };
             let solution = circuit.periodic_steady_state(&options, accuracy)?;
+            summary.iterations = solution.newton_iterations;
+            summary.pss = Some(PssSummary {
+                period: solution.period,
+                shooting_iterations: solution.shooting_iterations,
+                period_evaluations: solution.period_evaluations,
+                residual_ratio: solution.residual_ratio,
+            });
+            let waveforms = TransientSolution {
+                times: solution.times,
+                traces: solution.traces,
+            };
+            summary.sweep = Some(transient_summary(&waveforms));
+            if persist {
+                stored = Some(waveforms.result_set(manifest.clone())?);
+            }
+        }
+        Analysis::PssAutonomous {
+            initial_period,
+            steps_per_period,
+        } => {
+            // Autonomous shooting PSS with the library defaults for the
+            // budgets and warmup; the run's accuracy mode threads into
+            // every inner solve (and the seed operating point), exactly as
+            // driven PSS. The summary reuses the PSS block with the
+            // *solved* period, and the solution converts to a
+            // transient-shaped waveform set over its phase-relative solved
+            // period axis, so the persisted manifest analysis is
+            // `pss-auto` (via `analysis.name()`).
+            let options = AutonomousPssOptions {
+                initial_period: *initial_period,
+                steps_per_period: *steps_per_period as usize,
+                ..AutonomousPssOptions::default()
+            };
+            let solution = circuit.periodic_steady_state_autonomous(&options, accuracy)?;
             summary.iterations = solution.newton_iterations;
             summary.pss = Some(PssSummary {
                 period: solution.period,

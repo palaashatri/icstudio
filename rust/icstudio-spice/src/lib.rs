@@ -73,7 +73,7 @@ pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
-pub use pss::{PssOptions, PssSolution};
+pub use pss::{AutonomousPssOptions, PssOptions, PssSolution};
 pub use rf::Sparams;
 pub use simulate::{
     AdaptiveSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
