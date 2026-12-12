@@ -1482,9 +1482,13 @@ const TRAN_STOP_TIME: f64 = 1e-9;
 /// Newton iterations, residual and tail ratios -- see the readout in
 /// `simulation_section`). Like Op and PSS, `Hb` clears adaptive step
 /// control (see [`SimulationControls::set_analysis`]) and reuses the
-/// same `--param` override path. Experiments gain no HB toggles: the
-/// experiment arms keep their PSS/PSS-auto measure toggles and their
-/// operating-point default, untouched (deferred).
+/// same `--param` override path. The experiment arms gain a third,
+/// mutually exclusive measure toggle beside their PSS/PSS-auto
+/// toggles (`inspector-experiment-hb-toggle`, "HB measure"): when
+/// on, every arm parses this same period/harmonics pair and measures
+/// the HB endpoint voltage instead of the operating point, keeping
+/// its operating-point default when all three toggles are off (see
+/// [`parse_experiment_hb_measure`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -1786,8 +1790,9 @@ impl SimulationStructuralPackageChoice {
 /// [`pss_autonomous_steps_per_period`]); the HB period (the same shared
 /// period field) and harmonics count are likewise click-time form text
 /// threaded into [`Self::hb_request`] (see
-/// [`parse_simulate_hb_harmonics`]); experiment arms are
-/// operating-point only and never read them (no HB experiment toggles).
+/// [`parse_simulate_hb_harmonics`]); experiment arms read them only
+/// under their mutually exclusive HB measure toggle (see
+/// [`SchematicForm::experiment_hb_measure`]), never under Op/PSS.
 ///
 /// The model package ([`SimulationModelPackageChoice`]) is a closed
 /// two-chip list (`open_demo_level1` default, `open_demo_bsim4`): at the
@@ -2714,6 +2719,18 @@ enum ExperimentPssMeasure {
         /// Fixed integration steps per period.
         steps_per_period: u32,
     },
+    /// Harmonic balance: the typed (shared PSS) period is the stimulus
+    /// period and the harmonics count is the retained harmonic count
+    /// (integer 1..=10, parsed by [`parse_simulate_hb_harmonics`]);
+    /// the measure value is the HB endpoint (`tau = T`) node voltage
+    /// through [`icstudio_spice::hb_endpoint_node_voltage`] (see
+    /// [`measure_op_with_overrides_persisted`]).
+    Hb {
+        /// Stimulus period in seconds.
+        period: f64,
+        /// Retained harmonic count.
+        harmonics: usize,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -2722,7 +2739,7 @@ impl ExperimentPssMeasure {
     fn driven_pair(self) -> Option<(f64, f64)> {
         match self {
             ExperimentPssMeasure::Driven { period, time_step } => Some((period, time_step)),
-            ExperimentPssMeasure::Autonomous { .. } => None,
+            ExperimentPssMeasure::Autonomous { .. } | ExperimentPssMeasure::Hb { .. } => None,
         }
     }
 
@@ -2733,7 +2750,16 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Autonomous {
                 period, time_step, ..
             } => Some((period, time_step)),
-            ExperimentPssMeasure::Driven { .. } => None,
+            ExperimentPssMeasure::Driven { .. } | ExperimentPssMeasure::Hb { .. } => None,
+        }
+    }
+
+    /// The HB `(period, harmonics)` pair, or `None` under either PSS
+    /// mode (whose descriptor/store keys are the PSS pairs).
+    fn hb_pair(self) -> Option<(f64, usize)> {
+        match self {
+            ExperimentPssMeasure::Hb { period, harmonics } => Some((period, harmonics)),
+            ExperimentPssMeasure::Driven { .. } | ExperimentPssMeasure::Autonomous { .. } => None,
         }
     }
 
@@ -2752,6 +2778,9 @@ impl ExperimentPssMeasure {
                 initial_period: period,
                 steps_per_period,
             },
+            ExperimentPssMeasure::Hb { period, harmonics } => {
+                icstudio_spice::Analysis::Hb { period, harmonics }
+            }
         }
     }
 }
@@ -2794,6 +2823,81 @@ fn parse_experiment_pss_choice(
     } else {
         Ok(None)
     }
+}
+
+/// Parses the shared period field and the HB harmonics field for an
+/// experiment-arm run, when the HB measure toggle
+/// (`inspector-experiment-hb-toggle`, session-only form state) is on:
+/// the period through [`parse_simulate_pss_period`] (the shared PSS
+/// period parser, reused verbatim -- period parsed first, so a blank
+/// period under HB names the period error, exactly as under the
+/// Simulate HB chip) and the harmonics through
+/// [`parse_simulate_hb_harmonics`] (the landed Simulate HB parser,
+/// reused verbatim -- blank, non-integer, or outside 1..=10 is its
+/// named error echoing the field).
+///
+/// Toggle off is absent (`None`) and neither field text is parsed at
+/// all -- in particular the harmonics field is never parsed by any
+/// experiment runner (or save builder) while HB is off, so every arm
+/// takes its legacy (PSS or operating-point) path byte-identically.
+/// Toggle on with a blank or invalid field is the shared parsers'
+/// named error: the caller reports it in the inspector error slot
+/// (after temperature/supply/structural, at the PSS-choice parse
+/// site below), simulates and stores nothing, records no history
+/// line, and keeps the previous readout of that arm.
+fn parse_experiment_hb_measure(
+    hb_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+) -> Result<Option<(f64, usize)>, String> {
+    if !hb_on {
+        return Ok(None);
+    }
+    Ok(Some((
+        parse_simulate_pss_period(period_text)?,
+        parse_simulate_hb_harmonics(harmonics_text)?,
+    )))
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the three mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): all three
+/// toggles off parses nothing at all (absent -- the legacy
+/// operating-point path byte-identically, and the harmonics field is
+/// never parsed); the autonomous toggle on delegates to
+/// [`parse_experiment_pss_choice`]'s autonomous arm verbatim;
+/// otherwise the HB toggle on reuses [`parse_experiment_hb_measure`]
+/// verbatim (shared period + harmonics field); otherwise the driven
+/// toggle on delegates to [`parse_experiment_pss_choice`]'s driven
+/// arm verbatim. A programmatically multi-on state resolves by that
+/// precedence (autonomous, then HB, then driven -- the previously
+/// landed autonomous-over-driven resolution is preserved), matching
+/// the toggles' mutual-exclusion construction (see
+/// [`ExperimentPssMeasure`]); the panel itself can never produce a
+/// multi-on state.
+fn parse_experiment_pss_choice_with_hb(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
+    if auto_on {
+        return parse_experiment_pss_choice(false, true, period_text, time_step_text);
+    }
+    if hb_on {
+        return Ok(
+            parse_experiment_hb_measure(true, period_text, hb_harmonics_text)?
+                .map(|(period, harmonics)| ExperimentPssMeasure::Hb { period, harmonics }),
+        );
+    }
+    if driven_on {
+        return parse_experiment_pss_choice(true, false, period_text, time_step_text);
+    }
+    Ok(None)
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -2861,6 +2965,44 @@ fn append_pss_auto_to_descriptor(legacy: String, pss_auto: Option<(f64, f64)>) -
                 "{body},\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
                 experiment_history_number(period),
                 experiment_history_number(time_step)
+            )
+        }
+    }
+}
+
+/// Appends the presence-keyed `"hbPeriod"`/`"hbHarmonics"` members
+/// to any experiment arm's history descriptor, LAST -- after the
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` members when
+/// [`append_pss_auto_to_descriptor`] added them, otherwise after the
+/// driven PSS pair, the supply members, or the legacy final member
+/// -- and only when the HB measure toggle was on (the
+/// `(period, harmonics)` pair is present). A toggle-off run (`None`)
+/// returns `legacy` byte-identically, so every pre-HB descriptor and
+/// `inputHash` on every arm is unchanged. A sibling of
+/// [`append_pss_auto_to_descriptor`], applied after it at every
+/// experiment runner's history site; the three measure toggles are
+/// mutually exclusive, so at most one of the three appends extends a
+/// descriptor. The period is spelled by
+/// [`experiment_history_number`], exactly like the sibling appends,
+/// and the harmonics as the bare integer, matching the CLI/MCP
+/// descriptor for the same inputs on every arm. Replay note:
+/// experiment history entries gain NO argv tokens for HB -- a
+/// recorded setup replays through the saved spec, whose saved-spec
+/// synthesis (CLI/MCP) carries the `hbPeriod`/`hbHarmonics` keys
+/// (the `simulate hb` argv surface is the single-run Simulate
+/// surface's, unchanged).
+fn append_hb_to_descriptor(legacy: String, hb: Option<(f64, usize)>) -> String {
+    match hb {
+        None => legacy,
+        Some((period, harmonics)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the HB members after
+            // the last member (the auto pair when present), before
+            // that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!(
+                "{body},\"hbPeriod\":{},\"hbHarmonics\":{harmonics}}}",
+                experiment_history_number(period)
             )
         }
     }
@@ -6054,13 +6196,19 @@ fn measure_op_with_overrides(
 /// surface verbatim as this evaluation's error -- callers route them
 /// exactly as they routed the operating-point extraction failure
 /// (per-corner/sample slots, yield failed measures, optimize's
-/// objective failure, sensitivity's whole-action error). `None`
-/// (both toggles off, the default) keeps the historical
+/// objective failure, sensitivity's whole-action error). `Some(Hb)`
+/// runs probe and persisted re-run alike as an
+/// [`icstudio_spice::Analysis::Hb`] at the typed period/harmonics
+/// (the same wrapper call, temperature/supply/package composition
+/// unchanged) and reads the HB endpoint (`tau = T`) voltage through
+/// [`icstudio_spice::hb_endpoint_node_voltage`], whose named errors
+/// surface verbatim and route exactly as the PSS branch's do. `None`
+/// (all three toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
-/// `pss` (driven) or `pss-auto` (autonomous) and its run id folds
-/// the analysis line, through the same entry point with
-/// `persist=true`.
+/// `pss` (driven) or `pss-auto` (autonomous) and an HB run's is `hb`;
+/// each run id folds the analysis line, through the same entry point
+/// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides_persisted(
     root: &Path,
@@ -6182,6 +6330,10 @@ fn measure_op_with_overrides_persisted(
         // shared spice helper, its named errors verbatim (see the
         // function docs). Operating point: the legacy extraction
         // exactly (finite check and unknown-node wording included).
+        if matches!(pss, Some(ExperimentPssMeasure::Hb { .. })) {
+            return icstudio_spice::hb_endpoint_node_voltage(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         if pss.is_some() {
             return icstudio_spice::pss_endpoint_node_voltage(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -9496,8 +9648,11 @@ struct SchematicForm {
     /// [`Self::simulate_pss_period`] field, whose label reads
     /// `hb period (s)` there; the PSS time-step field is not rendered
     /// under HB) and read by every Simulate run under that selection,
-    /// never applied to the schematic and never read by any
-    /// experiment arm (experiments gain no HB toggles). Prefilled
+    /// and by every experiment-arm run when the HB measure toggle
+    /// ([`Self::experiment_hb_measure`]) is on (the temperature-field
+    /// precedent: shared fields feed experiments; when that toggle is
+    /// off no experiment runner parses this field at all), never
+    /// applied to the schematic. Prefilled
     /// blank by the PSS precedent's inverse: HB has no sane default
     /// harmonic count in this panel, so a blank field is the named
     /// blank-field error on Simulate, never a silent default (see
@@ -9544,6 +9699,29 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent pair leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_pss_auto_measure: bool,
+    /// Experiment HB measure toggle (`inspector-experiment-hb-toggle`,
+    /// label "HB measure"): session-only form state, off by default,
+    /// and MUTUALLY EXCLUSIVE with [`Self::experiment_pss_measure`]
+    /// and [`Self::experiment_pss_auto_measure`] (enabling any of the
+    /// three toggles clears the other two -- see
+    /// [`Workbench::toggle_experiment_hb_measure`]). When on, every
+    /// experiment-arm run (probe and persisted re-runs alike) parses
+    /// the shared [`Self::simulate_pss_period`] field through
+    /// [`parse_simulate_pss_period`] and the
+    /// [`Self::simulate_hb_harmonics`] field through
+    /// [`parse_simulate_hb_harmonics`], and measures the HB endpoint
+    /// (`tau = T`) node voltage of a harmonic-balance run instead of
+    /// the operating point (see [`parse_experiment_hb_measure`]);
+    /// when off the harmonics field is not parsed by any experiment
+    /// runner at all and -- with both PSS toggles also off -- every
+    /// arm is byte-identical to its legacy operating-point behaviour.
+    /// A saved-experiment save of any kind stores
+    /// `hbPeriod`/`hbHarmonics` iff this toggle is on at save time
+    /// (see [`experiment_save_spec`]), and showing a spec that
+    /// carries the pair turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent pair leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_hb_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -17552,12 +17730,13 @@ impl Workbench {
             .and_then(|session| session.form.as_mut())
         {
             form.experiment_pss_measure = !form.experiment_pss_measure;
-            // Mutually exclusive with the autonomous toggle (the two
-            // PSS measure modes cannot both be on): turning driven on
-            // clears autonomous; turning it off leaves autonomous as
-            // it was (already off, by the same construction).
+            // Mutually exclusive with the autonomous and HB toggles
+            // (the three measure modes cannot both be on): turning
+            // driven on clears both others; turning it off leaves them
+            // as they were (already off, by the same construction).
             if form.experiment_pss_measure {
                 form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
             }
         }
     }
@@ -17588,10 +17767,47 @@ impl Workbench {
             .and_then(|session| session.form.as_mut())
         {
             form.experiment_pss_auto_measure = !form.experiment_pss_auto_measure;
-            // Mutually exclusive with the driven toggle (see
+            // Mutually exclusive with the driven and HB toggles (see
             // `toggle_experiment_pss_measure`).
             if form.experiment_pss_auto_measure {
                 form.experiment_pss_measure = false;
+                form.experiment_hb_measure = false;
+            }
+        }
+    }
+
+    /// Toggles HB measure mode for the experiment arms
+    /// (the "HB measure" chip, `inspector-experiment-hb-toggle`,
+    /// on the corners Persist micro-row beside the driven and
+    /// autonomous PSS measure chips). Default off; session-only form
+    /// state on [`SchematicForm::experiment_hb_measure`], and flipping
+    /// it simulates/stores nothing by itself. When on, every
+    /// experiment run parses the shared Simulate PSS period field
+    /// (the stimulus period) and the Simulate HB harmonics field and
+    /// measures the HB endpoint voltage instead of the operating
+    /// point (see [`parse_experiment_hb_measure`]); when off neither
+    /// field is parsed for HB mode at all. MUTUALLY EXCLUSIVE with
+    /// both PSS toggles: turning HB on clears driven and autonomous
+    /// (and turning either PSS toggle on clears HB -- see
+    /// [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly).
+    fn toggle_experiment_hb_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_hb_measure = !form.experiment_hb_measure;
+            // Mutually exclusive with both PSS toggles (see
+            // `toggle_experiment_pss_measure`).
+            if form.experiment_hb_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
             }
         }
     }
@@ -18773,6 +18989,8 @@ impl Workbench {
             pss_time_step_text,
             pss_measure,
             pss_auto_measure,
+            hb_harmonics_text,
+            hb_measure,
             persist,
             model_package,
             controls,
@@ -18797,6 +19015,8 @@ impl Workbench {
                 form.simulate_pss_time_step.read(cx).value().to_string(),
                 form.experiment_pss_measure,
                 form.experiment_pss_auto_measure,
+                form.simulate_hb_harmonics.read(cx).value().to_string(),
+                form.experiment_hb_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -18903,19 +19123,23 @@ impl Workbench {
                 return;
             }
         };
-        // PSS measure parses after the structural selection (the
+        // PSS/HB measure parses after the structural selection (the
         // store validator's order: temperature, then model package,
         // then supply, then the device-package selection, then the
-        // PSS pair), before the runner runs: toggle off parses
+        // PSS pair, then the HB pair before persist) through
+        // `parse_experiment_pss_choice_with_hb` at this PSS-choice
+        // parse site, before the runner runs: every toggle off parses
         // nothing (byte-identical legacy operating-point runs),
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice(
+        let pss = match parse_experiment_pss_choice_with_hb(
             pss_measure,
             pss_auto_measure,
+            hb_measure,
             &pss_period_text,
             &pss_time_step_text,
+            &hb_harmonics_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -18928,6 +19152,7 @@ impl Workbench {
         // present, by the toggles' mutual exclusion).
         let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
         let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
         match run_simulate_corners(
             &root,
             &name,
@@ -18972,24 +19197,27 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_pss_auto_to_descriptor(
-                        append_pss_to_descriptor(
-                            append_supply_to_descriptor(
-                                append_model_package_to_descriptor(
-                                    simulate_corners_descriptor(
-                                        &name,
-                                        parameter,
-                                        &values,
-                                        measure,
-                                        temperature.map(|(celsius, _kelvin)| celsius),
+                    &append_hb_to_descriptor(
+                        append_pss_auto_to_descriptor(
+                            append_pss_to_descriptor(
+                                append_supply_to_descriptor(
+                                    append_model_package_to_descriptor(
+                                        simulate_corners_descriptor(
+                                            &name,
+                                            parameter,
+                                            &values,
+                                            measure,
+                                            temperature.map(|(celsius, _kelvin)| celsius),
+                                        ),
+                                        model_package,
                                     ),
-                                    model_package,
+                                    supply.as_ref(),
                                 ),
-                                supply.as_ref(),
+                                pss_driven,
                             ),
-                            pss_driven,
+                            pss_auto,
                         ),
-                        pss_auto,
+                        pss_hb,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -19184,6 +19412,8 @@ impl Workbench {
             pss_time_step_text,
             pss_measure,
             pss_auto_measure,
+            hb_harmonics_text,
+            hb_measure,
             persist,
             model_package,
             controls,
@@ -19211,6 +19441,8 @@ impl Workbench {
                 form.simulate_pss_time_step.read(cx).value().to_string(),
                 form.experiment_pss_measure,
                 form.experiment_pss_auto_measure,
+                form.simulate_hb_harmonics.read(cx).value().to_string(),
+                form.experiment_hb_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -19352,19 +19584,23 @@ impl Workbench {
                 return;
             }
         };
-        // PSS measure parses after the structural selection (the
+        // PSS/HB measure parses after the structural selection (the
         // store validator's order: temperature, then model package,
         // then supply, then the device-package selection, then the
-        // PSS pair), before the runner runs: toggle off parses
+        // PSS pair, then the HB pair before persist) through
+        // `parse_experiment_pss_choice_with_hb` at this PSS-choice
+        // parse site, before the runner runs: every toggle off parses
         // nothing (byte-identical legacy operating-point runs),
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice(
+        let pss = match parse_experiment_pss_choice_with_hb(
             pss_measure,
             pss_auto_measure,
+            hb_measure,
             &pss_period_text,
             &pss_time_step_text,
+            &hb_harmonics_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -19380,6 +19616,7 @@ impl Workbench {
         };
         let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
         let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -19421,27 +19658,30 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_pss_auto_to_descriptor(
-                        append_pss_to_descriptor(
-                            append_supply_to_descriptor(
-                                append_model_package_to_descriptor(
-                                    append_temperature_celsius_to_descriptor(
-                                        experiment_history_montecarlo_descriptor(
-                                            &name,
-                                            measure,
-                                            seed,
-                                            samples_count,
-                                            &simulate_history_variations(&variations),
+                    &append_hb_to_descriptor(
+                        append_pss_auto_to_descriptor(
+                            append_pss_to_descriptor(
+                                append_supply_to_descriptor(
+                                    append_model_package_to_descriptor(
+                                        append_temperature_celsius_to_descriptor(
+                                            experiment_history_montecarlo_descriptor(
+                                                &name,
+                                                measure,
+                                                seed,
+                                                samples_count,
+                                                &simulate_history_variations(&variations),
+                                            ),
+                                            temperature.map(|(celsius, _kelvin)| celsius),
                                         ),
-                                        temperature.map(|(celsius, _kelvin)| celsius),
+                                        model_package,
                                     ),
-                                    model_package,
+                                    supply.as_ref(),
                                 ),
-                                supply.as_ref(),
+                                pss_driven,
                             ),
-                            pss_driven,
+                            pss_auto,
                         ),
-                        pss_auto,
+                        pss_hb,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -19645,6 +19885,8 @@ impl Workbench {
             pss_time_step_text,
             pss_measure,
             pss_auto_measure,
+            hb_harmonics_text,
+            hb_measure,
             persist,
             model_package,
             controls,
@@ -19674,6 +19916,8 @@ impl Workbench {
                 form.simulate_pss_time_step.read(cx).value().to_string(),
                 form.experiment_pss_measure,
                 form.experiment_pss_auto_measure,
+                form.simulate_hb_harmonics.read(cx).value().to_string(),
+                form.experiment_hb_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -19794,19 +20038,23 @@ impl Workbench {
                 return;
             }
         };
-        // PSS measure parses after the structural selection (the
+        // PSS/HB measure parses after the structural selection (the
         // store validator's order: temperature, then model package,
         // then supply, then the device-package selection, then the
-        // PSS pair), before the runner runs: toggle off parses
+        // PSS pair, then the HB pair before persist) through
+        // `parse_experiment_pss_choice_with_hb` at this PSS-choice
+        // parse site, before the runner runs: every toggle off parses
         // nothing (byte-identical legacy operating-point runs),
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice(
+        let pss = match parse_experiment_pss_choice_with_hb(
             pss_measure,
             pss_auto_measure,
+            hb_measure,
             &pss_period_text,
             &pss_time_step_text,
+            &hb_harmonics_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -19817,6 +20065,7 @@ impl Workbench {
         };
         let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
         let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
         match run_simulate_yield(
             &root,
             &name,
@@ -19862,29 +20111,32 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_pss_auto_to_descriptor(
-                        append_pss_to_descriptor(
-                            append_supply_to_descriptor(
-                                append_model_package_to_descriptor(
-                                    append_temperature_celsius_to_descriptor(
-                                        experiment_history_yield_descriptor(
-                                            &name,
-                                            measure,
-                                            seed,
-                                            samples_count,
-                                            &simulate_history_variations(&variations),
-                                            spec.0,
-                                            spec.1,
+                    &append_hb_to_descriptor(
+                        append_pss_auto_to_descriptor(
+                            append_pss_to_descriptor(
+                                append_supply_to_descriptor(
+                                    append_model_package_to_descriptor(
+                                        append_temperature_celsius_to_descriptor(
+                                            experiment_history_yield_descriptor(
+                                                &name,
+                                                measure,
+                                                seed,
+                                                samples_count,
+                                                &simulate_history_variations(&variations),
+                                                spec.0,
+                                                spec.1,
+                                            ),
+                                            temperature.map(|(celsius, _kelvin)| celsius),
                                         ),
-                                        temperature.map(|(celsius, _kelvin)| celsius),
+                                        model_package,
                                     ),
-                                    model_package,
+                                    supply.as_ref(),
                                 ),
-                                supply.as_ref(),
+                                pss_driven,
                             ),
-                            pss_driven,
+                            pss_auto,
                         ),
-                        pss_auto,
+                        pss_hb,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -20091,6 +20343,8 @@ impl Workbench {
             pss_time_step_text,
             pss_measure,
             pss_auto_measure,
+            hb_harmonics_text,
+            hb_measure,
             persist,
             model_package,
             controls,
@@ -20119,6 +20373,8 @@ impl Workbench {
                 form.simulate_pss_time_step.read(cx).value().to_string(),
                 form.experiment_pss_measure,
                 form.experiment_pss_auto_measure,
+                form.simulate_hb_harmonics.read(cx).value().to_string(),
+                form.experiment_hb_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20248,19 +20504,23 @@ impl Workbench {
             tolerance,
             step_scale: OptimizeOptions::default().step_scale,
         };
-        // PSS measure parses after the structural selection (the
+        // PSS/HB measure parses after the structural selection (the
         // store validator's order: temperature, then model package,
         // then supply, then the device-package selection, then the
-        // PSS pair), before the runner runs: toggle off parses
+        // PSS pair, then the HB pair before persist) through
+        // `parse_experiment_pss_choice_with_hb` at this PSS-choice
+        // parse site, before the runner runs: every toggle off parses
         // nothing (byte-identical legacy operating-point runs),
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice(
+        let pss = match parse_experiment_pss_choice_with_hb(
             pss_measure,
             pss_auto_measure,
+            hb_measure,
             &pss_period_text,
             &pss_time_step_text,
+            &hb_harmonics_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20271,6 +20531,7 @@ impl Workbench {
         };
         let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
         let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
         match run_simulate_optimize(
             &root,
             &name,
@@ -20317,28 +20578,31 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_pss_auto_to_descriptor(
-                        append_pss_to_descriptor(
-                            append_supply_to_descriptor(
-                                append_model_package_to_descriptor(
-                                    append_temperature_celsius_to_descriptor(
-                                        experiment_history_optimize_descriptor(
-                                            &name,
-                                            measure,
-                                            target,
-                                            &specs.descriptor_specs,
-                                            max_iterations,
-                                            tolerance,
+                    &append_hb_to_descriptor(
+                        append_pss_auto_to_descriptor(
+                            append_pss_to_descriptor(
+                                append_supply_to_descriptor(
+                                    append_model_package_to_descriptor(
+                                        append_temperature_celsius_to_descriptor(
+                                            experiment_history_optimize_descriptor(
+                                                &name,
+                                                measure,
+                                                target,
+                                                &specs.descriptor_specs,
+                                                max_iterations,
+                                                tolerance,
+                                            ),
+                                            temperature.map(|(celsius, _kelvin)| celsius),
                                         ),
-                                        temperature.map(|(celsius, _kelvin)| celsius),
+                                        model_package,
                                     ),
-                                    model_package,
+                                    supply.as_ref(),
                                 ),
-                                supply.as_ref(),
+                                pss_driven,
                             ),
-                            pss_driven,
+                            pss_auto,
                         ),
-                        pss_auto,
+                        pss_hb,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -20540,6 +20804,8 @@ impl Workbench {
             pss_time_step_text,
             pss_measure,
             pss_auto_measure,
+            hb_harmonics_text,
+            hb_measure,
             persist,
             model_package,
             controls,
@@ -20566,6 +20832,8 @@ impl Workbench {
                 form.simulate_pss_time_step.read(cx).value().to_string(),
                 form.experiment_pss_measure,
                 form.experiment_pss_auto_measure,
+                form.simulate_hb_harmonics.read(cx).value().to_string(),
+                form.experiment_hb_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20701,19 +20969,23 @@ impl Workbench {
                 return;
             }
         };
-        // PSS measure parses after the structural selection (the
+        // PSS/HB measure parses after the structural selection (the
         // store validator's order: temperature, then model package,
         // then supply, then the device-package selection, then the
-        // PSS pair), before the runner runs: toggle off parses
+        // PSS pair, then the HB pair before persist) through
+        // `parse_experiment_pss_choice_with_hb` at this PSS-choice
+        // parse site, before the runner runs: every toggle off parses
         // nothing (byte-identical legacy operating-point runs),
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice(
+        let pss = match parse_experiment_pss_choice_with_hb(
             pss_measure,
             pss_auto_measure,
+            hb_measure,
             &pss_period_text,
             &pss_time_step_text,
+            &hb_harmonics_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20729,6 +21001,7 @@ impl Workbench {
         };
         let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
         let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -20769,26 +21042,29 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_pss_auto_to_descriptor(
-                        append_pss_to_descriptor(
-                            append_supply_to_descriptor(
-                                append_model_package_to_descriptor(
-                                    append_temperature_celsius_to_descriptor(
-                                        experiment_history_sensitivity_descriptor(
-                                            &name,
-                                            measure,
-                                            &readout.nominal_parameters,
-                                            step_scale,
+                    &append_hb_to_descriptor(
+                        append_pss_auto_to_descriptor(
+                            append_pss_to_descriptor(
+                                append_supply_to_descriptor(
+                                    append_model_package_to_descriptor(
+                                        append_temperature_celsius_to_descriptor(
+                                            experiment_history_sensitivity_descriptor(
+                                                &name,
+                                                measure,
+                                                &readout.nominal_parameters,
+                                                step_scale,
+                                            ),
+                                            temperature.map(|(celsius, _kelvin)| celsius),
                                         ),
-                                        temperature.map(|(celsius, _kelvin)| celsius),
+                                        model_package,
                                     ),
-                                    model_package,
+                                    supply.as_ref(),
                                 ),
-                                supply.as_ref(),
+                                pss_driven,
                             ),
-                            pss_driven,
+                            pss_auto,
                         ),
-                        pss_auto,
+                        pss_hb,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -21546,6 +21822,8 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulatePssPeriod);
         let simulate_pss_time_step =
             experiment_load_text(pending_fields, SimulationPanelField::SimulatePssTimeStep);
+        let simulate_hb_harmonics =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateHbHarmonics);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -21568,7 +21846,23 @@ impl Workbench {
             .as_ref()
             .and_then(|provenance| provenance.pss_auto_measure)
             .unwrap_or(false);
-        let experiment_pss_measure = experiment_pss_measure && !experiment_pss_auto_measure;
+        // The queued load's HB measure restoration, the mirror of the
+        // toggles above: `Some(true)` when the spec carried the paired
+        // `hbPeriod`/`hbHarmonics` keys, `None` (the off default on a
+        // new form) when it did not. The three provenance halves
+        // cannot more than one be `Some` (a multi-pair spec is refused
+        // at extraction); the seeding below additionally suppresses
+        // HB under a queued autonomous load and driven under either,
+        // so the mutual exclusion holds by construction even on a
+        // hand-built provenance (the parse precedence in
+        // [`parse_experiment_pss_choice_with_hb`]).
+        let experiment_hb_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.hb_measure)
+            .unwrap_or(false);
+        let experiment_hb_measure = experiment_hb_measure && !experiment_pss_auto_measure;
+        let experiment_pss_measure =
+            experiment_pss_measure && !experiment_pss_auto_measure && !experiment_hb_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -21622,9 +21916,17 @@ impl Workbench {
             // sane default harmonic count in this panel, so a blank
             // field is the named blank-field error on Simulate under
             // the HB chip, never a silent default (see
-            // `parse_simulate_hb_harmonics`). No saved-experiment load
-            // seeds it: experiments have no HB surface.
-            simulate_hb_harmonics: cx.new(|cx| InputState::new(window, cx)),
+            // `parse_simulate_hb_harmonics`). A queued saved-experiment
+            // load naming the paired `hbPeriod`/`hbHarmonics` keys
+            // replaces the blank with its exact stored text (and turns
+            // the HB measure toggle on, below), exactly as the
+            // immediate `apply_experiment_panel_load` path fills it
+            // with `set_value` on an existing form (mirroring the PSS
+            // period field above, whose text the HB pair also seeds).
+            simulate_hb_harmonics: cx.new(|cx| match simulate_hb_harmonics {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -21635,6 +21937,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_pss_auto_measure,
+            // The HB measure toggle likewise starts off; a queued load
+            // carrying the HB pair turns it on at creation (see
+            // above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_hb_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -28913,6 +29221,7 @@ impl Workbench {
         let structural_package = experiment_structural_scaffold(&stored)?;
         let pss_measure = experiment_pss_measure(&stored)?;
         let pss_auto_measure = experiment_pss_auto_measure(&stored)?;
+        let hb_measure = experiment_hb_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -28932,6 +29241,7 @@ impl Workbench {
             structural_package,
             pss_measure,
             pss_auto_measure,
+            hb_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -28974,12 +29284,14 @@ impl Workbench {
         let structural_package = load.structural_package;
         let pss_measure = load.pss_measure;
         let pss_auto_measure = load.pss_auto_measure;
+        let hb_measure = load.hb_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
         self.apply_loaded_structural_package(structural_package);
         self.apply_loaded_pss_measure(pss_measure);
         self.apply_loaded_pss_auto_measure(pss_auto_measure);
+        self.apply_loaded_hb_measure(hb_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -29070,6 +29382,11 @@ impl Workbench {
             .and_then(|session| session.form.as_mut())
         {
             form.experiment_pss_measure = value;
+            if value {
+                // Mutually exclusive with both other measure modes.
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+            }
         }
     }
 
@@ -29098,6 +29415,37 @@ impl Workbench {
             form.experiment_pss_auto_measure = value;
             if value {
                 form.experiment_pss_measure = false;
+                form.experiment_hb_measure = false;
+            }
+        }
+    }
+
+    /// Sets the HB measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::hb_measure`] and
+    /// [`experiment_hb_measure`]) on the open form: a present pair
+    /// (`Some(true)`) turns the HB toggle on AND both PSS toggles off
+    /// (the three modes are mutually exclusive; a multi-pair spec
+    /// never reaches application -- it is refused at extraction).
+    /// `None` (the spec carried no HB pair) leaves the toggle
+    /// untouched, exactly as absent optionals leave their fields
+    /// untouched (a PSS-pair load applied just before this one has
+    /// already set its toggle). A no-op with no form open (the queued
+    /// path seeds the toggle at form creation instead; see
+    /// `ensure_form`).
+    fn apply_loaded_hb_measure(&mut self, hb_measure: Option<bool>) {
+        let Some(value) = hb_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_hb_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
             }
         }
     }
@@ -29167,7 +29515,21 @@ impl Workbench {
         let pss_auto_intact = provenance
             .pss_auto_measure
             .is_none_or(|value| form.experiment_pss_auto_measure == value);
-        (intact && package_intact && structural_intact && pss_intact && pss_auto_intact)
+        // A carried HB pair joins the bound exactly like the driven
+        // pair above (its texts already ride `fields`: the period in
+        // the shared period field, the harmonics in its panel field):
+        // turning HB measure off after the load invalidates
+        // provenance, restoring it revalidates it. An absent HB pair
+        // (`None`) binds no toggle.
+        let hb_intact = provenance
+            .hb_measure
+            .is_none_or(|value| form.experiment_hb_measure == value);
+        (intact
+            && package_intact
+            && structural_intact
+            && pss_intact
+            && pss_auto_intact
+            && hb_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -29418,8 +29780,10 @@ impl Workbench {
             simulate_temperature: form.simulate_temperature.read(cx).value().to_string(),
             simulate_pss_period: form.simulate_pss_period.read(cx).value().to_string(),
             simulate_pss_time_step: form.simulate_pss_time_step.read(cx).value().to_string(),
+            simulate_hb_harmonics: form.simulate_hb_harmonics.read(cx).value().to_string(),
             experiment_pss_measure: form.experiment_pss_measure,
             experiment_pss_auto_measure: form.experiment_pss_auto_measure,
+            experiment_hb_measure: form.experiment_hb_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -33514,6 +33878,21 @@ struct LoadedExperimentProvenance {
     /// load); an absent auto pair binds no toggle, exactly as for any
     /// absent optional.
     pss_auto_measure: Option<bool>,
+    /// HB-measure restoration for application: `Some(true)` when a
+    /// spec of any kind carried the paired `hbPeriod`/`hbHarmonics`
+    /// keys (see [`experiment_hb_measure`]), `None` when it carried
+    /// neither. Beside `fields` exactly like `pss_measure` above and
+    /// part of the same record bound: the pair's texts (when present)
+    /// are ordinary `fields` entries (the period in the shared
+    /// Simulate PSS period field, the harmonics in its HB panel
+    /// field), and this toggle is compared against the form's HB
+    /// toggle -- turning it off after application invalidates
+    /// provenance, restoring it revalidates it -- because the history
+    /// descriptor hashes the HB pair for an HB-toggle-on run. At most
+    /// one of `pss_measure` / `pss_auto_measure` / `hb_measure` is
+    /// `Some` (a multi-pair spec is refused at load); an absent HB
+    /// pair binds no toggle, exactly as for any absent optional.
+    hb_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -33562,6 +33941,10 @@ enum SimulationPanelField {
     /// Shared Simulate PSS time-step (loaded only with
     /// `SimulatePssPeriod`).
     SimulatePssTimeStep,
+    /// Shared Simulate HB harmonics (loaded only when the spec sets
+    /// the paired `hbPeriod`/`hbHarmonics` keys; every kind -- the
+    /// period half rides `SimulatePssPeriod`).
+    SimulateHbHarmonics,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -33603,6 +33986,7 @@ impl SimulationPanelField {
             SimulationPanelField::SimulateTemperature => form.simulate_temperature.clone(),
             SimulationPanelField::SimulatePssPeriod => form.simulate_pss_period.clone(),
             SimulationPanelField::SimulatePssTimeStep => form.simulate_pss_time_step.clone(),
+            SimulationPanelField::SimulateHbHarmonics => form.simulate_hb_harmonics.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -33934,6 +34318,19 @@ fn experiment_push_structural_load(
 /// panel-load branch calls this after its structural assignment
 /// (the store validator's temperature -> modelPackage -> supply ->
 /// devicePackage -> PSS pair ordering).
+///
+/// The HB pair follows the same shape, checked after both PSS
+/// pairs (the validator's `experiment_validate_optional_hb_pair`
+/// ordering): an HB key beside a driven (or only autonomous) PSS
+/// key is the named mutual-exclusion load error
+/// ([`experiment_hb_both_pairs_error`]); an unpaired HB key the
+/// named requires-together error; a wrong-typed/non-positive
+/// `hbPeriod` the finite-number/positive errors; a wrong-typed or
+/// out-of-range `hbHarmonics` the unsigned-integer/between-1-and-10
+/// errors -- every one wrapped in [`experiment_load_error`]. The
+/// period text rides the shared `SimulatePssPeriod` field push
+/// verbatim; the harmonics text is pushed to `SimulateHbHarmonics`
+/// as the canonical integer (the seed/samples integer-load rule).
 fn experiment_push_pss_load(
     stored: &StoredExperiment,
     load: &mut Vec<(SimulationPanelField, String)>,
@@ -34013,6 +34410,82 @@ fn experiment_push_pss_load(
         // load turns on is [`experiment_pss_auto_measure`]'s half).
         push_pair(stored, load, "pssAutoPeriod", "pssAutoTimeStep")?;
     }
+    // The HB pair, checked after both PSS pairs exactly as the store
+    // validator calls `experiment_validate_optional_hb_pair` after
+    // the autonomous pair's validation on every kind: any HB key
+    // beside a driven key is the driven/HB mutual-exclusion error,
+    // beside only an autonomous key the autonomous/HB one -- both
+    // before the HB pair's own pairing or values are examined. The
+    // period half fills the SAME shared Simulate PSS period field
+    // (its exact stored text, like the PSS pairs'; which toggle the
+    // load turns on is [`experiment_hb_measure`]'s half); the
+    // harmonics half fills its panel field (the canonical integer
+    // text, like the seed/samples integer loads, so a stored `5.0`
+    // spelling the validator accepts still parses in the field).
+    let hb_present =
+        stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some();
+    if hb_present {
+        if driven_present {
+            return Err(experiment_hb_both_pairs_error(stored, true));
+        }
+        if auto_present {
+            return Err(experiment_hb_both_pairs_error(stored, false));
+        }
+        match (stored.spec.get("hbPeriod"), stored.spec.get("hbHarmonics")) {
+            (Some(period), Some(harmonics)) => {
+                let text = experiment_number_value(period, "hbPeriod")
+                    .map_err(|reason| experiment_load_error(stored, reason))?;
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(experiment_load_error(
+                        stored,
+                        format!("'hbPeriod' must be positive, found '{text}'"),
+                    ));
+                }
+                let harmonics_value = experiment_integer_value(harmonics, "hbHarmonics")
+                    .map_err(|reason| experiment_load_error(stored, reason))?;
+                if !(1..=10).contains(&harmonics_value) {
+                    // `experiment_integer_value` already proved the
+                    // value is a JSON number, so its stored text is
+                    // available for the named range refusal (the
+                    // validator's wording).
+                    let found = match harmonics {
+                        JsonValue::Number(raw) => raw.as_str(),
+                        _ => "'hbHarmonics' must be an unsigned 64-bit integer",
+                    };
+                    if matches!(harmonics, JsonValue::Number(_)) {
+                        return Err(experiment_load_error(
+                            stored,
+                            format!("'hbHarmonics' must be between 1 and 10, found '{found}'"),
+                        ));
+                    }
+                    return Err(experiment_load_error(stored, found.to_string()));
+                }
+                load.push((SimulationPanelField::SimulatePssPeriod, text.to_string()));
+                load.push((
+                    SimulationPanelField::SimulateHbHarmonics,
+                    harmonics_value.to_string(),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            (None, None) => {}
+        }
+    }
     Ok(())
 }
 
@@ -34031,6 +34504,35 @@ fn experiment_pss_both_pairs_error(stored: &StoredExperiment) -> String {
          pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
          given together"
             .to_string(),
+    )
+}
+
+/// The named load error for a spec carrying an HB pair beside a PSS
+/// pair (`hbPeriod`/`hbHarmonics` beside driven
+/// `pssPeriod`/`pssTimeStep` when `driven` is true, or beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when it is false):
+/// the three measure modes are mutually exclusive, mirroring the
+/// project store validator's wording exactly
+/// (`experiment_validate_optional_hb_pair`, called after the
+/// autonomous pair's validation on every kind). Shared by
+/// [`experiment_push_pss_load`], [`experiment_pss_measure`],
+/// [`experiment_pss_auto_measure`], and [`experiment_hb_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_hb_both_pairs_error(stored: &StoredExperiment, driven: bool) -> String {
+    experiment_load_error(
+        stored,
+        if driven {
+            "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+             given together"
+                .to_string()
+        } else {
+            "'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+             given together"
+                .to_string()
+        },
     )
 }
 
@@ -34079,6 +34581,12 @@ struct ExperimentSaveTexts {
     /// under the PSS measure toggle on any kind's save; an unpaired
     /// or invalid field under the toggle is the named save refusal.
     simulate_pss_time_step: String,
+    /// Shared Simulate HB harmonics field text (integer 1..=10):
+    /// stored as `"hbHarmonics":<int>` only paired with
+    /// `simulate_pss_period` (as `hbPeriod`) under the HB measure
+    /// toggle on any kind's save; an invalid field under the toggle
+    /// is the named save refusal, and toggle off never parses it.
+    simulate_hb_harmonics: String,
     /// PSS measure toggle state at save time (the form's
     /// `experiment_pss_measure`, set by the "PSS measure" chip): a
     /// save of any kind stores the paired `pssPeriod`/`pssTimeStep`
@@ -34093,6 +34601,13 @@ struct ExperimentSaveTexts {
     /// `experiment_pss_measure` above, so at most one pair is stored).
     /// Shared by every arm, like the fields it parses.
     experiment_pss_auto_measure: bool,
+    /// HB measure toggle state at save time (the form's
+    /// `experiment_hb_measure`, set by the "HB measure" chip): a
+    /// save of any kind stores the paired `hbPeriod`/`hbHarmonics`
+    /// keys iff this is on (mutually exclusive with both PSS toggles
+    /// above, so at most one measure pair is stored). Shared by
+    /// every arm, like the fields it parses.
+    experiment_hb_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -34314,7 +34829,7 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// `"pssAutoTimeStep":<num>` together (after the driven pair's
 /// position, before `persist`) iff the autonomous toggle
 /// (`texts.experiment_pss_auto_measure`, the mutually exclusive
-/// "PSS auto measure" chip) is on -- the two modes are exclusive by
+/// "PSS auto measure" chip) is on -- the three modes are exclusive by
 /// construction, so at most one pair is stored -- both parsed by
 /// [`parse_experiment_pss_choice`] (the shared Simulate PSS parsers
 /// over `texts.simulate_pss_period` / `texts.simulate_pss_time_step`,
@@ -34330,6 +34845,26 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// builder fails before any spec is produced, so
 /// `save_current_experiment` stores nothing (the temperature save
 /// discipline, on every kind).
+///
+/// HB inclusion rule (every kind): `"hbPeriod":<num>` and
+/// `"hbHarmonics":<int>` are stored together, LAST -- after the
+/// autonomous pair's position, before `persist` -- iff the HB
+/// measure toggle (`texts.experiment_hb_measure`, the mutually
+/// exclusive "HB measure" chip) is on at save time, parsed by
+/// [`parse_experiment_pss_choice_with_hb`] /
+/// [`parse_experiment_hb_measure`] at the same PSS-choice parse
+/// site (after the structural emission, before `persist`; the
+/// store validator's ordering: ... -> PSS pair -> HB pair ->
+/// persist) -- the period from the shared
+/// `texts.simulate_pss_period` field through
+/// [`parse_simulate_pss_period`] and the count (bare integer) from
+/// `texts.simulate_hb_harmonics` through
+/// [`parse_simulate_hb_harmonics`]. The HB toggle off stores no
+/// keys and does not parse the harmonics field at all (even over
+/// garbage text); on with a blank/invalid period or harmonics
+/// field is the named parser error and the builder fails before
+/// any spec is produced, so `save_current_experiment` stores
+/// nothing (the temperature save discipline, on every kind).
 ///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
 /// value this builder ever emits, and only on the kind whose
@@ -34397,24 +34932,29 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &format!("experiment {kind}"),
         )
     };
-    // The shared PSS measure mode, parsed only when a branch asks
+    // The shared PSS/HB measure mode, parsed only when a branch asks
     // (after that kind's structural emission, the store validator's
     // temperature -> modelPackage -> supply -> devicePackage -> PSS
-    // -> persist order): the driven or autonomous mode iff the
-    // corresponding toggle is on at save time (mutually exclusive;
-    // autonomous wins a programmatically both-on texts), parsed by
-    // [`parse_experiment_pss_choice`] -- a blank/invalid field under
-    // either toggle, or a period/time-step ratio below 2 under the
-    // autonomous toggle, is the named parser error, failing the
-    // whole build so nothing is stored (see the docs above). Both
-    // toggles off parse nothing and store no keys, even over garbage
-    // field texts.
+    // -> HB -> persist order): the driven, autonomous, or HB mode
+    // iff the corresponding toggle is on at save time (mutually
+    // exclusive; the parse precedence resolves a programmatically
+    // multi-on texts), parsed by
+    // [`parse_experiment_pss_choice_with_hb`] at this PSS-choice
+    // parse site -- a blank/invalid field under any toggle, a
+    // period/time-step ratio below 2 under the autonomous toggle, or
+    // a blank/invalid harmonics field under the HB toggle, is the
+    // named parser error, failing the whole build so nothing is
+    // stored (see the docs above). All toggles off parse nothing
+    // (the harmonics field included) and store no keys, even over
+    // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice(
+        parse_experiment_pss_choice_with_hb(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
+            texts.experiment_hb_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
+            &texts.simulate_hb_harmonics,
         )
     };
     let text = match kind {
@@ -34479,10 +35019,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
-            // PSS inclusion (see the docs above): both keys
-            // together iff the PSS measure toggle is on at save
-            // time (parsed here, after the structural emission and
-            // before `persist` -- the store validator's ordering).
+            // PSS/HB inclusion (see the docs above): both keys
+            // together iff the corresponding (mutually exclusive)
+            // measure toggle is on at save time (parsed here, after
+            // the structural emission and before `persist` -- the
+            // store validator's ordering, HB pair last).
             match pss_choice()? {
                 Some(ExperimentPssMeasure::Driven { period, time_step }) => {
                     text.push_str(&format!(
@@ -34498,6 +35039,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}",
                         experiment_json_number(period),
                         experiment_json_number(time_step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
+                    text.push_str(&format!(
+                        ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
+                        experiment_json_number(period)
                     ));
                 }
                 None => {}
@@ -34566,10 +35113,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
-            // PSS inclusion (see the docs above): both keys
-            // together iff the PSS measure toggle is on at save
-            // time (parsed here, after the structural emission and
-            // before `persist` -- the store validator's ordering).
+            // PSS/HB inclusion (see the docs above): both keys
+            // together iff the corresponding (mutually exclusive)
+            // measure toggle is on at save time (parsed here, after
+            // the structural emission and before `persist` -- the
+            // store validator's ordering, HB pair last).
             match pss_choice()? {
                 Some(ExperimentPssMeasure::Driven { period, time_step }) => {
                     text.push_str(&format!(
@@ -34585,6 +35133,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}",
                         experiment_json_number(period),
                         experiment_json_number(time_step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
+                    text.push_str(&format!(
+                        ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
+                        experiment_json_number(period)
                     ));
                 }
                 None => {}
@@ -34657,10 +35211,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
-            // PSS inclusion (see the docs above): both keys
-            // together iff the PSS measure toggle is on at save
-            // time (parsed here, after the structural emission and
-            // before `persist` -- the store validator's ordering).
+            // PSS/HB inclusion (see the docs above): both keys
+            // together iff the corresponding (mutually exclusive)
+            // measure toggle is on at save time (parsed here, after
+            // the structural emission and before `persist` -- the
+            // store validator's ordering, HB pair last).
             match pss_choice()? {
                 Some(ExperimentPssMeasure::Driven { period, time_step }) => {
                     text.push_str(&format!(
@@ -34676,6 +35231,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}",
                         experiment_json_number(period),
                         experiment_json_number(time_step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
+                    text.push_str(&format!(
+                        ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
+                        experiment_json_number(period)
                     ));
                 }
                 None => {}
@@ -34782,10 +35343,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
-            // PSS inclusion (see the docs above): both keys
-            // together iff the PSS measure toggle is on at save
-            // time (parsed here, after the structural emission and
-            // before `persist` -- the store validator's ordering).
+            // PSS/HB inclusion (see the docs above): both keys
+            // together iff the corresponding (mutually exclusive)
+            // measure toggle is on at save time (parsed here, after
+            // the structural emission and before `persist` -- the
+            // store validator's ordering, HB pair last).
             match pss_choice()? {
                 Some(ExperimentPssMeasure::Driven { period, time_step }) => {
                     text.push_str(&format!(
@@ -34801,6 +35363,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}",
                         experiment_json_number(period),
                         experiment_json_number(time_step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
+                    text.push_str(&format!(
+                        ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
+                        experiment_json_number(period)
                     ));
                 }
                 None => {}
@@ -34883,10 +35451,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ));
                 }
             }
-            // PSS inclusion (see the docs above): both keys
-            // together iff the PSS measure toggle is on at save
-            // time (parsed here, after the structural emission and
-            // before `persist` -- the store validator's ordering).
+            // PSS/HB inclusion (see the docs above): both keys
+            // together iff the corresponding (mutually exclusive)
+            // measure toggle is on at save time (parsed here, after
+            // the structural emission and before `persist` -- the
+            // store validator's ordering, HB pair last).
             match pss_choice()? {
                 Some(ExperimentPssMeasure::Driven { period, time_step }) => {
                     text.push_str(&format!(
@@ -34902,6 +35471,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}",
                         experiment_json_number(period),
                         experiment_json_number(time_step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
+                    text.push_str(&format!(
+                        ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
+                        experiment_json_number(period)
                     ));
                 }
                 None => {}
@@ -35343,6 +35918,14 @@ fn experiment_pss_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
                 || stored.spec.get("pssAutoTimeStep").is_some()
             {
                 Err(experiment_pss_both_pairs_error(stored))
+            } else if stored.spec.get("hbPeriod").is_some()
+                || stored.spec.get("hbHarmonics").is_some()
+            {
+                // The HB pair beside a whole driven pair is the HB
+                // validator's driven/HB mutual-exclusion error (the
+                // driven/autonomous exclusion above wins first, as
+                // in the store validator's ordering).
+                Err(experiment_hb_both_pairs_error(stored, true))
             } else {
                 Ok(Some(true))
             }
@@ -35413,7 +35996,17 @@ fn experiment_pss_auto_measure(stored: &StoredExperiment) -> Result<Option<bool>
         stored.spec.get("pssAutoTimeStep"),
     ) {
         (None, None) => Ok(None),
-        (Some(_), Some(_)) => Ok(Some(true)),
+        (Some(_), Some(_)) => {
+            // An HB key beside a whole autonomous pair is the HB
+            // validator's autonomous/HB mutual-exclusion error (the
+            // autonomous pair's own pairing errors win first, as in
+            // the store validator's ordering).
+            if stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some() {
+                Err(experiment_hb_both_pairs_error(stored, false))
+            } else {
+                Ok(Some(true))
+            }
+        }
         (Some(_), None) => Err(experiment_load_error(
             stored,
             "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
@@ -35424,6 +36017,116 @@ fn experiment_pss_auto_measure(stored: &StoredExperiment) -> Result<Option<bool>
             stored,
             "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
              pssAutoTimeStep must be given together"
+                .to_string(),
+        )),
+    }
+}
+
+/// The HB-measure toggle restoration one stored experiment's spec
+/// carries: `Some(true)` for a spec of any kind carrying the paired
+/// `hbPeriod`/`hbHarmonics` keys, `None` when it carries neither --
+/// the mirror of [`experiment_pss_auto_measure`] for the HB pair (a
+/// present pair turns the HB toggle on when the load applies, see
+/// [`Workbench::apply_loaded_hb_measure`], and clears both PSS
+/// toggles by the mutual-exclusion construction; an absent pair
+/// leaves the toggle untouched). The pair's texts ride the ordinary
+/// `fields` through [`experiment_push_pss_load`] (the period half in
+/// the shared Simulate PSS period field, the harmonics half in its
+/// HB panel field); this helper is the sole reader of the toggle
+/// half on the load path. Its errors mirror the store validator's
+/// ordering (`experiment_validate_optional_hb_pair`, called after
+/// the driven pair, the driven/autonomous mutual exclusion, and the
+/// autonomous pair on every kind): an unpaired driven or autonomous
+/// pair names its own pairing error first, a whole driven pair
+/// beside any HB key the driven/HB mutual-exclusion error, a whole
+/// autonomous pair beside any HB key the autonomous/HB one, and only
+/// then the HB pair's own pairing error. Through the store a spec
+/// carrying any of those shapes is already refused at `open` by the
+/// project validator before a spec can be shown; this is the
+/// defensive half for direct callers.
+fn experiment_hb_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Driven pair first (its pairing errors, then the
+    // driven/autonomous mutual exclusion), mirroring the validator.
+    match (stored.spec.get("pssPeriod"), stored.spec.get("pssTimeStep")) {
+        (Some(_), None) => {
+            return Err(experiment_load_error(
+                stored,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(experiment_load_error(
+                stored,
+                "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            if stored.spec.get("pssAutoPeriod").is_some()
+                || stored.spec.get("pssAutoTimeStep").is_some()
+            {
+                return Err(experiment_pss_both_pairs_error(stored));
+            }
+        }
+        (None, None) => {}
+    }
+    // Autonomous pair next (its pairing errors win over the HB
+    // mutual exclusion, as in the validator).
+    let driven_present =
+        stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some();
+    let auto_present =
+        stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some();
+    if !driven_present {
+        match (
+            stored.spec.get("pssAutoPeriod"),
+            stored.spec.get("pssAutoTimeStep"),
+        ) {
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    // HB mutual exclusion (any HB key beside a driven key wins over
+    // beside an autonomous key, as in the validator), then the HB
+    // pair's own pairing.
+    let hb_present =
+        stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some();
+    if hb_present && driven_present {
+        return Err(experiment_hb_both_pairs_error(stored, true));
+    }
+    if hb_present && auto_present {
+        return Err(experiment_hb_both_pairs_error(stored, false));
+    }
+    match (stored.spec.get("hbPeriod"), stored.spec.get("hbHarmonics")) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Ok(Some(true)),
+        (Some(_), None) => Err(experiment_load_error(
+            stored,
+            "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+             given together"
+                .to_string(),
+        )),
+        (None, Some(_)) => Err(experiment_load_error(
+            stored,
+            "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+             given together"
                 .to_string(),
         )),
     }
@@ -44854,6 +45557,19 @@ fn hb_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> im
 /// `toggle_experiment_pss_auto_measure`) name every arm, and the two
 /// are mutually exclusive (enabling either clears the other).
 ///
+/// The third measure chip, HB (`inspector-experiment-hb-toggle`), does
+/// NOT join this row: it was measured there first and does not fit --
+/// at the 288 px inspector the joined row's fourth chip falls outside
+/// the dock (the headless harness finds the element and reads its
+/// aria state, but clicks at its centre miss it entirely, so the
+/// toggle never turns on -- measured by
+/// `experiment_hb_toggles_are_mutually_exclusive` against the joined
+/// row, where every HB click left the toggle off). It therefore gets
+/// its own micro-row directly below this one
+/// ([`experiment_hb_measure_row`]), at the cost of one row of height;
+/// the experiment tests run in the taller window for exactly this
+/// (see their tall-window rationale).
+///
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the frame-size discipline: this
 /// row's construction must not grow either caller's stack frame (the
@@ -44895,6 +45611,43 @@ fn corners_persist_and_pss_measure_row(
             true,
             cx,
             |workbench| workbench.toggle_experiment_pss_auto_measure(),
+        ))
+}
+
+/// The shared experiment "HB measure" chip
+/// (`inspector-experiment-hb-toggle`) on its own micro-row directly
+/// below [`corners_persist_and_pss_measure_row`]: the joined-row
+/// placement was measured first and does not fit the 288 px inspector
+/// (see that helper's docs -- clicks on the fourth chip miss it
+/// entirely), so the HB chip gets this minimum row that stays
+/// clickable. The row gains one row of height over the pre-HB panel,
+/// so the HB/PSS experiment tests run in the taller window
+/// (`pss_rc_workbench` and kin; see their tall-window rationale).
+/// The toggle is shared by every experiment arm (like the PSS
+/// toggles beside it, the temperature-field precedent); its handler
+/// (`toggle_experiment_hb_measure`) names every arm, and the three
+/// measure toggles are mutually exclusive (enabling any one clears
+/// the other two).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the same frame-size discipline
+/// as the row above: this row's construction must not grow either
+/// caller's stack frame (the chop test at the default stack is the
+/// regressor that pins it).
+#[inline(never)]
+fn experiment_hb_measure_row(hb_measure: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.xs))
+        .child(simulation_chip(
+            "inspector-experiment-hb-toggle",
+            "HB measure",
+            hb_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_hb_measure(),
         ))
 }
 
@@ -45351,6 +46104,14 @@ fn simulation_section(
                 form.experiment_pss_auto_measure,
                 cx,
             ));
+            // The HB measure chip on its own micro-row below (see
+            // `experiment_hb_measure_row`: joining the row above was
+            // measured and does not fit the 288 px inspector, so this
+            // row is the minimum that stays clickable; the experiment
+            // tests use the taller window helper for the added
+            // height -- see `pss_rc_workbench`).
+            simulation =
+                simulation.child(experiment_hb_measure_row(form.experiment_hb_measure, cx));
             simulation = simulation.child(
                 div()
                     .flex()
@@ -53819,7 +54580,14 @@ mod tests {
         .expect("create project");
         SchematicStore::save(root.path(), 0, &divider_fixture()).expect("save divider");
         let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Tall window: the experiment HB measure chip's own micro-row
+        // (below the corners persist/PSS row -- joining that row was
+        // measured not to fit the 288 px inspector, see
+        // `experiment_hb_measure_row`) adds one row of height above
+        // the simulate readout, which at the default height leaves
+        // `inspector-simulate-run` below the visible fold. Assertions
+        // are unchanged (the `open_tall_workbench` precedent).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -56378,6 +57146,392 @@ mod tests {
         assert!(error.contains(MUTUAL), "{MUTUAL}: {error}");
     }
 
+    /// HB experiment parse + descriptor: toggle off parses nothing
+    /// (even garbage period/harmonics -- the harmonics field is never
+    /// parsed while HB is off); toggle on reuses the shared period
+    /// and harmonics parsers verbatim (valid pair, blank period,
+    /// blank/0/11/non-integer harmonics all named by field, period
+    /// first). The three-toggle choice resolves a programmatically
+    /// multi-on state autonomous > HB > driven (the landed
+    /// autonomous-over-driven resolution preserved). The HB
+    /// descriptor append is presence-keyed and LAST.
+    #[test]
+    fn experiment_hb_parse_off_ignores_fields_on_reuses_shared_parsers_and_hashes_last() {
+        assert_eq!(
+            parse_experiment_hb_measure(false, "", ""),
+            Ok(None),
+            "toggle off + blank fields is absent"
+        );
+        assert_eq!(
+            parse_experiment_hb_measure(false, "abc", "def"),
+            Ok(None),
+            "toggle off never parses either field, even garbage"
+        );
+        assert_eq!(
+            parse_experiment_hb_measure(true, "1e-3", " 3\t"),
+            Ok(Some((1e-3, 3))),
+            "toggle on parses the shared period + harmonics fields"
+        );
+        let error = parse_experiment_hb_measure(true, "", "3").expect_err("blank period");
+        assert!(
+            error.contains("simulate PSS period is required") && error.contains("blank"),
+            "blank period names the period error first: {error}"
+        );
+        for (text, needle) in [
+            ("", "is required (blank field)"),
+            ("0", "'0'"),
+            ("11", "'11'"),
+            ("abc", "'abc'"),
+            ("1.5", "'1.5'"),
+        ] {
+            let error = parse_experiment_hb_measure(true, "1e-3", text).expect_err("bad harmonics");
+            assert!(
+                error.contains("simulate HB harmonics") && error.contains(needle),
+                "{text:?}: {error}"
+            );
+        }
+        // The harmonics field is not parsed at all when another mode
+        // wins / no HB toggle: garbage harmonics under driven and
+        // under all-off parse exactly as before.
+        assert_eq!(
+            parse_experiment_pss_choice_with_hb(false, false, false, "abc", "def", "abc"),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_hb(true, false, false, "1e-3", "2e-6", "abc"),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6
+            })),
+            "driven on ignores the harmonics field entirely"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_hb(false, false, true, "1e-3", "2e-6", "5"),
+            Ok(Some(ExperimentPssMeasure::Hb {
+                period: 1e-3,
+                harmonics: 5
+            })),
+            "hb on parses period + harmonics as Hb (time step ignored)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_hb(true, true, true, "8e-9", "4e-11", "5"),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "multi-on resolves to autonomous (landed precedence preserved)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_hb(true, false, true, "1e-3", "2e-6", "5"),
+            Ok(Some(ExperimentPssMeasure::Hb {
+                period: 1e-3,
+                harmonics: 5
+            })),
+            "multi-on driven+hb resolves to HB over driven"
+        );
+        // The HB analysis + pair accessors.
+        let hb = ExperimentPssMeasure::Hb {
+            period: 1e-3,
+            harmonics: 3,
+        };
+        assert_eq!(hb.hb_pair(), Some((1e-3, 3)));
+        assert_eq!(hb.driven_pair(), None);
+        assert_eq!(hb.auto_pair(), None);
+        assert_eq!(
+            hb.analysis(),
+            icstudio_spice::Analysis::Hb {
+                period: 1e-3,
+                harmonics: 3
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // the HB pair LAST (after a driven/auto pair when chained in
+        // runner order).
+        let legacy = r#"{"schematic":"rcsine"}"#;
+        assert_eq!(
+            append_hb_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "hb toggle off leaves the descriptor byte-identical"
+        );
+        let extended = append_hb_to_descriptor(
+            append_pss_auto_to_descriptor(
+                append_pss_to_descriptor(legacy.to_string(), Some((1e-3, 2e-6))),
+                Some((8e-9, 4e-11)),
+            ),
+            Some((1e-3, 3)),
+        );
+        assert!(
+            extended.ends_with(
+                r#","pssPeriod":0.001,"pssTimeStep":0.000002,"pssAutoPeriod":0.000000008,"pssAutoTimeStep":0.00000000004,"hbPeriod":0.001,"hbHarmonics":3}"#
+            ),
+            "hb members append last, after the auto pair: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "hb pair hashes distinctly"
+        );
+    }
+
+    /// Save-builder HB emission (every kind): toggle on stores both
+    /// keys (after the auto pair's position, before `persist`);
+    /// toggle off stores neither key and never parses the harmonics
+    /// field; toggle on with a blank/invalid period or harmonics
+    /// field fails the build by the shared parser's named error
+    /// (nothing would be stored).
+    #[test]
+    fn experiment_save_spec_emits_hb_pair_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("hbPeriod").is_none() && spec.get("hbHarmonics").is_none(),
+                "toggle-off {kind} save stores no hb keys: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field texts: still no keys, no parse.
+        texts.simulate_hb_harmonics = "abc".to_string();
+        texts.simulate_pss_period = "abc".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec over garbage: {error}"));
+            assert!(
+                spec.get("hbPeriod").is_none() && spec.get("hbHarmonics").is_none(),
+                "toggle-off {kind} save over garbage stores no hb keys: {spec:?}"
+            );
+        }
+        // Toggle on: both keys on every kind, no PSS keys, and the
+        // pair sits immediately before `persist` when persist is on.
+        texts.experiment_hb_measure = true;
+        texts.simulate_pss_period = "1e-3".to_string();
+        texts.simulate_hb_harmonics = "3".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} hb spec: {error}"));
+            assert_eq!(
+                spec.get("hbPeriod").and_then(JsonValue::as_f64),
+                Some(1e-3),
+                "{kind} hbPeriod: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("hbHarmonics").and_then(JsonValue::as_f64),
+                Some(3.0),
+                "{kind} hbHarmonics: {spec:?}"
+            );
+            assert!(
+                spec.get("pssPeriod").is_none()
+                    && spec.get("pssTimeStep").is_none()
+                    && spec.get("pssAutoPeriod").is_none()
+                    && spec.get("pssAutoTimeStep").is_none(),
+                "{kind} hb save stores no pss keys: {spec:?}"
+            );
+        }
+        // (The hb-pair-before-persist ordering is by construction
+        // in every builder arm -- pushed after the structural
+        // emission, before `persist` -- and the store's canonical
+        // writer sorts members on the stored file, so no file-text
+        // ordering exists to assert here.)
+        // Invalid harmonics under the toggle: named refusal, no spec.
+        for bad in ["", "0", "11", "abc"] {
+            texts.simulate_hb_harmonics = bad.to_string();
+            let error = experiment_save_spec("corners", &texts)
+                .expect_err("invalid harmonics under the hb toggle");
+            assert!(error.contains("simulate HB harmonics"), "{bad:?}: {error}");
+        }
+        // Blank period under the toggle names the period error.
+        texts.simulate_hb_harmonics = "3".to_string();
+        texts.simulate_pss_period = "".to_string();
+        let error =
+            experiment_save_spec("corners", &texts).expect_err("blank period under hb toggle");
+        assert!(error.contains("simulate PSS period is required"), "{error}");
+    }
+
+    /// Panel-load HB restoration (every kind's shared
+    /// `experiment_push_pss_load`): a present HB pair fills the
+    /// shared period field with the exact stored text and the HB
+    /// harmonics field with the canonical integer (last
+    /// assignments), and restores only the HB toggle; both pairs
+    /// absent assigns nothing; an unpaired/wrong-typed/out-of-range
+    /// HB member is the named validator-wording load error; a
+    /// hand-written spec carrying HB beside either PSS pair is the
+    /// named mutual-exclusion error on every load reader. In-memory
+    /// specs bypassing the store (the precedents above): through the
+    /// store, `open` refuses such specs first with the same wording.
+    #[test]
+    fn experiment_panel_load_restores_hb_pair_and_refuses_pss_beside_hb() {
+        for (name, kind, spec_text) in [
+            (
+                "c-hb",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":3}"#,
+            ),
+            (
+                "m-hb",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"hbPeriod":0.001,"hbHarmonics":3}"#,
+            ),
+            (
+                "o-hb",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"hbPeriod":0.001,"hbHarmonics":3}"#,
+            ),
+            (
+                "s-hb",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"hbPeriod":0.001,"hbHarmonics":3}"#,
+            ),
+            (
+                "y-hb",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"hbPeriod":0.001,"hbHarmonics":3}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).as_deref(),
+                Some("0.001"),
+                "{kind} hb period rides the shared period field, exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateHbHarmonics).as_deref(),
+                Some("3"),
+                "{kind} harmonics assignment"
+            );
+            assert_eq!(
+                load.last(),
+                Some(&(SimulationPanelField::SimulateHbHarmonics, "3".to_string())),
+                "{kind} hb assignments are last"
+            );
+            assert_eq!(
+                experiment_hb_measure(&stored).expect("hb toggle"),
+                Some(true),
+                "{kind} present pair restores the hb toggle"
+            );
+            assert_eq!(
+                experiment_pss_measure(&stored).expect("driven toggle"),
+                None,
+                "{kind} hb pair leaves the driven toggle untouched"
+            );
+            assert_eq!(
+                experiment_pss_auto_measure(&stored).expect("auto toggle"),
+                None,
+                "{kind} hb pair leaves the auto toggle untouched"
+            );
+        }
+        // A stored integral spelling (`5.0`, accepted by the
+        // validator) loads as the canonical field text `5`.
+        let stored = stored_experiment_for_load(
+            "c-hb-float",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":5.0}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("hb float load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateHbHarmonics).as_deref(),
+            Some("5"),
+            "integral harmonics spelling canonicalizes"
+        );
+        // Absent pair: nothing assigned, hb toggle untouched.
+        let stored = stored_experiment_for_load(
+            "absent-hb",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("absent hb load");
+        assert!(
+            experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).is_none()
+                && experiment_load_text(&load, SimulationPanelField::SimulateHbHarmonics).is_none(),
+            "without the hb pair assigns nothing"
+        );
+        assert_eq!(
+            experiment_hb_measure(&stored).expect("hb toggle"),
+            None,
+            "absent hb pair leaves the hb toggle untouched"
+        );
+        // Unpaired / wrong-typed / out-of-range HB members: the
+        // validator-wording load errors, wrapped.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001}"#,
+                "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbHarmonics":3}"#,
+                "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":"fast","hbHarmonics":3}"#,
+                "'hbPeriod' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0,"hbHarmonics":3}"#,
+                "'hbPeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":0}"#,
+                "'hbHarmonics' must be between 1 and 10, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":11}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":1.5}"#,
+                "'hbHarmonics' must be an unsigned 64-bit integer",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":"3"}"#,
+                "'hbHarmonics' must be an unsigned 64-bit integer",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-hb", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("bad hb pair");
+            assert!(
+                error.starts_with("invalid experiment 'bad-hb': invalid spec for kind 'corners':"),
+                "{error}"
+            );
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        // HB beside driven (hand-written): the validator's
+        // driven/HB mutual-exclusion wording on every load reader.
+        let both_driven = stored_experiment_for_load(
+            "both-hb-driven",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"hbPeriod":0.001,"hbHarmonics":3}"#,
+        );
+        const MUTUAL_DRIVEN: &str = "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+                                      pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+                                      given together";
+        let error =
+            experiment_panel_load(&both_driven).expect_err("hb+driven refused (panel load)");
+        assert!(error.contains(MUTUAL_DRIVEN), "{MUTUAL_DRIVEN}: {error}");
+        let error = experiment_hb_measure(&both_driven).expect_err("hb+driven refused (hb)");
+        assert!(error.contains(MUTUAL_DRIVEN), "{MUTUAL_DRIVEN}: {error}");
+        let error = experiment_pss_measure(&both_driven).expect_err("hb+driven refused (driven)");
+        assert!(error.contains(MUTUAL_DRIVEN), "{MUTUAL_DRIVEN}: {error}");
+        // HB beside autonomous: the autonomous/HB wording.
+        let both_auto = stored_experiment_for_load(
+            "both-hb-auto",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbPeriod":0.001,"hbHarmonics":3}"#,
+        );
+        const MUTUAL_AUTO: &str = "'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+                                    pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+                                    given together";
+        let error = experiment_panel_load(&both_auto).expect_err("hb+auto refused (panel load)");
+        assert!(error.contains(MUTUAL_AUTO), "{MUTUAL_AUTO}: {error}");
+        let error = experiment_hb_measure(&both_auto).expect_err("hb+auto refused (hb)");
+        assert!(error.contains(MUTUAL_AUTO), "{MUTUAL_AUTO}: {error}");
+        let error = experiment_pss_auto_measure(&both_auto).expect_err("hb+auto refused (auto)");
+        assert!(error.contains(MUTUAL_AUTO), "{MUTUAL_AUTO}: {error}");
+    }
+
     /// The analytic driven steady state of the sine-RC fixture's
     /// `out` node at the end of one period (tau = T), derived
     /// in-test: with omega = 2*pi*1k and tau = rval*1uF,
@@ -56387,6 +57541,24 @@ mod tests {
         let omega_tau = 2.0 * std::f64::consts::PI * 1e3 * ohms * 1e-6;
         let amplitude = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
         (2.0 * std::f64::consts::PI - omega_tau.atan()).sin() * amplitude
+    }
+
+    /// The analytic HB endpoint of the sine-RC fixture's `out` node
+    /// at `tau = T`, derived in-test: the output fundamental is
+    /// `(sin(wt) - omega*tau*cos(wt)) / (1 + (omega*tau)^2)` with
+    /// omega = 2*pi*1k and tau = rval*1uF, so at `wt = 2*pi` the
+    /// endpoint is `-omega*tau / (1 + (omega*tau)^2)` (the cosine
+    /// coefficient, as in the Simulate HB test). Band: HB is
+    /// spectral, so a linear circuit's retained fundamental is exact
+    /// up to the engine GMIN shunt (~1e-9 V here) and the weighted
+    /// Newton stopping rule at Moderate (reltol 1e-6) bounding a
+    /// coefficient error by `(vntol + reltol * |x|) / |Y| ~ 1.6e-4` V;
+    /// the HB experiment tests assert the 1e-3 band that bound
+    /// carries ~6x margin (the Simulate HB test's derivation).
+    /// Shared by the HB experiment tests below.
+    fn hb_rc_endpoint_exact(ohms: f64) -> f64 {
+        let omega_tau = 2.0 * std::f64::consts::PI * 1e3 * ohms * 1e-6;
+        -omega_tau / (1.0 + omega_tau * omega_tau)
     }
 
     /// Corners with PSS measure on: the endpoint voltage differs
@@ -57305,6 +58477,974 @@ mod tests {
             );
             assert_eq!(set.manifest().run_id, *run_id);
         }
+    }
+
+    /// The three experiment measure toggles are mutually exclusive:
+    /// each chip on the corners persist micro-row starts off;
+    /// enabling any one clears the other two (and the form bools
+    /// mirror the chips); toggling the on one off leaves all off.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s (the toggles'
+    /// micro-row sits below the PSS/HB fields' micro-row). This test
+    /// is also the 288 px row-fit measurement for the third chip:
+    /// joining the corners persist/PSS row was measured first and
+    /// the HB chip fell outside the dock (clicks at its centre
+    /// missed it entirely, so the toggle never turned on), so the
+    /// HB chip keeps its own micro-row below it -- asserted visible
+    /// and clickable there.
+    #[gpui_kit::test]
+    fn experiment_hb_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-hb-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                (
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                )
+            };
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(false)),
+                "all three chips off"
+            );
+            assert!(
+                window.find("inspector-experiment-hb-toggle").visible(),
+                "hb chip on its own micro-row below the corners persist row at 288px (joined row measured not to fit)"
+            );
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(true), Some(false), Some(false)),
+                "driven on, auto + hb off"
+            );
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(true)),
+                "enabling hb clears driven and auto"
+            );
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(true), Some(false)),
+                "enabling auto clears hb (and driven)"
+            );
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(false)),
+                "all off again"
+            );
+            window.click("inspector-experiment-hb-toggle", cx);
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(true), Some(false), Some(false)),
+                "enabling driven clears hb"
+            );
+            window.click("inspector-experiment-hb-toggle", cx);
+            let (driven, auto, hb) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb),
+                (false, false, true),
+                "form bools mirror the chips, three-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with HB measure on: the endpoint voltage differs
+    /// from the operating-point readout (0 V for the sine at t=0),
+    /// matches the analytic HB endpoint in the Newton band (sine-RC,
+    /// H = 3 -- the output is fundamental-only, so the endpoint is
+    /// the H = 1 analytic value; band derived in
+    /// `hb_rc_endpoint_exact`), and the history descriptor hashes
+    /// with the trailing hb pair. Toggle off first proves the legacy
+    /// OP readout.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_hb_measure_endpoint_differs_from_op_and_hashes_hb(cx: &mut TestAppContext) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-hb-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point.
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "hb measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for (name, result) in &baseline.corners {
+                let value = result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-12,
+                    "baseline OP {name} is 0 V, got {value}"
+                );
+            }
+
+            // HB measure on (shared period field + harmonics field
+            // under the HB Simulate chip).
+            window.click("inspector-simulate-analysis-hb", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(true),
+                "hb measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "enabling hb keeps driven off"
+            );
+            assert!(
+                window.find("inspector-experiment-hb-toggle").visible(),
+                "hb chip on its own micro-row below the corners persist row at 288px"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("hb corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0]) {
+                let value = *result.as_ref().expect("hb corner ok");
+                let exact = hb_rc_endpoint_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= 1e-3,
+                    "hb {name} endpoint {value} vs analytic {exact} (Newton band 1e-3)"
+                );
+                assert!(
+                    (value - 0.0).abs() > 0.05,
+                    "hb {name} endpoint {value} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the hb-extended
+            // hash (hb pair last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcsine",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out",
+                None,
+            ));
+            let hb_hash = experiment_history_input_hash(&append_hb_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcsine",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((1e-3, 3)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(hb_hash.as_str()),
+                "hb run hashes with the trailing hb pair"
+            );
+        })
+        .unwrap();
+    }
+
+    /// HB toggle on with blank/invalid harmonics fields (blank, 0,
+    /// 11, non-integer): the named shared-parser error in the
+    /// inspector slot, the previous corners readout kept verbatim,
+    /// and no history line recorded.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_hb_toggle_on_invalid_harmonics_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-hb-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, harmonics_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_hb_harmonics.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // HB on, valid period, each invalid harmonics text in
+            // turn: named error, readout kept, no history.
+            window.click("inspector-simulate-analysis-hb", cx);
+            set_input_value(window, cx, &period_state, "1e-3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            for (text, needle) in [
+                ("", "is required (blank field)"),
+                ("0", "'0'"),
+                ("11", "'11'"),
+                ("abc", "'abc'"),
+            ] {
+                set_input_value(window, cx, &harmonics_state, text);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid harmonics error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate HB harmonics") && error.contains(needle),
+                    "{text:?}: {error}"
+                );
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid harmonics {text:?} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid harmonics")
+                        .len(),
+                    history_len,
+                    "invalid harmonics {text:?} records no history"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with HB measure on (spot-check): every sample
+    /// measures the HB endpoint at its drawn resistance, matching
+    /// the analytic endpoint in the Newton band (1e-3).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_hb_measure_matches_analytic_endpoints(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-hb-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-hb", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("hb monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "hb samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("hb sample ok");
+                let exact = hb_rc_endpoint_exact(draw["rval"]);
+                assert!(
+                    (value - exact).abs() <= 1e-3,
+                    "draw rval={} endpoint {value} vs analytic {exact} (Newton band 1e-3)",
+                    draw["rval"]
+                );
+                assert!(
+                    value < -0.07,
+                    "hb endpoint {value} is the driven value, not the OP 0"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with HB measure on: every objective evaluation (and
+    /// the search) runs HB, reaching a finite objective at a finite
+    /// best point near the analytic optimum for the target (the HB
+    /// endpoint at rval=2000). The minimizer is capped at 200
+    /// iterations in-test (the field default is 1000; the PSS
+    /// precedent's honest bound -- the objective/best assertions are
+    /// the convergence evidence).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_hb_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-hb-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10}", hb_rc_endpoint_exact(2000.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-simulate-analysis-hb", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("hb optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "hb objective is finite (not the objective-none failure): {readout:?}"
+            );
+            assert!(
+                readout.objective < 1e-6,
+                "hb objective {} reached the target endpoint",
+                readout.objective
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (1800.0..=2200.0).contains(&best),
+                "hb best rval {best} near the analytic 2000 optimum: {readout:?}"
+            );
+            assert!(readout.iterations > 0, "hb optimize iterated: {readout:?}");
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with HB measure on: the nominal output is the HB
+    /// endpoint at the declared rval, and the central-difference
+    /// gradient/sensitivity match the analytic HB endpoint derivative
+    /// (sign and magnitude; the endpoint is spectral-exact here, so
+    /// the PSS test's 10% band carries with wide margin).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_hb_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pss_rc_workbench(cx, "experiment-hb-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-hb", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("hb sensitivity readout");
+            let exact_nominal = hb_rc_endpoint_exact(1000.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= 1e-3,
+                "hb nominal {} vs analytic {exact_nominal} (Newton band 1e-3)",
+                readout.nominal_output
+            );
+            // Analytic central-difference gradient of the endpoint.
+            let h = 1e-3;
+            let analytic_grad =
+                (hb_rc_endpoint_exact(1000.0 + h) - hb_rc_endpoint_exact(1000.0 - h)) / (2.0 * h);
+            let gradient = readout.gradient["rval"];
+            assert!(gradient > 0.0, "endpoint rises with rval: gradient {gradient}");
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "hb gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (positive gradient over negative output): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "hb sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted HB corners: each successful corner stores a run
+    /// whose manifest analysis is `hb`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s (the Persist/PSS
+    /// chips share the corners micro-row and the HB chip keeps its
+    /// own micro-row below it; assertions unchanged).
+    #[gpui_kit::test]
+    fn experiment_persisted_hb_corners_manifest_is_hb_and_auto_collects(cx: &mut TestAppContext) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-hb-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-hb", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("hb corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two hb corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("rcsine-hb-"),
+                    "persisted hb run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted hb corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "hb",
+                "persisted run {run_id} manifest analysis is hb"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, sine fixture): with the HB
+    /// toggle on, Save stores the hb pair (builder-emitted last,
+    /// before `persist`); scrambling the fields +
+    /// toggle off and Showing the setup restores the toggle and the
+    /// stored texts (immediate path).
+    ///
+    /// Tall-window rationale: `pss_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_hb_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = pss_rc_workbench(cx, "experiment-hb-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, harmonics_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_hb_harmonics.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-analysis-hb", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("inspector-experiment-hb-toggle", cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "hb-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "hb corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored pair restores both.
+            set_input_value(window, cx, &period_state, "9e-9");
+            set_input_value(window, cx, &harmonics_state, "9");
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-hb-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(true),
+                "shown hb setup restores the toggle on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "shown hb setup keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "shown hb setup keeps the auto toggle off"
+            );
+            assert_eq!(period_state.read(cx).value().to_string(), "0.001");
+            assert_eq!(harmonics_state.read(cx).value().to_string(), "3");
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "hb-corners").expect("open saved hb");
+        assert_eq!(
+            stored.spec.get("hbPeriod").and_then(JsonValue::as_f64),
+            Some(1e-3),
+            "saved hbPeriod: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("hbHarmonics").and_then(JsonValue::as_f64),
+            Some(3.0),
+            "saved hbHarmonics: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssTimeStep").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("pssAutoTimeStep").is_none(),
+            "hb save stores no pss keys: {:?}",
+            stored.spec
+        );
+        // The stored file carries both hb keys (the store's
+        // canonical writer sorts members, so the builder's
+        // hb-before-persist emission order is not visible in the
+        // file text -- it is pinned by construction: every kind's
+        // builder pushes the hb pair after the structural emission
+        // and before `persist`).
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "hb-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""hbPeriod":0.001"#) && text.contains(r#""hbHarmonics":3"#),
+            "stored file carries the hb pair: {text}"
+        );
+    }
+
+    /// Queued-path HB load (one kind is enough -- the queued
+    /// mechanism in `ensure_form` is shared by every kind, and the
+    /// immediate path is covered above): a show clicked with no
+    /// schematic open queues the pair + toggle, and creating the
+    /// next form seeds the shared period field and the harmonics
+    /// field with the exact stored texts and the hb toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_hb_pair(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-hb",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-hb",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":3}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-hb", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(true),
+                "queued hb pair turns the hb toggle on at form creation"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "queued hb pair keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "queued hb pair keeps the auto toggle off"
+            );
+        })
+        .unwrap();
+
+        let (period_text, harmonics_text, driven, auto, hb) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_pss_period.read(app).value().to_string(),
+                form.simulate_hb_harmonics.read(app).value().to_string(),
+                form.experiment_pss_measure,
+                form.experiment_pss_auto_measure,
+                form.experiment_hb_measure,
+            )
+        });
+        assert_eq!(
+            period_text, "0.001",
+            "queued hbPeriod seeds the shared period field"
+        );
+        assert_eq!(
+            harmonics_text, "3",
+            "queued hbHarmonics seeds the harmonics field"
+        );
+        assert!(hb, "queued hb pair seeds the hb toggle on");
+        assert!(
+            !driven && !auto,
+            "queued hb pair leaves both pss toggles off"
+        );
+    }
+
+    /// HB-beside-driven hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the workbench
+    /// lists it, then the file is overwritten with a spec carrying
+    /// both the driven PSS pair and the HB pair): the show fails
+    /// naming the driven/HB mutual exclusion (the store validator's
+    /// wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above covers
+    /// the latter directly) and leaves every field and toggle
+    /// untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_hb_beside_driven_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-hb-beside-driven",
+            &[(
+                "corner-both-hb",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, period_state, harmonics_state) =
+            cx.update(|app| {
+                let form = content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_hb_harmonics.clone(),
+                )
+            });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &period_state, "old-period");
+            set_input_value(window, cx, &harmonics_state, "old-harmonics");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-hb")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"hbPeriod":0.001,"hbHarmonics":3}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-hb", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+                     pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+                     given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            assert_eq!(
+                harmonics_state.read(cx).value().to_string(),
+                "old-harmonics"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
     }
 
     /// Immediate-path PSS load (one kind): showing a corners spec
@@ -78902,8 +81042,10 @@ END LIBRARY
             simulate_temperature: "".to_string(),
             simulate_pss_period: "".to_string(),
             simulate_pss_time_step: "".to_string(),
+            simulate_hb_harmonics: "".to_string(),
             experiment_pss_measure: false,
             experiment_pss_auto_measure: false,
+            experiment_hb_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
