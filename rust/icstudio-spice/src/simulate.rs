@@ -1174,6 +1174,66 @@ pub fn dc_endpoint_node_voltage(
     Ok(endpoint)
 }
 
+/// The tran endpoint voltage of `node`: its trace value at the final
+/// sample (`t = stop_time` on the fixed-step output grid; the clamped
+/// final landing sample of an adaptive run).
+///
+/// This mirrors [`hb_endpoint_node_voltage`], adapted to the actual
+/// tran summary shape: a tran summary carries no tran-specific block
+/// (there is no `TranSummary`; fixed-step runs carry no `adaptive`
+/// block either), so the strict gate is the analysis name itself --
+/// `analysis == "tran"` -- together with a sweep summary. A tran
+/// summary carries the waveform as its sweep summary (the
+/// `TransientSolution` conversion in the Tran arm of `run_bound`, for
+/// both fixed-step and adaptive runs), one [`SignalSummary`] per
+/// non-ground node, and the endpoint is that signal's last sample --
+/// [`SignalSummary::last`], which the bounded preview also ends on.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no tran sweep traces (a non-tran run: a
+///   different analysis name, or no sweep at all, as for an
+///   operating-point summary; OP, DC, PSS, and HB summaries all land
+///   here, never falling back to the operating point voltages, a DC
+///   summary, or a PSS/HB sweep whose traces look similar);
+/// - `node` is absent from the sweep traces (including a node dropped
+///   by the [`MAX_SUMMARY_SIGNALS`] cap);
+/// - the node's trace is empty;
+/// - the endpoint value itself is non-finite.
+pub fn tran_endpoint_node_voltage(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    if summary.analysis != "tran" || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no tran sweep traces for analysis '{}'; \
+             tran endpoint node voltage requires a tran run summary",
+            summary.analysis
+        )));
+    }
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == node)
+        .ok_or_else(|| {
+            SimulationError::runtime(format!("unknown node '{node}' in tran sweep traces"))
+        })?;
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "tran sweep trace for node '{node}' is empty"
+        )));
+    }
+    let endpoint = signal.last;
+    if !endpoint.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "tran endpoint voltage for node '{node}' is a non-finite value {endpoint}"
+        )));
+    }
+    Ok(endpoint)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -4159,6 +4219,175 @@ mod tests {
         assert_eq!(
             error.message(),
             "DC endpoint voltage for node 'in' is a non-finite value NaN"
+        );
+    }
+
+    #[test]
+    fn tran_endpoint_is_the_last_trace_point_via_run_bound() {
+        // An RC step through `run_bound`'s Tran arm: R = 1 k, C = 1 uF
+        // (tau = 1 ms), a unit pulse delayed by 10 steps so the operating
+        // point starts uncharged, then held at 1 V. Fixed-step backward
+        // Euler with h = tau/100 (h/tau = 0.01) gives the scalar recurrence
+        // `v <- (v + h/tau) / (1 + h/tau)` on every step whose end stamps
+        // the pulsed value (101 such steps: step ends from the delay at
+        // step 10 through step 110), i.e. the closed form
+        // `1 - (1 + h/tau)^-101`. Ignoring gmin (1e-12 S against the
+        // 1e-3 S resistor conductance, a ~1e-9 relative perturbation) and
+        // the moderate Newton tolerance (`1e-9 + 1e-6 * |v|`, ~1e-6 V at
+        // these voltages, on a linear solve), the derived band is 1e-5 V.
+        const BAND: f64 = 1.0e-5;
+        let root = package_unique_temp();
+        let tau = 1e-3;
+        let time_step = 1e-5;
+        let delay = 1e-4;
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_pulse("V1", input, ground, 0.0, 1.0, delay, 0.0, 1.0, 0.0);
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-6);
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Tran {
+                time_step,
+                stop_time: 1.1e-3,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("tran summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "tran");
+        assert!(summary.pss().is_none());
+        assert!(summary.hb().is_none());
+        assert!(summary.dc().is_none());
+        assert!(summary.adaptive().is_none(), "fixed-step run");
+        let sweep = summary.sweep().expect("tran sweep");
+
+        let endpoint = tran_endpoint_node_voltage(&summary, "out").unwrap();
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out")
+            .expect("out signal");
+        assert_eq!(endpoint, signal.last);
+        assert_eq!(endpoint, signal.preview.last().unwrap().1);
+        assert_eq!(signal.preview.last().unwrap().0, 1.1e-3);
+        let expected_be = 1.0 - (1.0 + time_step / tau).powi(-101);
+        println!("tran endpoint {endpoint}, backward-Euler expected {expected_be}");
+        assert!(
+            (endpoint - expected_be).abs() <= BAND,
+            "backward-Euler endpoint {endpoint} vs {expected_be}"
+        );
+        // The driven node ends at the pulsed value.
+        let input_endpoint = tran_endpoint_node_voltage(&summary, "in").unwrap();
+        assert!(
+            (input_endpoint - 1.0).abs() <= 1e-9,
+            "input endpoint {input_endpoint}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tran_endpoint_names_missing_sweep_missing_node_empty_and_non_finite() {
+        // An operating-point summary has node voltages but no sweep:
+        // the named no-tran-sweep error, never a fallback to the OP
+        // voltage.
+        let op = endpoint_test_summary("op", None, None);
+        let error = tran_endpoint_node_voltage(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "summary has no tran sweep traces for analysis 'op'; \
+             tran endpoint node voltage requires a tran run summary"
+        );
+
+        // A tran-named summary with no sweep at all is likewise refused.
+        let tran_no_sweep = endpoint_test_summary("tran", None, None);
+        let error = tran_endpoint_node_voltage(&tran_no_sweep, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no tran sweep traces for analysis 'tran'; \
+             tran endpoint node voltage requires a tran run summary"
+        );
+
+        // DC, PSS, and HB summaries are not tran runs however similar
+        // their traces look: the strict analysis-name gate refuses
+        // each by name, PSS/HB sweeps included.
+        let times = vec![0.0, 1.0];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let dc = dc_endpoint_test_summary(
+            vec![signal_summary("out", "V", &[0.0, 1.0], &[0.0, 1.0])],
+            2,
+            1.0,
+        );
+        let error = tran_endpoint_node_voltage(&dc, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no tran sweep traces for analysis 'dc'; \
+             tran endpoint node voltage requires a tran run summary"
+        );
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let error = tran_endpoint_node_voltage(&pss, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "summary has no tran sweep traces for analysis 'pss'; \
+             tran endpoint node voltage requires a tran run summary"
+        );
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let error = tran_endpoint_node_voltage(&hb, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no tran sweep traces for analysis 'hb'; \
+             tran endpoint node voltage requires a tran run summary"
+        );
+
+        // Missing node in an otherwise valid tran sweep.
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        assert_eq!(tran_endpoint_node_voltage(&tran, "out").unwrap(), 1.0);
+        let error = tran_endpoint_node_voltage(&tran, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), "unknown node 'nope' in tran sweep traces");
+
+        // Empty trace for the named node.
+        let empty_signal = signal_summary("out", "V", &[], &[]);
+        assert_eq!(empty_signal.samples, 0);
+        let sweep = SweepSummary {
+            points: 0,
+            sampled: 0,
+            start: 0.0,
+            stop: 0.0,
+            truncated: false,
+            signals: vec![empty_signal],
+        };
+        let empty = endpoint_test_summary("tran", None, Some(sweep));
+        let error = tran_endpoint_node_voltage(&empty, "out").unwrap_err();
+        assert_eq!(error.message(), "tran sweep trace for node 'out' is empty");
+
+        // A non-finite endpoint is a named error, never a silent NaN.
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, f64::NAN]);
+        let failed = endpoint_test_summary(
+            "tran",
+            None,
+            Some(transient_summary(&TransientSolution { times, traces })),
+        );
+        let error = tran_endpoint_node_voltage(&failed, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "tran endpoint voltage for node 'out' is a non-finite value NaN"
         );
     }
 

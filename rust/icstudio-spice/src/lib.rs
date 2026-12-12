@@ -91,7 +91,7 @@ pub use simulate::{
     run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_netlist_simulation_with_temperature, run_simulation, run_simulation_with_accuracy,
     run_simulation_with_accuracy_and_device_package, run_simulation_with_device_package,
-    schematic_library, significant,
+    schematic_library, significant, tran_endpoint_node_voltage,
 };
 pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{

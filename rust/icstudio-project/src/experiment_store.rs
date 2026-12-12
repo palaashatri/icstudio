@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,7 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then the DC quad, then `persist`.
+//! then the DC quad, then the tran pair, then `persist`.
 //!
 //! A spec of any kind may also carry the all-or-none optional keys
 //! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
@@ -266,11 +266,61 @@
 //! in each branch's ordering after the HB pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then device-package
 //! pair, then the driven PSS pair, then the autonomous PSS pair, then
-//! the HB pair, then the DC quad, then `persist`. Precedence pinned
+//! the HB pair, then the DC quad, then the tran pair, then `persist`. Precedence pinned
 //! by the ordering: the driven/autonomous mutual exclusion wins over
 //! the PSS/HB mutual exclusion, which wins over the DC mutual
 //! exclusion, which wins over the DC pairing, which wins over the DC
-//! values, which win over `persist`.
+//! values, which win over the tran mutual exclusion, which wins over
+//! the tran pairing, which wins over the tran values, which win over
+//! `persist`.
+//!
+//! A spec of any kind may also carry the paired optional keys
+//! `tranStop` and `tranStep`: a fixed-step transient stop time and
+//! step in seconds, threaded into every measure evaluation by the
+//! surfaces as a transient run whose measure value is the measure
+//! node's trace value at the final sample. The two keys must be given
+//! together, with the same pairing-before-values wordings as the PSS
+//! pairs naming the tran keys (`'tranStop' requires 'tranStep';
+//! tranStop and tranStep must be given together`, or the mirrored
+//! wording naming `tranStep` first); that presence pairing is checked
+//! before either tran value. The tran pair is mutually exclusive
+//! with every prior pair: after the DC quad above has been validated,
+//! a spec carrying any tran key together with any of
+//! `pssPeriod`/`pssTimeStep` (driven wording first), then any of
+//! `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, then any of `dcSource`/`dcStart`/
+//! `dcStop`/`dcStep`, is refused at save (and at read) with
+//! `'pssPeriod'/'tranStop' are mutually exclusive;
+//! pssPeriod/pssTimeStep and tranStop/tranStep must not be given
+//! together` (or the autonomous / HB / DC analog naming
+//! `pssAutoPeriod`/`pssAutoTimeStep`, `hbPeriod`/`hbHarmonics`, or
+//! `dcSource`/`dcStart`/`dcStop`/`dcStep`), before the tran pair's
+//! own pairing or values are examined and before `persist`. When
+//! both keys are present, each must be a finite number (otherwise
+//! `'tranStop' must be a finite number` / `'tranStep' must be a
+//! finite number`, the wording of [`experiment_number_value`] -- a
+//! present `null`, boolean, or string is wrong-typed, and a number
+//! text such as `1e999` is non-finite) and positive (otherwise
+//! `'tranStop' must be positive, found '<text>'` / `'tranStep' must
+//! be positive, found '<text>'`). The step-count bound mirrors the
+//! core fixed-step transient (`Circuit::transient_waveforms` in
+//! `icstudio-spice`) exactly as a pure function of the two values:
+//! the core computes `(tranStop / tranStep).round()` as its step
+//! count and refuses a count of 0 or above 10000000 with `transient
+//! step count is out of range`; this validator refuses the same two
+//! cases with `'tranStop'/'tranStep' transient step count is out of
+//! range, found tranStop '<text>', tranStep '<text>'`. No
+//! `tranStep <= tranStop` rule is imposed beyond that core count, so
+//! equal stop/step stays valid and a step larger than the stop stays
+//! valid whenever the ratio still rounds to at least one step (the
+//! core's single-step case). Both tran keys absent stays valid
+//! everywhere (byte-identical legacy specs). The check applies on
+//! every kind (corners, montecarlo, optimize, sensitivity, and
+//! yield), at the same point in each branch's ordering after the DC
+//! quad and before `persist`: temperature, then `modelPackage`, then
+//! supply, then device-package pair, then the driven PSS pair, then
+//! the autonomous PSS pair, then the HB pair, then the DC quad, then
+//! the tran pair, then `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -306,7 +356,11 @@
 //! `dcSource`/`dcStart`/`dcStop`/`dcStep` quad on every kind
 //! (non-empty string source, finite start/stop, finite positive step,
 //! stop not less than start, at most the core's 10000 sweep points),
-//! mutually exclusive with either PSS pair and with the HB pair). Full
+//! mutually exclusive with either PSS pair and with the HB pair, and a
+//! paired optional positive finite `tranStop`/`tranStep` on every
+//! kind (the core's rounded step count, at most 10000000), mutually
+//! exclusive with either PSS pair, with the HB pair, and with the DC
+//! quad). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -332,7 +386,9 @@
 //! exclusive with either PSS pair), and the validated all-or-none
 //! `dcSource`/`dcStart`/`dcStop`/`dcStep` handling (also on every
 //! kind, mutually exclusive with either PSS pair and with the HB
-//! pair).
+//! pair), and the validated paired `tranStop`/`tranStep` handling
+//! (also on every kind, mutually exclusive with either PSS pair,
+//! with the HB pair, and with the DC quad).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1772,6 +1828,121 @@ fn experiment_validate_optional_dc_quad(spec: &JsonValue) -> Result<(), String> 
     Ok(())
 }
 
+/// Paired optional `tranStop`/`tranStep` on every kind, mutually
+/// exclusive with either PSS pair, with the HB pair, and with the DC
+/// quad: both absent is valid (the legacy non-tran measure,
+/// byte-identical specs when every prior pair and quad is also
+/// absent); any tran key present alongside any driven key, then any
+/// autonomous key, then any HB key, then any DC key is refused by
+/// name before the tran pair's own pairing or values are examined --
+/// `'pssPeriod'/'tranStop' are mutually exclusive;
+/// pssPeriod/pssTimeStep and tranStop/tranStep must not be given
+/// together` (or the autonomous / HB / DC analog). Every kind branch
+/// calls this immediately after
+/// [`experiment_validate_optional_dc_quad`], so the driven pair, the
+/// driven/autonomous mutual exclusion, the autonomous pair, the
+/// PSS/HB mutual exclusion, the HB pair, the DC mutual exclusions,
+/// and the DC quad (pairing and values) all win over the tran mutual
+/// exclusion, and the tran mutual exclusion wins over the tran
+/// pair's pairing/value errors and over `persist`. Exactly one tran
+/// key present (with no prior-pair key) is refused by name before
+/// either tran value is examined -- `'tranStop' requires 'tranStep';
+/// tranStop and tranStep must be given together`, or the mirrored
+/// wording -- mirroring [`experiment_validate_optional_pss_pair`]'s
+/// pairing. When both keys are present, each must be a finite number
+/// ([`experiment_number_value`]'s `'<key>' must be a finite number`)
+/// and positive (`'<key>' must be positive, found '<text>'`, naming
+/// the stored number text). The step-count bound then mirrors the
+/// core fixed-step transient (`Circuit::transient_waveforms` in
+/// `icstudio-spice`) exactly as a pure function of the two values:
+/// the core's step count is `(stop / step).round()` and it refuses a
+/// count of 0 or above 10000000 (`transient step count is out of
+/// range`); the same two cases are refused here with
+/// `'tranStop'/'tranStep' transient step count is out of range,
+/// found tranStop '<text>', tranStep '<text>'`. No
+/// `tranStep <= tranStop` rule beyond that core count is imposed, so
+/// equal stop/step is valid and a step larger than the stop is valid
+/// whenever the ratio still rounds to at least one step. A present
+/// `null` counts as present for the mutual exclusion and the pairing
+/// and is then wrong-typed.
+fn experiment_validate_optional_tran_pair(spec: &JsonValue) -> Result<(), String> {
+    let stop = spec.get("tranStop");
+    let step = spec.get("tranStep");
+    if stop.is_some() || step.is_some() {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err("'pssPeriod'/'tranStop' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and tranStop/tranStep must not be \
+                 given together"
+                .to_string());
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err("'pssAutoPeriod'/'tranStop' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and tranStop/tranStep must not be \
+                 given together"
+                .to_string());
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err("'hbPeriod'/'tranStop' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and tranStop/tranStep must not be \
+                 given together"
+                .to_string());
+        }
+        if spec.get("dcSource").is_some()
+            || spec.get("dcStart").is_some()
+            || spec.get("dcStop").is_some()
+            || spec.get("dcStep").is_some()
+        {
+            return Err("'dcSource'/'tranStop' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and tranStop/tranStep must not be \
+                 given together"
+                .to_string());
+        }
+    }
+    let (stop, step) = match (stop, step) {
+        (None, None) => return Ok(()),
+        (Some(_), None) => {
+            return Err(
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err(
+                "'tranStep' requires 'tranStop'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (Some(stop), Some(step)) => (stop, step),
+    };
+    let stop_text = experiment_number_value(stop, "tranStop")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is this pair's own.
+    let stop_value = stop_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !stop_value.is_finite() || stop_value <= 0.0 {
+        return Err(format!("'tranStop' must be positive, found '{stop_text}'"));
+    }
+    let step_text = experiment_number_value(step, "tranStep")?;
+    let step_value = step_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !step_value.is_finite() || step_value <= 0.0 {
+        return Err(format!("'tranStep' must be positive, found '{step_text}'"));
+    }
+    // The core fixed-step transient's own step count and bound
+    // (`Circuit::transient_waveforms` in `icstudio-spice`): a rounded
+    // count of 0 or above 10000000 is out of range there, and only
+    // there -- a step larger than the stop (down to a rounded count
+    // of 1) and equal stop/step are core-legal and stay valid here.
+    let steps = (stop_value / step_value).round() as usize;
+    if steps == 0 || steps > 10_000_000 {
+        return Err(format!(
+            "'tranStop'/'tranStep' transient step count is out of range, \
+             found tranStop '{stop_text}', tranStep '{step_text}'"
+        ));
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1914,6 +2085,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
+            experiment_validate_optional_tran_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1931,6 +2103,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
+            experiment_validate_optional_tran_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1989,6 +2162,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
+            experiment_validate_optional_tran_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2010,6 +2184,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_pss_auto_pair(spec)?;
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
+            experiment_validate_optional_tran_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -5231,6 +5406,479 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-dc-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tran_pair_is_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        const PAIR: &str = r#","tranStop":0.0011,"tranStep":0.00001"#;
+        const MUTUAL_DRIVEN_TRAN: &str = "'pssPeriod'/'tranStop' are mutually exclusive; \
+             pssPeriod/pssTimeStep and tranStop/tranStep must not be given together";
+        const MUTUAL_AUTO_TRAN: &str = "'pssAutoPeriod'/'tranStop' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and tranStop/tranStep must not be \
+             given together";
+        const MUTUAL_HB_TRAN: &str = "'hbPeriod'/'tranStop' are mutually exclusive; \
+             hbPeriod/hbHarmonics and tranStop/tranStep must not be given together";
+        const MUTUAL_DC_TRAN: &str = "'dcSource'/'tranStop' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and tranStop/tranStep must not be \
+             given together";
+        const MUTUAL_DRIVEN_AUTO: &str = "'pssPeriod'/'pssAutoPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together";
+        const MUTUAL_DRIVEN_HB: &str = "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+             given together";
+        const MUTUAL_AUTO_HB: &str = "'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+             given together";
+        const MUTUAL_DRIVEN_DC: &str = "'pssPeriod'/'dcSource' are mutually exclusive; \
+             pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not be \
+             given together";
+        const PAIRING_STOP: &str = "'tranStop' requires 'tranStep'; tranStop and tranStep \
+             must be given together";
+        const PAIRING_STEP: &str = "'tranStep' requires 'tranStop'; tranStop and tranStep \
+             must be given together";
+
+        // Absent and the valid pair round-trip save/open on every kind
+        // with their exact stored texts preserved.
+        let root = temporary("tran-pair-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [("absent", ""), ("pair", PAIR)] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-tran-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                if suffix == "pair" {
+                    let text =
+                        std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap())
+                            .unwrap();
+                    assert!(text.contains("\"tranStop\":0.0011"), "{kind}: {text}");
+                    assert!(text.contains("\"tranStep\":0.00001"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Equal stop/step and a step larger than the stop are the
+        // core's single-step cases exactly when the rounded core
+        // count is at least 1: stop == step, step == 1.5 * stop, and
+        // step == 2 * stop (ratio 0.5 rounds to 1) all stay valid, as
+        // does the exact 10000000-step cap boundary (including a ratio
+        // that rounds down to it).
+        for text in [
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":1}"#,
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":1.5}"#,
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":2}"#,
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":10000000,"tranStep":1}"#,
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":10000000.4,"tranStep":1}"#,
+        ] {
+            let spec = parse(text).unwrap();
+            assert!(experiment_validate_spec("corners", &spec).is_ok(), "{text}");
+        }
+
+        // Exactly one present (a present `null` counts as present) is
+        // the named pairing refusal on every kind, at validation and
+        // at save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (r#","tranStop":0.0011"#, PAIRING_STOP),
+                (r#","tranStop":null"#, PAIRING_STOP),
+                (r#","tranStep":0.00001"#, PAIRING_STEP),
+                (r#","tranStep":null"#, PAIRING_STEP),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("tran-pair-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Wrong-typed, non-finite, and non-positive values are the
+        // named refusals on every kind, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","tranStop":"0.0011","tranStep":0.00001"#,
+                    "'tranStop' must be a finite number",
+                ),
+                (
+                    r#","tranStop":null,"tranStep":0.00001"#,
+                    "'tranStop' must be a finite number",
+                ),
+                (
+                    r#","tranStop":true,"tranStep":0.00001"#,
+                    "'tranStop' must be a finite number",
+                ),
+                (
+                    r#","tranStop":1e999,"tranStep":0.00001"#,
+                    "'tranStop' must be a finite number",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":"0.00001""#,
+                    "'tranStep' must be a finite number",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":null"#,
+                    "'tranStep' must be a finite number",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":true"#,
+                    "'tranStep' must be a finite number",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":1e999"#,
+                    "'tranStep' must be a finite number",
+                ),
+                (
+                    r#","tranStop":0,"tranStep":0.00001"#,
+                    "'tranStop' must be positive, found '0'",
+                ),
+                (
+                    r#","tranStop":-0,"tranStep":0.00001"#,
+                    "'tranStop' must be positive, found '-0'",
+                ),
+                (
+                    r#","tranStop":-0.0011,"tranStep":0.00001"#,
+                    "'tranStop' must be positive, found '-0.0011'",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":0"#,
+                    "'tranStep' must be positive, found '0'",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":-0"#,
+                    "'tranStep' must be positive, found '-0'",
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":-0.00001"#,
+                    "'tranStep' must be positive, found '-0.00001'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("tran-pair-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The core rounded step-count bound (round(stop/step) must be
+        // in 1..=10000000) is the named refusal on every kind: a step
+        // more than twice the stop rounds to 0, and a count above the
+        // cap -- including one reached only by rounding up -- is
+        // refused.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","tranStop":1,"tranStep":3"#,
+                    "'tranStop'/'tranStep' transient step count is out of range, \
+                     found tranStop '1', tranStep '3'",
+                ),
+                (
+                    r#","tranStop":10000001,"tranStep":1"#,
+                    "'tranStop'/'tranStep' transient step count is out of range, \
+                     found tranStop '10000001', tranStep '1'",
+                ),
+                (
+                    r#","tranStop":10000000.6,"tranStep":1"#,
+                    "'tranStop'/'tranStep' transient step count is out of range, \
+                     found tranStop '10000000.6', tranStep '1'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("tran-pair-bounds");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The valid pair together with either PSS pair, the HB pair,
+        // or the DC quad is the named tran mutual-exclusion refusal
+        // on every kind, driven wording first, then autonomous, then
+        // HB, then DC.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"tranStop":0.0011,"tranStep":0.00001"#,
+                    MUTUAL_DRIVEN_TRAN,
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"tranStop":0.0011,"tranStep":0.00001"#,
+                    MUTUAL_AUTO_TRAN,
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5,"tranStop":0.0011,"tranStep":0.00001"#,
+                    MUTUAL_HB_TRAN,
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"tranStop":0.0011,"tranStep":0.00001"#,
+                    MUTUAL_DC_TRAN,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("tran-pair-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): supply wins first; driven
+        // pairing, the driven/autonomous mutual exclusion, the
+        // PSS/HB mutual exclusion, HB values, the DC mutual
+        // exclusions, and DC pairing/values all win over the tran
+        // mutual exclusion; the tran mutual exclusion (driven, then
+        // autonomous, then HB, then DC wording) wins over tran
+        // pairing; tran pairing wins over tran values and `persist`;
+        // tran values and the core step-count bound win over
+        // `persist`.
+        let ordering: &[(&str, &str)] = &[
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"tranStop":0.0011,"tranStep":0.00001}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"tranStop":0.0011,"tranStep":0.00001}"#,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"tranStop":0.0011,"tranStep":0.00001}"#,
+                MUTUAL_DRIVEN_AUTO,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5,"tranStop":0.0011,"tranStep":0.00001}"#,
+                MUTUAL_DRIVEN_HB,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbPeriod":1.25e-3,"hbHarmonics":5,"tranStop":0.0011}"#,
+                MUTUAL_AUTO_HB,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":11,"tranStop":0.0011,"tranStep":0.00001}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"tranStop":0.0011}"#,
+                MUTUAL_DRIVEN_DC,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","tranStop":0.0011,"tranStep":0.00001}"#,
+                "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0,"tranStop":0.0011,"tranStep":0.00001}"#,
+                "'dcStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"tranStop":0.0011}"#,
+                MUTUAL_DRIVEN_TRAN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"tranStep":0.00001}"#,
+                MUTUAL_AUTO_TRAN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":5,"tranStop":0.0011}"#,
+                MUTUAL_HB_TRAN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"tranStop":0.0011}"#,
+                MUTUAL_DC_TRAN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"persist":"yes"}"#,
+                PAIRING_STOP,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"tranStep":0,"persist":"yes"}"#,
+                "'tranStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":10000001,"tranStep":1,"persist":"yes"}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, \
+                 found tranStop '10000001', tranStep '1'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"tranStep":0.00001,"persist":"yes"}"#,
+                "'persist' must be a boolean",
+            ),
+        ];
+        for (text, needle) in ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind; absent and valid pair specs (exact text
+        // preserved) open.
+        let root = temporary("tran-pair-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-tran-{kind}"), "".to_string()),
+                (format!("good-tran-{kind}"), PAIR.to_string()),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "only-stop",
+                    r#","tranStop":0.0011"#.to_string(),
+                    PAIRING_STOP.to_string(),
+                ),
+                (
+                    "only-step",
+                    r#","tranStep":0.00001"#.to_string(),
+                    PAIRING_STEP.to_string(),
+                ),
+                (
+                    "zero-step",
+                    r#","tranStop":0.0011,"tranStep":0"#.to_string(),
+                    "'tranStep' must be positive, found '0'".to_string(),
+                ),
+                (
+                    "bad-stop-string",
+                    r#","tranStop":"0.0011","tranStep":0.00001"#.to_string(),
+                    "'tranStop' must be a finite number".to_string(),
+                ),
+                (
+                    "zero-count",
+                    r#","tranStop":1,"tranStep":3"#.to_string(),
+                    "'tranStop'/'tranStep' transient step count is out of range, \
+                     found tranStop '1', tranStep '3'"
+                        .to_string(),
+                ),
+                (
+                    "over-cap",
+                    r#","tranStop":10000001,"tranStep":1"#.to_string(),
+                    "'tranStop'/'tranStep' transient step count is out of range, \
+                     found tranStop '10000001', tranStep '1'"
+                        .to_string(),
+                ),
+                (
+                    "driven-and-tran",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"tranStop":0.0011,"tranStep":0.00001"#
+                        .to_string(),
+                    MUTUAL_DRIVEN_TRAN.to_string(),
+                ),
+                (
+                    "hb-and-tran",
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5,"tranStop":0.0011,"tranStep":0.00001"#
+                        .to_string(),
+                    MUTUAL_HB_TRAN.to_string(),
+                ),
+                (
+                    "dc-and-tran",
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"tranStop":0.0011,"tranStep":0.00001"#
+                        .to_string(),
+                    MUTUAL_DC_TRAN.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-tran-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),
