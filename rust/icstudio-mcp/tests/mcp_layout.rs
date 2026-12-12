@@ -1571,6 +1571,77 @@ fn layout_import_def_falls_back_to_attached_technology_identical_to_explicit_lef
 }
 
 #[test]
+fn layout_import_def_falls_back_after_technology_attach_tool() {
+    // The DEF fallback consumer end to end through the headless
+    // writers: `technology.attach` records the stored technology in
+    // the workspace session, a DEF import with no explicit `lef` then
+    // converts against it, and `technology.detach` clears the record
+    // back to the requires-`lef` error.
+    let root = chip_project();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(DEF_IMPORT_LEF).unwrap()).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(260, "technology.attach", "{\"name\":\"demo\"}"),
+            tool_call(261, "technology.attached", "{}"),
+        ],
+    );
+    let attached = structured(&responses[0]).clone();
+    assert_eq!(
+        attached.get("attached").and_then(|value| value.as_str()),
+        Some("demo"),
+        "{responses:?}"
+    );
+    assert_eq!(attached.get("exists"), Some(&JsonValue::Bool(true)));
+    assert_eq!(structured(&responses[1]), &attached);
+
+    // No explicit `lef`: the attached technology supplies the library.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            262,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("name").unwrap().as_str(),
+        Some("imported-def"),
+        "{responses:?}"
+    );
+    let (_, revision) = LayoutStore::open(&root, "imported-def").unwrap();
+    assert_eq!(revision, 1);
+
+    // Detaching clears the fallback: the same import without `lef` is
+    // the requires-`lef` error again and stores nothing.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(263, "technology.detach", "{}"),
+            tool_call(
+                264,
+                "layout.import",
+                "{\"name\":\"after-detach\",\"format\":\"def\",\"path\":\"design.def\"}",
+            ),
+        ],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("attached"),
+        Some(&JsonValue::Null)
+    );
+    assert_eq!(error_code(&responses[1]), -32602, "{responses:?}");
+    assert!(
+        error_message(&responses[1]).contains("--format def requires --lef"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert!(LayoutStore::open(&root, "after-detach").is_err());
+}
+
+#[test]
 fn layout_import_def_explicit_lef_beats_different_attached_technology() {
     let root = chip_project();
     std::fs::write(root.join("design.lef"), DEF_IMPORT_LEF).unwrap();

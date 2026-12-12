@@ -1,6 +1,7 @@
 //! Stored-technology MCP surface: `technology.import`, `technology.update`,
-//! `technology.list`, `technology.show`, `technology.attached`, and
-//! `technology.export`, mirroring
+//! `technology.list`, `technology.show`, `technology.attached`,
+//! `technology.attach`, `technology.detach`, and `technology.export`,
+//! mirroring
 //! the CLI `technology import|update|list|show|export` semantics and shapes
 //! over the active project's [`icstudio_project::TechnologyStore`] (storage
 //! only: no attachment to a library or cell, create-only at revision 1
@@ -154,6 +155,31 @@ fn write_workspace(root: &Path, text: &str) {
     let directory = root.join(".icstudio");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("workspace.json"), text).unwrap();
+}
+
+/// Path of the workspace-session file of the project at `root`.
+fn workspace_path(root: &Path) -> PathBuf {
+    root.join(".icstudio").join("workspace.json")
+}
+
+/// The seeded `routerOptions` object text used to prove attach/detach
+/// preserve the other session keys verbatim.
+const SEEDED_ROUTER_OPTIONS: &str =
+    "{\"width\": 40, \"clearance\": 30, \"grid\": 25, \"viaCost\": 7, \"maxRipupIterations\": 3}";
+
+/// A GUI-shaped workspace session with non-default session fields worth
+/// preserving (`displayResourcesPath`, a full `routerOptions` object),
+/// and `attached` as the raw JSON fragment for `attachedTechnology`.
+fn seeded_workspace_json(attached: Option<&str>) -> String {
+    workspace_json(attached)
+        .replace(
+            "\"displayResourcesPath\": null",
+            "\"displayResourcesPath\": \"displays/demo.display\"",
+        )
+        .replace(
+            "\"routerOptions\": null",
+            &format!("\"routerOptions\": {SEEDED_ROUTER_OPTIONS}"),
+        )
 }
 
 #[test]
@@ -859,6 +885,277 @@ fn technology_attached_names_a_malformed_workspace_file() {
 }
 
 #[test]
+fn technology_attach_records_the_stored_name_and_preserves_other_session_keys() {
+    let root = technology_project();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    write_workspace(&root, &seeded_workspace_json(Some("\"ghost\"")));
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Attach reports the uniform {attached, exists} shape, exists:true
+    // because the store validated the name.
+    let responses = serve(
+        &server,
+        &[tool_call(90, "technology.attach", "{\"name\":\"demo\"}")],
+    );
+    let attached = structured(&responses[0]).clone();
+    assert_eq!(
+        attached.get("attached").and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert_eq!(attached.get("exists"), Some(&JsonValue::Bool(true)));
+
+    // `technology.attached` reads the same record back.
+    let responses = serve(&server, &[tool_call(91, "technology.attached", "{}")]);
+    assert_eq!(structured(&responses[0]), &attached);
+
+    // Every other seeded session key survived verbatim.
+    let text = std::fs::read_to_string(workspace_path(&root)).unwrap();
+    let parsed = parse(&text).unwrap();
+    assert_eq!(
+        parsed
+            .get("attachedTechnology")
+            .and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert_eq!(
+        parsed.get("routerOptions"),
+        Some(&parse(SEEDED_ROUTER_OPTIONS).unwrap())
+    );
+    assert_eq!(
+        parsed
+            .get("displayResourcesPath")
+            .and_then(|value| value.as_str()),
+        Some("displays/demo.display")
+    );
+    assert_eq!(
+        parsed.get("schemaVersion").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        parsed
+            .get("current")
+            .and_then(|current| current.get("activity"))
+            .and_then(|value| value.as_str()),
+        Some("hierarchy")
+    );
+}
+
+#[test]
+fn technology_attach_unknown_name_leaves_the_workspace_file_untouched() {
+    let root = technology_project();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    write_workspace(&root, &seeded_workspace_json(Some("\"ghost\"")));
+    let before = std::fs::read(workspace_path(&root)).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // The store check runs FIRST: an unknown name is the store's named
+    // error and the workspace file is byte-identical.
+    let responses = serve(
+        &server,
+        &[tool_call(92, "technology.attach", "{\"name\":\"missing\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(error_message(&responses[0]), "unknown technology 'missing'");
+    assert_eq!(std::fs::read(workspace_path(&root)).unwrap(), before);
+
+    // With no workspace file at all, an unknown attach creates none.
+    let bare = technology_project();
+    TechnologyStore::save_new(&bare, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    assert!(!workspace_path(&bare).exists());
+    let server = McpServer::new(bare.clone(), Some(bare.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(93, "technology.attach", "{\"name\":\"missing\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(!workspace_path(&bare).exists());
+}
+
+#[test]
+fn technology_attach_creates_a_minimal_workspace_session_when_absent() {
+    let root = technology_project();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    assert!(!workspace_path(&root).exists());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(94, "technology.attach", "{\"name\":\"demo\"}")],
+    );
+    let attached = structured(&responses[0]).clone();
+    assert_eq!(
+        attached.get("attached").and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert_eq!(attached.get("exists"), Some(&JsonValue::Bool(true)));
+
+    // The created file is the minimal GUI-shaped session: current
+    // schemaVersion, the default Hierarchy `current` layout the GUI
+    // parser requires, the always-emitted null session fields, no
+    // saved workspaces, and the attached name.
+    let text = std::fs::read_to_string(workspace_path(&root)).unwrap();
+    let parsed = parse(&text).unwrap();
+    assert_eq!(
+        parsed.get("schemaVersion").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    let current = parsed.get("current").expect("current layout");
+    assert_eq!(
+        current.get("activity").and_then(|value| value.as_str()),
+        Some("hierarchy")
+    );
+    let docks = current
+        .get("docks")
+        .and_then(|value| value.as_array())
+        .unwrap();
+    assert_eq!(docks.len(), 3);
+    assert_eq!(parsed.get("displayResourcesPath"), Some(&JsonValue::Null));
+    assert_eq!(parsed.get("routerOptions"), Some(&JsonValue::Null));
+    assert_eq!(
+        parsed
+            .get("attachedTechnology")
+            .and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    match parsed.get("saved") {
+        Some(JsonValue::Object(saved)) => assert!(saved.is_empty()),
+        other => panic!("saved workspaces: {other:?}"),
+    }
+
+    // And `technology.attached` reads the created file back.
+    let responses = serve(&server, &[tool_call(95, "technology.attached", "{}")]);
+    assert_eq!(structured(&responses[0]), &attached);
+}
+
+#[test]
+fn technology_detach_clears_to_explicit_null_preserving_other_keys_and_is_idempotent() {
+    let root = technology_project();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    write_workspace(&root, &seeded_workspace_json(Some("\"demo\"")));
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(&server, &[tool_call(96, "technology.detach", "{}")]);
+    let detached = structured(&responses[0]).clone();
+    assert_eq!(detached.get("attached"), Some(&JsonValue::Null));
+    assert_eq!(detached.get("exists"), Some(&JsonValue::Bool(false)));
+
+    // The GUI detached representation: the key is present with an
+    // explicit null (never omitted), and the other session keys are
+    // preserved intact.
+    let text = std::fs::read_to_string(workspace_path(&root)).unwrap();
+    assert!(text.contains("\"attachedTechnology\": null"), "{text}");
+    let parsed = parse(&text).unwrap();
+    assert_eq!(parsed.get("attachedTechnology"), Some(&JsonValue::Null));
+    assert_eq!(
+        parsed.get("routerOptions"),
+        Some(&parse(SEEDED_ROUTER_OPTIONS).unwrap())
+    );
+    assert_eq!(
+        parsed
+            .get("displayResourcesPath")
+            .and_then(|value| value.as_str()),
+        Some("displays/demo.display")
+    );
+    assert_eq!(
+        parsed.get("schemaVersion").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+
+    // Idempotent: a second detach succeeds with the same result and
+    // leaves the file byte-identical; `technology.attached` agrees.
+    let after_first = std::fs::read(workspace_path(&root)).unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(97, "technology.detach", "{}"),
+            tool_call(98, "technology.attached", "{}"),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), &detached);
+    assert_eq!(structured(&responses[1]), &detached);
+    assert_eq!(std::fs::read(workspace_path(&root)).unwrap(), after_first);
+}
+
+#[test]
+fn technology_detach_without_a_workspace_file_succeeds_and_creates_none() {
+    let root = technology_project();
+    assert!(!workspace_path(&root).exists());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(99, "technology.detach", "{}"),
+            tool_call(100, "technology.detach", "{}"),
+        ],
+    );
+    for response in &responses {
+        let detached = structured(response).clone();
+        assert_eq!(detached.get("attached"), Some(&JsonValue::Null));
+        assert_eq!(detached.get("exists"), Some(&JsonValue::Bool(false)));
+    }
+    assert!(!workspace_path(&root).exists());
+}
+
+#[test]
+fn technology_attach_and_detach_name_a_malformed_workspace_file_and_touch_nothing() {
+    let root = technology_project();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    for (text, needle) in [
+        ("{ broken", "invalid workspace JSON"),
+        ("[1, 2]", "workspace is not an object"),
+        (
+            workspace_json(Some("7")).as_str(),
+            "attachedTechnology is not a string",
+        ),
+    ] {
+        write_workspace(&root, text);
+        let before = std::fs::read(workspace_path(&root)).unwrap();
+        for (tool, arguments) in [
+            ("technology.attach", "{\"name\":\"demo\"}"),
+            ("technology.detach", "{}"),
+        ] {
+            let responses = serve(&server, &[tool_call(101, tool, arguments)]);
+            assert_eq!(error_code(&responses[0]), -32001, "{tool}: {responses:?}");
+            assert!(
+                error_message(&responses[0]).contains(needle),
+                "{tool}: {}",
+                error_message(&responses[0])
+            );
+            assert_eq!(std::fs::read(workspace_path(&root)).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn technology_attach_validates_name_before_the_active_project_check() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(110, "technology.attach", "{}"),
+            tool_call(111, "technology.attach", "{\"name\":42}"),
+            tool_call(112, "technology.attach", "{\"name\":null}"),
+            tool_call(113, "technology.attach", "{\"name\":\"demo\"}"),
+            tool_call(114, "technology.detach", "{}"),
+        ],
+    );
+    // Missing/wrong-typed `name` is -32602 naming 'name', before -32003.
+    for response in &responses[..3] {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+        assert!(
+            error_message(response).contains("'name'"),
+            "{}",
+            error_message(response)
+        );
+    }
+    // A valid attach (and detach) without an active project is -32003.
+    for response in &responses[3..] {
+        assert_eq!(error_code(response), -32003, "{response:?}");
+    }
+}
+
+#[test]
 fn technology_tools_require_an_active_project() {
     let server = McpServer::new(unique_temp(), None);
     let responses = serve(
@@ -1046,4 +1343,60 @@ fn technology_tools_advertise_honest_annotations() {
         Some(&JsonValue::Bool(false))
     );
     assert_eq!(required(update), ["name", "path", "expectedRevision"]);
+
+    // attach/detach are the mutating writers of the workspace-session
+    // record `technology.attached` reads, so they mirror import's
+    // annotations exactly (not read-only, not destructive, not
+    // idempotent, closed-world) and join the parity mutating-tool
+    // inventory. Their descriptions carry the session bound and the
+    // one consumer: the `layout.import` DEF fallback, where an
+    // explicit `lef` wins and `oasis|gds` never consults the record.
+    let attach = find("technology.attach");
+    assert_eq!(
+        attach.get("annotations").unwrap(),
+        import.get("annotations").unwrap()
+    );
+    assert_eq!(required(attach), ["name"]);
+    let attach_description = attach
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("attach description");
+    for needle in [
+        "workspace session",
+        "NOT a per-library or per-cell attachment",
+        "layout.import DEF import",
+        "an explicit lef wins",
+        "oasis|gds import never consults it",
+    ] {
+        assert!(attach_description.contains(needle), "{attach_description}");
+    }
+
+    let detach = find("technology.detach");
+    assert_eq!(
+        detach.get("annotations").unwrap(),
+        import.get("annotations").unwrap()
+    );
+    assert_eq!(required(detach), Vec::<String>::new());
+    assert_eq!(
+        detach
+            .get("inputSchema")
+            .unwrap()
+            .get("additionalProperties"),
+        Some(&JsonValue::Bool(false))
+    );
+    let detach_description = detach
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("detach description");
+    for needle in [
+        "explicit null",
+        "Idempotent",
+        "workspace session",
+        "NOT a per-library or per-cell attachment",
+        "layout.import DEF import",
+        "an explicit lef wins",
+        "oasis|gds import never consults it",
+    ] {
+        assert!(detach_description.contains(needle), "{detach_description}");
+    }
 }

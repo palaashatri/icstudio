@@ -1,13 +1,18 @@
 //! Stored-technology tools: `technology.import`, `technology.update`,
-//! `technology.list`, `technology.show`, `technology.attached`, and
-//! `technology.export` over the [`icstudio_project::TechnologyStore`] of
-//! the active project, mirroring the CLI
-//! `technology import|update|list|show|export` semantics and shapes.
-//! `technology.attached` additionally reads the workspace-session
-//! attachment record the GUI persists (see its handler documentation).
+//! `technology.list`, `technology.show`, `technology.attached`,
+//! `technology.attach`, `technology.detach`, and `technology.export` over
+//! the [`icstudio_project::TechnologyStore`] of the active project,
+//! mirroring the CLI `technology import|update|list|show|export`
+//! semantics and shapes. `technology.attached` reads the
+//! workspace-session attachment record the GUI persists, and
+//! `technology.attach`/`technology.detach` are its headless writers
+//! (see their handler documentation).
 //!
-//! Bounds (mirroring the store documentation): this is storage only.
-//! Nothing attaches a stored technology to any library or cell yet.
+//! Bounds (mirroring the store documentation): storing is storage only,
+//! and the attachment record is a project/workspace-session record only.
+//! Nothing attaches a stored technology to any library or cell yet: the
+//! one consumer of the session record is the `layout.import` DEF
+//! fallback (see `technology.attach`).
 //! Storing is create-only at revision 1
 //! ([`icstudio_project::TechnologyStore::save_new`] refuses to clobber an
 //! existing technology); `technology.update` replaces a stored technology
@@ -22,7 +27,7 @@
 
 use std::path::Path;
 
-use icstudio_platform::json::{JsonValue, parse};
+use icstudio_platform::json::{JsonValue, parse, parse_top_level_members};
 use icstudio_project::{TechnologyStore, write_lef};
 
 use crate::lef::{lef_summary_json, load_lef_library, validate_lef_path};
@@ -47,8 +52,14 @@ use crate::{McpServer, error_response};
 /// JSON: ...`, `<path>: workspace is not an object`,
 /// `<path>: attachedTechnology is not a string`); callers report it
 /// as `-32001`.
+/// Path of the workspace-session file of `active`
+/// (`<active>/.icstudio/workspace.json`, the GUI writer's location).
+fn workspace_session_path(active: &Path) -> std::path::PathBuf {
+    active.join(".icstudio").join("workspace.json")
+}
+
 pub(crate) fn attached_technology_name(active: &Path) -> Result<Option<String>, String> {
-    let path = active.join(".icstudio").join("workspace.json");
+    let path = workspace_session_path(active);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -83,6 +94,121 @@ pub(crate) fn attached_technology_name(active: &Path) -> Result<Option<String>, 
             )),
         },
     }
+}
+
+/// The minimal workspace-session file recording `attached` as attached,
+/// in exactly the shape the GUI `WorkspaceFile` writer emits for a
+/// default session: `schemaVersion` 1 (the GUI `SCHEMA_VERSION`), the
+/// default Hierarchy preset as `current` (the one layout the GUI parser
+/// requires: an `activity` plus exactly the left/right/bottom docks),
+/// `displayResourcesPath` and `routerOptions` as explicit `null` (the
+/// writer always emits both keys, `null` when unset; the parser also
+/// accepts them absent), `attachedTechnology` set, and no `saved`
+/// workspaces. This is the file `technology.attach` creates when the
+/// active project has no workspace-session file yet; `technology.detach`
+/// never creates a file.
+fn minimal_workspace_session(attached: &str) -> String {
+    format!(
+        "{{\n\
+         \x20 \"schemaVersion\": 1,\n\
+         \x20 \"current\": {{\n\
+         \x20   \"activity\": \"hierarchy\",\n\
+         \x20   \"docks\": [\n\
+         \x20     {{\"dock\": \"left\", \"collapsed\": false, \"active\": \"hierarchy\", \"tabs\": [\"hierarchy\", \"signals\", \"markers\"]}},\n\
+         \x20     {{\"dock\": \"right\", \"collapsed\": false, \"active\": \"inspector\", \"tabs\": [\"inspector\", \"review\"]}},\n\
+         \x20     {{\"dock\": \"bottom\", \"collapsed\": false, \"active\": null, \"tabs\": []}}\n\
+         \x20   ]\n\
+         \x20 }},\n\
+         \x20 \"displayResourcesPath\": null,\n\
+         \x20 \"routerOptions\": null,\n\
+         \x20 \"attachedTechnology\": {},\n\
+         \x20 \"saved\": {{}}\n\
+         }}\n",
+        json_string(attached)
+    )
+}
+
+/// Writes `text` as the workspace-session file at `path`, mirroring the
+/// GUI `save`: the `.icstudio` directory is created when needed, the
+/// text is staged in `workspace.json.tmp` beside the destination, and
+/// renamed over it, with the GUI save's named errors (`cannot create
+/// '<dir>': ...`, `cannot write '<tmp>': ...`, `cannot replace
+/// '<path>': ...`). Callers validate the existing file (through
+/// [`attached_technology_name`]) before calling, so a malformed session
+/// file is never rewritten here.
+fn write_workspace_session_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return Err(format!("cannot create '{}': {error}", parent.display()));
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text)
+        .map_err(|error| format!("cannot write '{}': {error}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("cannot replace '{}': {error}", path.display()))
+}
+
+/// Sets (`Some(name)`) or clears (`None`) `attachedTechnology` in the
+/// workspace-session file of `active`, preserving every other session
+/// key: the file is read through [`parse_top_level_members`], each
+/// untouched member keeps its exact source text, and only the
+/// `attachedTechnology` member is replaced (appended when absent).
+/// Clearing writes the GUI writer's detached representation explicitly:
+/// `"attachedTechnology": null` (never omitted), exactly as
+/// `WorkspaceFile::to_json` emits an unset attachment. When no session
+/// file exists yet, the minimal session of [`minimal_workspace_session`]
+/// is created; that case only arises for `Some(name)` (the detach
+/// handler returns its idempotent success without writing when nothing
+/// is attached, so it never creates a file).
+///
+/// Precondition (both callers enforce it before calling, so a malformed
+/// file is never touched): the read side has already run
+/// [`attached_technology_name`] over `active` -- for `technology.attach`
+/// after the store-existence check, for `technology.detach` as its
+/// idempotence check -- so the member parse below cannot fail on the
+/// text just validated. Errors are the workspace loader's named
+/// wordings and are reported by callers as `-32001`.
+fn set_attached_technology(active: &Path, attached: Option<&str>) -> Result<(), String> {
+    let path = workspace_session_path(active);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // No session file yet: create the minimal GUI-shaped one.
+            // Only the attach handler reaches this arm, with `Some`.
+            let name = attached.expect("detach never creates a workspace file");
+            return write_workspace_session_file(&path, &minimal_workspace_session(name));
+        }
+        Err(error) => {
+            return Err(format!("cannot read '{}': {error}", path.display()));
+        }
+    };
+    let members = parse_top_level_members(&text)
+        .map_err(|error| format!("{}: invalid workspace JSON: {error}", path.display()))?;
+    let replacement = match attached {
+        Some(name) => json_string(name),
+        None => "null".to_string(),
+    };
+    let mut lines = Vec::new();
+    let mut replaced = false;
+    for (key, member) in members.iter() {
+        if key == "attachedTechnology" {
+            lines.push(format!("{}: {replacement}", json_string(key)));
+            replaced = true;
+        } else {
+            // Untouched members keep their exact source text (number
+            // spellings, nested formatting, key order), so every other
+            // session key -- `schemaVersion`, `current`,
+            // `displayResourcesPath`, `routerOptions`, `saved` -- is
+            // preserved verbatim.
+            lines.push(format!("{}:{}", json_string(key), member.raw));
+        }
+    }
+    if !replaced {
+        lines.push(format!("\"attachedTechnology\": {replacement}"));
+    }
+    let rendered = format!("{{\n  {}\n}}\n", lines.join(",\n  "));
+    write_workspace_session_file(&path, &rendered)
 }
 
 impl McpServer {
@@ -195,6 +321,128 @@ impl McpServer {
                 ),
             ),
             Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `technology.attach`: record the stored technology `name` as
+    /// attached in the active project's workspace session
+    /// (`<active>/.icstudio/workspace.json` `attachedTechnology`), the
+    /// headless writer for the record the GUI Attach control persists
+    /// and `technology.attached` reads.
+    ///
+    /// Session state only, with the same bound as `technology.attached`:
+    /// this `attachedTechnology` is a project/workspace-session
+    /// attachment record only. It is NOT a per-library or per-cell
+    /// attachment and it never enters the authoritative project model.
+    /// Its one consumer is the `layout.import` DEF fallback, which
+    /// reads the same record through `attached_technology_name` when a
+    /// DEF import carries no explicit `lef`: precedence is explicit
+    /// `lef` first, then this attachment, and no attachment at all is
+    /// the requires-`lef` error; `oasis|gds` import never consults it.
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter
+    /// (`-32602` naming `name`), checked before the active-project
+    /// requirement (-32003), as in the neighbouring technology tools.
+    /// The name is validated against the store FIRST (the same
+    /// [`TechnologyStore::list`] membership `technology.attached`
+    /// reports as `exists`): an unknown name is the store's named
+    /// `unknown technology '<name>'` execution failure (`-32001`) and
+    /// the workspace file is untouched. Only then is the existing
+    /// session file validated through the shared extraction, so a file
+    /// that cannot be read (other than not-found), is not valid JSON,
+    /// is not a JSON object, or carries a non-string
+    /// `attachedTechnology` is a `-32001` with the workspace loader's
+    /// wording and the file is likewise untouched. On success the key
+    /// is set preserving every other session key (see
+    /// `set_attached_technology`); when no session file exists yet the
+    /// minimal GUI-shaped session is created (see
+    /// `minimal_workspace_session`). The structured result is the
+    /// uniform `{attached, exists}` shape with the attached name and
+    /// `exists:true` (the store validated it above).
+    pub(crate) fn technology_attach_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) if message.contains("'name'") => {
+                return error_response(id, -32602, &message);
+            }
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'name': {message}; expected a string"),
+                );
+            }
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // Validate the name against the store FIRST, before the
+        // workspace file is read or written: an unknown name is the
+        // store's named error and leaves the file untouched.
+        let names = match TechnologyStore::list(active) {
+            Ok(names) => names,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if !names.contains(&name) {
+            return error_response(id, -32001, &format!("unknown technology '{name}'"));
+        }
+        // Validate (and read) the existing session file through the
+        // shared extraction, so a malformed file reports the workspace
+        // loader's named `-32001` and is left untouched.
+        if let Err(message) = attached_technology_name(active) {
+            return error_response(id, -32001, &message);
+        }
+        match set_attached_technology(active, Some(&name)) {
+            Ok(()) => tool_result(
+                id,
+                &format!("{{\"attached\":{},\"exists\":true}}", json_string(&name)),
+            ),
+            Err(message) => error_response(id, -32001, &message),
+        }
+    }
+
+    /// `technology.detach`: clear the workspace-session attachment
+    /// (`attachedTechnology` in `<active>/.icstudio/workspace.json`),
+    /// the headless writer for the record the GUI Attach toggle clears
+    /// and `technology.attached` reads. Takes no arguments.
+    ///
+    /// Session state only, with the same bound as `technology.attached`
+    /// and `technology.attach`: a project/workspace-session record
+    /// only, NOT a per-library or per-cell attachment, never entering
+    /// the authoritative project model. Clearing removes the DEF-import
+    /// fallback consumer's input: with nothing attached, a `def`
+    /// `layout.import` with no explicit `lef` is again the
+    /// requires-`lef` error (an explicit `lef` remains unaffected and
+    /// still wins).
+    ///
+    /// Detached representation mirrors the GUI writer exactly: the key
+    /// stays present with an explicit `null` (`"attachedTechnology":
+    /// null`, never omitted), and every other session key is preserved
+    /// (see `set_attached_technology`). With no active project the tool
+    /// reports `-32003`. The existing session file is validated through
+    /// the shared extraction first, so a malformed file is a named
+    /// `-32001` (the workspace loader's wording) and is left untouched.
+    /// The detach is idempotent: when nothing is attached (no file, or
+    /// an absent/null/blank `attachedTechnology`), it succeeds with
+    /// `{attached:null, exists:false}` and writes nothing -- the file
+    /// is unchanged and no file is created. That same shape is returned
+    /// after a successful clear.
+    pub(crate) fn technology_detach_tool(&self, id: &str, _arguments: &JsonValue) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let attached = match attached_technology_name(active) {
+            Ok(attached) => attached,
+            Err(message) => return error_response(id, -32001, &message),
+        };
+        // Idempotent: nothing attached means nothing to write -- the
+        // file (if any) is unchanged and no file is created.
+        if attached.is_none() {
+            return tool_result(id, "{\"attached\":null,\"exists\":false}");
+        }
+        match set_attached_technology(active, None) {
+            Ok(()) => tool_result(id, "{\"attached\":null,\"exists\":false}"),
+            Err(message) => error_response(id, -32001, &message),
         }
     }
 

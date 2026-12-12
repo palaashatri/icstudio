@@ -216,6 +216,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "technology.export",
             "technology.update",
             "technology.attached",
+            "technology.attach",
+            "technology.detach",
             "experiment.corners",
             "experiment.montecarlo",
             "experiment.optimize",
