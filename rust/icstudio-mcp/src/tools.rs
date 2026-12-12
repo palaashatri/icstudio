@@ -30,8 +30,8 @@ use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SimulationSummary, SolverKind, Sparams, VerilogAModule,
-    device_model_package, device_package, load_circuit, mosfet_model, parse_spice_value,
-    parse_verilog_a, pss_endpoint_node_voltage,
+    device_model_package, device_package, hb_endpoint_node_voltage, load_circuit, mosfet_model,
+    parse_spice_value, parse_verilog_a, pss_endpoint_node_voltage,
     run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
 };
@@ -1558,8 +1558,9 @@ impl McpServer {
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
     /// `pssPeriod`/`pssTimeStep` (driven) and
-    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
-    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) and
+    /// `hbPeriod`/`hbHarmonics` (harmonic balance) are paired
+    /// optional periodic specifications ([`optional_experiment_pss`]):
     /// exactly one present in a pair is `-32602` naming the missing
     /// partner (checked before the active-project check, and before
     /// either value is inspected, mirroring the supply pair), each
@@ -1569,15 +1570,21 @@ impl McpServer {
     /// autonomous pair's derived `round(period/timeStep)` step count
     /// must come from a raw ratio of at least 2 and fit in `u32`
     /// (`-32602` naming both fields and echoing both values), and
-    /// both pairs together are `-32602` mutually exclusive naming
-    /// both pairs. Present, every measure/persist evaluation runs the
-    /// selected PSS ([`experiment_analysis`]) with temperature,
-    /// supply, Verilog-A, and package composition unchanged, and the
-    /// measure is the endpoint (tau = T; the solved period for
-    /// autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// both PSS pairs together are `-32602` mutually exclusive naming
+    /// both pairs, either PSS pair together with any HB key is
+    /// `-32602` mutually exclusive naming the PSS and HB pairs, and
+    /// the HB pair's `hbHarmonics` must be an integer in 1..=10
+    /// (`-32602` naming `hbHarmonics`).
+    /// Present, every measure/persist evaluation runs the
+    /// selected periodic analysis ([`experiment_analysis`]) with
+    /// temperature, supply, Verilog-A, and package composition
+    /// unchanged, and the measure is the endpoint (tau = T; the solved
+    /// period for autonomous PSS) node voltage via
+    /// [`pss_endpoint_node_voltage`] or, for HB,
+    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent, every run is the legacy operating point byte-identically.
+    /// Absent (all three pairs), every run is the legacy operating
+    /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -2145,8 +2152,9 @@ impl McpServer {
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
     /// `pssPeriod`/`pssTimeStep` (driven) and
-    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
-    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) and
+    /// `hbPeriod`/`hbHarmonics` (harmonic balance) are paired
+    /// optional periodic specifications ([`optional_experiment_pss`]):
     /// exactly one present in a pair is `-32602` naming the missing
     /// partner (checked before the active-project check, and before
     /// either value is inspected, mirroring the supply pair), each
@@ -2156,15 +2164,21 @@ impl McpServer {
     /// autonomous pair's derived `round(period/timeStep)` step count
     /// must come from a raw ratio of at least 2 and fit in `u32`
     /// (`-32602` naming both fields and echoing both values), and
-    /// both pairs together are `-32602` mutually exclusive naming
-    /// both pairs. Present, every measure/persist evaluation runs the
-    /// selected PSS ([`experiment_analysis`]) with temperature,
-    /// supply, Verilog-A, and package composition unchanged, and the
-    /// measure is the endpoint (tau = T; the solved period for
-    /// autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// both PSS pairs together are `-32602` mutually exclusive naming
+    /// both pairs, either PSS pair together with any HB key is
+    /// `-32602` mutually exclusive naming the PSS and HB pairs, and
+    /// the HB pair's `hbHarmonics` must be an integer in 1..=10
+    /// (`-32602` naming `hbHarmonics`).
+    /// Present, every measure/persist evaluation runs the
+    /// selected periodic analysis ([`experiment_analysis`]) with
+    /// temperature, supply, Verilog-A, and package composition
+    /// unchanged, and the measure is the endpoint (tau = T; the solved
+    /// period for autonomous PSS) node voltage via
+    /// [`pss_endpoint_node_voltage`] or, for HB,
+    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent, every run is the legacy operating point byte-identically.
+    /// Absent (all three pairs), every run is the legacy operating
+    /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -2713,8 +2727,9 @@ impl McpServer {
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
     /// `pssPeriod`/`pssTimeStep` (driven) and
-    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
-    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) and
+    /// `hbPeriod`/`hbHarmonics` (harmonic balance) are paired
+    /// optional periodic specifications ([`optional_experiment_pss`]):
     /// exactly one present in a pair is `-32602` naming the missing
     /// partner (checked before the active-project check, and before
     /// either value is inspected, mirroring the supply pair), each
@@ -2724,15 +2739,21 @@ impl McpServer {
     /// autonomous pair's derived `round(period/timeStep)` step count
     /// must come from a raw ratio of at least 2 and fit in `u32`
     /// (`-32602` naming both fields and echoing both values), and
-    /// both pairs together are `-32602` mutually exclusive naming
-    /// both pairs. Present, every measure/persist evaluation runs the
-    /// selected PSS ([`experiment_analysis`]) with temperature,
-    /// supply, Verilog-A, and package composition unchanged, and the
-    /// measure is the endpoint (tau = T; the solved period for
-    /// autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// both PSS pairs together are `-32602` mutually exclusive naming
+    /// both pairs, either PSS pair together with any HB key is
+    /// `-32602` mutually exclusive naming the PSS and HB pairs, and
+    /// the HB pair's `hbHarmonics` must be an integer in 1..=10
+    /// (`-32602` naming `hbHarmonics`).
+    /// Present, every measure/persist evaluation runs the
+    /// selected periodic analysis ([`experiment_analysis`]) with
+    /// temperature, supply, Verilog-A, and package composition
+    /// unchanged, and the measure is the endpoint (tau = T; the solved
+    /// period for autonomous PSS) node voltage via
+    /// [`pss_endpoint_node_voltage`] or, for HB,
+    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent, every run is the legacy operating point byte-identically.
+    /// Absent (all three pairs), every run is the legacy operating
+    /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -3301,8 +3322,9 @@ impl McpServer {
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
     /// `pssPeriod`/`pssTimeStep` (driven) and
-    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
-    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) and
+    /// `hbPeriod`/`hbHarmonics` (harmonic balance) are paired
+    /// optional periodic specifications ([`optional_experiment_pss`]):
     /// exactly one present in a pair is `-32602` naming the missing
     /// partner (checked before the active-project check, and before
     /// either value is inspected, mirroring the supply pair), each
@@ -3312,15 +3334,21 @@ impl McpServer {
     /// autonomous pair's derived `round(period/timeStep)` step count
     /// must come from a raw ratio of at least 2 and fit in `u32`
     /// (`-32602` naming both fields and echoing both values), and
-    /// both pairs together are `-32602` mutually exclusive naming
-    /// both pairs. Present, every measure/persist evaluation runs the
-    /// selected PSS ([`experiment_analysis`]) with temperature,
-    /// supply, Verilog-A, and package composition unchanged, and the
-    /// measure is the endpoint (tau = T; the solved period for
-    /// autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// both PSS pairs together are `-32602` mutually exclusive naming
+    /// both pairs, either PSS pair together with any HB key is
+    /// `-32602` mutually exclusive naming the PSS and HB pairs, and
+    /// the HB pair's `hbHarmonics` must be an integer in 1..=10
+    /// (`-32602` naming `hbHarmonics`).
+    /// Present, every measure/persist evaluation runs the
+    /// selected periodic analysis ([`experiment_analysis`]) with
+    /// temperature, supply, Verilog-A, and package composition
+    /// unchanged, and the measure is the endpoint (tau = T; the solved
+    /// period for autonomous PSS) node voltage via
+    /// [`pss_endpoint_node_voltage`] or, for HB,
+    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent, every run is the legacy operating point byte-identically.
+    /// Absent (all three pairs), every run is the legacy operating
+    /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -3935,8 +3963,9 @@ impl McpServer {
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
     /// `pssPeriod`/`pssTimeStep` (driven) and
-    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
-    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) and
+    /// `hbPeriod`/`hbHarmonics` (harmonic balance) are paired
+    /// optional periodic specifications ([`optional_experiment_pss`]):
     /// exactly one present in a pair is `-32602` naming the missing
     /// partner (checked before the active-project check, and before
     /// either value is inspected, mirroring the supply pair), each
@@ -3946,15 +3975,21 @@ impl McpServer {
     /// autonomous pair's derived `round(period/timeStep)` step count
     /// must come from a raw ratio of at least 2 and fit in `u32`
     /// (`-32602` naming both fields and echoing both values), and
-    /// both pairs together are `-32602` mutually exclusive naming
-    /// both pairs. Present, every measure/persist evaluation runs the
-    /// selected PSS ([`experiment_analysis`]) with temperature,
-    /// supply, Verilog-A, and package composition unchanged, and the
-    /// measure is the endpoint (tau = T; the solved period for
-    /// autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// both PSS pairs together are `-32602` mutually exclusive naming
+    /// both pairs, either PSS pair together with any HB key is
+    /// `-32602` mutually exclusive naming the PSS and HB pairs, and
+    /// the HB pair's `hbHarmonics` must be an integer in 1..=10
+    /// (`-32602` naming `hbHarmonics`).
+    /// Present, every measure/persist evaluation runs the
+    /// selected periodic analysis ([`experiment_analysis`]) with
+    /// temperature, supply, Verilog-A, and package composition
+    /// unchanged, and the measure is the endpoint (tau = T; the solved
+    /// period for autonomous PSS) node voltage via
+    /// [`pss_endpoint_node_voltage`] or, for HB,
+    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent, every run is the legacy operating point byte-identically.
+    /// Absent (all three pairs), every run is the legacy operating
+    /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
     /// [`optional_structural_device_package`]): a scaffold name
@@ -6395,6 +6430,24 @@ pub(crate) const EXPERIMENT_PSS_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pssAutoPe
     mutually exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
     given together";
 
+/// The driven-PSS/HB both-pairs refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's HB-pair check
+/// (`experiment_validate_optional_hb_pair` in `icstudio-project`):
+/// the driven pair and the HB pair are mutually exclusive, naming
+/// both pairs.
+pub(crate) const EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'hbPeriod' are \
+    mutually exclusive; pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+    given together";
+
+/// The autonomous-PSS/HB both-pairs refusal, verbatim from the
+/// project validator's HB-pair check (the autonomous analog of
+/// [`EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION`]): the autonomous pair and
+/// the HB pair are mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'hbPeriod' are \
+    mutually exclusive; pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+    given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -6433,13 +6486,15 @@ fn pss_autonomous_steps_per_period(
     Ok(steps as u32)
 }
 
-/// The PSS measure mode selected by an `experiment.*` call's optional
-/// arguments: the driven pair (`pssPeriod`/`pssTimeStep`, a given
-/// stimulus period on a fixed step grid) or the autonomous pair
-/// (`pssAutoPeriod`/`pssAutoTimeStep`, an initial period guess plus a
-/// step divisor whose count is derived once at validation). The two
-/// are mutually exclusive by construction ([`optional_experiment_pss`]
-/// refuses both pairs together), so one enum value carries either.
+/// The periodic measure mode selected by an `experiment.*` call's
+/// optional arguments: the driven PSS pair (`pssPeriod`/`pssTimeStep`,
+/// a given stimulus period on a fixed step grid), the autonomous PSS
+/// pair (`pssAutoPeriod`/`pssAutoTimeStep`, an initial period guess
+/// plus a step divisor whose count is derived once at validation), or
+/// the harmonic-balance pair (`hbPeriod`/`hbHarmonics`, a stimulus
+/// period plus a retained harmonic count). All three are mutually
+/// exclusive by construction ([`optional_experiment_pss`] refuses any
+/// two pairs together), so one enum value carries whichever is present.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ExperimentPss {
     /// Driven PSS: `period`/`time_step` in seconds.
@@ -6459,29 +6514,47 @@ enum ExperimentPss {
         /// Fixed steps per period, `round(period / time_step)`.
         steps_per_period: u32,
     },
+    /// Harmonic balance: stimulus `period` in seconds and the retained
+    /// harmonic `harmonics` count (the core HB cap, 1..=10).
+    Hb {
+        /// Stimulus period in seconds.
+        period: f64,
+        /// Retained harmonics, 1..=[`MAX_HB_HARMONICS`].
+        harmonics: usize,
+    },
 }
 
-/// Reads the paired optional PSS arguments of the `experiment.*`
-/// tools: the driven `pssPeriod`/`pssTimeStep` pair and the mutually
-/// exclusive autonomous `pssAutoPeriod`/`pssAutoTimeStep` pair, all in
-/// seconds. Both pairs absent is `None` (the legacy operating-point
-/// measure, byte-identical behaviour and run identity). The check
-/// order mirrors the project validator exactly: the driven pair's
-/// presence pairing (exactly one present refused naming the missing
-/// partner, before either value -- mirroring [`optional_supply`])
-/// and values first, then the mutual exclusion (any driven key with
-/// any autonomous key refused naming both pairs,
-/// [`EXPERIMENT_PSS_MUTUAL_EXCLUSION`], before the autonomous pair's
-/// own pairing or values), then the autonomous pair's presence
-/// pairing and values. Each present value must be a finite positive
-/// number ([`required_positive_finite_number`]: wrong-typed
-/// including a present `null`, non-finite such as `1e999`, or
-/// at/below zero is `-32602` naming the field, mirroring `simulate`'s
-/// PSS validation), and the autonomous pair additionally derives
-/// its step count through [`pss_autonomous_steps_per_period`] (the
-/// same helper the `simulate` `pss-auto` arm uses). Callers validate
-/// this before the active-project check, exactly like
-/// `temperatureCelsius`.
+/// Reads the paired optional periodic-measure arguments of the
+/// `experiment.*` tools: the driven `pssPeriod`/`pssTimeStep` pair,
+/// the mutually exclusive autonomous `pssAutoPeriod`/`pssAutoTimeStep`
+/// pair, and the mutually exclusive harmonic-balance
+/// `hbPeriod`/`hbHarmonics` pair. All pairs absent is `None` (the
+/// legacy operating-point measure, byte-identical behaviour and run
+/// identity). The check order mirrors the project validator exactly:
+/// the driven pair's presence pairing (exactly one present refused
+/// naming the missing partner, before either value -- mirroring
+/// [`optional_supply`]) and values first, then the driven/autonomous
+/// mutual exclusion (any driven key with any autonomous key refused
+/// naming both pairs, [`EXPERIMENT_PSS_MUTUAL_EXCLUSION`], before the
+/// autonomous pair's own pairing or values), then the autonomous
+/// pair's presence pairing and values (including its derived step
+/// count), then the PSS/HB mutual exclusions (any driven key with
+/// any HB key refused naming the driven and HB pairs
+/// ([`EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION`]), or any autonomous key
+/// with any HB key refused naming the autonomous and HB pairs
+/// ([`EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION`]), before the HB
+/// pair's own pairing or values), then the HB pair's presence
+/// pairing, `hbPeriod` as a finite positive number
+/// ([`required_positive_finite_number`]), and `hbHarmonics` as a
+/// bounded integer ([`required_hb_harmonics_for`], the same helper
+/// the `simulate` `hb` arm uses). Each present PSS/HB period or step
+/// value must be a finite positive number (wrong-typed including a
+/// present `null`, non-finite such as `1e999`, or at/below zero is
+/// `-32602` naming the field, mirroring `simulate`'s PSS/HB
+/// validation), and the autonomous pair additionally derives its
+/// step count through [`pss_autonomous_steps_per_period`] (the same
+/// helper the `simulate` `pss-auto` arm uses). Callers validate this
+/// before the active-project check, exactly like `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
     let driven = match (object.get("pssPeriod"), object.get("pssTimeStep")) {
         (None, None) => None,
@@ -6537,7 +6610,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         }
         (Some(_), Some(_)) => Some(()),
     };
-    match autonomous {
+    let autonomous_values = match autonomous {
         Some(()) => {
             let period = required_positive_finite_number(object, "pssAutoPeriod")?;
             let time_step = required_positive_finite_number(object, "pssAutoTimeStep")?;
@@ -6547,22 +6620,63 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
                 "pssAutoPeriod",
                 "pssAutoTimeStep",
             )?;
-            Ok(Some(ExperimentPss::Autonomous {
+            Some(ExperimentPss::Autonomous {
                 period,
                 time_step,
                 steps_per_period,
-            }))
+            })
         }
-        None => Ok(driven_values),
+        None => None,
+    };
+    // The PSS/HB mutual exclusions, mirroring the project validator's
+    // HB-pair check (which runs immediately after the autonomous-pair
+    // check): any PSS pair validated above together with any HB key
+    // is refused naming the PSS and HB pairs, before the HB pair's
+    // own pairing or values. A driven key names the driven/HB
+    // wording; an autonomous-only spec names the autonomous analog.
+    let hb_present = object.get("hbPeriod").is_some() || object.get("hbHarmonics").is_some();
+    if hb_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION.to_string());
+    }
+    if hb_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION.to_string());
+    }
+    let hb = match (object.get("hbPeriod"), object.get("hbHarmonics")) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(
+                "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err(
+                "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (Some(_), Some(_)) => Some(()),
+    };
+    match hb {
+        Some(()) => {
+            let period = required_positive_finite_number(object, "hbPeriod")?;
+            let harmonics = required_hb_harmonics_for(object, "hbHarmonics")?;
+            Ok(Some(ExperimentPss::Hb { period, harmonics }))
+        }
+        None => Ok(autonomous_values.or(driven_values)),
     }
 }
 
 /// The analysis every `experiment.*` measure/persist evaluation runs
-/// under: the legacy operating point when no PSS pair was given, else
-/// driven PSS over one stimulus `period` on the fixed `time_step`
-/// grid, or autonomous PSS from the initial period guess on its
-/// fixed derived step count (the solved period comes from the
-/// engine; the endpoint is at tau = T for the solved period).
+/// under: the legacy operating point when no periodic pair was given,
+/// else driven PSS over one stimulus `period` on the fixed `time_step`
+/// grid, autonomous PSS from the initial period guess on its fixed
+/// derived step count (the solved period comes from the engine; the
+/// endpoint is at tau = T for the solved period), or harmonic balance
+/// over one stimulus `period` truncated to `harmonics` harmonics (the
+/// endpoint is at tau = T of the reconstruction grid).
 /// Temperature/supply/verilog-A/package composition is unchanged by
 /// the switch (the same wrapper call arguments thread through either
 /// way).
@@ -6577,21 +6691,25 @@ fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
             initial_period: period,
             steps_per_period,
         },
+        Some(ExperimentPss::Hb { period, harmonics }) => Analysis::Hb { period, harmonics },
         None => Analysis::Op,
     }
 }
 
-/// Appends the present PSS pair as the last fields of a history
+/// Appends the present periodic pair as the last fields of a history
 /// descriptor, but only when a pair was present: absent leaves the
 /// legacy descriptor byte-identical. The driven pair appends
 /// `,"pssPeriod":<value>,"pssTimeStep":<value>`; the autonomous pair
 /// appends `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` (the
 /// derived step count is not recorded -- it is recomputed from the
-/// pair on every run). Both values use the shared
-/// [`experiment_history_number`] spelling. Callers apply this after
+/// pair on every run); the HB pair appends
+/// `,"hbPeriod":<number>,"hbHarmonics":<int>` last, after the auto
+/// pair's position, with the period in the shared
+/// [`experiment_history_number`] spelling and the harmonics as a plain
+/// integer. Callers apply this after
 /// [`with_optional_supply_descriptor`], so the pair lands last, after
-/// `supplySource`/`supplyVolts` when present (the two pairs are
-/// mutually exclusive, so no caller ever appends both).
+/// `supplySource`/`supplyVolts` when present (the three pairs are
+/// mutually exclusive, so no caller ever appends two).
 fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) -> String {
     match pss {
         Some(ExperimentPss::Driven { period, time_step }) => {
@@ -6618,29 +6736,47 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) 
             ));
             extended
         }
+        Some(ExperimentPss::Hb { period, harmonics }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}}}",
+                experiment_history_number(period)
+            ));
+            extended
+        }
         None => descriptor,
     }
 }
 
 /// Extracts the measured node voltage from one experiment measure run:
-/// the operating-point node voltage when no PSS pair was given (the
-/// legacy extraction, including its non-finite and unknown-node wording
-/// -- `available` lists the summary's node voltages), else the PSS
-/// endpoint voltage at tau = T via
-/// [`pss_endpoint_node_voltage`] -- for the autonomous pair T is the
-/// solved period the summary's PSS block carries, and the same helper
-/// serves both pairs (its named runtime errors surface verbatim, so
-/// each arm's existing per-slot/objective/whole-call failure routing
-/// carries them unchanged).
+/// the operating-point node voltage when no periodic pair was given
+/// (the legacy extraction, including its non-finite and unknown-node
+/// wording -- `available` lists the summary's node voltages), else the
+/// endpoint voltage at tau = T via [`pss_endpoint_node_voltage`] for
+/// either PSS pair (for the autonomous pair T is the solved period the
+/// summary's PSS block carries) or [`hb_endpoint_node_voltage`] for
+/// the HB pair (T is the period of the HB reconstruction grid). Each
+/// helper's named runtime errors surface verbatim, so each arm's
+/// existing per-slot/objective/whole-call failure routing carries them
+/// unchanged.
 fn experiment_measure_voltage(
     run_summary: &SimulationSummary,
     measure: &str,
     schematic_name: &str,
     pss: Option<ExperimentPss>,
 ) -> Result<f64, String> {
-    if pss.is_some() {
-        return pss_endpoint_node_voltage(run_summary, measure)
-            .map_err(|error| error.message().to_string());
+    match pss {
+        Some(ExperimentPss::Hb { .. }) => {
+            return hb_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        Some(_) => {
+            return pss_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        None => {}
     }
     match run_summary
         .node_voltages()
@@ -6783,24 +6919,36 @@ fn required_positive_finite_number(object: &JsonValue, key: &str) -> Result<f64,
     }
 }
 
-/// Reads the required `hb` retained-harmonic count: an integer in
-/// `1..=[`MAX_HB_HARMONICS`]` (the core HB cap), naming `harmonics`
-/// on every refusal -- missing, wrong-typed (including `null`, a
-/// boolean, or a string such as `"5"`), non-integer (such as `1.5`),
-/// or out of range -- so the refusal is `-32602` before the
-/// active-project check, like [`required_positive_finite_number`].
+/// Reads the required `hb` retained-harmonic count (`harmonics`):
+/// an integer in `1..=[`MAX_HB_HARMONICS`]` (the core HB cap), naming
+/// `harmonics` on every refusal -- missing, wrong-typed (including
+/// `null`, a boolean, or a string such as `"5"`), non-integer (such
+/// as `1.5`), or out of range -- so the refusal is `-32602` before
+/// the active-project check, like
+/// [`required_positive_finite_number`].
 fn required_hb_harmonics(object: &JsonValue) -> Result<usize, String> {
-    match object.get("harmonics") {
+    required_hb_harmonics_for(object, "harmonics")
+}
+
+/// Reads the retained-harmonic count named by `key` (`harmonics` for
+/// the `simulate` `hb` arm, `hbHarmonics` for the `experiment.*` HB
+/// pair): an integer in `1..=[`MAX_HB_HARMONICS`]` (the core HB cap),
+/// naming `key` on every refusal -- missing, wrong-typed (including
+/// `null`, a boolean, or a string such as `"5"`), non-integer (such
+/// as `1.5`), or out of range -- so the refusal is `-32602` before
+/// the active-project check, like [`required_positive_finite_number`].
+fn required_hb_harmonics_for(object: &JsonValue, key: &str) -> Result<usize, String> {
+    match object.get(key) {
         Some(value) => match value.as_i64() {
             Some(number) if (1..=MAX_HB_HARMONICS).contains(&number) => Ok(number as usize),
             Some(number) => Err(format!(
-                "invalid 'harmonics' {number}: must be between 1 and {MAX_HB_HARMONICS}"
+                "invalid '{key}' {number}: must be between 1 and {MAX_HB_HARMONICS}"
             )),
             None => Err(format!(
-                "invalid 'harmonics': must be an integer between 1 and {MAX_HB_HARMONICS}"
+                "invalid '{key}': must be an integer between 1 and {MAX_HB_HARMONICS}"
             )),
         },
-        None => Err("missing JSON integer field 'harmonics'".to_string()),
+        None => Err(format!("missing JSON integer field '{key}'")),
     }
 }
 

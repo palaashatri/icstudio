@@ -27,6 +27,7 @@ use icstudio_project::{
 };
 
 use crate::tools::{
+    EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
     reject_unknown_fields, required_string, tool_result,
 };
@@ -464,7 +465,13 @@ impl McpServer {
     /// pairs, or exactly one of a pair, is refused by name at store
     /// open or at synthesis), so a saved autonomous PSS run measures
     /// the endpoint voltage at the solved period, persists, and
-    /// records history exactly like the direct autonomous call.
+    /// records history exactly like the direct autonomous call. A
+    /// spec's paired `hbPeriod`/`hbHarmonics` likewise passes through
+    /// in its exact stored source text after both PSS pairs when
+    /// present (absent stays absent; mutually exclusive with either
+    /// PSS pair, refused by name at store open or at synthesis), so a
+    /// saved harmonic-balance run measures the endpoint voltage,
+    /// persists, and records history exactly like the direct HB call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -721,12 +728,15 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The PSS fragment for a stored spec: when the driven pair is
+/// The PSS/HB fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
 /// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
-/// stored source text>` after the driven pair's position (both pairs
-/// can never be present together -- see below). Absent pairs stay
+/// stored source text>` after the driven pair's position; when the
+/// mutually exclusive HB pair is present,
+/// `,"hbPeriod":<exact stored source text>,"hbHarmonics":<exact stored
+/// source text>` after the autonomous pair's position (no two pairs
+/// can ever be present together -- see below). Absent pairs stay
 /// absent; every kind's synthesis passes the fragment through.
 /// The ordering mirrors the validator exactly: the driven pair's
 /// presence pairing (exactly one present in a pair -- a present
@@ -736,13 +746,20 @@ fn experiment_optional_device_package(
 /// shared mutual-exclusion failure naming both pairs
 /// ([`EXPERIMENT_PSS_MUTUAL_EXCLUSION`], the validator's wording),
 /// before the autonomous pair's own pairing or values; then the
-/// autonomous pairing and values. A wrong-typed/non-finite value or
-/// a non-positive value is likewise an invalid-spec synthesis
-/// failure naming the argument (in integrated flows the store's
-/// open-time shallow validation reports it first, as a corrupt file).
-/// The autonomous pair's derived step count is not re-derived here:
-/// the synthesized arguments flow through the dispatched handler,
-/// which owns that validation exactly like a direct call.
+/// autonomous pairing and values; then any PSS key with any HB key
+/// is the PSS/HB mutual-exclusion failure naming the PSS and HB
+/// pairs ([`EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION`] for a driven key,
+/// [`EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION`] for an autonomous-only
+/// spec), before the HB pair's own pairing or values; then the HB
+/// pairing and values (`hbPeriod` finite and positive, `hbHarmonics`
+/// an integer in 1..=10 through the store's integer mechanism). A
+/// wrong-typed/non-finite value or a non-positive value is likewise
+/// an invalid-spec synthesis failure naming the argument (in
+/// integrated flows the store's open-time shallow validation reports
+/// it first, as a corrupt file). The autonomous pair's derived step
+/// count is not re-derived here: the synthesized arguments flow
+/// through the dispatched handler, which owns that validation
+/// exactly like a direct call.
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -830,6 +847,73 @@ fn experiment_optional_pss(
             ",\"pssAutoPeriod\":{period_text},\"pssAutoTimeStep\":{time_step_text}"
         ));
     }
+    // The PSS/HB mutual exclusions, mirroring the validator (which
+    // checks the HB pair immediately after the autonomous pair): any
+    // PSS key validated above together with any HB key is refused
+    // naming the PSS and HB pairs, before the HB pair's own pairing
+    // or values. A driven key names the driven/HB wording; an
+    // autonomous-only spec names the autonomous analog.
+    let hb_period = spec.get("hbPeriod");
+    let hb_harmonics = spec.get("hbHarmonics");
+    if hb_period.is_some() || hb_harmonics.is_some() {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+    }
+    let hb_pair = match (hb_period, hb_harmonics) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (Some(period), Some(harmonics)) => Some((period, harmonics)),
+    };
+    if let Some((period, harmonics)) = hb_pair {
+        let period_text = experiment_number_value(period, "hbPeriod")?;
+        let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'hbPeriod' must be positive, found '{period_text}'"
+            )));
+        }
+        // `experiment_integer_value` proves the stored value is an
+        // integral number; its exact source text is then available
+        // for the range refusal and the synthesized fragment.
+        let harmonics_value = experiment_integer_value(harmonics, "hbHarmonics")?;
+        let harmonics_text = match harmonics {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'hbHarmonics' must be an unsigned 64-bit integer".to_string(),
+                ));
+            }
+        };
+        if !(1..=10).contains(&harmonics_value) {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'hbHarmonics' must be between 1 and 10, found '{harmonics_text}'"
+            )));
+        }
+        fragment.push_str(&format!(
+            ",\"hbPeriod\":{period_text},\"hbHarmonics\":{harmonics_text}"
+        ));
+    }
     Ok(if fragment.is_empty() {
         None
     } else {
@@ -881,7 +965,15 @@ fn experiment_optional_pss(
 /// is an invalid-spec synthesis failure (in practice the store's
 /// open-time validation reports it first, as a corrupt stored file);
 /// the derived step count is re-validated by the dispatched handler
-/// as `-32602`, exactly like a direct call.
+/// as `-32602`, exactly like a direct call. Every kind's paired
+/// `hbPeriod`/`hbHarmonics` likewise passes through in its exact
+/// stored source text when present (absent stays absent, after both
+/// PSS pairs and before `persist`); exactly one present, a PSS pair
+/// present with any HB key, or a wrong-typed/non-finite or
+/// non-positive `hbPeriod` or a non-integer/out-of-range
+/// `hbHarmonics`, is an invalid-spec synthesis failure (in practice
+/// the store's open-time validation reports it first, as a corrupt
+/// stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
