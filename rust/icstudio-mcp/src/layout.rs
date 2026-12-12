@@ -14,7 +14,10 @@
 //! `layout route` semantics (including its stack derivation: the
 //! optional `layer` argument selects `stack[0]` under the GUI rules,
 //! and the documented divergence from the GUI remains only when it
-//! is absent). `layout.export` serializes a stored layout
+//! is absent; when a technology is attached in the workspace session,
+//! its LEF preferred directions and CUT-derived via sizes refine the
+//! derived stack, and with no attachment routing is exactly the legacy
+//! behaviour). `layout.export` serializes a stored layout
 //! to a project-relative OASIS,
 //! GDSII or DEF file (creating parent directories and truncating/replacing
 //! any existing file, mirroring the CLI `layout export` / `results export`
@@ -846,6 +849,31 @@ fn resolve_layout_route_options(
     })
 }
 
+/// Loads the attached technology's LEF library for one
+/// `layout.route` call (the opt-in is attachment presence), or `None`
+/// when nothing is attached. The caller invokes this AFTER the
+/// active-project check and AFTER [`resolve_layout_route_options`],
+/// so the established option-resolution precedence is unchanged —
+/// explicit arguments, then a valid workspace `routerOptions`, then
+/// the defaults, with a malformed `routerOptions` failing atomically
+/// first — and only then is the attachment consulted, through the
+/// shared [`attached_technology_name`] extraction. A
+/// present-but-malformed `attachedTechnology` is that extraction's
+/// named error; an attached-but-deleted (or otherwise unopenable)
+/// technology is the store's named error (for a deleted name,
+/// `unknown technology '<name>'`, as on the `layout.import` DEF
+/// fallback). Callers report either as `-32001` and route nothing.
+/// The library is loaded once per call here, before any net is
+/// routed, including a batch `all:true` call.
+fn attached_layout_route_library(active: &Path) -> Result<Option<LefLibrary>, String> {
+    let Some(name) = attached_technology_name(active)? else {
+        return Ok(None);
+    };
+    TechnologyStore::open(active, &name)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 /// Parses the optional `layer` selection: absent when not given, an
 /// invalid-parameter message naming the field when the JSON value is
 /// not a string or not `N`/`N/D` with non-negative integer layer and
@@ -911,7 +939,17 @@ fn layout_route_layer_option(
 ///   pair, that exact pair) absent from the layout is a named
 ///   `-32001` error and nothing is routed or written. The
 ///   stack-to-options conversion mirrors the CLI/GUI conversion
-///   ([`layout_route_router_options`]).
+///   ([`layout_route_router_options`]). When the caller loaded an
+///   attached technology's library (see
+///   [`attached_layout_route_library`]), its LEF preferred directions
+///   replace the alternation at each stack index where present
+///   (including `stack[0]`; `None` keeps the alternation) and its
+///   CUT-derived via sizes replace the synthesized via size for each
+///   adjacent pair where present (the via spacing stays the typed
+///   clearance); stack membership, order, cap and active-first are
+///   unchanged, and no extra output member records the refinement.
+///   With no attached library the stack and options are the legacy
+///   ones, byte for byte.
 /// - The router's copy of the top cell holds the top cell's shapes on
 ///   stack layers, excluding every attempted net's terminal shapes
 ///   defined in the top cell. All successful segments are appended to
@@ -930,6 +968,7 @@ fn execute_layout_route(
     net: Option<&str>,
     options: &LayoutRouteOptions,
     selected_layer: Option<LayoutRouteLayerSelection>,
+    attached_library: Option<&LefLibrary>,
 ) -> Result<String, String> {
     // Same named error as the CLI `layout route` for an unknown layout,
     // then the revision-checked open the commit is based on.
@@ -1009,9 +1048,14 @@ fn execute_layout_route(
     // shape of the first attempted net supplies the fallback pair.
     let first_shape = &flat[enumeration.attempted[0].shape_indices[0]];
     let fallback_active = (first_shape.layer, first_shape.datatype);
-    let stack = layout_route_stack(&layout, selected_layer, fallback_active)?;
+    let mut stack = layout_route_stack(&layout, selected_layer, fallback_active)?;
     let active = (stack[0].layer, stack[0].datatype);
-    let router_options = layout_route_router_options(active, &stack, options);
+    // Attachment refinement (loaded once by the caller, before any
+    // net is routed): directions replace the alternation where the
+    // LEF has evidence, and the returned CUT via sizes replace the
+    // synthesized size per adjacent pair in the conversion below.
+    let via_sizes = layout_route_apply_attached_overrides(&mut stack, attached_library);
+    let router_options = layout_route_router_options(active, &stack, options, &via_sizes);
 
     let top_cell = layout.cells.get(&layout.top).ok_or_else(|| {
         format!(
@@ -1746,25 +1790,75 @@ fn layout_route_stack(
     Ok(stack)
 }
 
+/// Applies an attached technology's LEF routing overrides to a
+/// derived stack in place and returns its CUT-derived via sizes:
+///
+/// * each stack entry whose `(layer, datatype)` pair maps to a LEF
+///   routing layer with a `HORIZONTAL`/`VERTICAL` direction takes
+///   that preferred direction, replacing the alternation
+///   [`layout_route_stack`] assigned — including `stack[0]`; a
+///   `None` entry (unmapped pair, CUT layer, or absent/`ANY`/other
+///   direction) keeps the alternation;
+/// * the returned sizes are aligned with the stack's adjacent
+///   `windows(2)` pairs, for [`layout_route_router_options`] to
+///   substitute for the synthesized via size where present.
+///
+/// Membership, order, cap and active-first are not touched here —
+/// the stack was already derived by [`layout_route_stack`]. With no
+/// attached library (`None`) the stack is unchanged and the returned
+/// vector is empty, which the conversion reads as "synthesize every
+/// via size as before".
+fn layout_route_apply_attached_overrides(
+    stack: &mut [RoutingLayer],
+    attached_library: Option<&LefLibrary>,
+) -> Vec<Option<i64>> {
+    let Some(library) = attached_library else {
+        return Vec::new();
+    };
+    let pairs: Vec<(u16, u16)> = stack
+        .iter()
+        .map(|entry| (entry.layer, entry.datatype))
+        .collect();
+    let via_sizes = library.via_sizes_for_stack(&pairs);
+    for (entry, direction) in stack
+        .iter_mut()
+        .zip(library.preferred_directions_for_stack(&pairs))
+    {
+        if let Some(direction) = direction {
+            entry.preferred_direction = direction;
+        }
+    }
+    via_sizes
+}
+
 /// Router options for one `layout.route` stack with `active` as the
 /// terminal layer and the typed `options`: a one-layer stack takes
 /// the legacy options (empty `layers`, `vias: []`, `via_cost: 0`, so
 /// the typed via cost is ignored there); a larger stack passes the
 /// stack through with one via for each pair of consecutive layers,
-/// in stack order (`size` is the typed width, `spacing` the typed
-/// clearance, cost the typed via cost whenever the via list is
-/// non-empty).
+/// in stack order (`size` is the typed width, unless the aligned
+/// `via_sizes` entry — from an attached technology's LEF CUT rects,
+/// see [`layout_route_apply_attached_overrides`] — is `Some`, in
+/// which case it replaces the synthesized size; `spacing` always
+/// stays the typed clearance, and the cost is the typed via cost
+/// whenever the via list is non-empty).
 fn layout_route_router_options(
     active: (u16, u16),
     stack: &[RoutingLayer],
     options: &LayoutRouteOptions,
+    via_sizes: &[Option<i64>],
 ) -> RouterOptions {
     let vias: Vec<ViaSpec> = stack
         .windows(2)
-        .map(|pair| ViaSpec {
+        .enumerate()
+        .map(|(index, pair)| ViaSpec {
             from_layer: pair[0].layer,
             to_layer: pair[1].layer,
-            size: options.width,
+            size: via_sizes
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(options.width),
             spacing: options.clearance,
         })
         .collect();
@@ -2403,7 +2497,23 @@ impl McpServer {
     /// workspace file. A present `routerOptions` is validated
     /// atomically even when every option is explicit (explicit
     /// arguments override stored values, not their validation),
-    /// mirroring the CLI `layout route` resolution.
+    /// mirroring the CLI `layout route` resolution. After that
+    /// resolution, an attached technology (the workspace session's
+    /// `attachedTechnology`, read through the shared
+    /// `technology.attached` extraction) refines the routing: its
+    /// stored LEF library is loaded once per call, before any net is
+    /// routed, and its preferred directions and CUT-derived via
+    /// sizes replace the synthesized alternation/sizes per stack
+    /// entry/pair where the LEF has evidence (spacing, width, grid
+    /// and via cost stay the typed values; stack membership, order
+    /// and cap are unchanged). With nothing attached the routing and
+    /// output are exactly the legacy behaviour. A
+    /// present-but-malformed `attachedTechnology`, or an
+    /// attached-but-deleted technology (`unknown technology
+    /// '<name>'`), is a named `-32001` and nothing is routed — the
+    /// malformed-`routerOptions` validation above still takes
+    /// precedence, since the attachment is loaded only after option
+    /// resolution succeeds.
     /// The optional `layer` string (`N` or `N/D`, non-negative integer
     /// layer and datatype) selects `stack[0]` under the GUI rules —
     /// a bare number resolves to the smallest datatype present for
@@ -2431,7 +2541,8 @@ impl McpServer {
     /// `{net, error}` capped at 64, `revision` is the new store
     /// revision, and `shapesAdded` counts the shapes appended to the
     /// top cell. The option-resolution source (explicit, workspace,
-    /// or default) adds no output keys.
+    /// or default) and the attached-technology refinement add no
+    /// output keys.
     pub(crate) fn layout_route_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let layout_name = match required_string(arguments, "layout") {
             Ok(name) => name,
@@ -2518,6 +2629,16 @@ impl McpServer {
                 Ok(options) => options,
                 Err(message) => return error_response(id, -32001, &message),
             };
+        // Attached-technology refinement, loaded once per call after
+        // option resolution succeeds (see
+        // `attached_layout_route_library` for the ordering): absent
+        // attachment is `None` and routes exactly as before; a
+        // malformed attachment or an attached-but-deleted technology
+        // is a named `-32001` here, before anything is routed.
+        let attached_library = match attached_layout_route_library(active) {
+            Ok(library) => library,
+            Err(message) => return error_response(id, -32001, &message),
+        };
         match execute_layout_route(
             active,
             &layout_name,
@@ -2525,6 +2646,7 @@ impl McpServer {
             net.as_deref(),
             &options,
             layer,
+            attached_library.as_ref(),
         ) {
             Ok(summary) => tool_result(id, &summary),
             Err(message) => error_response(id, -32001, &message),
@@ -2556,7 +2678,7 @@ mod tests {
 
         // One layer: legacy options (empty layers/vias, zero via cost).
         let single = vec![layer(1, PreferredDirection::Horizontal)];
-        let built = layout_route_router_options((1, 0), &single, &options);
+        let built = layout_route_router_options((1, 0), &single, &options, &[]);
         assert!(built.layers.is_empty(), "legacy single-layer stack");
         assert_eq!(built.vias, Vec::<ViaSpec>::new());
         assert_eq!(built.via_cost, 0, "typed via cost ignored on one layer");
@@ -2568,7 +2690,7 @@ mod tests {
             layer(10, PreferredDirection::Horizontal),
             layer(11, PreferredDirection::Vertical),
         ];
-        let built = layout_route_router_options((10, 0), &two, &options);
+        let built = layout_route_router_options((10, 0), &two, &options, &[]);
         assert_eq!(built.layers, two);
         assert_eq!(
             built.vias,
@@ -2587,7 +2709,7 @@ mod tests {
             layer(11, PreferredDirection::Vertical),
             layer(12, PreferredDirection::Horizontal),
         ];
-        let built = layout_route_router_options((10, 0), &three, &options);
+        let built = layout_route_router_options((10, 0), &three, &options, &[]);
         assert_eq!(built.layers, three);
         assert_eq!(
             built.vias,
@@ -2615,7 +2737,7 @@ mod tests {
             layer(12, PreferredDirection::Horizontal),
             layer(13, PreferredDirection::Vertical),
         ];
-        let built = layout_route_router_options((10, 0), &four, &options);
+        let built = layout_route_router_options((10, 0), &four, &options, &[]);
         assert_eq!(built.layers, four);
         assert_eq!(
             built.vias,
@@ -2647,6 +2769,107 @@ mod tests {
             "typed values carried through"
         );
         assert_eq!(built.max_ripup_iterations, 3);
+    }
+
+    #[test]
+    fn layout_route_attached_lef_overrides_directions_and_via_sizes() {
+        // Interleaved CUT layers under the DEF-import numbering:
+        // metal1 (1,0), via1 (2,1), metal2 (3,2), via2 (4,3),
+        // metal3 (5,4). Directions are anti-alternation for a
+        // [(1,0), (3,2), (5,4)] stack (alternation H/V/H; LEF V/H
+        // for the first two, metal3 declares no direction and so
+        // keeps the alternation). VIA12's CUT rect is 0.10 um at
+        // 1000 DBU/um = 100 DBU; no via covers metal2-metal3, so
+        // that pair keeps the synthesized (typed-width) size.
+        let library = parse_lef(
+            "UNITS\n DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n TYPE ROUTING ;\n DIRECTION VERTICAL ;\n WIDTH 0.20 ;\n SPACING 0.40 ;\nEND metal1\n\
+             LAYER via1\n TYPE CUT ;\n WIDTH 0.10 ;\nEND via1\n\
+             LAYER metal2\n TYPE ROUTING ;\n DIRECTION HORIZONTAL ;\n WIDTH 0.20 ;\n SPACING 0.40 ;\nEND metal2\n\
+             LAYER via2\n TYPE CUT ;\n WIDTH 0.10 ;\nEND via2\n\
+             LAYER metal3\n TYPE ROUTING ;\n WIDTH 0.20 ;\nEND metal3\n\
+             VIA VIA12\n\
+              LAYER metal1 ;\n RECT -0.10 -0.10 0.10 0.10 ;\n\
+              LAYER via1 ;\n RECT -0.05 -0.05 0.05 0.05 ;\n\
+              LAYER metal2 ;\n RECT -0.10 -0.10 0.10 0.10 ;\n\
+             END VIA12\n",
+        )
+        .expect("attached LEF fixture parses");
+        let mut stack = vec![
+            RoutingLayer {
+                layer: 1,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 3,
+                datatype: 2,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+            RoutingLayer {
+                layer: 5,
+                datatype: 4,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+        ];
+        let via_sizes = layout_route_apply_attached_overrides(&mut stack, Some(&library));
+        assert_eq!(
+            stack
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![
+                PreferredDirection::Vertical,
+                PreferredDirection::Horizontal,
+                PreferredDirection::Horizontal,
+            ],
+            "LEF directions replace the alternation incl. stack[0]; \
+             the directionless metal3 keeps its alternation entry"
+        );
+        assert_eq!(via_sizes, vec![Some(100), None]);
+
+        let options = LayoutRouteOptions {
+            width: 40,
+            clearance: 30,
+            grid: 25,
+            via_cost: 7,
+            ripup_iterations: 3,
+        };
+        let built = layout_route_router_options((1, 0), &stack, &options, &via_sizes);
+        assert_eq!(built.layers, stack, "membership/order/cap unchanged");
+        assert_eq!(
+            built.vias,
+            vec![
+                ViaSpec {
+                    from_layer: 1,
+                    to_layer: 3,
+                    size: 100,
+                    spacing: 30,
+                },
+                ViaSpec {
+                    from_layer: 3,
+                    to_layer: 5,
+                    size: 40,
+                    spacing: 30,
+                },
+            ],
+            "the LEF CUT size replaces the typed width for the first \
+             pair while spacing stays the typed clearance on both pairs"
+        );
+
+        // No attached library: the stack is untouched and every via
+        // keeps its synthesized size (the legacy path).
+        let mut legacy = stack.clone();
+        for entry in &mut legacy {
+            entry.preferred_direction = PreferredDirection::Horizontal;
+        }
+        let sizes = layout_route_apply_attached_overrides(&mut legacy, None);
+        assert!(sizes.is_empty());
+        assert!(
+            legacy
+                .iter()
+                .all(|entry| entry.preferred_direction == PreferredDirection::Horizontal)
+        );
     }
 
     #[test]
@@ -3040,8 +3263,9 @@ mod tests {
             via_cost: ROUTE_DEFAULT_VIA_COST,
             ripup_iterations: ROUTE_DEFAULT_RIPUP_ITERATIONS,
         };
-        let summary = execute_layout_route(&root, "route", "probe", Some("out"), &options, None)
-            .expect("route whose pads sit at depth 12");
+        let summary =
+            execute_layout_route(&root, "route", "probe", Some("out"), &options, None, None)
+                .expect("route whose pads sit at depth 12");
         assert!(
             summary.contains("\"routed\":[\"out\"]"),
             "net buried at depth 12 (past the old bound of 8) routes: {summary}"

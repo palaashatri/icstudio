@@ -3107,3 +3107,494 @@ fn layout_route_malformed_workspace_options_fail_even_when_all_args_explicit() {
     assert_eq!(revision, 1, "nothing routed or written");
     assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
 }
+
+// --- `layout.route` attached-technology LEF refinement --------------------
+//
+// Opt-in is attachment presence: after the active-project check and
+// the existing option resolution (explicit > workspace
+// `routerOptions` > defaults), the workspace session's
+// `attachedTechnology` is loaded once and its LEF preferred
+// directions / CUT via sizes refine the derived stack. No
+// attachment routes exactly as before (the tests above, unmodified).
+
+/// Attached LEF fixture for routing: interleaved CUT layers under
+/// the DEF-import numbering (metal1 `(1,0)`, via1 `(2,1)`, metal2
+/// `(3,2)`, via2 `(4,3)`, metal3 `(5,4)`), anti-alternation
+/// directions for a `[(1,0), (3,2), ...]` stack (alternation would
+/// be Horizontal/Vertical; the LEF says Vertical/Horizontal), and a
+/// `VIA12` whose CUT rect is 0.10 um square, i.e. a 100-DBU via at
+/// 1000 DBU/um — distinct from every typed width used below. The
+/// LEF `SPACING` values are deliberately unlike the typed
+/// clearances: spacing is never derived from LEF.
+const ATTACHED_ROUTE_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.20 ;
+  SPACING 0.40 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.10 ;
+  SPACING 0.40 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.20 ;
+  SPACING 0.40 ;
+END metal2
+LAYER via2
+  TYPE CUT ;
+  WIDTH 0.10 ;
+END via2
+LAYER metal3
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal3
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+/// The CUT-derived via size of `ATTACHED_ROUTE_LEF` in DBU.
+const ATTACHED_ROUTE_VIA_SIZE_DBU: i64 = 100;
+
+/// Stores `ATTACHED_ROUTE_LEF` as technology `routetech` (without
+/// attaching it; callers record the attachment themselves).
+fn store_route_technology(root: &std::path::Path) {
+    TechnologyStore::save_new(root, "routetech", &parse_lef(ATTACHED_ROUTE_LEF).unwrap()).unwrap();
+}
+
+/// A two-pad `out` layout on DEF-convention pairs: pads on
+/// `pad_pair` in LEAF (instance `out`), any `top_extra` shapes plus
+/// one far-away dummy shape on `other_pair` in TOP, so the routing
+/// stack is exactly `[pad_pair, other_pair]` (the dummy only makes
+/// the pair present; it is far from every route below).
+fn route_pair_layout(
+    pad_pair: (u16, u16),
+    other_pair: (u16, u16),
+    pads: Vec<Rect>,
+    top_extra: Vec<LayoutShape>,
+) -> Layout {
+    let leaf = LayoutCell {
+        name: "LEAF".to_string(),
+        shapes: pads
+            .into_iter()
+            .map(|rect| rect_shape(pad_pair.0, pad_pair.1, rect))
+            .collect(),
+        instances: Vec::new(),
+    };
+    let mut top_shapes = top_extra;
+    top_shapes.push(rect_shape(
+        other_pair.0,
+        other_pair.1,
+        Rect::new(2000, 2000, 2100, 2100).unwrap(),
+    ));
+    let top = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: top_shapes,
+        instances: vec![Instance {
+            name: "out".to_string(),
+            cell: "LEAF".to_string(),
+            origin: (0, 0),
+            transform: Transform::R0,
+        }],
+    };
+    Layout {
+        name: "route".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: [("LEAF".to_string(), leaf), ("TOP".to_string(), top)]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// One committed wire run: its `(layer, datatype)` pair, its path
+/// points, and its width.
+type CommittedWire = ((u16, u16), Vec<(i64, i64)>, i64);
+
+/// The shapes committed to TOP from index `from`: the wire paths
+/// and the square extents of via rectangles, read back through the
+/// layout store.
+fn route_committed(
+    root: &std::path::Path,
+    layout_name: &str,
+    from: usize,
+) -> (Vec<CommittedWire>, Vec<i64>) {
+    let (on_disk, _) = LayoutStore::open(root, layout_name).unwrap();
+    let mut wires = Vec::new();
+    let mut via_extents = Vec::new();
+    for shape in &on_disk.cells["TOP"].shapes[from..] {
+        match &shape.geometry {
+            Geometry::Path { points, width } => {
+                wires.push(((shape.layer, shape.datatype), points.clone(), *width));
+            }
+            Geometry::Rectangle(rect) => {
+                assert_eq!(
+                    rect.max_x - rect.min_x,
+                    rect.max_y - rect.min_y,
+                    "via shapes are squares: {shape:?}"
+                );
+                via_extents.push(rect.max_x - rect.min_x);
+            }
+            other => panic!("unexpected committed shape geometry: {other:?}"),
+        }
+    }
+    (wires, via_extents)
+}
+
+#[test]
+fn layout_route_attached_lef_via_size_replaces_typed_width() {
+    // Pads on (1,0) either side of a (1,0) wall; the straight run
+    // needs a detour on (1,0) but a cheap via to (3,2) (viaCost 0
+    // from the workspace `routerOptions` in the same session file
+    // that records the attachment — width 40 there is the typed
+    // width the LEF CUT size must replace, while its clearance 20
+    // stays the via spacing; the spacing rule itself is asserted
+    // on the built `ViaSpec`s in the `icstudio-mcp` unit test
+    // `layout_route_attached_lef_overrides_directions_and_via_sizes`).
+    let layout = route_pair_layout(
+        (1, 0),
+        (3, 2),
+        vec![
+            Rect::new(0, 0, 100, 100).unwrap(),
+            Rect::new(400, 0, 500, 100).unwrap(),
+        ],
+        vec![rect_shape(1, 0, Rect::new(200, -100, 300, 200).unwrap())],
+    );
+    let root = layout_route_project(&layout, &route_single_schematic());
+    store_route_technology(&root);
+    write_workspace_session(
+        &root,
+        "{\"routerOptions\":{\"width\":40,\"clearance\":20,\"grid\":50,\"viaCost\":0,\"maxRipupIterations\":0},\"attachedTechnology\":\"routetech\"}",
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            310,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\"}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    assert!(
+        reported.get("attached").is_none() && reported.get("technology").is_none(),
+        "no provenance member is added to the output: {reported:?}"
+    );
+    // TOP originally held the wall plus the dummy (3,2) shape.
+    let (wires, via_extents) = route_committed(&root, "route", 2);
+    assert!(
+        !via_extents.is_empty(),
+        "the wall detour goes through a via: {wires:?}"
+    );
+    assert!(
+        via_extents
+            .iter()
+            .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "via rectangle extent is the LEF CUT size 100, not the typed \
+         width 40: {via_extents:?} in {wires:?}"
+    );
+    assert!(
+        wires.iter().all(|(_, _, width)| *width == 40),
+        "the workspace typed width still draws the wires: {wires:?}"
+    );
+    assert!(
+        wires.iter().any(|(pair, _, _)| *pair == (3, 2)),
+        "the route crosses on the second stack layer: {wires:?}"
+    );
+}
+
+#[test]
+fn layout_route_attached_lef_directions_flip_segment_layers() {
+    // Diagonal pads (50,50) -> (450,450) with viaCost 0: the
+    // cheapest route splits the Manhattan run across the two stack
+    // layers so each axis runs on the layer preferring it (every
+    // step against a preference costs +1, and a split saves one
+    // penalty per step on its axis). Legacy alternation (H on
+    // (1,0), V on (3,2)) puts horizontal runs on (1,0) and vertical
+    // runs on (3,2); the attached LEF (V on metal1/(1,0), H on
+    // metal2/(3,2)) flips both. The split points themselves are
+    // tie-broken, so only the layer-by-orientation dominance (and
+    // the via size) is asserted.
+    let run = |attached: bool| {
+        let layout = route_pair_layout(
+            (1, 0),
+            (3, 2),
+            vec![
+                Rect::new(0, 0, 100, 100).unwrap(),
+                Rect::new(400, 400, 500, 500).unwrap(),
+            ],
+            Vec::new(),
+        );
+        let root = layout_route_project(&layout, &route_single_schematic());
+        if attached {
+            store_route_technology(&root);
+            attach_technology(&root, "routetech");
+        }
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                311,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "attached={attached}: {reported:?}"
+        );
+        // TOP originally held only the dummy (3,2) shape.
+        route_committed(&root, "route", 1)
+    };
+    for attached in [false, true] {
+        let (wires, via_extents) = run(attached);
+        let horizontal_layers: Vec<(u16, u16)> = wires
+            .iter()
+            .filter(|(_, points, _)| points[0].1 == points[1].1 && points[0].0 != points[1].0)
+            .map(|(pair, _, _)| *pair)
+            .collect();
+        let vertical_layers: Vec<(u16, u16)> = wires
+            .iter()
+            .filter(|(_, points, _)| points[0].0 == points[1].0 && points[0].1 != points[1].1)
+            .map(|(pair, _, _)| *pair)
+            .collect();
+        assert!(
+            !horizontal_layers.is_empty() && !vertical_layers.is_empty(),
+            "attached={attached}: both axes are routed: {wires:?}"
+        );
+        let (expected_horizontal, expected_vertical) = if attached {
+            ((3, 2), (1, 0))
+        } else {
+            ((1, 0), (3, 2))
+        };
+        assert!(
+            horizontal_layers
+                .iter()
+                .all(|pair| *pair == expected_horizontal),
+            "attached={attached}: every horizontal run on {expected_horizontal:?}: {wires:?}"
+        );
+        assert!(
+            vertical_layers
+                .iter()
+                .all(|pair| *pair == expected_vertical),
+            "attached={attached}: every vertical run on {expected_vertical:?}: {wires:?}"
+        );
+        assert!(
+            !via_extents.is_empty()
+                && via_extents.iter().all(|extent| {
+                    *extent
+                        == if attached {
+                            ATTACHED_ROUTE_VIA_SIZE_DBU
+                        } else {
+                            20
+                        }
+                }),
+            "attached={attached}: via extents follow the LEF CUT size \
+             only when attached (else the typed width 20): {via_extents:?}"
+        );
+    }
+}
+
+#[test]
+fn layout_route_attached_lef_foreign_pairs_route_identically() {
+    // Foreign pairs (68,20)/(69,20) map to no included LEF layer,
+    // so every override is `None` and the attached run must be
+    // identical to the unattached run — summary and stored layout.
+    let run = |attached: bool| {
+        let layout = route_pair_layout(
+            (68, 20),
+            (69, 20),
+            vec![
+                Rect::new(0, 0, 100, 100).unwrap(),
+                Rect::new(400, 0, 500, 100).unwrap(),
+            ],
+            vec![rect_shape(68, 20, Rect::new(200, -100, 300, 200).unwrap())],
+        );
+        let root = layout_route_project(&layout, &route_single_schematic());
+        if attached {
+            store_route_technology(&root);
+            attach_technology(&root, "routetech");
+        }
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                312,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"68/20\",\"viaCost\":0}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+        (reported, on_disk, revision)
+    };
+    let (legacy_summary, legacy_layout, legacy_revision) = run(false);
+    let (attached_summary, attached_layout, attached_revision) = run(true);
+    assert_eq!(legacy_revision, 2, "the foreign route commits one revision");
+    assert_eq!(attached_summary, legacy_summary);
+    assert_eq!(attached_layout, legacy_layout);
+    assert_eq!(attached_revision, legacy_revision);
+    assert!(
+        attached_layout.cells["TOP"]
+            .shapes
+            .iter()
+            .any(|shape| shape.layer == 69),
+        "the (identical) route really uses the second foreign layer: {:?}",
+        attached_layout.cells["TOP"].shapes
+    );
+}
+
+#[test]
+fn layout_route_attached_but_deleted_and_malformed_attachment_route_nothing() {
+    // Attached-but-deleted: the store's named error, `-32001`,
+    // revision unchanged (the `layout.import` DEF precedent).
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    attach_technology(&root, "ghost");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            313,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(error_message(&responses[0]), "unknown technology 'ghost'");
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for a deleted attachment");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+
+    // Present-but-malformed `attachedTechnology`: the shared
+    // extraction's named `-32001` wordings, nothing routed. The
+    // non-JSON / non-object shapes fail in the earlier
+    // `routerOptions` resolution with the same wordings.
+    for (index, (contents, expected)) in [
+        (
+            "{\"attachedTechnology\":7}",
+            "attachedTechnology is not a string",
+        ),
+        ("{ broken", "invalid workspace JSON"),
+        ("[1, 2]", "workspace is not an object"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+        write_workspace_session(&root, contents);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                314 + index as u64,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32001,
+            "case {index}: {responses:?}"
+        );
+        assert!(
+            error_message(&responses[0]).contains(expected),
+            "case {index}: expected '{expected}' in: {}",
+            error_message(&responses[0])
+        );
+        let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+        assert_eq!(revision, 1, "case {index}: nothing routed or written");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "case {index}");
+    }
+
+    // Ordering: the attachment loads only after option resolution,
+    // so a malformed `routerOptions` still fails first even when
+    // the attachment is also deleted.
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    write_workspace_session(
+        &root,
+        "{\"routerOptions\":7,\"attachedTechnology\":\"ghost\"}",
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            317,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("routerOptions is not an object"),
+        "routerOptions validation takes precedence: {}",
+        error_message(&responses[0])
+    );
+    let (_, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed or written");
+}
+
+#[test]
+fn layout_route_attached_lef_batch_uses_lef_via_size() {
+    // Batch spot-check: the library loaded once for the call
+    // refines every net's routing, so the batch's via rectangles
+    // carry the LEF CUT-derived size.
+    let mut layout = route_all_layout();
+    layout
+        .cells
+        .get_mut("TOP")
+        .expect("top cell")
+        .shapes
+        .push(rect_shape(3, 2, Rect::new(2000, 2000, 2100, 2100).unwrap()));
+    let root = layout_route_project(&layout, &route_all_schematic());
+    store_route_technology(&root);
+    attach_technology(&root, "routetech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            318,
+            "layout.route",
+            "{\"layout\":\"routeall\",\"schematic\":\"routeall\",\"all\":true,\"viaCost\":0,\"layer\":\"1/0\"}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["aaa", "bbb"],
+        "{reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    // TOP originally held the four walls plus the (3,2) dummy.
+    let (wires, via_extents) = route_committed(&root, "routeall", 5);
+    assert!(
+        !via_extents.is_empty(),
+        "the batch routes through vias: {wires:?}"
+    );
+    assert!(
+        via_extents
+            .iter()
+            .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "batch via rectangles carry the LEF CUT size 100: {via_extents:?}"
+    );
+}
