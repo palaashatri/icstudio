@@ -74,6 +74,7 @@ Commands:\n\
 \x20 schematic create --path PATH --name NAME [--port P ...]\n\
 \x20 schematic import --path PATH --input FILE --format cdl|spectre\n\
 \x20 schematic export --path PATH --name NAME --output FILE --format cdl|spectre\n\
+\x20 symbol generate --path PATH --schematic NAME [--overwrite] [--dry-run]\n\
 \x20 layout list --path PATH\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
@@ -319,6 +320,7 @@ fn execute(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
         "lvs" => lvs_command(&root, &mut args, out),
         "pex" => pex_command(&root, &mut args, out),
         "schematic" => schematic_command(&root, &mut args, out),
+        "symbol" => symbol_command(&root, &mut args, out),
         "layout" => layout_command(&root, &mut args, out),
         "lef" => lef_command(&root, &mut args, out),
         "technology" => technology_command(&root, &mut args, out),
@@ -6480,6 +6482,140 @@ fn schematic_command(
     }
 }
 
+/// `symbol generate --path PATH --schematic NAME [--overwrite] [--dry-run]`.
+///
+/// Loads the stored schematic through [`open_stored_schematic`] (the same
+/// named `unknown schematic '<name>'; available: ...` failure as
+/// `schematic show`, with nothing written), generates its symbol with
+/// [`icstudio_schematic::generate_symbol`] (its errors -- a zero-port
+/// schematic, a schematic validation failure, the pin limit -- surface
+/// verbatim and nothing is written, in dry-run mode too), and stores the
+/// result through [`icstudio_schematic::SymbolStore`].
+///
+/// Collision (non-dry-run): when the symbol store already contains the
+/// generated name (the schematic's name) and `--overwrite` is absent, the
+/// refusal is exactly `symbol '<name>' already exists; available: ...`,
+/// mirroring the `schematic create` / `layout create` wording and the
+/// bounded available list, and nothing is written. With `--overwrite`,
+/// the current symbol is opened and the generated symbol is saved with
+/// its revision as the expected revision, so a concurrent writer surfaces
+/// the store's `revision conflict: expected N, current M` verbatim. A new
+/// symbol is saved against expected revision 0, so the store assigns
+/// revision 1. This is artifact-only: it writes only
+/// `<path>/.icstudio/symbols/<name>.icsym` and creates no view link (or
+/// any other project record); linking remains `project link-view`'s job.
+///
+/// `--dry-run` is a preview only: it ignores the collision refusal above
+/// entirely (an existing symbol, with or without `--overwrite`, never
+/// refuses a dry run) and writes nothing. It prints the raw serialized
+/// `.icsym` text only -- no JSON -- exactly as
+/// [`icstudio_schematic::SymbolCodec::serialize`] renders it (which
+/// always ends in LF, so the text is written with `write!`, never
+/// `writeln!`, mirroring the store bytes exactly). The preview carries
+/// the revision a save would assign -- 1 for a fresh symbol, the current
+/// revision + 1 when one is already stored -- so the dry-run text is
+/// byte-identical to the file a real generate (fresh, or `--overwrite`
+/// over the existing symbol) writes. Computing that revision reads the
+/// existing symbol when there is one, so a corrupt stored symbol is the
+/// store's named failure even in dry-run.
+///
+/// Success (non-dry-run) prints one JSON line
+/// `{"name":...,"revision":N,"pins":[{"name":...,"direction":...},...]}`
+/// for the saved symbol, pins in generated (schematic port declaration)
+/// order with every pin listed -- the core bounds the count (at most
+/// [`icstudio_schematic::MAX_PINS`]), so no summary truncation applies.
+/// Each `direction` is the pin direction's lowercase text form
+/// (`PinDirection::text`: `input`, `output`, `bidirectional`, `passive`,
+/// `power`), the same forms the symbol codec persists; `schematic show`
+/// carries no direction JSON to mirror (its `ports` are bare names).
+fn symbol_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("symbol requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("symbol requires --path"))?;
+    match subcommand.as_str() {
+        "generate" => symbol_generate_command(&path, args, out),
+        other => Err(usage(format!("unknown symbol command '{other}'"))),
+    }
+}
+
+/// The `symbol generate` arm; see [`symbol_command`] for the full
+/// refuse / overwrite / dry-run contract.
+fn symbol_generate_command(
+    path: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let schematic_name = take_option(args, "--schematic")?
+        .ok_or_else(|| usage("symbol generate requires --schematic"))?;
+    let overwrite = take_flag(args, "--overwrite");
+    let dry_run = take_flag(args, "--dry-run");
+    require_empty(args)?;
+    let schematic = open_stored_schematic(path, &schematic_name)?;
+    let generated = icstudio_schematic::generate_symbol(&schematic)?;
+    let available = icstudio_schematic::SymbolStore::list(path)?;
+    let exists = available.iter().any(|name| name == generated.name());
+    if dry_run {
+        let current_revision = if exists {
+            icstudio_schematic::SymbolStore::open(path, generated.name())?.revision()
+        } else {
+            0
+        };
+        let next_revision = current_revision.checked_add(1).ok_or_else(|| {
+            CliError::Failure(format!("symbol '{}' revision overflow", generated.name()))
+        })?;
+        let preview = generated.clone().with_revision(next_revision);
+        let text = icstudio_schematic::SymbolCodec::serialize(&preview)?;
+        write!(out, "{text}")?;
+        return Ok(());
+    }
+    if exists && !overwrite {
+        return Err(CliError::Failure(format!(
+            "symbol '{}' already exists; available: {}",
+            generated.name(),
+            bounded_names(&available)
+        )));
+    }
+    let expected_revision = if exists {
+        icstudio_schematic::SymbolStore::open(path, generated.name())?.revision()
+    } else {
+        0
+    };
+    let saved = icstudio_schematic::SymbolStore::save(path, expected_revision, &generated)?;
+    writeln!(out, "{}", symbol_generate_json(&saved))?;
+    Ok(())
+}
+
+/// Compact success JSON for `symbol generate`: the saved symbol's `name`
+/// and `revision` plus every pin's `name` and lowercase `direction` text,
+/// in pin order. See [`symbol_command`] for why no summary bound applies.
+fn symbol_generate_json(symbol: &icstudio_schematic::Symbol) -> String {
+    let pins = symbol
+        .pins()
+        .iter()
+        .map(|pin| {
+            format!(
+                "{{\"name\":{},\"direction\":{}}}",
+                json_string(pin.name()),
+                json_string(pin.direction().text())
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"revision\":{},\"pins\":[{}]}}",
+        json_string(symbol.name()),
+        symbol.revision(),
+        pins.join(",")
+    )
+}
+
 /// Netlist interchange format selected by `--format` for
 /// `schematic import` (the CDL/Spectre subsets of `icstudio-netlist`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12239,6 +12375,7 @@ mod tests {
             "lvs",
             "pex",
             "schematic",
+            "symbol",
             "layout",
             "lef",
             "technology",
@@ -12282,6 +12419,7 @@ mod tests {
             "schematic create --path PATH --name NAME [--port P ...]",
             "schematic import --path PATH --input FILE --format cdl|spectre",
             "schematic export --path PATH --name NAME --output FILE --format cdl|spectre",
+            "symbol generate --path PATH --schematic NAME [--overwrite] [--dry-run]",
             "layout list --path PATH",
             "layout show --path PATH --name NAME",
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
