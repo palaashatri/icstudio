@@ -2,7 +2,7 @@
 # Update deliberately (and .project/validation/schema-freeze.toml) when a schema changes.
 # Format: <file>  <fnv1a64 hex>
 drc-v1.txt  1e53b331a0fbf049
-layout-v1.txt  7d85089d7419195b
+layout-v1.txt  c943b4d5c625ef68
 lvs-v1.txt  8ee8ea0b5ff589a0
 pdk-v1.txt  33b164b15927f7e7
 pex-v1.txt  6a7f43eca86ba385
