@@ -35,6 +35,7 @@ use icstudio_spice::{
     load_circuit, mosfet_model, parse_spice_value, parse_verilog_a, pss_endpoint_node_voltage,
     run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
+    tran_endpoint_node_voltage,
 };
 
 use crate::{McpServer, error_response, success};
@@ -1624,18 +1625,25 @@ impl McpServer {
     /// (driven wording first), the DC quad is all-or-none naming the
     /// first present and first missing key, `dcStart`/`dcStop` are
     /// finite signed numbers, and `dcStep` is finite and positive
-    /// with `dcStop >= dcStart` and at most 10000 sweep points.
+    /// with `dcStop >= dcStart` and at most 10000 sweep points, any
+    /// PSS/HB/DC key together with any Tran key is `-32602` mutually
+    /// exclusive naming both modes (driven wording first), the Tran
+    /// pair is paired (exactly one present refused naming the missing
+    /// partner), `tranStop`/`tranStep` are finite positive numbers of
+    /// seconds, and the step count `round(tranStop/tranStep)` is in
+    /// the core transient range 1 to 10000000.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`], for HB
-    /// [`hb_endpoint_node_voltage`], or for DC
-    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// [`hb_endpoint_node_voltage`], for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
+    /// Tran [`tran_endpoint_node_voltage`] (the final time sample)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs and the DC quad), every run is the
+    /// Absent (all three pairs, the DC quad, and the Tran pair), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -2237,18 +2245,25 @@ impl McpServer {
     /// (driven wording first), the DC quad is all-or-none naming the
     /// first present and first missing key, `dcStart`/`dcStop` are
     /// finite signed numbers, and `dcStep` is finite and positive
-    /// with `dcStop >= dcStart` and at most 10000 sweep points.
+    /// with `dcStop >= dcStart` and at most 10000 sweep points, any
+    /// PSS/HB/DC key together with any Tran key is `-32602` mutually
+    /// exclusive naming both modes (driven wording first), the Tran
+    /// pair is paired (exactly one present refused naming the missing
+    /// partner), `tranStop`/`tranStep` are finite positive numbers of
+    /// seconds, and the step count `round(tranStop/tranStep)` is in
+    /// the core transient range 1 to 10000000.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`], for HB
-    /// [`hb_endpoint_node_voltage`], or for DC
-    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// [`hb_endpoint_node_voltage`], for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
+    /// Tran [`tran_endpoint_node_voltage`] (the final time sample)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs and the DC quad), every run is the
+    /// Absent (all three pairs, the DC quad, and the Tran pair), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -2831,18 +2846,25 @@ impl McpServer {
     /// (driven wording first), the DC quad is all-or-none naming the
     /// first present and first missing key, `dcStart`/`dcStop` are
     /// finite signed numbers, and `dcStep` is finite and positive
-    /// with `dcStop >= dcStart` and at most 10000 sweep points.
+    /// with `dcStop >= dcStart` and at most 10000 sweep points, any
+    /// PSS/HB/DC key together with any Tran key is `-32602` mutually
+    /// exclusive naming both modes (driven wording first), the Tran
+    /// pair is paired (exactly one present refused naming the missing
+    /// partner), `tranStop`/`tranStep` are finite positive numbers of
+    /// seconds, and the step count `round(tranStop/tranStep)` is in
+    /// the core transient range 1 to 10000000.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`], for HB
-    /// [`hb_endpoint_node_voltage`], or for DC
-    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// [`hb_endpoint_node_voltage`], for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
+    /// Tran [`tran_endpoint_node_voltage`] (the final time sample)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs and the DC quad), every run is the
+    /// Absent (all three pairs, the DC quad, and the Tran pair), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -3445,18 +3467,25 @@ impl McpServer {
     /// (driven wording first), the DC quad is all-or-none naming the
     /// first present and first missing key, `dcStart`/`dcStop` are
     /// finite signed numbers, and `dcStep` is finite and positive
-    /// with `dcStop >= dcStart` and at most 10000 sweep points.
+    /// with `dcStop >= dcStart` and at most 10000 sweep points, any
+    /// PSS/HB/DC key together with any Tran key is `-32602` mutually
+    /// exclusive naming both modes (driven wording first), the Tran
+    /// pair is paired (exactly one present refused naming the missing
+    /// partner), `tranStop`/`tranStep` are finite positive numbers of
+    /// seconds, and the step count `round(tranStop/tranStep)` is in
+    /// the core transient range 1 to 10000000.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`], for HB
-    /// [`hb_endpoint_node_voltage`], or for DC
-    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// [`hb_endpoint_node_voltage`], for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
+    /// Tran [`tran_endpoint_node_voltage`] (the final time sample)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs and the DC quad), every run is the
+    /// Absent (all three pairs, the DC quad, and the Tran pair), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -4101,18 +4130,25 @@ impl McpServer {
     /// (driven wording first), the DC quad is all-or-none naming the
     /// first present and first missing key, `dcStart`/`dcStop` are
     /// finite signed numbers, and `dcStep` is finite and positive
-    /// with `dcStop >= dcStart` and at most 10000 sweep points.
+    /// with `dcStop >= dcStart` and at most 10000 sweep points, any
+    /// PSS/HB/DC key together with any Tran key is `-32602` mutually
+    /// exclusive naming both modes (driven wording first), the Tran
+    /// pair is paired (exactly one present refused naming the missing
+    /// partner), `tranStop`/`tranStep` are finite positive numbers of
+    /// seconds, and the step count `round(tranStop/tranStep)` is in
+    /// the core transient range 1 to 10000000.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`], for HB
-    /// [`hb_endpoint_node_voltage`], or for DC
-    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// [`hb_endpoint_node_voltage`], for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
+    /// Tran [`tran_endpoint_node_voltage`] (the final time sample)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs and the DC quad), every run is the
+    /// Absent (all three pairs, the DC quad, and the Tran pair), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -6606,6 +6642,40 @@ pub(crate) const EXPERIMENT_HB_DC_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'dcSource
     mutually exclusive; hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be \
     given together";
 
+/// The driven-PSS/Tran-pair both-pairs refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's Tran-pair check
+/// (`experiment_validate_optional_tran_pair` in `icstudio-project`):
+/// the driven pair and the Tran pair are mutually exclusive, naming
+/// both pairs (driven wording first).
+pub(crate) const EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'tranStop' are \
+    mutually exclusive; pssPeriod/pssTimeStep and tranStop/tranStep must not be \
+    given together";
+
+/// The autonomous-PSS/Tran-pair both-pairs refusal, verbatim from the
+/// project validator's Tran-pair check (the autonomous analog of
+/// [`EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION`]): the autonomous pair and
+/// the Tran pair are mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'tranStop' \
+    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and tranStop/tranStep must not be \
+    given together";
+
+/// The HB/Tran-pair both-pairs refusal, verbatim from the project
+/// validator's Tran-pair check (the HB analog of
+/// [`EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION`]): the HB pair and the
+/// Tran pair are mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'tranStop' are \
+    mutually exclusive; hbPeriod/hbHarmonics and tranStop/tranStep must not be \
+    given together";
+
+/// The DC-quad/Tran-pair both-pairs refusal, verbatim from the
+/// project validator's Tran-pair check (the DC analog of
+/// [`EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION`]): the DC quad and the
+/// Tran pair are mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION: &str = "'dcSource'/'tranStop' are \
+    mutually exclusive; dcSource/dcStart/dcStop/dcStep and tranStop/tranStep must not be \
+    given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -6650,9 +6720,11 @@ fn pss_autonomous_steps_per_period(
 /// pair (`pssAutoPeriod`/`pssAutoTimeStep`, an initial period guess
 /// plus a step divisor whose count is derived once at validation), the
 /// harmonic-balance pair (`hbPeriod`/`hbHarmonics`, a stimulus
-/// period plus a retained harmonic count), or the DC-sweep quad
+/// period plus a retained harmonic count), the DC-sweep quad
 /// (`dcSource`/`dcStart`/`dcStop`/`dcStep`, a named independent source
-/// swept from `dcStart` to `dcStop`). All four are mutually
+/// swept from `dcStart` to `dcStop`), or the transient pair
+/// (`tranStop`/`tranStep`, a fixed-step transient to `tranStop` in
+/// `tranStep` increments). All five are mutually
 /// exclusive by construction ([`optional_experiment_pss`] refuses any
 /// two together), so one enum value carries whichever is present.
 #[derive(Debug, Clone, PartialEq)]
@@ -6698,6 +6770,19 @@ enum ExperimentPss {
         /// Sweep increment (`dcStep`), finite and positive.
         step: f64,
     },
+    /// Transient: a fixed-step transient from 0 to `stop` seconds in
+    /// `step` increments (both finite and positive, with the step
+    /// count `round(stop / step)` inside the core transient range).
+    /// No source resolution is needed (the transient stamps every
+    /// source's waveform; cf. the DC source binding in
+    /// `bound_experiment_analysis`, which passes this analysis
+    /// through unchanged).
+    Tran {
+        /// Last simulated time in seconds (`tranStop`).
+        stop: f64,
+        /// Fixed step in seconds (`tranStep`), finite and positive.
+        step: f64,
+    },
 }
 
 /// Reads the paired optional periodic-measure arguments of the
@@ -6741,7 +6826,18 @@ enum ExperimentPss {
 /// `dcStep` finite and positive, with `dcStop >= dcStart` and the
 /// accumulation-and-clamp point count at most the core's 10000-point
 /// safety limit ([`dc_sweep_point_count_exceeds`]), mirroring the
-/// project validator's DC-quad check exactly. Callers validate this
+/// project validator's DC-quad check exactly. Finally the transient
+/// pair: any Tran key with any driven key (driven wording first),
+/// autonomous key, HB key, or DC key is refused naming both modes
+/// ([`EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION`] and analogs), before the
+/// Tran pair's own pairing; the pair is all-or-none (exactly one
+/// present refused naming the missing partner); then `tranStop` and
+/// `tranStep` as finite positive numbers
+/// ([`required_positive_finite_number`]), with the step count
+/// `round(tranStop / tranStep)` inside the core transient range
+/// (at least 1 and at most 10000000 steps, the `transient_waveforms`
+/// bound in `icstudio-spice`), mirroring the project validator's
+/// Tran-pair check exactly. Callers validate this
 /// before the active-project check, exactly like `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
     let driven = match (object.get("pssPeriod"), object.get("pssTimeStep")) {
@@ -6878,69 +6974,134 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     if dc_present && hb_values.is_some() {
         return Err(EXPERIMENT_HB_DC_MUTUAL_EXCLUSION.to_string());
     }
-    if !dc_present {
-        return Ok(hb_values.or(autonomous_values).or(driven_values));
-    }
-    // The all-or-none grouping, mirroring the project validator: the
-    // first present key requires the first missing key (in
-    // dcSource/dcStart/dcStop/dcStep order), before any DC value.
-    if dc_keys.iter().any(|(_, value)| value.is_none()) {
-        let present = dc_keys
-            .iter()
-            .find(|(_, value)| value.is_some())
-            .map(|(name, _)| *name)
-            .expect("a DC key is present");
-        let missing = dc_keys
-            .iter()
-            .find(|(_, value)| value.is_none())
-            .map(|(name, _)| *name)
-            .expect("a DC key is missing");
-        return Err(format!(
-            "'{present}' requires '{missing}'; dcSource, dcStart, dcStop and dcStep must be \
+    let mut dc_values: Option<ExperimentPss> = None;
+    if dc_present {
+        // The all-or-none grouping, mirroring the project validator: the
+        // first present key requires the first missing key (in
+        // dcSource/dcStart/dcStop/dcStep order), before any DC value.
+        if dc_keys.iter().any(|(_, value)| value.is_none()) {
+            let present = dc_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a DC key is present");
+            let missing = dc_keys
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a DC key is missing");
+            return Err(format!(
+                "'{present}' requires '{missing}'; dcSource, dcStart, dcStop and dcStep must be \
              given together"
-        ));
-    }
-    // All four present: `dcSource` as a non-empty string (the
-    // `optional_supply` precedent: wrong-typed, then empty), then the
-    // signed finite endpoints, then the finite positive step, then
-    // the progression and point-count bounds (the project validator's
-    // DC-quad value order).
-    let dc_source_value = object.get("dcSource").expect("all DC keys present");
-    let source = dc_source_value
-        .as_str()
-        .filter(|source| !source.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            if dc_source_value.as_str().is_some() {
-                "'dcSource' must be a non-empty string".to_string()
-            } else {
-                "'dcSource' must be a string".to_string()
-            }
-        })?;
-    let start = required_finite_number(object, "dcStart")?;
-    let stop = required_finite_number(object, "dcStop")?;
-    let step = required_finite_number(object, "dcStep")?;
-    if step <= 0.0 {
-        return Err(format!("'dcStep' must be positive, found '{step}'"));
-    }
-    if stop < start {
-        return Err(format!(
-            "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+            ));
+        }
+        // All four present: `dcSource` as a non-empty string (the
+        // `optional_supply` precedent: wrong-typed, then empty), then the
+        // signed finite endpoints, then the finite positive step, then
+        // the progression and point-count bounds (the project validator's
+        // DC-quad value order).
+        let dc_source_value = object.get("dcSource").expect("all DC keys present");
+        let source = dc_source_value
+            .as_str()
+            .filter(|source| !source.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                if dc_source_value.as_str().is_some() {
+                    "'dcSource' must be a non-empty string".to_string()
+                } else {
+                    "'dcSource' must be a string".to_string()
+                }
+            })?;
+        let start = required_finite_number(object, "dcStart")?;
+        let stop = required_finite_number(object, "dcStop")?;
+        let step = required_finite_number(object, "dcStep")?;
+        if step <= 0.0 {
+            return Err(format!("'dcStep' must be positive, found '{step}'"));
+        }
+        if stop < start {
+            return Err(format!(
+                "'dcStop' must be greater than or equal to 'dcStart' for a positive \
              'dcStep', found dcStart '{start}' and dcStop '{stop}'"
-        ));
-    }
-    if dc_sweep_point_count_exceeds(start, stop, step) {
-        return Err(format!(
-            "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, \
+            ));
+        }
+        if dc_sweep_point_count_exceeds(start, stop, step) {
+            return Err(format!(
+                "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, \
              found dcStart '{start}', dcStop '{stop}', dcStep '{step}'"
-        ));
+            ));
+        }
+        dc_values = Some(ExperimentPss::Dc {
+            source,
+            start,
+            stop,
+            step,
+        });
     }
-    Ok(Some(ExperimentPss::Dc {
-        source,
-        start,
-        stop,
-        step,
-    }))
+    // The Tran-pair mutual exclusions, mirroring the project
+    // validator's Tran-pair check (which runs immediately after the
+    // DC-quad check): any Tran key together with any key of a mode
+    // validated above is refused naming both modes, driven wording
+    // first, before the Tran pair's own pairing or values. A present
+    // prior mode that was invalid already refused above (its
+    // pairing/values stage), so validated-value presence here is
+    // exactly the prior mode's presence.
+    let tran_present = object.get("tranStop").is_some() || object.get("tranStep").is_some();
+    if tran_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION.to_string());
+    }
+    if tran_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION.to_string());
+    }
+    if tran_present && hb_values.is_some() {
+        return Err(EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION.to_string());
+    }
+    if tran_present && dc_values.is_some() {
+        return Err(EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION.to_string());
+    }
+    let tran = match (object.get("tranStop"), object.get("tranStep")) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err(
+                "'tranStep' requires 'tranStop'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (Some(_), Some(_)) => Some(()),
+    };
+    let tran_values = match tran {
+        Some(()) => {
+            let stop = required_positive_finite_number(object, "tranStop")?;
+            let step = required_positive_finite_number(object, "tranStep")?;
+            // The core-mirrored step-count bound: the fixed-step
+            // transient (`transient_waveforms` in `icstudio-spice`)
+            // derives `steps = round(stop_time / time_step)` and
+            // refuses 0 or more than 10000000 steps; mirror both
+            // here so a direct call refuses `-32602` before the
+            // active-project check exactly like the validator.
+            let steps = (stop / step).round();
+            if steps < 1.0 || steps > 10_000_000.0 {
+                return Err(format!(
+                    "'tranStop'/'tranStep' transient step count is out of range, \
+                     found tranStop '{stop}', tranStep '{step}'"
+                ));
+            }
+            Some(ExperimentPss::Tran { stop, step })
+        }
+        None => None,
+    };
+    Ok(tran_values
+        .or(dc_values)
+        .or(hb_values)
+        .or(autonomous_values)
+        .or(driven_values))
 }
 
 /// Whether the DC sweep from `start` to `stop` in positive `step`
@@ -6978,10 +7139,14 @@ fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
 /// over one stimulus `period` truncated to `harmonics` harmonics (the
 /// endpoint is at tau = T of the reconstruction grid), or a DC sweep
 /// of `source` from `start` to `stop` in `step` increments (the
-/// endpoint is the trace value at the final sweep sample). The DC
+/// endpoint is the trace value at the final sweep sample), or a
+/// fixed-step transient to `stop` seconds in `step` increments (the
+/// endpoint is the trace value at the final time sample, `tranStop`).
+/// The DC
 /// `source` here is the caller's schematic instance name; each
 /// evaluation resolves it to the flattened bound element name with
-/// [`bound_experiment_analysis`] before running.
+/// [`bound_experiment_analysis`] before running (the transient needs
+/// no resolution and passes through unchanged).
 /// Temperature/supply/verilog-A/package composition is unchanged by
 /// the switch (the same wrapper call arguments thread through either
 /// way).
@@ -7007,6 +7172,10 @@ fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
             start,
             stop,
             step,
+        },
+        Some(ExperimentPss::Tran { stop, step }) => Analysis::Tran {
+            time_step: step,
+            stop_time: stop,
         },
         None => Analysis::Op,
     }
@@ -7054,9 +7223,12 @@ fn bound_experiment_analysis<'a>(
 /// `,"dcSource":"<escaped>","dcStart":<number>,"dcStop":<number>,"dcStep":<number>`
 /// last, after the HB pair's position, with the source escaped by
 /// [`json_string`] (the supply-descriptor precedent) and the numbers
-/// in the shared history spelling. Callers apply this after
+/// in the shared history spelling; the Tran pair appends
+/// `,"tranStop":<number>,"tranStep":<number>` last, after the DC
+/// quad's position, with both numbers in the shared history spelling.
+/// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
-/// `supplySource`/`supplyVolts` when present (the three pairs and the
+/// `supplySource`/`supplyVolts` when present (the four pairs and the
 /// quad are mutually exclusive, so no caller ever appends two).
 fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>) -> String {
     match pss {
@@ -7112,6 +7284,17 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             ));
             extended
         }
+        Some(ExperimentPss::Tran { stop, step }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"tranStop\":{},\"tranStep\":{}}}",
+                experiment_history_number(*stop),
+                experiment_history_number(*step)
+            ));
+            extended
+        }
         None => descriptor,
     }
 }
@@ -7123,9 +7306,11 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
 /// endpoint voltage at tau = T via [`pss_endpoint_node_voltage`] for
 /// either PSS pair (for the autonomous pair T is the solved period the
 /// summary's PSS block carries), [`hb_endpoint_node_voltage`] for the
-/// HB pair (T is the period of the HB reconstruction grid), or
+/// HB pair (T is the period of the HB reconstruction grid),
 /// [`dc_endpoint_node_voltage`] for the DC quad (the trace value at
-/// the final DC sweep sample). Each helper's named runtime errors
+/// the final DC sweep sample), or [`tran_endpoint_node_voltage`] for
+/// the Tran pair (the trace value at the final time sample,
+/// `tranStop`). Each helper's named runtime errors
 /// surface verbatim, so each arm's existing
 /// per-slot/objective/whole-call failure routing carries them
 /// unchanged.
@@ -7136,6 +7321,10 @@ fn experiment_measure_voltage(
     pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Tran { .. }) => {
+            return tran_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Dc { .. }) => {
             return dc_endpoint_node_voltage(run_summary, measure)
                 .map_err(|error| error.message().to_string());

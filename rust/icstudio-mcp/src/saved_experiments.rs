@@ -27,9 +27,11 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    EXPERIMENT_HB_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_MUTUAL_EXCLUSION, json_string,
+    EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_HB_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_MUTUAL_EXCLUSION, EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION, json_string,
     optional_string, optional_usize, reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
@@ -479,7 +481,14 @@ impl McpServer {
     /// with either PSS pair and with the HB pair, refused by name at
     /// store open or at synthesis), so a saved DC-sweep run measures
     /// the endpoint (final sweep sample) voltage, persists, and
-    /// records history exactly like the direct DC call.
+    /// records history exactly like the direct DC call. A spec's
+    /// paired `tranStop`/`tranStep` likewise passes through in its
+    /// exact stored source text after the DC quad when present
+    /// (absent stays absent; mutually exclusive with either PSS
+    /// pair, with the HB pair, and with the DC quad, refused by name
+    /// at store open or at synthesis), so a saved transient run
+    /// measures the endpoint (final time sample) voltage, persists,
+    /// and records history exactly like the direct tran call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -736,7 +745,7 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The PSS/HB/DC fragment for a stored spec: when the driven pair is
+/// The PSS/HB/DC/Tran fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
 /// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
@@ -780,7 +789,22 @@ fn experiment_optional_device_package(
 /// the core's 10000 sweep points (the validator's wordings and
 /// accumulation-and-clamp count), synthesizing
 /// `,"dcSource":"<name>","dcStart":<exact text>,"dcStop":<exact
-/// text>,"dcStep":<exact text>` after the HB pair's position.
+/// text>,"dcStep":<exact text>` after the HB pair's position. Finally
+/// the Tran pair: any Tran key with any driven key (driven wording
+/// first), autonomous key, HB key, or DC key is the Tran
+/// mutual-exclusion failure naming both modes
+/// ([`EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION`] and analogs), before the
+/// Tran pair's own pairing; the pair is all-or-none (exactly one
+/// present refused naming the missing partner); then `tranStop` then
+/// `tranStep`, each finite and positive (finite-number wording from
+/// `experiment_number_value`, then `'tranStop' must be positive,
+/// found '<text>'` and its mirror), with the step count
+/// `(tranStop / tranStep).round()` at least 1 and at most 10000000
+/// (the validator's `'tranStop'/'tranStep' transient step count is
+/// out of range, found tranStop '<text>', tranStep '<text>'`
+/// wording; no `tranStep <= tranStop` rule beyond that core count),
+/// synthesizing `,"tranStop":<exact text>,"tranStep":<exact text>`
+/// after the DC quad's position.
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -1035,6 +1059,90 @@ fn experiment_optional_pss(
         fragment.push_str(&format!(
             ",\"dcSource\":{},\"dcStart\":{start_text},\"dcStop\":{stop_text},\"dcStep\":{step_text}",
             json_string(name)
+        ));
+    }
+    // The Tran-pair mutual exclusions, mirroring the validator (which
+    // checks the Tran pair immediately after the DC quad): any Tran
+    // key together with any driven key (driven wording first), then
+    // any autonomous key, then any HB key, then any DC key is refused
+    // naming both modes, before the Tran pair's own pairing or values.
+    let tran_stop = spec.get("tranStop");
+    let tran_step = spec.get("tranStep");
+    if tran_stop.is_some() || tran_step.is_some() {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("dcSource").is_some()
+            || spec.get("dcStart").is_some()
+            || spec.get("dcStop").is_some()
+            || spec.get("dcStep").is_some()
+        {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+    }
+    let tran_pair = match (tran_stop, tran_step) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'tranStep' requires 'tranStop'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (Some(stop), Some(step)) => Some((stop, step)),
+    };
+    if let Some((stop, step)) = tran_pair {
+        // The validator's value order: `tranStop` finite (the store's
+        // number mechanism) and positive, then `tranStep` likewise,
+        // then the core step-count bound.
+        let stop_text = experiment_number_value(stop, "tranStop")?;
+        let stop_value: f64 = stop_text.parse().unwrap_or(f64::NAN);
+        if !stop_value.is_finite() || stop_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'tranStop' must be positive, found '{stop_text}'"
+            )));
+        }
+        let step_text = experiment_number_value(step, "tranStep")?;
+        let step_value: f64 = step_text.parse().unwrap_or(f64::NAN);
+        if !step_value.is_finite() || step_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'tranStep' must be positive, found '{step_text}'"
+            )));
+        }
+        // The core fixed-step transient's step count and bound, as
+        // the validator mirrors it: `(stop / step).round()` must be
+        // at least 1 and at most 10000000 (no step-vs-stop rule
+        // beyond that count).
+        let steps = (stop_value / step_value).round() as usize;
+        if steps == 0 || steps > 10_000_000 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'tranStop'/'tranStep' transient step count is out of range, \
+                 found tranStop '{stop_text}', tranStep '{step_text}'"
+            )));
+        }
+        fragment.push_str(&format!(
+            ",\"tranStop\":{stop_text},\"tranStep\":{step_text}"
         ));
     }
     Ok(if fragment.is_empty() {
