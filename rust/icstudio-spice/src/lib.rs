@@ -44,6 +44,7 @@ pub mod ams;
 pub mod complex;
 pub mod digital;
 pub mod fastspice;
+pub mod hb;
 pub mod linalg;
 pub mod netlist;
 pub mod noise;
@@ -65,6 +66,7 @@ pub use fastspice::{
     Block, BlockSummary, FastSpiceOutcome, FastSpiceReport, Group, MAX_REPORT_BLOCKS, Partitioning,
     RepeatedInstances,
 };
+pub use hb::{HbOptions, HbSolution};
 pub use netlist::{
     from_netlist, from_netlist_with_model_package, from_netlist_with_verilog_a,
     parse_diode_model_card, parse_level1_model_card, parse_spice_value, parse_waveform,
@@ -123,7 +125,7 @@ impl From<String> for SimError {
 }
 
 /// Minimum shunt conductance from every node to ground.
-const GMIN: f64 = 1e-12;
+pub(crate) const GMIN: f64 = 1e-12;
 /// First shunt conductance of gmin stepping: large enough to pin a floating
 /// CMOS node, reduced by decades down to [`GMIN`].
 const GMIN_START: f64 = 1e-3;
@@ -839,7 +841,7 @@ impl Circuit {
     /// Temperature for evaluators without a card temperature of their own
     /// (Verilog-A, default noise): the circuit temperature when set, else
     /// the nominal 300.15 K the engine has always used.
-    fn effective_temperature_k(&self) -> f64 {
+    pub(crate) fn effective_temperature_k(&self) -> f64 {
         self.temperature_k
             .unwrap_or(icstudio_models::NOMINAL_TEMPERATURE_K)
     }
@@ -3009,7 +3011,11 @@ fn diode_current(v: f64, model: &DiodeModel) -> (f64, f64) {
 /// `thermal_voltage` field and the limiting are unchanged. At the nominal
 /// temperature, or with `xti = 0.0`, this is bit-identical to
 /// [`diode_current`].
-fn diode_current_at_temperature(v: f64, model: &DiodeModel, temperature_k: f64) -> (f64, f64) {
+pub(crate) fn diode_current_at_temperature(
+    v: f64,
+    model: &DiodeModel,
+    temperature_k: f64,
+) -> (f64, f64) {
     let saturation_current = model.saturation_current_at_temperature(temperature_k);
     let vt = model.emission * model.thermal_voltage;
     // The critical voltage bounds the exponential so Newton stays finite.
@@ -3023,11 +3029,11 @@ fn diode_current_at_temperature(v: f64, model: &DiodeModel, temperature_k: f64) 
 }
 
 /// Linearised MOSFET drain current and its derivatives.
-struct MosfetPoint {
-    current: f64,
-    gm: f64,
-    gds: f64,
-    gmb: f64,
+pub(crate) struct MosfetPoint {
+    pub(crate) current: f64,
+    pub(crate) gm: f64,
+    pub(crate) gds: f64,
+    pub(crate) gmb: f64,
 }
 
 fn mosfet_operating_point(
@@ -3058,7 +3064,7 @@ fn mosfet_operating_point(
 /// bit-identical to [`mosfet_operating_point`]. The noise path keeps
 /// calling the nominal form (its temperature behaviour is unchanged).
 #[allow(clippy::too_many_arguments)]
-fn mosfet_operating_point_at_temperature(
+pub(crate) fn mosfet_operating_point_at_temperature(
     drain: f64,
     gate: f64,
     source: f64,
