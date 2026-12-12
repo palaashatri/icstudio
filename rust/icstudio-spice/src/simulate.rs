@@ -28,8 +28,9 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetModel, NoiseResult, PacOptions, PacSolution, PssOptions, SimError, SolverKind,
-    TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
+    MosfetModel, NoiseResult, PacOptions, PacSolution, PssOptions, PxfOptions, PxfSolution,
+    SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
+    from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -165,6 +166,61 @@ pub enum Analysis {
         /// Number of input-frequency points.
         points: usize,
     },
+    /// Periodic transfer functions (PXF): the PAC sideband block
+    /// system solved for several named probe drives about the
+    /// harmonic-balance periodic steady state at the LO period
+    /// (`1/period`, exactly as in [`Self::Pac`]), for the input
+    /// frequencies log-spaced over
+    /// `start_frequency..=stop_frequency` (`points` points, through
+    /// the core's `ac_frequencies`). One transfer column per probe:
+    /// for each named source and each input frequency the response
+    /// is solved at the sidebands `f_in + k*f0`, `k = -H..=H` (the
+    /// core [`crate::PxfOptions`] cap `H` in `1..=10` applies, with
+    /// the derived sample count `M = 3 * (2H + 1)` not stored or
+    /// folded separately).
+    ///
+    /// Experiments are deferred (Phase 1): no
+    /// experiment/measurement surface is wired to PXF runs in this
+    /// slice, only the analysis, its bounded PXF summary block, its
+    /// summary sweep, and its persisted result set. The summary
+    /// sweep is a first-probe, `k = 0` preview only (`<node>|mag|`
+    /// signals for the first probe in list order, the PAC preview
+    /// contract, under the [`MAX_SUMMARY_SIGNALS`] cap); the
+    /// persisted result set carries the full contract
+    /// (`{probe}|<node>|sb{k:+}|mag|` for every probe, node, and
+    /// sideband). There is no default probe: `input_sources` must
+    /// name 1..=8 distinct independent sources (the core
+    /// [`crate::PxfOptions::validate`] rules, surfacing as named
+    /// runtime errors), with at most 64 input frequencies per
+    /// probe, a graded TOTAL work cap
+    /// (`probes * points * block^3` against the PAC budget), and
+    /// the DC-crossing rejection inherited from PAC. The cost
+    /// model, stated honestly: one HB trajectory plus
+    /// `probes * points` dense LU point solves, with no multi-RHS
+    /// or factorization reuse across probes (the core re-solves by
+    /// LU per probe/frequency pair). The sideband tail ratios are
+    /// reported, not gated (the spike S4 decision), in both the
+    /// PXF and the underlying HB ratios.
+    Pxf {
+        /// LO period in seconds (the HB trajectory period).
+        period: f64,
+        /// Number of retained sidebands each way, `H` (1..=10,
+        /// enforced by the core PXF validation at run time).
+        harmonics: usize,
+        /// Named independent source elements, each driven in turn
+        /// with a unit phasor in the `k = 0` block, in list order:
+        /// one transfer column (and one persisted signal-name
+        /// probe segment) per entry. Between 1 and 8 distinct
+        /// non-blank names; there is no default, so an empty list
+        /// is rejected by name by the core validation at run time.
+        input_sources: Vec<String>,
+        /// First input frequency in hertz.
+        start_frequency: f64,
+        /// Last input frequency in hertz.
+        stop_frequency: f64,
+        /// Number of input-frequency points (per probe).
+        points: usize,
+    },
     /// Small-signal noise sweep at the operating point.
     Noise {
         /// First frequency in hertz.
@@ -193,6 +249,7 @@ impl Analysis {
             Analysis::Hb { .. } => "hb",
             Analysis::Ac { .. } => "ac",
             Analysis::Pac { .. } => "pac",
+            Analysis::Pxf { .. } => "pxf",
             Analysis::Noise { .. } => "noise",
         }
     }
@@ -260,6 +317,21 @@ impl Analysis {
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency)
             ),
+            Analysis::Pxf {
+                period,
+                harmonics,
+                input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+            } => format!(
+                "analysis: pxf period={} harmonics={harmonics} inputs={} \
+                 start={} stop={} points={points}\n",
+                canonical_number(*period),
+                pxf_identity_sources(input_sources),
+                canonical_number(*start_frequency),
+                canonical_number(*stop_frequency)
+            ),
             Analysis::Noise {
                 start_frequency,
                 stop_frequency,
@@ -280,7 +352,12 @@ impl Analysis {
     /// node (the first non-ground node) and input source (the first
     /// independent source), and the PAC input source (an empty
     /// `input_source` selects the first independent source), and
-    /// rejects names the circuit does not have.
+    /// rejects names the circuit does not have. PXF has no default:
+    /// each non-blank named probe must name an independent source of
+    /// the bound circuit (the PAC check per source, in the noise
+    /// voice), while the empty list and blank entries pass through
+    /// unchanged so the core PXF validation surfaces its named
+    /// errors for them at run time.
     ///
     /// Every surface goes through this, so an omitted default and an explicit
     /// value produce the same analysis, and therefore the same run id.
@@ -297,6 +374,21 @@ impl Analysis {
                 period: *period,
                 harmonics: *harmonics,
                 input_source: resolve_pac_input_source(circuit, input_source)?,
+                start_frequency: *start_frequency,
+                stop_frequency: *stop_frequency,
+                points: *points,
+            }),
+            Analysis::Pxf {
+                period,
+                harmonics,
+                input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+            } => Ok(Analysis::Pxf {
+                period: *period,
+                harmonics: *harmonics,
+                input_sources: resolve_pxf_input_sources(circuit, input_sources)?,
                 start_frequency: *start_frequency,
                 stop_frequency: *stop_frequency,
                 points: *points,
@@ -393,6 +485,84 @@ fn resolve_pac_input_source(
         )));
     }
     Ok(resolved)
+}
+
+/// The PXF probe sources of a bound circuit: the named list passed
+/// through unchanged (there is NO default probe in PXF, unlike PAC —
+/// the core spike requires 1..=8 named probes), checked per source
+/// exactly as [`resolve_pac_input_source`] checks its single source:
+/// every non-blank entry must name an independent source element of
+/// the bound circuit (typed instance names and flattened bound
+/// names alike — entry points resolve before dispatch against the
+/// bound circuit, and the `run_bound` PXF arm resolves again so a
+/// direct caller gets the same check). An unknown or non-source name
+/// is the same named runtime error PAC and noise use
+/// (`unknown independent source '<name>'`).
+///
+/// The list-shape rules are deliberately NOT checked here, so their
+/// named errors surface from the core [`PxfOptions::validate`] (as
+/// runtime simulation errors) inside `periodic_pxf`: an empty list,
+/// a blank entry, more than 8 probes, and duplicate probes pass
+/// through this helper unchanged and are rejected there by name.
+/// Blank entries are skipped by the per-source existence check for
+/// the same reason (there is no first-source default to fill them).
+fn resolve_pxf_input_sources(
+    circuit: &Circuit,
+    input_sources: &[String],
+) -> Result<Vec<String>, SimulationError> {
+    let independent = |element: &Element| match element {
+        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    for source in input_sources {
+        // No defaulting: a blank entry is left for the core PXF
+        // validation, which names it by index.
+        if source.trim().is_empty() {
+            continue;
+        }
+        if !circuit
+            .elements()
+            .iter()
+            .any(|element| independent(element).as_deref() == Some(source.as_str()))
+        {
+            return Err(SimulationError::runtime(format!(
+                "unknown independent source '{source}'"
+            )));
+        }
+    }
+    Ok(input_sources.to_vec())
+}
+
+/// The PXF probe list as folded into the run identity (see
+/// [`Analysis::identity_text`]): every entry encoded as
+/// `<byte-length>:<name>`, entries joined by `,` and wrapped in
+/// `[]` — e.g. `["VPROBE", "IPROBE"]` folds as
+/// `[6:VPROBE,6:IPROBE]`, an empty list as `[]`, and a single empty
+/// entry as `[0:]`.
+///
+/// The length prefix makes the encoding injective for ARBITRARY
+/// names, independent of any element-name charset: a reader
+/// recovers a name by reading the decimal length, then exactly that
+/// many bytes, then the `,`/`]` delimiter — so names containing
+/// `,`, `:`, digits, or brackets (which a plain comma join would
+/// conflate, e.g. `["A,B", "C"]` vs `["A", "B,C"]`) can never make
+/// two different probe lists fold alike. List order is preserved,
+/// so reordered probes are different runs (their transfer columns
+/// and persisted signal names are ordered differently).
+fn pxf_identity_sources(input_sources: &[String]) -> String {
+    let mut encoded = String::from("[");
+    for (index, source) in input_sources.iter().enumerate() {
+        if index > 0 {
+            encoded.push(',');
+        }
+        encoded.push_str(&source.len().to_string());
+        encoded.push(':');
+        encoded.push_str(source);
+    }
+    encoded.push(']');
+    encoded
 }
 
 /// `-0` and `0` are the same operating point, so they format alike.
@@ -568,6 +738,44 @@ impl SimulationRequest {
                 period,
                 harmonics,
                 input_source: input_source.into(),
+                start_frequency,
+                stop_frequency,
+                points,
+            },
+        )
+    }
+
+    /// A periodic-transfer-function (PXF) request: the PAC sideband
+    /// response (`k = -harmonics..=harmonics`) about the HB
+    /// trajectory at `period` (seconds), solved in turn for each
+    /// named independent source in `input_sources` (in list order:
+    /// one transfer column per entry) with a unit phasor, swept
+    /// log-spaced over `start_frequency..=stop_frequency` at
+    /// `points` input frequencies per probe. Unlike
+    /// [`Self::pac`], there is NO default probe: an empty
+    /// `input_sources` list (or a blank, duplicate, unknown, or
+    /// more-than-8 entry) is rejected by name at run time — the
+    /// list-shape rules by the core PXF validation, an unknown
+    /// non-blank name by bound-circuit resolution — never silently
+    /// replaced. Cost is one HB trajectory plus
+    /// `probes * points` dense LU solves (no multi-RHS reuse);
+    /// see [`Analysis::Pxf`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn pxf(
+        schematic_name: impl Into<String>,
+        period: f64,
+        harmonics: usize,
+        input_sources: Vec<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Pxf {
+                period,
+                harmonics,
+                input_sources,
                 start_frequency,
                 stop_frequency,
                 points,
@@ -950,6 +1158,55 @@ pub struct PacSummary {
     pub hb_tail_ratio: f64,
 }
 
+/// Bounded PXF counters of a periodic-transfer-function run.
+///
+/// Only the LO period, harmonic count, the resolved probe list,
+/// the input-point count, and the convergence counters are
+/// carried: no per-sideband data leaves the engine through a
+/// summary (the first probe's `k = 0` magnitudes are in the sweep
+/// summary preview and, when persisted, every probe/sideband is in
+/// the result set). Experiments are deferred, so no measure
+/// results appear here. The `residual_ratio`/`tail_ratio` pair is
+/// the PXF block acceptance (the maxima over all
+/// `(probe, frequency)` solves; ONE HB trajectory is shared by
+/// every probe column, but each probe/frequency pair re-solves its
+/// block system by dense LU — the cost model is one trajectory
+/// plus `probes * points` LU solves, with no multi-RHS or
+/// factorization reuse); the `hb_*` fields describe that shared
+/// harmonic-balance trajectory. Both tail ratios are reported,
+/// not gated (the spike S4 decision).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PxfSummary {
+    /// LO period in seconds.
+    pub period: f64,
+    /// Number of retained sidebands each way, `H`.
+    pub harmonics: usize,
+    /// Time samples per period of the HB trajectory,
+    /// `M = 3 * (2H + 1)` (derived from `harmonics` by the core
+    /// solver, reported here for convenience).
+    pub samples_per_period: usize,
+    /// Resolved probe sources, in transfer-column order (the bound
+    /// element names as stored in the solution; each is one
+    /// persisted signal-name probe segment).
+    pub input_sources: Vec<String>,
+    /// Number of input-frequency points (per probe).
+    pub points: usize,
+    /// Final weighted PXF block residual ratio, maximum over all
+    /// `(probe, frequency)` solves (at most one on acceptance).
+    pub residual_ratio: f64,
+    /// PXF sideband tail ratio, maximum over all
+    /// `(probe, frequency)` solves (reported, not gated).
+    pub tail_ratio: f64,
+    /// Accepted block Newton updates of the shared underlying HB
+    /// trajectory, summed over its continuation stages.
+    pub hb_newton_iterations: usize,
+    /// Final weighted HB residual ratio (at most one on
+    /// convergence).
+    pub hb_residual_ratio: f64,
+    /// HB highest-retained-harmonic tail ratio (reported).
+    pub hb_tail_ratio: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationSummary {
     analysis: String,
@@ -961,6 +1218,7 @@ pub struct SimulationSummary {
     pss: Option<PssSummary>,
     hb: Option<HbSummary>,
     pac: Option<PacSummary>,
+    pxf: Option<PxfSummary>,
     iterations: usize,
     converged: bool,
     warning: Option<String>,
@@ -972,7 +1230,7 @@ pub struct SimulationSummary {
 
 impl SimulationSummary {
     /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `hb`, `ac`,
-    /// `pac`, or `noise`).
+    /// `pac`, `pxf`, or `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -1015,6 +1273,11 @@ impl SimulationSummary {
     /// PAC counters, for a periodic-AC run only.
     pub fn pac(&self) -> Option<&PacSummary> {
         self.pac.as_ref()
+    }
+
+    /// PXF counters, for a periodic-transfer-function run only.
+    pub fn pxf(&self) -> Option<&PxfSummary> {
+        self.pxf.as_ref()
     }
 
     /// Newton iterations spent by the analysis (the operating-point solve for
@@ -1171,10 +1434,34 @@ impl SimulationSummary {
                     ),
                     None => String::new(),
                 };
+                // Emitted only for PXF runs, so every legacy summary JSON
+                // stays byte-identical.
+                let pxf = match &self.pxf {
+                    Some(pxf) => format!(
+                        ",\"pxf\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\
+\"inputSources\":[{}],\"points\":{},\"residualRatio\":{},\"tailRatio\":{},\
+\"hbNewtonIterations\":{},\"hbResidualRatio\":{},\"hbTailRatio\":{}}}",
+                        format_voltage(pxf.period),
+                        pxf.harmonics,
+                        pxf.samples_per_period,
+                        pxf.input_sources
+                            .iter()
+                            .map(|source| format!("\"{}\"", escape(source)))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        pxf.points,
+                        format_voltage(pxf.residual_ratio),
+                        format_voltage(pxf.tail_ratio),
+                        pxf.hb_newton_iterations,
+                        format_voltage(pxf.hb_residual_ratio),
+                        format_voltage(pxf.hb_tail_ratio)
+                    ),
+                    None => String::new(),
+                };
                 let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
                 format!(
                     "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
-\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{pac}{noise},\"signals\":[{}]{persisted}}}",
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{pac}{pxf}{noise},\"signals\":[{}]{persisted}}}",
                     escape(&self.analysis),
                     escape(&self.run_id),
                     sweep.points,
@@ -2784,6 +3071,7 @@ fn run_bound(
         pss: None,
         hb: None,
         pac: None,
+        pxf: None,
         iterations: 0,
         converged: true,
         warning: None,
@@ -3103,6 +3391,76 @@ fn run_bound(
                 )?);
             }
         }
+        Analysis::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start_frequency,
+            stop_frequency,
+            points,
+        } => {
+            // Periodic transfer functions about the HB trajectory at
+            // these options (library HB budgets; the run's accuracy
+            // mode threads into the core solve). Each named probe is
+            // resolved here with the `resolve_pxf_input_sources`
+            // pattern as well as in `Analysis::resolve`: entry points
+            // resolve before dispatch, so this is idempotent there,
+            // and a direct `run_bound` caller naming an unknown
+            // source still gets the named rejection; unlike PAC
+            // there is NO defaulting — an empty list or blank entry
+            // passes through and is rejected by name by
+            // `PxfOptions::validate` inside `periodic_pxf` (as are
+            // the >8-probe, duplicate, points, TOTAL-work
+            // `probes * points * block^3`, and DC-crossing caps,
+            // all surfacing as runtime simulation errors). The
+            // input frequencies are the AC sweep's log-spaced
+            // vector, per probe. PXF measure experiments are
+            // deferred (Phase 1): no experiment wiring reaches this
+            // arm. The summary sweep is the FIRST probe's `k = 0`
+            // preview only (`<node>|mag|` signals, the PAC preview
+            // contract, under the `MAX_SUMMARY_SIGNALS` cap); the
+            // persisted result set carries the full contract (see
+            // `pxf_persisted_signals`). Cost, honestly: one HB
+            // trajectory plus `probes * points` dense LU solves —
+            // the core re-assembles and re-solves per
+            // (probe, frequency) pair (no multi-RHS or
+            // factorization reuse), bounded by the total-work cap.
+            let input_sources = resolve_pxf_input_sources(circuit, input_sources)?;
+            let input_frequencies =
+                crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
+            let options = PxfOptions {
+                period: *period,
+                harmonics: *harmonics,
+                input_sources: input_sources.clone(),
+                input_frequencies,
+            };
+            let solution = circuit.periodic_pxf(&options, accuracy)?;
+            let probe_units: Vec<&str> = solution
+                .input_sources
+                .iter()
+                .map(|source| pac_probe_unit(circuit, source))
+                .collect();
+            summary.iterations = solution.hb_newton_iterations;
+            summary.pxf = Some(PxfSummary {
+                period: solution.period,
+                harmonics: solution.harmonics,
+                samples_per_period: solution.samples_per_period,
+                input_sources: solution.input_sources.clone(),
+                points: solution.input_frequencies.len(),
+                residual_ratio: solution.residual_ratio,
+                tail_ratio: solution.tail_ratio,
+                hb_newton_iterations: solution.hb_newton_iterations,
+                hb_residual_ratio: solution.hb_residual_ratio,
+                hb_tail_ratio: solution.hb_tail_ratio,
+            });
+            summary.sweep = Some(pxf_k0_summary(&solution, &probe_units));
+            if persist {
+                stored = Some(ResultSet::new(
+                    manifest.clone(),
+                    pxf_persisted_signals(&solution, &probe_units),
+                )?);
+            }
+        }
         Analysis::Ac {
             start_frequency,
             stop_frequency,
@@ -3296,6 +3654,89 @@ fn pac_persisted_signals(solution: &PacSolution, unit: &str) -> Vec<Signal> {
                 axis: solution.input_frequencies.clone(),
                 values,
             });
+        }
+    }
+    signals
+}
+
+/// Sweep summary of a PXF analysis: the FIRST probe's `k = 0`
+/// preview only.
+///
+/// One `<node>|mag|` signal per non-ground node (the PAC preview
+/// contract) over the input-frequency axis, holding the first
+/// probe's (list order) `k = 0` sideband magnitudes under that
+/// probe's unit, under the [`MAX_SUMMARY_SIGNALS`] cap. The
+/// summary sweep is a bounded preview, not the contract: the
+/// persisted result set carries every probe and sideband (see
+/// `pxf_persisted_signals`), while this preview drops all but the
+/// first probe's carrier sideband.
+fn pxf_k0_summary(solution: &PxfSolution, probe_units: &[&str]) -> SweepSummary {
+    let mut signals = Vec::new();
+    let mut truncated = false;
+    if let Some(k_index) = solution
+        .sideband_offsets
+        .iter()
+        .position(|&offset| offset == 0)
+        && let Some(first_probe) = solution.values.first()
+    {
+        let unit = probe_units.first().copied().unwrap_or("V");
+        for (node_index, node) in solution.nodes.iter().enumerate().skip(1) {
+            if signals.len() == MAX_SUMMARY_SIGNALS {
+                truncated = true;
+                break;
+            }
+            let values: Vec<f64> = first_probe
+                .iter()
+                .map(|per_frequency| per_frequency[k_index][node_index].magnitude())
+                .collect();
+            let signal = signal_summary(
+                &format!("{node}|mag|"),
+                unit,
+                &solution.input_frequencies,
+                &values,
+            );
+            truncated |= signal.preview.len() < signal.samples;
+            signals.push(signal);
+        }
+    }
+    SweepSummary {
+        points: solution.input_frequencies.len(),
+        sampled: solution.input_frequencies.len().min(MAX_SUMMARY_POINTS),
+        start: solution.input_frequencies.first().copied().unwrap_or(0.0),
+        stop: solution.input_frequencies.last().copied().unwrap_or(0.0),
+        truncated,
+        signals,
+    }
+}
+
+/// The persisted PXF signals: the full probe/sideband contract.
+///
+/// One `{probe}|{node}|sb{k:+}|mag|` signal per probe (in
+/// `solution.input_sources` order — the RESOLVED bound element
+/// name, exactly as stored in the solution), per non-ground node,
+/// and per sideband offset `k` (in that nesting order), over the
+/// input-frequency axis, holding `|values[p][f][k][node]|` per
+/// input frequency `f`. The format signs every offset, so `k = 0`
+/// reads `sb+0`. Units are per probe: `V` for a voltage-source
+/// probe, `V/A` for a current-source probe (the bound element kind
+/// via [`pac_probe_unit`]).
+fn pxf_persisted_signals(solution: &PxfSolution, probe_units: &[&str]) -> Vec<Signal> {
+    let mut signals = Vec::new();
+    for (probe_index, probe) in solution.input_sources.iter().enumerate() {
+        let unit = probe_units.get(probe_index).copied().unwrap_or("V");
+        for (node_index, node) in solution.nodes.iter().enumerate().skip(1) {
+            for (k_index, offset) in solution.sideband_offsets.iter().enumerate() {
+                let values: Vec<f64> = solution.values[probe_index]
+                    .iter()
+                    .map(|per_frequency| per_frequency[k_index][node_index].magnitude())
+                    .collect();
+                signals.push(Signal {
+                    name: format!("{probe}|{node}|sb{offset:+}|mag|"),
+                    unit: unit.to_string(),
+                    axis: solution.input_frequencies.clone(),
+                    values,
+                });
+            }
         }
     }
     signals
@@ -4397,6 +4838,7 @@ mod tests {
             pss,
             hb: None,
             pac: None,
+            pxf: None,
             iterations: 0,
             converged: true,
             warning: None,
@@ -6802,6 +7244,698 @@ mod tests {
         let root = package_unique_temp();
         let (circuit, period) = pac_rc_sine_circuit(false);
         let analysis = pac_test_analysis(period);
+        let direct = validate_adaptive(true, &analysis).unwrap_err();
+        assert_eq!(direct.kind(), SimulationErrorKind::Request);
+        assert!(
+            direct
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{}",
+            direct.message()
+        );
+        let error = run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, true)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LTI RC low-pass (R = 1 k, C = 1 uF) with a 1 kHz LO sine
+    /// (`VLO`, period 1 ms) and TWO distinct probes: a voltage
+    /// source `VPROBE` in series between the LO node and the
+    /// network input, and a zero-DC current source `IPROBE` at the
+    /// output node. The circuit is LTI, so every `k != 0` sideband
+    /// must vanish per probe, and each probe's `k = 0` column must
+    /// reproduce an independent single-probe PAC run.
+    fn pxf_rc_two_probe_circuit() -> (Circuit, f64) {
+        let period = 1.0e-3;
+        let mut circuit = Circuit::new();
+        let lo = circuit.node("lo");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            "VLO",
+            lo,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.voltage_source("VPROBE", lo, input, 0.0);
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-6);
+        circuit.current_source("IPROBE", output, ground, 0.0);
+        (circuit, period)
+    }
+
+    fn pxf_test_analysis(period: f64) -> Analysis {
+        pxf_test_analysis_for(period, vec!["VPROBE".to_string(), "IPROBE".to_string()])
+    }
+
+    fn pxf_test_analysis_for(period: f64, input_sources: Vec<String>) -> Analysis {
+        Analysis::Pxf {
+            period,
+            harmonics: 1,
+            input_sources,
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+        }
+    }
+
+    fn endpoint_pxf_block() -> PxfSummary {
+        PxfSummary {
+            period: 1e-3,
+            harmonics: 1,
+            samples_per_period: 9,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            points: 2,
+            residual_ratio: 0.5,
+            tail_ratio: 0.25,
+            hb_newton_iterations: 3,
+            hb_residual_ratio: 0.125,
+            hb_tail_ratio: 0.0625,
+        }
+    }
+
+    #[test]
+    fn pxf_identity_folds_all_fields_incl_ordered_probe_list() {
+        let variant = |period: f64,
+                       harmonics: usize,
+                       input_sources: &[&str],
+                       start_frequency: f64,
+                       stop_frequency: f64,
+                       points: usize| {
+            Analysis::Pxf {
+                period,
+                harmonics,
+                input_sources: input_sources.iter().map(|s| s.to_string()).collect(),
+                start_frequency,
+                stop_frequency,
+                points,
+            }
+        };
+        let both = ["VPROBE", "IPROBE"];
+        let analysis = variant(1e-3, 1, &both, 300.0, 1700.0, 2);
+        assert_eq!(analysis.name(), "pxf");
+        // The exact fold: every stored field, with the probe list
+        // length-prefixed (see `pxf_identity_sources`), and nothing
+        // derived (no frequency list, no sample count).
+        assert_eq!(
+            analysis.identity_text(),
+            "analysis: pxf period=0.001 harmonics=1 inputs=[6:VPROBE,6:IPROBE] \
+             start=300 stop=1700 points=2\n"
+        );
+        assert!(!analysis.identity_text().contains("frequencies"));
+        assert!(!analysis.identity_text().contains("samples"));
+
+        // Each field differing folds differently (hence hashes to a
+        // different run id): period, harmonics, probe content,
+        // probe ORDER, probe count, probe name, and the sweep
+        // fields. The identical analysis folds alike.
+        let others = [
+            variant(2e-3, 1, &both, 300.0, 1700.0, 2),
+            variant(1e-3, 2, &both, 300.0, 1700.0, 2),
+            variant(1e-3, 1, &["IPROBE", "VPROBE"], 300.0, 1700.0, 2),
+            variant(1e-3, 1, &["VPROBE"], 300.0, 1700.0, 2),
+            variant(1e-3, 1, &["VPROBE", "IPROBE", "VLO"], 300.0, 1700.0, 2),
+            variant(1e-3, 1, &["VPROBE", "IPROB"], 300.0, 1700.0, 2),
+            variant(1e-3, 1, &both, 301.0, 1700.0, 2),
+            variant(1e-3, 1, &both, 300.0, 1701.0, 2),
+            variant(1e-3, 1, &both, 300.0, 1700.0, 3),
+        ];
+        let base = "model-package: open_demo_level1\n";
+        let run = |text: &str| run_identity("pxfrc", "pxf", &format!("{base}{text}"));
+        for other in &others {
+            assert_ne!(analysis.identity_text(), other.identity_text(), "{other:?}");
+            assert_ne!(
+                run(&analysis.identity_text()),
+                run(&other.identity_text()),
+                "{other:?}"
+            );
+        }
+        assert_eq!(analysis.identity_text(), analysis.identity_text());
+        // The length-prefixed encoding is injective where a plain
+        // comma join would conflate lists: names may contain the
+        // separator, digits, or colons without ambiguity, and the
+        // empty list differs from a single empty entry.
+        let lists: Vec<Vec<&str>> = vec![
+            vec!["A,B", "C"],
+            vec!["A", "B,C"],
+            vec!["A", "BC"],
+            vec!["AB", "C"],
+            vec!["1:A"],
+            vec!["A"],
+            vec![],
+            vec![""],
+        ];
+        let encoded: Vec<String> = lists
+            .iter()
+            .map(|list| {
+                pxf_identity_sources(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            })
+            .collect();
+        for index in 0..encoded.len() {
+            for later in index + 1..encoded.len() {
+                assert_ne!(
+                    encoded[index], encoded[later],
+                    "{:?} vs {:?}",
+                    lists[index], lists[later]
+                );
+            }
+        }
+        // PXF does not collide with PAC at the same fields.
+        assert_ne!(
+            analysis.identity_text(),
+            pac_test_analysis_for(1e-3, "VPROBE").identity_text()
+        );
+
+        // The builder mirrors `pac()`: same defaults, PXF analysis
+        // only, generic setters chain onto it, and an empty probe
+        // list is carried as the empty list (there is no default
+        // probe to fill in; the core validation rejects it).
+        let request = SimulationRequest::pxf(
+            "pxfrc",
+            1e-3,
+            1,
+            vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            300.0,
+            1700.0,
+            2,
+        );
+        assert_eq!(request.schematic_name, "pxfrc");
+        assert_eq!(request.analysis, analysis);
+        assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
+        assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
+        assert!(!request.persist);
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.temperature_k, None);
+        assert!(request.with_persist(true).persist);
+        let empty = SimulationRequest::pxf("pxfrc", 1e-3, 1, Vec::new(), 300.0, 1700.0, 2);
+        assert_eq!(empty.analysis, variant(1e-3, 1, &[], 300.0, 1700.0, 2));
+    }
+
+    #[test]
+    fn pxf_json_block_is_absent_from_legacy_summaries_and_present_for_pxf() {
+        // `endpoint_test_summary` carries `pxf: None`, exactly as
+        // every non-PXF run_bound arm does, so legacy shapes emit
+        // no pxf block (legacy JSON byte-identical).
+        let op = endpoint_test_summary("op", None, None);
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let mut pac = endpoint_test_summary("pac", None, Some(sweep()));
+        pac.pac = Some(endpoint_pac_block());
+        for summary in [&op, &tran, &pss, &hb, &pac] {
+            assert!(
+                !summary.to_json().contains("\"pxf\":{"),
+                "legacy {} JSON gained a pxf block: {}",
+                summary.analysis(),
+                summary.to_json()
+            );
+            assert!(summary.pxf().is_none());
+        }
+        // The op shape is pinned byte-for-byte at its legacy form
+        // (unmodified by the pxf block), as in the PAC pin.
+        assert_eq!(
+            op.to_json(),
+            "{\"analysis\":\"op\",\"runId\":\"endpoint-test\",\"accuracy\":\
+             {\"mode\":\"moderate\",\"reltol\":1.00000e-6,\"abstol\":1.00000e-9,\
+             \"vntol\":1.00000e-9,\"maxIterations\":200},\"iterations\":0,\
+             \"converged\":true,\"solver\":\"dense\",\"nodeVoltages\":[]}"
+        );
+
+        // A PXF summary emits exactly one pxf block, with the
+        // PAC-style key naming and the probe list as an array.
+        let mut pxf = endpoint_test_summary("pxf", None, Some(sweep()));
+        pxf.pxf = Some(endpoint_pxf_block());
+        let json = pxf.to_json();
+        assert!(
+            json.contains(
+                "\"pxf\":{\"period\":0.001,\"harmonics\":1,\"samplesPerPeriod\":9,\
+                 \"inputSources\":[\"VPROBE\",\"IPROBE\"],\"points\":2,\
+                 \"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("\"pac\":{"), "{json}");
+        let counters = pxf.pxf().expect("pxf counters");
+        assert_eq!(
+            counters.input_sources,
+            vec!["VPROBE".to_string(), "IPROBE".to_string()]
+        );
+        assert_eq!(counters.points, 2);
+    }
+
+    #[test]
+    fn pxf_resolve_checks_each_probe_without_defaulting() {
+        let (circuit, period) = pxf_rc_two_probe_circuit();
+        // An explicit valid probe list is kept unchanged (no
+        // defaulting, no reordering).
+        assert_eq!(
+            pxf_test_analysis(period).resolve(&circuit).unwrap(),
+            pxf_test_analysis(period)
+        );
+        // The empty list passes resolve unchanged: there is no
+        // default probe, and the core PXF validation rejects the
+        // empty list by name at run time (see the run_bound
+        // rejection test).
+        let empty = pxf_test_analysis_for(period, Vec::new());
+        assert_eq!(empty.resolve(&circuit).unwrap(), empty);
+        // A blank entry likewise passes resolve (no first-source
+        // default fills it); the core validation names it.
+        let blank = pxf_test_analysis_for(period, vec![String::new()]);
+        assert_eq!(blank.resolve(&circuit).unwrap(), blank);
+        // Unknown and non-source names are named runtime errors in
+        // the PAC/noise voice, checked per source.
+        for (sources, unknown) in [
+            (vec!["VPROBE".to_string(), "NOPE".to_string()], "NOPE"),
+            (vec!["R1".to_string()], "R1"),
+        ] {
+            let error = pxf_test_analysis_for(period, sources)
+                .resolve(&circuit)
+                .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert_eq!(
+                error.message(),
+                format!("unknown independent source '{unknown}'")
+            );
+        }
+    }
+
+    #[test]
+    fn pxf_run_bound_two_probe_lti_matches_independent_pac_and_persists_full_contract() {
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pxf-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .unwrap();
+        let (circuit, period) = pxf_rc_two_probe_circuit();
+        // Independent single-probe PAC runs on the same circuit:
+        // each probe's PXF `k = 0` column must reproduce its PAC
+        // run. Same HB trajectory, same block systems, same RHS —
+        // the magnitudes are compared bitwise below (the core
+        // re-solves the identical system per probe/frequency).
+        let pac_v = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_test_analysis_for(period, "VPROBE"),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let pac_i = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_test_analysis_for(period, "IPROBE"),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let preview_values = |summary: &SimulationSummary, name: &str| -> Vec<f64> {
+            summary
+                .sweep()
+                .expect("pac sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == name)
+                .unwrap_or_else(|| panic!("missing preview signal {name}"))
+                .preview
+                .iter()
+                .map(|&(_, value)| value)
+                .collect()
+        };
+
+        let analysis = pxf_test_analysis(period);
+        let summary = run_bound(
+            &root,
+            &circuit,
+            "pxf-canonical",
+            "pxfrc",
+            "open_demo_level1",
+            &analysis,
+            AccuracyMode::Moderate,
+            true,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        println!("pxf summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pxf");
+        assert!(summary.pac().is_none());
+        assert!(summary.hb().is_none());
+        assert!(summary.pss().is_none());
+        assert!(summary.noise().is_none());
+        let counters = summary.pxf().expect("pxf counters");
+        assert!((counters.period - period).abs() <= 1e-12 * period);
+        assert_eq!(counters.harmonics, 1);
+        assert_eq!(
+            counters.samples_per_period,
+            3 * (2 * counters.harmonics + 1)
+        );
+        assert_eq!(
+            counters.input_sources,
+            vec!["VPROBE".to_string(), "IPROBE".to_string()]
+        );
+        assert_eq!(counters.points, 2);
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0, "{counters:?}");
+        assert!(
+            counters.hb_newton_iterations >= 1,
+            "hb trajectory must have iterated: {counters:?}"
+        );
+        assert_eq!(
+            summary.iterations(),
+            counters.hb_newton_iterations,
+            "summary iterations must be the HB Newton count"
+        );
+
+        let json = summary.to_json();
+        assert!(json.contains("\"analysis\":\"pxf\""), "{json}");
+        assert!(json.contains("\"pxf\":{\"period\":"), "{json}");
+        assert!(
+            json.contains("\"inputSources\":[\"VPROBE\",\"IPROBE\"]"),
+            "{json}"
+        );
+        assert!(json.contains("\"points\":2"), "{json}");
+        assert!(json.contains("\"hbNewtonIterations\":"), "{json}");
+        assert!(!json.contains("\"pac\":{"), "{json}");
+        assert!(!json.contains("\"hb\":{"), "{json}");
+
+        // The summary sweep is the FIRST probe's k=0 preview only:
+        // three `<node>|mag|` signals (no probe segment, no
+        // sideband) under the voltage probe's unit, bitwise equal
+        // to the independent VPROBE PAC preview.
+        let sweep = summary.sweep().expect("pxf sweep");
+        assert_eq!(sweep.points, 2);
+        assert_eq!(sweep.start, 300.0);
+        assert_eq!(sweep.stop, 1700.0);
+        let names: Vec<&str> = sweep.signals.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["lo|mag|", "in|mag|", "out|mag|"]);
+        for signal in &sweep.signals {
+            assert_eq!(signal.samples, 2);
+            assert_eq!(signal.unit, "V", "{}", signal.name);
+            assert!(!signal.name.contains("sb"), "{}", signal.name);
+            assert_eq!(
+                signal.preview.iter().map(|&(_, v)| v).collect::<Vec<_>>(),
+                preview_values(&pac_v, &signal.name),
+                "{} preview must equal the independent VPROBE PAC run",
+                signal.name
+            );
+        }
+
+        // Persisted: the full contract — every probe x non-ground
+        // node x sideband (`sb+0` included), ground excluded, the
+        // probe segment the resolved bound element name, units
+        // per probe (V for VPROBE, V/A for IPROBE), over the
+        // input-frequency axis.
+        assert_eq!(summary.persisted_run(), Some(summary.run_id()));
+        let stored = ResultStore::open(&results_root(&root).join(summary.run_id())).unwrap();
+        assert_eq!(stored.manifest().analysis, "pxf");
+        assert_eq!(stored.manifest().run_id, summary.run_id());
+        assert_eq!(stored.signals().len(), 18);
+        for probe in ["VPROBE", "IPROBE"] {
+            for node in ["lo", "in", "out"] {
+                for offset in ["sb-1", "sb+0", "sb+1"] {
+                    let name = format!("{probe}|{node}|{offset}|mag|");
+                    assert!(stored.signals().contains_key(&name), "missing {name}");
+                }
+            }
+            assert!(
+                !stored
+                    .signals()
+                    .contains_key(&format!("{probe}|0|sb+0|mag|"))
+            );
+        }
+        for signal in stored.signals().values() {
+            let expected_unit = if signal.name.starts_with("VPROBE|") {
+                "V"
+            } else if signal.name.starts_with("IPROBE|") {
+                "V/A"
+            } else {
+                panic!("unexpected probe segment in {}", signal.name);
+            };
+            assert_eq!(signal.unit, expected_unit, "{}", signal.name);
+            assert_eq!(signal.axis, vec![300.0, 1700.0], "{}", signal.name);
+            assert_eq!(signal.values.len(), 2, "{}", signal.name);
+            assert!(
+                signal.values.iter().all(|v| v.is_finite()),
+                "{}",
+                signal.name
+            );
+        }
+        // Per-probe `k = 0` columns bitwise equal the independent
+        // PAC runs, and the LTI `k != 0` sidebands vanish per
+        // probe relative to that probe's carrier.
+        for (probe, pac) in [("VPROBE", &pac_v), ("IPROBE", &pac_i)] {
+            let carrier = stored
+                .signals()
+                .iter()
+                .filter(|(name, _)| name.starts_with(&format!("{probe}|")))
+                .flat_map(|(_, signal)| signal.values.iter().copied())
+                .fold(0.0, f64::max);
+            assert!(carrier > 0.0, "{probe} carrier suspiciously small");
+            let mut worst_sideband_rel = 0.0f64;
+            for node in ["lo", "in", "out"] {
+                let k0 = format!("{probe}|{node}|sb+0|mag|");
+                assert_eq!(
+                    stored.signals()[&k0].values,
+                    preview_values(pac, &format!("{node}|mag|")),
+                    "{k0} must equal the independent PAC run for {probe}"
+                );
+                for offset in ["sb-1", "sb+1"] {
+                    let name = format!("{probe}|{node}|{offset}|mag|");
+                    for value in &stored.signals()[&name].values {
+                        worst_sideband_rel = worst_sideband_rel.max(value / carrier);
+                    }
+                }
+            }
+            println!(
+                "pxf persisted {probe}: worst |k!=0|/carrier = {worst_sideband_rel:e}; \
+                 carrier = {carrier:e}"
+            );
+            assert!(
+                worst_sideband_rel <= 1e-12,
+                "LTI sidebands should vanish per probe ({probe}), got {worst_sideband_rel:e}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pxf_named_core_rejections_surface_through_run_bound() {
+        let root = package_unique_temp();
+        let (circuit, period) = pxf_rc_two_probe_circuit();
+
+        // Zero probes: no defaulting — the core validation names
+        // the empty list (a runtime simulation error).
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &pxf_test_analysis_for(period, Vec::new()),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("PXF input_sources must contain at least one probe source"),
+            "{error}"
+        );
+
+        // Duplicate probe: both entries exist (resolve passes),
+        // the core validation rejects the repeated column.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &pxf_test_analysis_for(period, vec!["VPROBE".to_string(), "VPROBE".to_string()]),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("duplicate probe 'VPROBE'"),
+            "{error}"
+        );
+
+        // Unknown probe: the per-source bound-circuit resolution
+        // (PAC-mirror) rejects it by name before any solve.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &pxf_test_analysis_for(period, vec!["VPROBE".to_string(), "NOPE".to_string()]),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert_eq!(error.message(), "unknown independent source 'NOPE'");
+
+        // DC crossing at `f_in = f0` (the `k = -1` sideband sits
+        // at DC), inherited from PAC through the shared core
+        // frequency validation.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pxf {
+                period,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                start_frequency: 1_000.0,
+                stop_frequency: 1_000.0,
+                points: 1,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("crosses DC"), "{error}");
+        assert!(error.message().contains("PXF"), "{error}");
+
+        // Nine probes: a circuit with nine real probe sources, so
+        // resolution passes and the core probe-count cap names
+        // the refusal before any solve.
+        let mut nine = Circuit::new();
+        let lo = nine.node("lo");
+        let output = nine.node("out");
+        let ground = nine.ground();
+        nine.voltage_waveform(
+            "VLO",
+            lo,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        nine.resistor("R1", lo, output, 1_000.0);
+        nine.capacitor("C1", output, ground, 1.0e-6);
+        let nine_probes: Vec<String> = (1..=9usize)
+            .map(|index| {
+                let name = format!("IPROBE{index}");
+                nine.current_source(&name, output, ground, 0.0);
+                name
+            })
+            .collect();
+        let error = run_bound_for_test(
+            &root,
+            &nine,
+            &pxf_test_analysis_for(period, nine_probes),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("PXF probe count 9 exceeds the cap 8"),
+            "{error}"
+        );
+
+        // TOTAL work cap across probes (`probes * points *
+        // block^3`): the 22-unknown PAC ladder at H = 10 (block
+        // 462) with 8 probes x 3 points estimates
+        // 24 * 462^3 ~= 2.37e9 block^3-units, over the 2.0e9 cap —
+        // refused by name before any solve (the ladder is never
+        // actually solved here), where a single PAC probe at the
+        // same harmonics/points would fit comfortably. That is the
+        // probes-multiply-the-work rule (no multi-RHS reuse).
+        let mut ladder = Circuit::new();
+        let ground = ladder.ground();
+        let nodes: Vec<usize> = (1..=20usize)
+            .map(|i| ladder.node(&format!("n{i}")))
+            .collect();
+        ladder.voltage_waveform(
+            "VLO",
+            nodes[0],
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        ladder.voltage_source("VPROBE", nodes[0], nodes[1], 0.0);
+        for index in 1..=7usize {
+            ladder.current_source(&format!("IP{index}"), nodes[0], ground, 0.0);
+        }
+        for (index, pair) in nodes.windows(2).enumerate() {
+            ladder.resistor(&format!("R{}", index + 1), pair[0], pair[1], 1_000.0);
+        }
+        ladder.resistor("RL", nodes[19], ground, 1_000.0);
+        let mut eight_probes = vec!["VPROBE".to_string()];
+        eight_probes.extend((1..=7usize).map(|index| format!("IP{index}")));
+        let error = run_bound_for_test(
+            &root,
+            &ladder,
+            &Analysis::Pxf {
+                period: 1e-3,
+                harmonics: 10,
+                input_sources: eight_probes,
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 3,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("PXF work estimate"), "{error}");
+        assert!(error.message().contains("8 probes x 3 points"), "{error}");
+        assert!(
+            error.message().contains("exceeds the cap 2000000000"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pxf_adaptive_request_is_rejected_as_a_request_error() {
+        // `validate_adaptive` rejects every non-tran analysis
+        // centrally; PXF inherits that rejection through
+        // `run_bound` before any solve, mirroring PAC.
+        let root = package_unique_temp();
+        let (circuit, period) = pxf_rc_two_probe_circuit();
+        let analysis = pxf_test_analysis(period);
         let direct = validate_adaptive(true, &analysis).unwrap_err();
         assert_eq!(direct.kind(), SimulationErrorKind::Request);
         assert!(
