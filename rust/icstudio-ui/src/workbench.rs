@@ -1628,6 +1628,112 @@ impl SimulationModelPackageChoice {
     }
 }
 
+/// Compact structural (primitive-device) package chosen in the
+/// inspector Simulation section: the OTHER canvas-level package
+/// choice, distinct from the compact model package above. Where
+/// [`SimulationModelPackageChoice`] selects the electrical model
+/// cards (`open_demo_level1`/`open_demo_bsim4` -- the Level1/BSIM4
+/// chips), this choice selects the built-in structural scaffold
+/// whose primitive-device definitions (terminal lists and
+/// parameter definitions, including any min/max bounds) the
+/// selected schematic binds and validates against: `sky130_style`
+/// (the default, [`icstudio_spice::DEFAULT_DEVICE_PACKAGE`]) or
+/// `gf180_style`, exactly the two names
+/// [`icstudio_spice::device_package`] accepts.
+///
+/// Semantics, mirroring the landed CLI/MCP selection
+/// (`selected_structural_device_package` in `icstudio-cli`,
+/// `optional_structural_device_package` in `icstudio-mcp`):
+///
+/// * A scaffold name alone supersedes both binding and validation:
+///   the named scaffold is the validation package AND the package
+///   the spice binding entries resolve through (the request's
+///   `device_package`, set from this chip by
+///   [`SimulationControls::with_shared_choices`]).
+/// * A registry pack (the `pdk registry` + `device pack` fields in
+///   [`SchematicForm`], both required together) overrides
+///   *validation only*: the pack's converted device package
+///   ([`icstudio_pdk::PdkPack::to_device_package`]) validates the
+///   schematic's resolved primitive parameters -- activating any
+///   min/max bounds the pack declares, which the unbounded built-in
+///   scaffolds cannot enforce -- while binding stays on this chip's
+///   scaffold, because a pack name is not a built-in name the spice
+///   binding resolver accepts. (The CLI has no separate scaffold
+///   chip, so its binding for a pack selection is its default
+///   scaffold; the GUI chip is the binding choice, defaulting to
+///   that same scaffold.) Validation folds nothing into any run
+///   identity, history descriptor, or persisted result: a passing
+///   run keeps its legacy run id byte-identically, and a violation
+///   is rejected by name before any run or persistence.
+/// * Neither selection (this chip at its `sky130_style` default and
+///   both registry fields blank) resolves exactly as the
+///   pre-selection GUI did: the shared default scaffold for both.
+///
+/// Bound: like the model-package selector it rides on
+/// [`SimulationControls`] as session-only canvas form state --
+/// never workspace-persisted, resetting to `sky130_style` on a
+/// freshly opened schematic canvas. The one place it leaves the
+/// session is a saved-experiment save of any kind, which stores
+/// it as `devicePackage` exactly when the selection is
+/// non-default (see [`experiment_save_spec`]), and a saved
+/// `devicePackage` restores it on show (see
+/// [`experiment_structural_scaffold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SimulationStructuralPackageChoice {
+    /// `sky130_style` (the default, byte-identical legacy behaviour).
+    #[default]
+    Sky130,
+    /// `gf180_style`.
+    Gf180,
+}
+
+impl SimulationStructuralPackageChoice {
+    /// Packages in chip order.
+    const ALL: [SimulationStructuralPackageChoice; 2] = [
+        SimulationStructuralPackageChoice::Sky130,
+        SimulationStructuralPackageChoice::Gf180,
+    ];
+
+    /// The structural package name the shared spice/schematic
+    /// entries accept, exactly as named by
+    /// [`icstudio_spice::device_package`]. Sky130 is the spice
+    /// default constant itself, so the default cannot drift from
+    /// the shared request default.
+    fn name(self) -> &'static str {
+        match self {
+            SimulationStructuralPackageChoice::Sky130 => icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+            SimulationStructuralPackageChoice::Gf180 => "gf180_style",
+        }
+    }
+
+    /// Short visible chip text (the full scaffold name rides on
+    /// [`Self::name`]).
+    fn label(self) -> &'static str {
+        match self {
+            SimulationStructuralPackageChoice::Sky130 => "sky130",
+            SimulationStructuralPackageChoice::Gf180 => "gf180",
+        }
+    }
+
+    /// The scaffold named by a stored `devicePackage` spec member
+    /// with no `pdkRegistry` partner, or `None` for any other text
+    /// (see [`experiment_structural_scaffold`], which turns `None`
+    /// into its named load error).
+    fn from_name(name: &str) -> Option<SimulationStructuralPackageChoice> {
+        SimulationStructuralPackageChoice::ALL
+            .into_iter()
+            .find(|choice| choice.name() == name)
+    }
+
+    /// Stable element id of the chip.
+    fn id(self) -> &'static str {
+        match self {
+            SimulationStructuralPackageChoice::Sky130 => "inspector-simulate-device-package-sky130",
+            SimulationStructuralPackageChoice::Gf180 => "inspector-simulate-device-package-gf180",
+        }
+    }
+}
+
 /// Analysis, solver, adaptive, and model-package choices of the
 /// Simulation section.
 ///
@@ -1672,6 +1778,27 @@ impl SimulationModelPackageChoice {
 /// at Level1), following the solver/adaptive precedent rather than the
 /// Workbench-level persisted router options.
 ///
+/// The structural scaffold ([`SimulationStructuralPackageChoice`],
+/// `sky130_style` default / `gf180_style`) rides alongside the
+/// model package above as the second canvas-level package
+/// choice, with the opposite division of labour: the model
+/// package supplies the electrical cards a run binds, while
+/// the structural scaffold is the *binding* primitive-device
+/// package the request carries (`device_package`, set by
+/// [`Self::with_shared_choices`] -- at the `sky130_style`
+/// default that string is the shared default itself, so the
+/// request stays byte-identical to the pre-selector request).
+/// The registry pack that can override validation (never
+/// binding) is not state here: its two texts are
+/// [`SchematicForm`] fields parsed on every run/save click by
+/// [`resolve_structural_selection`], the temperature-field
+/// precedent. Session-only bound exactly like the model
+/// package: no workspace-file member, a fresh canvas starts
+/// back at `sky130_style`, and the selection leaves the
+/// session only through a saved-experiment spec's
+/// `devicePackage`/`pdkRegistry` members (see
+/// [`experiment_save_spec`]).
+///
 /// Temperature is not state on this struct: the Simulation section's
 /// temperature field (`inspector-simulate-temperature-input`, degrees
 /// Celsius) is form text parsed on every Simulate click and every
@@ -1708,6 +1835,14 @@ struct SimulationControls {
     /// Simulate and every experiment arm (see the type docs;
     /// session-only, defaults to Level1).
     model_package: SimulationModelPackageChoice,
+    /// Structural (primitive-device) scaffold: the binding package
+    /// for Simulate, and -- with no registry pack selected -- the
+    /// validation package too (see
+    /// [`SimulationStructuralPackageChoice`]; session-only like the
+    /// model package, defaults to `sky130_style`). The registry
+    /// pack texts that can override validation live in
+    /// [`SchematicForm`], not here, like the temperature field.
+    structural_package: SimulationStructuralPackageChoice,
 }
 
 impl Default for SimulationControls {
@@ -1717,6 +1852,7 @@ impl Default for SimulationControls {
             solver: SolverKind::Dense,
             adaptive: false,
             model_package: SimulationModelPackageChoice::Level1,
+            structural_package: SimulationStructuralPackageChoice::Sky130,
         }
     }
 }
@@ -1750,6 +1886,15 @@ impl SimulationControls {
         self.model_package = model_package;
     }
 
+    /// Selects the structural scaffold (the binding package, and
+    /// the validation package when no registry pack is selected;
+    /// see [`SimulationStructuralPackageChoice`]). The choice list
+    /// is closed (`sky130_style`/`gf180_style`), so an unknown
+    /// scaffold can never be selected through the UI.
+    fn set_structural_package(&mut self, structural_package: SimulationStructuralPackageChoice) {
+        self.structural_package = structural_package;
+    }
+
     /// Toggles adaptive step control. A no-op unless the analysis is Tran,
     /// matching the disabled toggle shown for Op.
     fn toggle_adaptive(&mut self) {
@@ -1777,6 +1922,7 @@ impl SimulationControls {
     fn with_shared_choices(&self, request: SimulationRequest) -> SimulationRequest {
         request
             .with_model_package(self.model_package.name())
+            .with_device_package(self.structural_package.name())
             .with_solver(self.solver)
             .with_adaptive(self.adaptive_enabled())
     }
@@ -2397,6 +2543,182 @@ fn append_supply_to_descriptor(legacy: String, supply: Option<&(String, f64)>) -
                 experiment_history_number(*volts)
             )
         }
+    }
+}
+
+/// Parses the paired structural registry fields
+/// (`inspector-simulate-pdk-registry-input` /
+/// `inspector-simulate-device-pack-input`): a registry directory
+/// and the pack name inside it, both required together, mirroring
+/// the CLI `--pdk-registry`/`--device-package` pairing
+/// (`selected_structural_device_package` in `icstudio-cli`, whose
+/// usage-error wording shape this mirrors with `command` naming
+/// the calling action -- `simulate`, `experiment corners`, ...).
+///
+/// Both fields blank (empty or all-whitespace after trimming) is
+/// absent (`None`: scaffold mode -- the chip's scaffold resolves
+/// for both validation and binding). Exactly one non-blank field
+/// is the named pairing error, echoing the given half:
+/// `{command} --pdk-registry requires --device-package` when only
+/// the directory is typed (the CLI wording verbatim), and
+/// `{command} --device-package '<pack>' requires --pdk-registry`
+/// when only the pack name is typed (the GUI-only direction: in
+/// the CLI a lone `--device-package` is a scaffold name, while
+/// here the pack field names a registry pack, never a scaffold).
+/// The caller reports either wording in the inspector error slot
+/// before anything is simulated or saved, keeping the previous
+/// readout, exactly like a bad temperature field. When both are
+/// present the pair is returned trimmed as
+/// `(registry_dir, pack_name)` -- the texts resolution, saving,
+/// and replay all consume, so a stored spec and its replay carry
+/// exactly the typed (trimmed) texts.
+fn parse_structural_registry_pair(
+    command: &str,
+    registry_text: &str,
+    pack_text: &str,
+) -> Result<Option<(String, String)>, String> {
+    let registry = registry_text.trim();
+    let pack = pack_text.trim();
+    match (registry.is_empty(), pack.is_empty()) {
+        (true, true) => Ok(None),
+        (false, true) => Err(format!(
+            "{command} --pdk-registry requires --device-package"
+        )),
+        (true, false) => Err(format!(
+            "{command} --device-package '{pack}' requires --pdk-registry"
+        )),
+        (false, false) => Ok(Some((registry.to_string(), pack.to_string()))),
+    }
+}
+
+/// Resolves the structural selection of one Simulate click or one
+/// experiment-arm run/save action into the validation package and
+/// the binding scaffold name, exactly as the CLI resolves
+/// `--device-package`/`--pdk-registry` (see
+/// [`SimulationStructuralPackageChoice`] for the semantics):
+///
+/// * Pair present: the pack registry at the typed directory --
+///   absolute as given, else joined under the project root,
+///   mirroring the CLI `resolve` helper -- is discovered with
+///   [`icstudio_pdk::PdkPackRegistry::discover`], the named pack
+///   opened and converted with
+///   [`icstudio_pdk::PdkPack::to_device_package`] as the
+///   validation package; the binding name stays the controls'
+///   scaffold chip. Registry failures (missing/unreadable
+///   directory, unknown pack, invalid pack) surface with the PDK
+///   wording verbatim.
+/// * Pair absent: the chip's scaffold resolved through
+///   [`icstudio_spice::device_package`] for both validation and
+///   binding (at the `sky130_style` default this is exactly the
+///   pre-selection GUI resolution, byte-identical).
+/// * Exactly one registry field typed: the named pairing error
+///   from [`parse_structural_registry_pair`].
+///
+/// `#[inline(never)]`, outside `inspector` (per the frame-size
+/// discipline): registry discovery and pack conversion are heavy
+/// paths no render frame should carry. Nothing is executed by
+/// resolution itself; callers thread the returned package into
+/// the package-aware spice entries, which reject a bound
+/// violation by name before any run or persistence.
+#[inline(never)]
+fn resolve_structural_selection(
+    command: &str,
+    controls: &SimulationControls,
+    registry_text: &str,
+    pack_text: &str,
+    root: &Path,
+) -> Result<(DevicePackage, String), String> {
+    match parse_structural_registry_pair(command, registry_text, pack_text)? {
+        Some((registry, pack)) => {
+            let registry_path = {
+                let path = PathBuf::from(&registry);
+                if path.is_absolute() {
+                    path
+                } else {
+                    root.join(path)
+                }
+            };
+            let registry = icstudio_pdk::PdkPackRegistry::discover(&registry_path)
+                .map_err(|error| error.to_string())?;
+            let pack = registry.open(&pack).map_err(|error| error.to_string())?;
+            let validation = pack
+                .to_device_package()
+                .map_err(|error| error.to_string())?;
+            Ok((validation, controls.structural_package.name().to_string()))
+        }
+        None => {
+            let name = controls.structural_package.name();
+            let validation = icstudio_spice::device_package(name).ok_or_else(|| {
+                format!("unknown device package '{name}'; expected 'sky130_style' or 'gf180_style'")
+            })?;
+            Ok((validation, name.to_string()))
+        }
+    }
+}
+
+/// The stored-spec structural selection a save of any kind emits:
+/// `Some((devicePackage, pdkRegistry))` when the selection at save
+/// time is non-default, `None` when it is the default (chip at
+/// `sky130_style` and both registry fields blank -- no keys at
+/// all, byte-identical to a pre-selection GUI save). A present
+/// registry pair emits the pack name as `devicePackage` with the
+/// typed directory as `pdkRegistry` (the CLI/MCP stored form: a
+/// saved run then validates through the pack exactly as the
+/// direct arm does); a scaffold-alone non-default chip emits the
+/// scaffold name with no `pdkRegistry`. Exactly one registry
+/// field typed is the named pairing error
+/// ([`parse_structural_registry_pair`], with `command` the saved
+/// kind's `experiment <kind>` name), failing the save before any
+/// spec exists, so `save_current_experiment` stores nothing.
+fn structural_save_selection(
+    scaffold: SimulationStructuralPackageChoice,
+    registry_text: &str,
+    pack_text: &str,
+    command: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    match parse_structural_registry_pair(command, registry_text, pack_text)? {
+        Some((registry, pack)) => Ok(Some((pack, Some(registry)))),
+        None => {
+            if scaffold == SimulationStructuralPackageChoice::Sky130 {
+                Ok(None)
+            } else {
+                Ok(Some((scaffold.name().to_string(), None)))
+            }
+        }
+    }
+}
+
+/// The `--device-package`/`--pdk-registry` replay tokens of the
+/// current structural selection, for the Simulate session-log
+/// argv: the pack pair's exact typed (trimmed) texts when both
+/// registry fields are set, the scaffold name token when the
+/// chip alone is non-default, and no tokens at all for the
+/// default selection (today's argv byte-identically). Only the
+/// Simulate handler calls this, after
+/// [`resolve_structural_selection`] accepted the same texts, so
+/// the unpaired case cannot reach it from the GUI; a lone typed
+/// half emits nothing here rather than an argv the CLI would
+/// refuse as a pairing error.
+#[inline(never)]
+fn structural_replay_tokens(
+    controls: &SimulationControls,
+    registry_text: &str,
+    pack_text: &str,
+) -> Vec<String> {
+    match parse_structural_registry_pair("simulate", registry_text, pack_text) {
+        Ok(Some((registry, pack))) => vec![
+            "--device-package".to_string(),
+            pack,
+            "--pdk-registry".to_string(),
+            registry,
+        ],
+        Ok(None) if controls.structural_package != SimulationStructuralPackageChoice::Sky130 => {
+            vec![
+                "--device-package".to_string(),
+                controls.structural_package.name().to_string(),
+            ]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -4496,6 +4818,8 @@ fn simulate_replay_argv(
         temperature_text,
         "",
         "",
+        "",
+        "",
     )
 }
 
@@ -4522,6 +4846,8 @@ fn simulate_replay_argv_with_pss(
     temperature_text: &str,
     pss_period_text: &str,
     pss_time_step_text: &str,
+    structural_registry_text: &str,
+    structural_pack_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -4569,6 +4895,16 @@ fn simulate_replay_argv_with_pss(
             argv.push(celsius.to_string());
         }
     }
+    // Structural selection (see `structural_replay_tokens`): only
+    // a non-default selection contributes tokens -- the exact
+    // typed registry/pack texts for a pair, or the scaffold name
+    // for a non-default chip alone -- so the default selection's
+    // argv is byte-identical to the pre-selection argv.
+    argv.extend(structural_replay_tokens(
+        controls,
+        structural_registry_text,
+        structural_pack_text,
+    ));
     for (name, value) in overrides {
         argv.push("--param".to_string());
         argv.push(format!("{name}={value}"));
@@ -4797,8 +5133,10 @@ enum ConsoleDispatchOutcome {
 /// [`Schematic::with_overridden_parameters`] (itself never mutated), the
 /// overridden copy is flattened over the project library (every stored
 /// schematic, with the named one replaced by its overridden copy), and the
-/// flattened netlist runs through
-/// [`icstudio_spice::run_netlist_simulation_with_temperature`] honouring
+/// flattened netlist runs through the package-aware
+/// [`icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package`]
+/// entry (the temperature entry point's unified delegate, plus
+/// the validation package `devices`) honouring
 /// the request's analysis, solver, adaptive, model-package, and
 /// temperature selections from the GUI chips and temperature field: the
 /// model package is derived from the passed request
@@ -4823,6 +5161,7 @@ fn run_simulation_with_parameter_overrides(
     session_schematic: &Schematic,
     overrides: &BTreeMap<String, String>,
     request: &SimulationRequest,
+    devices: &DevicePackage,
 ) -> Result<SimulationSummary, String> {
     let overridden = session_schematic
         .with_overridden_parameters(overrides)
@@ -4831,14 +5170,14 @@ fn run_simulation_with_parameter_overrides(
         })?;
     let mut library = icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
     library.insert(overridden.name().to_string(), overridden.clone());
-    let flattened =
-        icstudio_schematic::netlist(&overridden, &library).map_err(|error| error.to_string())?;
-    let devices = icstudio_spice::device_package(&request.device_package).ok_or_else(|| {
-        format!(
-            "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-            request.device_package
-        )
-    })?;
+    // Flattening validates the resolved primitive parameters
+    // against `devices` (the selected structural package; see
+    // `resolve_structural_selection`), exactly as the CLI's
+    // overridden flattening does, so an override driving a
+    // parameter outside its device definition is rejected by name
+    // here, before any binding or run.
+    let flattened = icstudio_schematic::netlist_with_package(&overridden, &library, Some(devices))
+        .map_err(|error| error.to_string())?;
     let models = icstudio_spice::device_model_package(&request.model_package).ok_or_else(|| {
         format!(
             "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
@@ -4853,7 +5192,7 @@ fn run_simulation_with_parameter_overrides(
         if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
             continue;
         }
-        if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+        if icstudio_spice::mosfet_model(devices, &instance.model_or_value).is_none() {
             return Err(format!(
                 "unknown MOSFET model '{}' in package '{}'",
                 instance.model_or_value,
@@ -4867,7 +5206,14 @@ fn run_simulation_with_parameter_overrides(
             ));
         }
     }
-    icstudio_spice::run_netlist_simulation_with_temperature(
+    // The package-aware unified netlist entry (the one the legacy
+    // temperature entry point delegates to, plus the validation
+    // package): `devices` additionally validates the flattened
+    // top circuit's instance parameters before binding (a
+    // violation is a named error and no run exists), and folds
+    // nothing into the run identity, so a passing run keeps its
+    // legacy run id (see the function docs).
+    icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
         root,
         &flattened,
         schematic_name,
@@ -4878,6 +5224,10 @@ fn run_simulation_with_parameter_overrides(
         request.solver,
         request.adaptive,
         request.temperature_k,
+        None,
+        0.0,
+        &BTreeMap::new(),
+        Some(devices),
     )
     .map_err(|error| error.message().to_string())
 }
@@ -5037,6 +5387,7 @@ fn run_simulate_corners(
     temperature: Option<(f64, f64)>,
     supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
+    devices: DevicePackage,
 ) -> Result<SimulateCornersReadout, String> {
     if !session_schematic.parameters().contains_key(parameter) {
         let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -5069,13 +5420,11 @@ fn run_simulate_corners(
             model_package.name()
         )
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            )
-        })?;
+    // `devices` is the caller's resolved structural validation
+    // package (see `resolve_structural_selection`), replacing the
+    // former hardcoded default-scaffold resolution here; it is
+    // threaded as `Some(&devices)` through every flatten/measure
+    // and persisted re-run below.
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
     // Supply pre-flight (see the function docs): a present pair is
@@ -5319,8 +5668,13 @@ fn measure_op_with_overrides_persisted(
         .map_err(|error| error.to_string())?;
     let mut library = base_library.clone();
     library.insert(top.name().to_string(), top.clone());
-    let flattened =
-        icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+    // Flattening validates the resolved primitive parameters
+    // against `devices` (the caller's selected structural package,
+    // threaded as `Some(&validation)` exactly like the CLI
+    // experiment arms), so a bounded pack's violation is this
+    // evaluation's named per-corner/sample error before any run.
+    let flattened = icstudio_schematic::netlist_with_package(&top, &library, Some(devices))
+        .map_err(|error| error.to_string())?;
     let top_circuit = flattened
         .circuits()
         .get(flattened.top())
@@ -5366,49 +5720,33 @@ fn measure_op_with_overrides_persisted(
     // parameter-override branch, and `None`/`None` keeps the existing
     // solver entry point exactly (see the function docs).
     let run_op = |persist_run: bool| -> Result<SimulationSummary, String> {
-        match (&supply_override, &bound_supply_source) {
-            (Some((_, volts)), Some(bound_source)) => {
-                icstudio_spice::run_netlist_simulation_with_supply(
-                    root,
-                    &flattened,
-                    schematic_name,
-                    models,
-                    &icstudio_spice::Analysis::Op,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist_run,
-                    SolverKind::Dense,
-                    false,
-                    temperature_k,
-                    Some(bound_source.as_str()),
-                    *volts,
-                )
-            }
-            _ => match temperature_k {
-                Some(kelvin) => icstudio_spice::run_netlist_simulation_with_temperature(
-                    root,
-                    &flattened,
-                    schematic_name,
-                    models,
-                    &icstudio_spice::Analysis::Op,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist_run,
-                    SolverKind::Dense,
-                    false,
-                    Some(kelvin),
-                ),
-                None => icstudio_spice::run_netlist_simulation_with_solver(
-                    root,
-                    &flattened,
-                    schematic_name,
-                    models,
-                    &icstudio_spice::Analysis::Op,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist_run,
-                    SolverKind::Dense,
-                    false,
-                ),
-            },
-        }
+        // The package-aware unified entry every legacy
+        // temperature/supply/solver wrapper delegates to, with
+        // `Some(devices)` as the validation package and an empty
+        // Verilog-A registry: the absent supply pair / absent
+        // temperature reproduce those former branches
+        // byte-identically, and the validation package folds
+        // nothing into the run identity (see the function docs).
+        let (supply_source, supply_volts) = match (&supply_override, &bound_supply_source) {
+            (Some((_, volts)), Some(bound_source)) => (Some(bound_source.as_str()), *volts),
+            _ => (None, 0.0),
+        };
+        icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
+            root,
+            &flattened,
+            schematic_name,
+            models,
+            &icstudio_spice::Analysis::Op,
+            icstudio_spice::AccuracyMode::Moderate,
+            persist_run,
+            SolverKind::Dense,
+            false,
+            temperature_k,
+            supply_source,
+            supply_volts,
+            &BTreeMap::new(),
+            Some(devices),
+        )
         .map_err(|error| error.message().to_string())
     };
     // The probe measure: operating point at Moderate accuracy with the
@@ -5547,6 +5885,7 @@ fn run_simulate_montecarlo(
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
+    devices: DevicePackage,
 ) -> Result<SimulateMonteCarloReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -5568,13 +5907,11 @@ fn run_simulate_montecarlo(
             model_package.name()
         )
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            )
-        })?;
+    // `devices` is the caller's resolved structural validation
+    // package (see `resolve_structural_selection`), replacing the
+    // former hardcoded default-scaffold resolution here; it is
+    // threaded as `Some(&devices)` through every flatten/measure
+    // evaluation and any persisted re-run below.
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
     let experiment = MonteCarlo {
@@ -5748,6 +6085,7 @@ fn run_simulate_yield(
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
+    devices: DevicePackage,
 ) -> Result<SimulateYieldReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -5769,13 +6107,11 @@ fn run_simulate_yield(
             model_package.name()
         )
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            )
-        })?;
+    // `devices` is the caller's resolved structural validation
+    // package (see `resolve_structural_selection`), replacing the
+    // former hardcoded default-scaffold resolution here; it is
+    // threaded as `Some(&devices)` through every flatten/measure
+    // evaluation and any persisted re-run below.
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
     let experiment = MonteCarlo {
@@ -5969,6 +6305,7 @@ fn run_simulate_optimize(
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
+    devices: DevicePackage,
 ) -> Result<SimulateOptimizeReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for name in specs.actual_bounds.keys() {
@@ -5986,13 +6323,11 @@ fn run_simulate_optimize(
             model_package.name()
         )
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            )
-        })?;
+    // `devices` is the caller's resolved structural validation
+    // package (see `resolve_structural_selection`), replacing the
+    // former hardcoded default-scaffold resolution here; it is
+    // threaded as `Some(&devices)` through every flatten/measure
+    // evaluation and any persisted re-run below.
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
     let actual_bounds = &specs.actual_bounds;
@@ -6216,6 +6551,7 @@ fn run_simulate_sensitivity(
     temperature_k: Option<f64>,
     supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
+    devices: DevicePackage,
 ) -> Result<SimulateSensitivityReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for parameter in parameters {
@@ -6250,13 +6586,11 @@ fn run_simulate_sensitivity(
             model_package.name()
         )
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            )
-        })?;
+    // `devices` is the caller's resolved structural validation
+    // package (see `resolve_structural_selection`), replacing the
+    // former hardcoded default-scaffold resolution here; it is
+    // threaded as `Some(&devices)` through every flatten/measure
+    // evaluation and any persisted re-run below.
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
     // The nominal output first: if the measure node is missing or
@@ -8709,6 +9043,30 @@ struct SchematicForm {
     /// source field above; a blank field is absent, never a
     /// stored `0`.
     corners_supply_volts: Entity<InputState>,
+    /// Structural registry directory
+    /// (`inspector-simulate-pdk-registry-input`): the PDK pack
+    /// registry directory every Simulate run and every
+    /// experiment-arm run validates against, paired with
+    /// `structural_pack` (see [`parse_structural_registry_pair`]
+    /// and [`resolve_structural_selection`]). Absolute paths are
+    /// used as given, relative paths join under the project root
+    /// (the CLI `resolve` mirror). Prefilled blank: a blank pair
+    /// is scaffold mode -- the structural chip's scaffold
+    /// resolves for both validation and binding -- so neither
+    /// field is prefilled; a saved-experiment save of any kind
+    /// stores it as `pdkRegistry` only paired with the pack name
+    /// and only for a non-default selection (see
+    /// [`experiment_save_spec`]).
+    structural_registry: Entity<InputState>,
+    /// Structural pack name (`inspector-simulate-device-pack-input`):
+    /// the registry pack inside `structural_registry` whose
+    /// converted device package overrides validation on every
+    /// Simulate run and every experiment-arm run (binding stays
+    /// on the structural scaffold chip; see
+    /// [`resolve_structural_selection`]). Prefilled blank for the
+    /// same scaffold-mode reason as the registry field; stored
+    /// as `devicePackage` on a non-default save.
+    structural_pack: Entity<InputState>,
     /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo
     /// run and every yield run (the documented coupling: yield reuses
     /// the Monte Carlo seed/samples/variations fields, so it needs no
@@ -16538,6 +16896,24 @@ impl Workbench {
         }
     }
 
+    /// Selects the structural scaffold of the Simulation section:
+    /// the one canvas-level scaffold choice governing Simulate
+    /// binding and (without a registry pack) validation, and
+    /// every experiment arm's validation (session-only canvas
+    /// state, like the model-package choice -- see
+    /// [`SimulationControls`]), so changing it changes the next
+    /// Simulate run and the next experiment run alike.
+    fn set_simulation_structural_package(
+        &mut self,
+        structural_package: SimulationStructuralPackageChoice,
+    ) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas
+                .simulation_controls
+                .set_structural_package(structural_package);
+        }
+    }
+
     /// Toggles adaptive step control; a no-op unless Tran is selected.
     fn toggle_simulation_adaptive(&mut self) {
         if let Some(canvas) = self.schematic.as_mut() {
@@ -17310,6 +17686,24 @@ impl Workbench {
     /// including a lossless LC tank's singular map) lands in the same
     /// slot as the runner's named error, previous readout kept.
     ///
+    /// Structural selection (the scaffold chips plus the
+    /// `pdk registry`/`device pack` fields): resolved by
+    /// [`resolve_structural_selection`] after the PSS fields and
+    /// before argv construction -- a pairing failure or a verbatim
+    /// registry failure lands in `last_error`, simulates nothing,
+    /// and keeps the previous summary. The plain branch runs
+    /// through the package-aware
+    /// `run_simulation_with_accuracy_and_device_package` entry and
+    /// the `--param` branch through the override runner's
+    /// package-aware netlist entry, both with `Some` of the
+    /// resolved validation package, exactly as the CLI simulate
+    /// arm threads its selection; the request's binding scaffold
+    /// is the controls chip. At the default selection (sky130
+    /// chip, blank registry fields) the resolved package is the
+    /// shared default scaffold, validation folds nothing into the
+    /// run identity, and the run, readout, and replay argv are
+    /// byte-identical to the pre-selection behaviour.
+    ///
     /// Ephemeral schematics are unchanged: the GUI Simulate action never
     /// supported them (there is no Simulate button or Simulation section
     /// for a read-only/ephemeral canvas, and this action has always
@@ -17325,6 +17719,8 @@ impl Workbench {
             temperature_text,
             pss_period_text,
             pss_time_step_text,
+            structural_registry_text,
+            structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -17347,6 +17743,16 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_pss_time_step.read(cx).value().to_string())
                 .unwrap_or_default();
+            let structural_registry_text = session
+                .form
+                .as_ref()
+                .map(|form| form.structural_registry.read(cx).value().to_string())
+                .unwrap_or_default();
+            let structural_pack_text = session
+                .form
+                .as_ref()
+                .map(|form| form.structural_pack.read(cx).value().to_string())
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -17356,6 +17762,8 @@ impl Workbench {
                 temperature_text,
                 pss_period_text,
                 pss_time_step_text,
+                structural_registry_text,
+                structural_pack_text,
             ))
         })
         else {
@@ -17443,6 +17851,30 @@ impl Workbench {
         } else {
             None
         };
+        // Structural selection resolves after the PSS fields (the
+        // handler's parse order) and before argv construction: a
+        // pairing failure or a verbatim registry failure lands in
+        // the same error slot, simulates nothing, and keeps the
+        // previous summary -- and its console entry records the
+        // plain params, like every other parse failure above. The
+        // returned binding name is the scaffold the request
+        // already carries from the controls' chip (see
+        // `SimulationControls::with_shared_choices`), so only the
+        // validation package is consumed here.
+        let (structural_devices, _structural_binding) = match resolve_structural_selection(
+            "simulate",
+            &controls,
+            &structural_registry_text,
+            &structural_pack_text,
+            &root,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("simulate", &console_params, "error", &error);
+                return;
+            }
+        };
         // Console phase 2: from here on every input is parsed, so
         // the CLI argv is honestly constructible from values this
         // handler already holds (see `simulate_replay_argv_with_pss`)
@@ -17463,6 +17895,8 @@ impl Workbench {
                 &temperature_text,
                 &pss_period_text,
                 &pss_time_step_text,
+                &structural_registry_text,
+                &structural_pack_text,
             ),
         );
         let request = match (pss_period_step, pss_auto_steps) {
@@ -17474,8 +17908,21 @@ impl Workbench {
         }
         .with_temperature_k(temperature_k);
         let result = if overrides.is_empty() {
-            icstudio_spice::run_simulation(&root, &request)
-                .map_err(|error| error.message().to_string())
+            // The package-aware stored-schematic entry: the
+            // request's named scaffold (the controls chip) still
+            // selects binding inside spice, and the resolved
+            // structural package additionally validates the stored
+            // schematic's resolved primitive parameters during
+            // loading (a violation is a named rejection and no run
+            // exists; a passing validation folds nothing into the
+            // run identity -- exactly as the CLI simulate arm does).
+            icstudio_spice::run_simulation_with_accuracy_and_device_package(
+                &root,
+                &request,
+                icstudio_spice::AccuracyMode::Moderate,
+                Some(&structural_devices),
+            )
+            .map_err(|error| error.message().to_string())
         } else {
             run_simulation_with_parameter_overrides(
                 &root,
@@ -17483,6 +17930,7 @@ impl Workbench {
                 &session_schematic,
                 &overrides,
                 &request,
+                &structural_devices,
             )
         };
         match result {
@@ -17622,6 +18070,9 @@ impl Workbench {
             supply_volts_text,
             persist,
             model_package,
+            controls,
+            structural_registry_text,
+            structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -17637,6 +18088,9 @@ impl Workbench {
                 form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
+                canvas.simulation_controls,
+                form.structural_registry.read(cx).value().to_string(),
+                form.structural_pack.read(cx).value().to_string(),
             ))
         })
         else {
@@ -17715,6 +18169,29 @@ impl Workbench {
                 return;
             }
         };
+        // Structural selection resolves after the supply pair
+        // (the store validator's temperature -> modelPackage ->
+        // supply -> devicePackage order), once per action: a
+        // pairing failure or a verbatim registry failure lands in
+        // the same slot, simulates and stores nothing, and keeps
+        // the previous readout. The validation package threads
+        // through the runner into every flatten/measure and any
+        // persisted re-run; binding there is validation-only (no
+        // scaffold binding enters the experiment measure path).
+        let (structural_devices, _structural_binding) = match resolve_structural_selection(
+            "experiment corners",
+            &controls,
+            &structural_registry_text,
+            &structural_pack_text,
+            &root,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.corners", &console_params, "error", &error);
+                return;
+            }
+        };
         match run_simulate_corners(
             &root,
             &name,
@@ -17726,6 +18203,7 @@ impl Workbench {
             temperature,
             supply.clone(),
             model_package,
+            structural_devices,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -17939,6 +18417,9 @@ impl Workbench {
             supply_volts_text,
             persist,
             model_package,
+            controls,
+            structural_registry_text,
+            structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -17957,6 +18438,9 @@ impl Workbench {
                 form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
+                canvas.simulation_controls,
+                form.structural_registry.read(cx).value().to_string(),
+                form.structural_pack.read(cx).value().to_string(),
             ))
         })
         else {
@@ -18070,6 +18554,29 @@ impl Workbench {
                 return;
             }
         };
+        // Structural selection resolves after the supply pair
+        // (see the corners arm's note), once per action; the
+        // validation package threads through the runner into
+        // every sample evaluation and any persisted re-run.
+        let (structural_devices, _structural_binding) = match resolve_structural_selection(
+            "experiment montecarlo",
+            &controls,
+            &structural_registry_text,
+            &structural_pack_text,
+            &root,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.montecarlo",
+                    &console_params,
+                    "error",
+                    &error,
+                );
+                return;
+            }
+        };
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -18082,6 +18589,7 @@ impl Workbench {
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
             model_package,
+            structural_devices,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -18303,6 +18811,9 @@ impl Workbench {
             supply_volts_text,
             persist,
             model_package,
+            controls,
+            structural_registry_text,
+            structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -18323,6 +18834,9 @@ impl Workbench {
                 form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
+                canvas.simulation_controls,
+                form.structural_registry.read(cx).value().to_string(),
+                form.structural_pack.read(cx).value().to_string(),
             ))
         })
         else {
@@ -18420,6 +18934,24 @@ impl Workbench {
                 return;
             }
         };
+        // Structural selection resolves after the supply pair
+        // (see the corners arm's note), once per action; the
+        // validation package threads through the runner into
+        // every sample evaluation and any persisted re-run.
+        let (structural_devices, _structural_binding) = match resolve_structural_selection(
+            "experiment yield",
+            &controls,
+            &structural_registry_text,
+            &structural_pack_text,
+            &root,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.yield", &console_params, "error", &error);
+                return;
+            }
+        };
         match run_simulate_yield(
             &root,
             &name,
@@ -18433,6 +18965,7 @@ impl Workbench {
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
             model_package,
+            structural_devices,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -18662,6 +19195,9 @@ impl Workbench {
             supply_volts_text,
             persist,
             model_package,
+            controls,
+            structural_registry_text,
+            structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -18681,6 +19217,9 @@ impl Workbench {
                 form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
+                canvas.simulation_controls,
+                form.structural_registry.read(cx).value().to_string(),
+                form.structural_pack.read(cx).value().to_string(),
             ))
         })
         else {
@@ -18779,6 +19318,25 @@ impl Workbench {
                 return;
             }
         };
+        // Structural selection resolves after the supply pair
+        // (see the corners arm's note), once per action; the
+        // validation package threads through the runner into
+        // every objective evaluation and the persisted best-point
+        // re-run.
+        let (structural_devices, _structural_binding) = match resolve_structural_selection(
+            "experiment optimize",
+            &controls,
+            &structural_registry_text,
+            &structural_pack_text,
+            &root,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action("experiment.optimize", &console_params, "error", &error);
+                return;
+            }
+        };
         // The finite-difference step scale has no CLI flag and no GUI
         // field here: it stays at the library default, as in the CLI.
         let options = OptimizeOptions {
@@ -18798,6 +19356,7 @@ impl Workbench {
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
             model_package,
+            structural_devices,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -19023,6 +19582,9 @@ impl Workbench {
             supply_volts_text,
             persist,
             model_package,
+            controls,
+            structural_registry_text,
+            structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -19040,6 +19602,9 @@ impl Workbench {
                 form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
+                canvas.simulation_controls,
+                form.structural_registry.read(cx).value().to_string(),
+                form.structural_pack.read(cx).value().to_string(),
             ))
         })
         else {
@@ -19146,6 +19711,30 @@ impl Workbench {
                 return;
             }
         };
+        // Structural selection resolves after the supply pair
+        // (see the corners arm's note), once per action; the
+        // validation package threads through the runner into the
+        // nominal, every perturbed, and the persisted nominal
+        // evaluations alike.
+        let (structural_devices, _structural_binding) = match resolve_structural_selection(
+            "experiment sensitivity",
+            &controls,
+            &structural_registry_text,
+            &structural_pack_text,
+            &root,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.record_console_action(
+                    "experiment.sensitivity",
+                    &console_params,
+                    "error",
+                    &error,
+                );
+                return;
+            }
+        };
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -19157,6 +19746,7 @@ impl Workbench {
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
             model_package,
+            structural_devices,
         ) {
             Ok(readout) => {
                 // Exactly one history line, only on success (unlike
@@ -19947,6 +20537,10 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::CornersSupplySource);
         let corners_supply_volts =
             experiment_load_text(pending_fields, SimulationPanelField::CornersSupplyVolts);
+        let structural_registry =
+            experiment_load_text(pending_fields, SimulationPanelField::StructuralRegistry);
+        let structural_pack =
+            experiment_load_text(pending_fields, SimulationPanelField::StructuralPack);
         let Some(session) = self
             .schematic
             .as_mut()
@@ -20017,6 +20611,24 @@ impl Workbench {
                 None => InputState::new(window, cx),
             }),
             corners_supply_volts: cx.new(|cx| match corners_supply_volts {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            // The structural registry pair starts blank for the
+            // same scaffold-mode reason as the supply pair above:
+            // a blank pair resolves the chip scaffold for both
+            // validation and binding (see
+            // `resolve_structural_selection`). A queued
+            // saved-experiment load naming
+            // `devicePackage`+`pdkRegistry` (any kind) replaces
+            // the blanks with their exact stored texts, exactly
+            // as the immediate `apply_experiment_panel_load` path
+            // fills them with `set_value` on an existing form.
+            structural_registry: cx.new(|cx| match structural_registry {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            structural_pack: cx.new(|cx| match structural_pack {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
@@ -20115,9 +20727,11 @@ impl Workbench {
         if let Some(provenance) = pending_provenance {
             let persist_toggle = provenance.persist_toggle;
             let model_package = provenance.model_package;
+            let structural_package = provenance.structural_package;
             self.experiment_loaded_provenance = Some(provenance);
             self.apply_loaded_persist_toggle(persist_toggle);
             self.apply_loaded_model_package(model_package);
+            self.apply_loaded_structural_package(structural_package);
         }
     }
 
@@ -27134,6 +27748,24 @@ impl Workbench {
     /// invalidates the setup name identically; see
     /// [`LoadedExperimentProvenance`]), unlike the Persist toggles.
     ///
+    /// Structural restoration (every kind): a spec carrying the
+    /// `devicePackage`+`pdkRegistry` pair also fills both shared
+    /// structural fields with their exact stored texts when the
+    /// load applies (see [`experiment_push_structural_load`]);
+    /// a spec carrying a lone scaffold `devicePackage` also
+    /// restores the structural chip when the load applies (see
+    /// [`experiment_structural_scaffold`] and
+    /// [`Workbench::apply_loaded_structural_package`]), and an
+    /// absent structural member leaves both the fields and the
+    /// chip untouched. Like the temperature it rides the bound:
+    /// the pair texts as ordinary fields, a lone scaffold beside
+    /// them like the model package (see
+    /// [`LoadedExperimentProvenance`]). An unpaired `pdkRegistry`
+    /// or an unknown lone scaffold name fails the show by name
+    /// with every field unchanged (through the store, the
+    /// project validator refuses an unpaired pair at `open`
+    /// first; the panel extraction is the defensive half).
+    ///
     /// Application timing: this window-free surface records the
     /// extracted load in `experiment_panel_load`; the GUI click path
     /// (`apply_experiment_show`, which has the window `set_value`
@@ -27208,6 +27840,7 @@ impl Workbench {
         let load = experiment_panel_load(&stored)?;
         let persist_toggle = experiment_persist_toggle(&stored)?;
         let model_package = experiment_model_package(&stored)?;
+        let structural_package = experiment_structural_scaffold(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -27224,6 +27857,7 @@ impl Workbench {
             fields: load,
             persist_toggle,
             model_package,
+            structural_package,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -27263,9 +27897,11 @@ impl Workbench {
         }
         let persist_toggle = load.persist_toggle;
         let model_package = load.model_package;
+        let structural_package = load.structural_package;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
+        self.apply_loaded_structural_package(structural_package);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -27312,6 +27948,31 @@ impl Workbench {
         }
     }
 
+    /// Sets the structural-scaffold chip a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::structural_package`] and
+    /// [`experiment_structural_scaffold`]) on the open canvas: the
+    /// carried choice (Sky130 for an explicit `sky130_style`
+    /// member, Gf180 otherwise) becomes the canvas chip. `None`
+    /// (the spec carried no lone scaffold member -- absent, or a
+    /// registry pair whose pack name encodes no chip) leaves the
+    /// chip untouched, exactly as absent optionals leave their
+    /// fields untouched. A no-op with no schematic canvas open
+    /// (the queued path applies it at form creation instead, when
+    /// a canvas exists; see `ensure_form`).
+    fn apply_loaded_structural_package(
+        &mut self,
+        structural_package: Option<SimulationStructuralPackageChoice>,
+    ) {
+        let Some(structural_package) = structural_package else {
+            return;
+        };
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas
+                .simulation_controls
+                .set_structural_package(structural_package);
+        }
+    }
+
     /// The history `setup` name for a panel run of the schematic
     /// named `schematic` right now: `Some(name)` iff an applied
     /// loaded provenance is remembered, `schematic` is exactly the
@@ -27345,7 +28006,20 @@ impl Workbench {
                 .as_ref()
                 .is_some_and(|canvas| canvas.simulation_controls.model_package == package)
         });
-        (intact && package_intact).then(|| provenance.name.clone())
+        // A carried lone structural scaffold joins the bound
+        // exactly like the model package above: the chip is
+        // canvas state rather than a form field, so it is
+        // compared against the canvas chip instead of a field
+        // text -- changing the chip after the load invalidates
+        // provenance, restoring it revalidates it. An absent
+        // member and a registry pair (`None`: the pair's texts
+        // already ride `fields`) bind no chip.
+        let structural_intact = provenance.structural_package.is_none_or(|package| {
+            self.schematic
+                .as_ref()
+                .is_some_and(|canvas| canvas.simulation_controls.structural_package == package)
+        });
+        (intact && package_intact && structural_intact).then(|| provenance.name.clone())
     }
 
     /// Deletes the saved experiment `name`, mirroring CLI
@@ -27586,6 +28260,9 @@ impl Workbench {
             corners_supply_volts: form.corners_supply_volts.read(cx).value().to_string(),
             simulate_temperature: form.simulate_temperature.read(cx).value().to_string(),
             simulate_model_package: canvas.simulation_controls.model_package,
+            simulate_structural_package: canvas.simulation_controls.structural_package,
+            structural_registry: form.structural_registry.read(cx).value().to_string(),
+            structural_pack: form.structural_pack.read(cx).value().to_string(),
             corners_persist: canvas.simulation_corners_persist,
             monte_carlo_persist: canvas.simulation_monte_carlo_persist,
             monte_carlo_seed: form.monte_carlo_seed.read(cx).value().to_string(),
@@ -31578,6 +32255,18 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// rejected for the same reason temperature rejected it: both are
 /// form-field texts, and the descriptor hashes them.)
 ///
+/// The restored structural selection follows the same split as
+/// the model package, one half each way (the documented choice
+/// for this mechanism): a lone scaffold `devicePackage` is
+/// carried beside `fields` (`structural_package`) and IS part of
+/// the bound, checked against the canvas chip exactly like the
+/// model package (it is canvas [`SimulationControls`] state, not
+/// a [`SchematicForm`] field); the registry pair's two texts are
+/// ordinary `fields` entries (like the temperature's) and bound
+/// by exact field text. A spec carrying no structural member
+/// binds neither half, and a pair binds no chip (a pack name
+/// encodes no scaffold; see [`experiment_structural_scaffold`]).
+///
 /// The restored model package follows the temperature choice, not
 /// the toggle choice: when the spec carries `modelPackage` (any
 /// kind; an explicit `open_demo_level1` included) the carried
@@ -31619,6 +32308,20 @@ struct LoadedExperimentProvenance {
     /// `fields` because the selector is canvas state, not a form
     /// field, but checked exactly like an ordinary fields entry.
     model_package: Option<SimulationModelPackageChoice>,
+    /// Structural-scaffold restoration for application:
+    /// `Some(choice)` when a spec of any kind carried a lone
+    /// scaffold `devicePackage` member (including an explicit
+    /// `sky130_style`, which restores the default scaffold),
+    /// `None` when it carried none or carried the
+    /// `devicePackage`+`pdkRegistry` pair (a pack name encodes no
+    /// scaffold chip; its texts ride `fields`). Like
+    /// `model_package` it IS part of the record bound (see the
+    /// type docs and [`experiment_structural_scaffold`]): carried
+    /// beside `fields` because the chip is canvas state, checked
+    /// exactly like an ordinary fields entry. The pair's
+    /// registry/pack texts, when present, are ordinary `fields`
+    /// entries and bound like the temperature/supply fields.
+    structural_package: Option<SimulationStructuralPackageChoice>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -31661,6 +32364,13 @@ enum SimulationPanelField {
     /// Shared simulate temperature (loaded only when the spec sets
     /// `temperatureCelsius`; every kind).
     SimulateTemperature,
+    /// Shared structural registry directory (loaded only when the
+    /// spec sets the `devicePackage`+`pdkRegistry` pair; every
+    /// kind).
+    StructuralRegistry,
+    /// Shared structural pack name (loaded only with
+    /// `StructuralRegistry`).
+    StructuralPack,
     /// Shared Monte Carlo/yield seed.
     MonteCarloSeed,
     /// Shared Monte Carlo/yield sample count.
@@ -31693,6 +32403,8 @@ impl SimulationPanelField {
             SimulationPanelField::CornersSupplySource => form.corners_supply_source.clone(),
             SimulationPanelField::CornersSupplyVolts => form.corners_supply_volts.clone(),
             SimulationPanelField::SimulateTemperature => form.simulate_temperature.clone(),
+            SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
+            SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
             SimulationPanelField::MonteCarloSamples => form.monte_carlo_samples.clone(),
             SimulationPanelField::MonteCarloVariations => form.monte_carlo_variations.clone(),
@@ -31914,6 +32626,77 @@ fn experiment_push_supply_load(
     }
 }
 
+/// The shared structural assignments of one saved-experiment load:
+/// when a spec of any kind carries the paired `devicePackage`/
+/// `pdkRegistry` members, appends `(StructuralRegistry, stored
+/// directory text)` and `(StructuralPack, stored pack name)` in
+/// that order; when the spec carries a lone scaffold
+/// `devicePackage` (no `pdkRegistry`) appends nothing here (the
+/// scaffold chip restoration rides beside the fields, see
+/// [`experiment_structural_scaffold`]); when both are absent
+/// appends nothing (both fields keep whatever they hold on
+/// application, exactly as absent optionals do).
+///
+/// `pdkRegistry` without `devicePackage` is the named
+/// validator-wording load error (`'pdkRegistry' requires
+/// 'devicePackage'`, checked before either value is examined),
+/// a wrong-typed or empty value the named `'devicePackage' must
+/// be a string` / `'devicePackage' must be a non-empty string`
+/// (or the `pdkRegistry` spellings) errors -- every one wrapped
+/// in [`experiment_load_error`]. The stored texts are restored
+/// verbatim (the run-time pairing parser trims and resolves
+/// them). Through the store the project validator refuses an
+/// unpaired or wrong-typed pair at `open` first, on every kind;
+/// this extraction is the defensive half of the same check,
+/// exercised directly by bypassing-store unit tests, mirroring
+/// [`experiment_push_supply_load`]. Every arm's panel-load
+/// branch calls this after its supply assignment (the store
+/// validator's temperature -> modelPackage -> supply ->
+/// devicePackage ordering). Like the supply fields it rides the
+/// ordinary `fields` assignments, so when present it is part of
+/// the history-provenance bound (see
+/// [`LoadedExperimentProvenance`]).
+fn experiment_push_structural_load(
+    stored: &StoredExperiment,
+    load: &mut Vec<(SimulationPanelField, String)>,
+) -> Result<(), String> {
+    match (
+        stored.spec.get("devicePackage"),
+        stored.spec.get("pdkRegistry"),
+    ) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(experiment_load_error(
+            stored,
+            "'pdkRegistry' requires 'devicePackage'".to_string(),
+        )),
+        (Some(_), None) => Ok(()),
+        (Some(package), Some(registry)) => {
+            let package = experiment_string_value(package, "devicePackage")
+                .map_err(|reason| experiment_load_error(stored, reason))?;
+            if package.is_empty() {
+                return Err(experiment_load_error(
+                    stored,
+                    "'devicePackage' must be a non-empty string".to_string(),
+                ));
+            }
+            let registry = experiment_string_value(registry, "pdkRegistry")
+                .map_err(|reason| experiment_load_error(stored, reason))?;
+            if registry.is_empty() {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pdkRegistry' must be a non-empty string".to_string(),
+                ));
+            }
+            load.push((
+                SimulationPanelField::StructuralRegistry,
+                registry.to_string(),
+            ));
+            load.push((SimulationPanelField::StructuralPack, package.to_string()));
+            Ok(())
+        }
+    }
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -31953,6 +32736,24 @@ struct ExperimentSaveTexts {
     /// not Level1 (see [`experiment_save_spec`]); Level1 (blank /
     /// default selection) stores no key.
     simulate_model_package: SimulationModelPackageChoice,
+    /// Selected structural scaffold at save time (the canvas-level
+    /// structural chip on `SimulationControls`): a non-default
+    /// scaffold stores `"devicePackage":<scaffold>` on any kind's
+    /// save when no registry pair is present (see
+    /// [`experiment_save_spec`]); the `sky130_style` default
+    /// stores no key.
+    simulate_structural_package: SimulationStructuralPackageChoice,
+    /// Structural registry directory field text (any path text):
+    /// stored as `"pdkRegistry":<dir>` together with
+    /// `structural_pack` iff both are non-blank at save time on
+    /// any kind (see [`experiment_save_spec`]); blank (with the
+    /// pack field) stores no key.
+    structural_registry: String,
+    /// Structural pack name field text: stored as
+    /// `"devicePackage":<pack>` together with `structural_registry`
+    /// iff both are non-blank at save time on any kind; an
+    /// unpaired field is the named save refusal.
+    structural_pack: String,
     /// Corners Persist toggle state at save time: a corners save stores
     /// `"persist":true` iff this is on (see [`experiment_save_spec`]).
     /// Irrelevant to every other kind.
@@ -32122,6 +32923,27 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// any spec is produced, so `save_current_experiment` stores
 /// nothing -- the temperature save discipline, on every kind.
 ///
+/// Structural inclusion rule (every kind):
+/// `"devicePackage":<name>` (and `"pdkRegistry":<dir>` paired
+/// with it) is stored iff the structural selection at save time
+/// is non-default (`texts.simulate_structural_package` not
+/// `sky130_style`, or a registry pair present), parsed by
+/// [`structural_save_selection`] after the supply emission and
+/// before `persist` -- the ordering the store validator checks
+/// (temperature -> modelPackage -> supply -> devicePackage ->
+/// persist). A present pair stores the pack name as
+/// `devicePackage` with the typed directory as `pdkRegistry`
+/// (the scaffold chip is the GUI's binding choice and is not
+/// stored beside a pair: the CLI/MCP synthesis binds a pack
+/// selection through the default scaffold, which the GUI chip
+/// also defaults to); a non-default scaffold alone stores its
+/// name with no `pdkRegistry`. The default selection stores
+/// neither key (absent, never `"sky130_style"`), byte-identical
+/// to a pre-selection GUI save; an unpaired registry field is
+/// the named pairing error and the builder fails before any
+/// spec is produced, so `save_current_experiment` stores
+/// nothing (the supply save discipline, on every kind).
+///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
 /// value this builder ever emits, and only on the kind whose
 /// corresponding toggle is on at save time (corners, montecarlo,
@@ -32172,6 +32994,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // stored (see the docs above).
     let supply_pair =
         || parse_simulate_corners_supply(&texts.corners_supply_source, &texts.corners_supply_volts);
+    // The structural selection, parsed only when a branch asks
+    // (after that kind's supply emission, the store validator's
+    // temperature -> modelPackage -> supply -> devicePackage ->
+    // persist order): the stored `(devicePackage, pdkRegistry)`
+    // pair for a non-default selection, `None` for the default
+    // (`sky130_style` chip, blank registry fields). An unpaired
+    // registry field is the named pairing error, failing the
+    // whole build so nothing is stored (see the docs above).
+    let structural_selection = || {
+        structural_save_selection(
+            texts.simulate_structural_package,
+            &texts.structural_registry,
+            &texts.structural_pack,
+            &format!("experiment {kind}"),
+        )
+    };
     let text = match kind {
         "corners" => {
             let parameter = texts.corners_param.trim();
@@ -32217,6 +33055,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(&source),
                     experiment_json_number(volts)
                 ));
+            }
+            // Structural inclusion (see the docs above): stored
+            // iff the selection at save time is non-default,
+            // after any supply members and before `persist` (the
+            // store validator's ordering).
+            if let Some((package, registry)) = structural_selection()? {
+                text.push_str(&format!(
+                    ",\"devicePackage\":{}",
+                    experiment_json_string(&package)
+                ));
+                if let Some(registry) = registry {
+                    text.push_str(&format!(
+                        ",\"pdkRegistry\":{}",
+                        experiment_json_string(&registry)
+                    ));
+                }
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the corners toggle is on at save time;
@@ -32265,6 +33119,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(&source),
                     experiment_json_number(volts)
                 ));
+            }
+            // Structural inclusion (see the docs above): stored
+            // iff the selection at save time is non-default,
+            // after any supply members and before `persist` (the
+            // store validator's ordering).
+            if let Some((package, registry)) = structural_selection()? {
+                text.push_str(&format!(
+                    ",\"devicePackage\":{}",
+                    experiment_json_string(&package)
+                ));
+                if let Some(registry) = registry {
+                    text.push_str(&format!(
+                        ",\"pdkRegistry\":{}",
+                        experiment_json_string(&registry)
+                    ));
+                }
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the Monte Carlo toggle is on at save time;
@@ -32317,6 +33187,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(&source),
                     experiment_json_number(volts)
                 ));
+            }
+            // Structural inclusion (see the docs above): stored
+            // iff the selection at save time is non-default,
+            // after any supply members and before `persist` (the
+            // store validator's ordering).
+            if let Some((package, registry)) = structural_selection()? {
+                text.push_str(&format!(
+                    ",\"devicePackage\":{}",
+                    experiment_json_string(&package)
+                ));
+                if let Some(registry) = registry {
+                    text.push_str(&format!(
+                        ",\"pdkRegistry\":{}",
+                        experiment_json_string(&registry)
+                    ));
+                }
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the yield toggle is on at save time; toggle
@@ -32404,6 +33290,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_number(volts)
                 ));
             }
+            // Structural inclusion (see the docs above): stored
+            // iff the selection at save time is non-default,
+            // after any supply members and before `persist` (the
+            // store validator's ordering).
+            if let Some((package, registry)) = structural_selection()? {
+                text.push_str(&format!(
+                    ",\"devicePackage\":{}",
+                    experiment_json_string(&package)
+                ));
+                if let Some(registry) = registry {
+                    text.push_str(&format!(
+                        ",\"pdkRegistry\":{}",
+                        experiment_json_string(&registry)
+                    ));
+                }
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the optimize toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -32465,6 +33367,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(&source),
                     experiment_json_number(volts)
                 ));
+            }
+            // Structural inclusion (see the docs above): stored
+            // iff the selection at save time is non-default,
+            // after any supply members and before `persist` (the
+            // store validator's ordering).
+            if let Some((package, registry)) = structural_selection()? {
+                text.push_str(&format!(
+                    ",\"devicePackage\":{}",
+                    experiment_json_string(&package)
+                ));
+                if let Some(registry) = registry {
+                    text.push_str(&format!(
+                        ",\"pdkRegistry\":{}",
+                        experiment_json_string(&registry)
+                    ));
+                }
             }
             // Persist inclusion (see the docs above): the key is
             // stored iff the sensitivity toggle is on at save time;
@@ -32585,11 +33503,13 @@ fn experiment_panel_load(
             load.push((SimulationPanelField::CornersMeasure, measure.to_string()));
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
+            experiment_push_structural_load(stored, &mut load)?;
         }
         "montecarlo" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
+            experiment_push_structural_load(stored, &mut load)?;
         }
         "yield" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
@@ -32610,6 +33530,7 @@ fn experiment_panel_load(
             load.push((SimulationPanelField::YieldSpec, format!("{low}:{high}")));
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
+            experiment_push_structural_load(stored, &mut load)?;
         }
         "optimize" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -32664,6 +33585,7 @@ fn experiment_panel_load(
             }
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
+            experiment_push_structural_load(stored, &mut load)?;
         }
         "sensitivity" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -32687,6 +33609,7 @@ fn experiment_panel_load(
             }
             experiment_push_temperature_load(stored, &mut load)?;
             experiment_push_supply_load(stored, &mut load)?;
+            experiment_push_structural_load(stored, &mut load)?;
         }
         other => {
             return Err(format!(
@@ -32780,6 +33703,70 @@ fn experiment_model_package(
                 ),
             )
         })
+}
+
+/// The structural-scaffold restoration one stored experiment's
+/// spec carries: `Some(choice)` for a spec of any kind with a
+/// lone scaffold `devicePackage` member (an explicit
+/// `"sky130_style"` included, restoring the default scaffold),
+/// `None` otherwise -- when the member is absent, and when the
+/// spec carries the `devicePackage`+`pdkRegistry` pair (the name
+/// is then a pack name, restored into the pack field by
+/// [`experiment_push_structural_load`]; a stored pack selection
+/// encodes no scaffold chip, the CLI binding for a pack being
+/// the default scaffold the GUI chip also defaults to, so the
+/// load leaves the chip untouched exactly as an absent optional
+/// leaves its field untouched).
+///
+/// Decision (by the model-package precedent, which this mirrors
+/// function-for-function): a lone scaffold member is applied on
+/// load through the canvas setter (see
+/// [`Workbench::apply_loaded_structural_package`]) and, like the
+/// model package, IS part of the record bound in
+/// [`LoadedExperimentProvenance`] -- changing the chip after the
+/// load invalidates provenance, restoring it revalidates it.
+/// `experiment_panel_load` tolerates and ignores a lone scaffold
+/// member in its field assignments (the chip is canvas state,
+/// not a form field) except for the pair's texts, which it
+/// restores as fields; this helper is the sole reader of the
+/// lone-scaffold form on the load path. A wrong-typed member is
+/// the shared named `'devicePackage' must be a string` error
+/// and an unknown scaffold name the named `'devicePackage' must
+/// be 'sky130_style' or 'gf180_style', found '<name>'` error,
+/// both wrapped in [`experiment_load_error`]; a `pdkRegistry`
+/// without `devicePackage` is the same named pairing error the
+/// field push raises first. Through the store a wrong-typed
+/// member may already be refused at `open` by the project
+/// validator; this helper is the defensive half, exercised
+/// directly by the bypassing-store unit tests, mirroring
+/// [`experiment_model_package`].
+fn experiment_structural_scaffold(
+    stored: &StoredExperiment,
+) -> Result<Option<SimulationStructuralPackageChoice>, String> {
+    match (
+        stored.spec.get("devicePackage"),
+        stored.spec.get("pdkRegistry"),
+    ) {
+        (None, None) | (Some(_), Some(_)) => Ok(None),
+        (None, Some(_)) => Err(experiment_load_error(
+            stored,
+            "'pdkRegistry' requires 'devicePackage'".to_string(),
+        )),
+        (Some(value), None) => {
+            let name = experiment_string_value(value, "devicePackage")
+                .map_err(|reason| experiment_load_error(stored, reason))?;
+            SimulationStructuralPackageChoice::from_name(name)
+                .map(Some)
+                .ok_or_else(|| {
+                    experiment_load_error(
+                        stored,
+                        format!(
+                            "'devicePackage' must be 'sky130_style' or 'gf180_style', found '{name}'"
+                        ),
+                    )
+                })
+        }
+    }
 }
 
 /// One-line summary of a shown saved experiment:
@@ -41957,6 +42944,98 @@ fn session_log_section(
 }
 
 /// The shared PSS period/time-step micro-row (`simulation_section`),
+/// The Adaptive toggle row joined by the two structural-scaffold
+/// chips (`sky130_style` default / `gf180_style`, in
+/// [`SimulationStructuralPackageChoice::ALL`] order): joining
+/// this existing one-chip row (rather than adding a row of its
+/// own, or joining the already-full solver/model-package chip
+/// row) keeps the Simulation section's height byte-identical, so
+/// no fold-sensitive test above the Simulate button moves, and
+/// the three short chips fit the 288 px inspector. The structural
+/// chips are selection chips driving
+/// [`Workbench::set_simulation_structural_package`]; the model
+/// (compact-card) package and the structural (primitive-device)
+/// package are distinct choices (see
+/// [`SimulationStructuralPackageChoice`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline:
+/// this row's construction must not grow either caller's stack
+/// frame (the chop test at the default stack is the regressor
+/// that pins it).
+#[inline(never)]
+fn adaptive_and_structural_row(
+    controls: SimulationControls,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.xs))
+        .child(simulation_chip(
+            "inspector-simulate-adaptive-toggle",
+            "Adaptive",
+            controls.adaptive_enabled(),
+            !controls.adaptive_available(),
+            true,
+            cx,
+            |workbench| workbench.toggle_simulation_adaptive(),
+        ));
+    for package in SimulationStructuralPackageChoice::ALL {
+        row = row.child(simulation_chip(
+            package.id(),
+            package.label(),
+            controls.structural_package == package,
+            false,
+            false,
+            cx,
+            move |workbench| workbench.set_simulation_structural_package(package),
+        ));
+    }
+    row
+}
+
+/// The shared supply pair joined by the structural registry pair
+/// on one micro-row of four equal-share fields (the first field
+/// row above carries four fields at the same widths, so adding
+/// the two structural fields here -- where their paired,
+/// blank-is-absent semantics match the supply pair's -- keeps
+/// the Simulation section's height byte-identical and no
+/// fold-sensitive test moves; a fifth/sixth field was measured
+/// to overflow the first row, per the render-site note there).
+/// Blank registry+pack is scaffold mode; exactly one typed is
+/// the named pairing error on run/save (see
+/// [`parse_structural_registry_pair`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline
+/// (see [`adaptive_and_structural_row`]).
+#[inline(never)]
+fn supply_and_structural_fields_row(form: &SchematicForm) -> impl IntoElement {
+    field_row([
+        text_field(
+            "inspector-simulate-corners-supply-source-input",
+            "supply source",
+            &form.corners_supply_source,
+        ),
+        text_field(
+            "inspector-simulate-corners-supply-volts-input",
+            "supply volts",
+            &form.corners_supply_volts,
+        ),
+        text_field(
+            "inspector-simulate-pdk-registry-input",
+            "pdk registry",
+            &form.structural_registry,
+        ),
+        text_field(
+            "inspector-simulate-device-pack-input",
+            "device pack",
+            &form.structural_pack,
+        ),
+    ])
+}
+
 /// shown only under a PSS-family chip (driven `Pss` or autonomous
 /// `PssAuto`). The field ids are the driven PSS slice's, unchanged for
 /// both chips; only the period field's *label* is conditional
@@ -42079,18 +43158,11 @@ fn simulation_section(
         simulation = simulation.child(solver_row);
         // Adaptive step control is Tran-only: the toggle is disabled with a
         // hint under Op (and the controls state clears it there), enabled
-        // under Tran.
-        simulation = simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
-            simulation_chip(
-                "inspector-simulate-adaptive-toggle",
-                "Adaptive",
-                controls.adaptive_enabled(),
-                !controls.adaptive_available(),
-                true,
-                cx,
-                |workbench| workbench.toggle_simulation_adaptive(),
-            ),
-        ));
+        // under Tran. The structural-scaffold chips join this row
+        // (see `adaptive_and_structural_row` for the placement and
+        // frame-size rationale); construction lives in that
+        // `#[inline(never)]` helper.
+        simulation = simulation.child(adaptive_and_structural_row(controls, cx));
         if controls.analysis.is_tran() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-tran-defaults",
@@ -42412,18 +43484,9 @@ fn simulation_section(
             // Monte Carlo row, so the experiment tests that click
             // below it already run in the taller window
             // (`corners_workbench` and kin; assertions unchanged).
-            simulation = simulation.child(field_row([
-                text_field(
-                    "inspector-simulate-corners-supply-source-input",
-                    "supply source",
-                    &form.corners_supply_source,
-                ),
-                text_field(
-                    "inspector-simulate-corners-supply-volts-input",
-                    "supply volts",
-                    &form.corners_supply_volts,
-                ),
-            ]));
+            // The structural registry pair joins this micro-row
+            // (see `supply_and_structural_fields_row`).
+            simulation = simulation.child(supply_and_structural_fields_row(form));
             // Corners Persist toggle (CLI `experiment corners
             // --persist`) on its own micro-row directly below the corners
             // row, in the adaptive-toggle chip pattern (`aria_toggled`,
@@ -51338,6 +52401,8 @@ mod tests {
             " 20.1 ",
             " 1e-3 ",
             "2e-6",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -51395,6 +52460,8 @@ mod tests {
             &fixture,
             &overrides,
             &request,
+            &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                .expect("default structural package"),
         )
         .expect("pss override run");
         assert_eq!(summary.analysis(), "pss");
@@ -51913,6 +52980,8 @@ mod tests {
             " 20.1 ",
             " 8e-9 ",
             "4e-11",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -51973,6 +53042,8 @@ mod tests {
             &fixture,
             &overrides,
             &request,
+            &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                .expect("default structural package"),
         )
         .expect("pss-auto override run");
         assert_eq!(summary.analysis(), "pss-auto");
@@ -52865,6 +53936,8 @@ mod tests {
                 &fixture,
                 &BTreeMap::new(),
                 &request,
+                &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                    .expect("default structural package"),
             )
             .expect("bsimamp override run");
             let out = summary
@@ -52923,6 +53996,8 @@ mod tests {
                 // Blank supply pair: the legacy nominal point.
                 None,
                 package,
+                icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                    .expect("default structural package"),
             )
             .expect("bsimamp sensitivity run")
             .nominal_output
@@ -53016,6 +54091,602 @@ mod tests {
             controls.request("bsimamp"),
             SimulationRequest::op("bsimamp")
         );
+    }
+
+    #[test]
+    fn structural_selection_resolves_default_scaffold_pair_and_pairing_errors() {
+        let registry = bounded_pack_registry_for_tests();
+        let root = Path::new("/tmp/proj-structural");
+        // Neither: the shared default scaffold for both, and the
+        // request stays byte-identical to the historical default.
+        let controls = SimulationControls::default();
+        assert_eq!(
+            controls.structural_package,
+            SimulationStructuralPackageChoice::Sky130
+        );
+        assert_eq!(controls.request("inverter").device_package, "sky130_style");
+        assert_eq!(
+            controls.request("inverter"),
+            SimulationRequest::op("inverter")
+        );
+        let (validation, binding) =
+            resolve_structural_selection("simulate", &controls, "", "  ", root)
+                .expect("default resolution");
+        assert_eq!(validation.name(), "sky130_style");
+        assert_eq!(binding, "sky130_style");
+        // Scaffold alone: the named scaffold supersedes both.
+        let mut gf180 = SimulationControls::default();
+        gf180.set_structural_package(SimulationStructuralPackageChoice::Gf180);
+        assert_eq!(gf180.request("inverter").device_package, "gf180_style");
+        let (validation, binding) = resolve_structural_selection("simulate", &gf180, "", "", root)
+            .expect("gf180 scaffold resolution");
+        assert_eq!(validation.name(), "gf180_style");
+        assert_eq!(binding, "gf180_style");
+        // Pair: validation from the pack, binding stays the chip
+        // (default sky130, then gf180 when selected).
+        let registry_text = registry.to_string_lossy().into_owned();
+        let (validation, binding) = resolve_structural_selection(
+            "simulate",
+            &controls,
+            &registry_text,
+            "bounded_pack",
+            root,
+        )
+        .expect("bounded pack resolution");
+        assert_eq!(validation.name(), "bounded_pack");
+        assert_eq!(binding, "sky130_style");
+        let (validation, binding) =
+            resolve_structural_selection("simulate", &gf180, &registry_text, "bounded_pack", root)
+                .expect("bounded pack resolution under gf180 chip");
+        assert_eq!(validation.name(), "bounded_pack");
+        assert_eq!(binding, "gf180_style");
+        // Pairing errors name the missing partner, CLI wording shape.
+        assert_eq!(
+            resolve_structural_selection("simulate", &controls, &registry_text, "", root)
+                .expect_err("registry without pack must fail"),
+            "simulate --pdk-registry requires --device-package"
+        );
+        assert_eq!(
+            resolve_structural_selection(
+                "experiment corners",
+                &controls,
+                " ",
+                "bounded_pack",
+                root
+            )
+            .expect_err("pack without registry must fail"),
+            "experiment corners --device-package 'bounded_pack' requires --pdk-registry"
+        );
+        // An unknown pack name surfaces the registry wording verbatim.
+        let error =
+            resolve_structural_selection("simulate", &controls, &registry_text, "nope_pack", root)
+                .expect_err("unknown pack must fail");
+        assert!(error.contains("nope_pack"), "{error}");
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn simulate_replay_argv_carries_structural_tokens_only_when_non_default() {
+        // Default selection: today's argv byte-identically (no
+        // structural tokens).
+        let controls = SimulationControls::default();
+        let argv = simulate_replay_argv_with_pss(
+            Path::new("/tmp/proj"),
+            "divider",
+            &controls,
+            &BTreeMap::new(),
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+        // Scaffold chip alone: the scaffold name token.
+        let mut gf180 = SimulationControls::default();
+        gf180.set_structural_package(SimulationStructuralPackageChoice::Gf180);
+        let argv = simulate_replay_argv_with_pss(
+            Path::new("/tmp/proj"),
+            "divider",
+            &gf180,
+            &BTreeMap::new(),
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--device-package",
+                "gf180_style",
+            ]
+        );
+        // Registry pair: the exact typed (trimmed) texts.
+        let argv = simulate_replay_argv_with_pss(
+            Path::new("/tmp/proj"),
+            "divider",
+            &controls,
+            &BTreeMap::new(),
+            None,
+            "",
+            "",
+            "",
+            " pdk-regs ",
+            " bounded_pack ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--device-package",
+                "bounded_pack",
+                "--pdk-registry",
+                "pdk-regs",
+            ]
+        );
+    }
+
+    /// Tall-window rationale: the simulate tests' own (the
+    /// experiment rows push the Simulate button below the default
+    /// fold); the structural chips join the Adaptive row and add
+    /// no height.
+    #[gpui_kit::test]
+    fn simulate_structural_chip_gf180_runs_and_request_carries_gf180(cx: &mut TestAppContext) {
+        let (_root, window) = inverter_workbench(cx, "simulate-structural-gf180");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-sky130")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-gf180")
+                    .selected(),
+                Some(false)
+            );
+            window.click("inspector-simulate-device-package-gf180", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-gf180")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-sky130")
+                    .selected(),
+                Some(false)
+            );
+
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            assert!(run.starts_with("run: inverter-op-"), "{run}");
+        })
+        .unwrap();
+    }
+
+    /// Tall-window rationale: as the chip test above (the same
+    /// taller window the simulate tests already use; the
+    /// structural fields join the supply micro-row, no new row).
+    #[gpui_kit::test]
+    fn simulate_bounded_pack_rejects_wide_nmos_by_name_and_stores_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let registry = bounded_pack_registry_for_tests();
+        let registry_text = registry.to_string_lossy().into_owned();
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-bounded-pack-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &bounded_width_inverter_fixture())
+            .expect("save inverter");
+        let workbench = Workbench::open_schematic(root.path(), "inverter").expect("open inverter");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        let (registry_state, pack_state, params_state) = structural_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Pairing: registry without pack names the missing partner.
+            set_input_value(window, cx, &registry_state, &registry_text);
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("pairing error")
+                .to_string();
+            assert!(
+                error.contains("simulate --pdk-registry requires --device-package"),
+                "{error}"
+            );
+            assert!(window.try_find("inspector-simulate-run").is_none());
+
+            // The pair + a width outside the pack bounds: rejected
+            // by name through the override branch, no run readout.
+            set_input_value(window, cx, &pack_state, "bounded_pack");
+            set_input_value(window, cx, &params_state, "wv=999u");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("bound error")
+                .to_string();
+            assert!(error.contains("parameter 'w'"), "{error}");
+            assert!(error.contains("'10u'"), "{error}");
+            assert!(error.contains("999u"), "{error}");
+            assert!(window.try_find("inspector-simulate-run").is_none());
+        })
+        .unwrap();
+
+        // GUI Simulate persists nothing by default, and the
+        // rejected runs wrote no result store either.
+        assert!(!root.path().join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    /// Tall-window rationale: the corners tests' own
+    /// (`corners_workbench`); the structural fields join the
+    /// supply micro-row, no new row.
+    #[gpui_kit::test]
+    fn simulate_corners_bounded_pack_errors_per_corner_and_persist_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let registry = bounded_pack_registry_for_tests();
+        let registry_text = registry.to_string_lossy().into_owned();
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-corners-bounded-pack-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &bounded_width_inverter_fixture())
+            .expect("save inverter");
+        let workbench = Workbench::open_schematic(root.path(), "inverter").expect("open inverter");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (registry_state, pack_state, _params_state) = structural_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "wv");
+            set_input_value(window, cx, &values_state, "999u,888u");
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &registry_state, &registry_text);
+            set_input_value(window, cx, &pack_state, "bounded_pack");
+            // Persist on: the bounded violations fail each probe,
+            // so no persisted re-run is ever attempted.
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, value) in [(0, "999u"), (1, "888u")] {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                assert!(
+                    line.contains(&format!("wv={value}: error")),
+                    "corner {index}: {line}"
+                );
+                assert!(line.contains("parameter 'w'"), "corner {index}: {line}");
+                assert!(line.contains("'10u'"), "corner {index}: {line}");
+                assert!(line.contains(value), "corner {index}: {line}");
+            }
+            let summary_line = window
+                .find("inspector-simulate-corners-summary")
+                .value()
+                .expect("summary line")
+                .to_string();
+            assert_eq!(summary_line, "summary: none");
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+            })
+            .expect("corners readout");
+        assert_eq!(readout.corners.len(), 2);
+        assert!(
+            readout.corners.iter().all(|(_, result)| result.is_err()),
+            "every corner rejected by the pack bounds: {:?}",
+            readout.corners
+        );
+        assert_eq!(readout.persisted_runs, vec![None, None]);
+        assert!(!root.path().join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn experiment_save_spec_emits_structural_selection_only_when_non_default() {
+        let texts = experiment_save_texts_for_tests();
+
+        // Default selection: no keys on any kind (the
+        // pre-selection save byte-identically).
+        for kind in ["corners", "montecarlo", "yield", "optimize", "sensitivity"] {
+            let spec = experiment_save_spec(kind, &texts).expect("default spec");
+            assert!(spec.get("devicePackage").is_none(), "{kind}: {spec:?}");
+            assert!(spec.get("pdkRegistry").is_none(), "{kind}: {spec:?}");
+        }
+
+        // Scaffold chip alone: devicePackage only, every kind.
+        let mut scaffold = texts.clone();
+        scaffold.simulate_structural_package = SimulationStructuralPackageChoice::Gf180;
+        for kind in ["corners", "montecarlo", "yield", "optimize", "sensitivity"] {
+            let spec = experiment_save_spec(kind, &scaffold).expect("scaffold spec");
+            assert_eq!(
+                spec.get("devicePackage").and_then(JsonValue::as_str),
+                Some("gf180_style"),
+                "{kind}: {spec:?}"
+            );
+            assert!(spec.get("pdkRegistry").is_none(), "{kind}: {spec:?}");
+        }
+
+        // Registry pair: pack name + typed directory, every kind.
+        let mut paired = texts.clone();
+        paired.structural_registry = " pdk-regs ".to_string();
+        paired.structural_pack = "bounded_pack".to_string();
+        for kind in ["corners", "montecarlo", "yield", "optimize", "sensitivity"] {
+            let spec = experiment_save_spec(kind, &paired).expect("paired spec");
+            assert_eq!(
+                spec.get("devicePackage").and_then(JsonValue::as_str),
+                Some("bounded_pack"),
+                "{kind}: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pdkRegistry").and_then(JsonValue::as_str),
+                Some("pdk-regs"),
+                "{kind}: {spec:?}"
+            );
+        }
+
+        // Emission order (temperature -> modelPackage -> supply ->
+        // devicePackage -> persist) with every optional present.
+        let mut full = paired.clone();
+        full.simulate_temperature = "125".to_string();
+        full.simulate_model_package = SimulationModelPackageChoice::Bsim4;
+        full.corners_supply_source = "VDD".to_string();
+        full.corners_supply_volts = "0.9".to_string();
+        full.corners_persist = true;
+        let spec = experiment_save_spec("corners", &full).expect("full corners spec");
+        let text = format!("{spec:?}");
+        let positions: Vec<usize> = [
+            "\"temperatureCelsius\"",
+            "\"modelPackage\"",
+            "\"supplySource\"",
+            "\"devicePackage\"",
+            "\"pdkRegistry\"",
+            "\"persist\"",
+        ]
+        .iter()
+        .map(|key| text.find(key).expect("key present"))
+        .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "validator emission order: {text}"
+        );
+
+        // Pairing: exactly one registry field typed fails the
+        // build by name, nothing stored.
+        let mut unpaired = texts.clone();
+        unpaired.structural_registry = "pdk-regs".to_string();
+        let error = experiment_save_spec("corners", &unpaired).expect_err("unpaired save");
+        assert!(
+            error.contains("experiment corners --pdk-registry requires --device-package"),
+            "{error}"
+        );
+        let mut unpaired = texts.clone();
+        unpaired.structural_pack = "bounded_pack".to_string();
+        let error = experiment_save_spec("montecarlo", &unpaired).expect_err("unpaired save");
+        assert!(
+            error.contains(
+                "experiment montecarlo --device-package 'bounded_pack' requires --pdk-registry"
+            ),
+            "{error}"
+        );
+    }
+
+    /// Tall-window rationale: the corners/save tests' own
+    /// (`corners_workbench`); structural fields add no row.
+    #[gpui_kit::test]
+    fn simulate_structural_selection_saves_and_loads_through_experiment_store(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = corners_workbench(cx, "simulate-structural-save-load");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (registry_state, pack_state, _params_state) = structural_form_states(cx, &content);
+        let name_state = experiment_name_state(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &registry_state, "pdk-regs");
+            set_input_value(window, cx, &pack_state, "bounded_pack");
+            set_input_value(window, cx, &name_state, "structural-pair");
+            window.click("inspector-simulate-corners-save-button", cx);
+            let confirmation = window
+                .find("experiment-save-confirmation")
+                .value()
+                .expect("save confirmation")
+                .to_string();
+            assert!(
+                confirmation.contains("saved experiment 'structural-pair' (corners)"),
+                "{confirmation}"
+            );
+
+            // Default selection saves no keys: blank the pair,
+            // save again under a second name.
+            set_input_value(window, cx, &registry_state, "");
+            set_input_value(window, cx, &pack_state, "");
+            set_input_value(window, cx, &name_state, "structural-default");
+            window.click("inspector-simulate-corners-save-button", cx);
+            let confirmation = window
+                .find("experiment-save-confirmation")
+                .value()
+                .expect("save confirmation")
+                .to_string();
+            assert!(
+                confirmation.contains("saved experiment 'structural-default' (corners)"),
+                "{confirmation}"
+            );
+        })
+        .unwrap();
+
+        // Stored specs read back through the store carry exactly
+        // the emitted keys.
+        let paired = ExperimentStore::open(root.path(), "structural-pair").expect("open paired");
+        assert_eq!(
+            paired.spec.get("devicePackage").and_then(JsonValue::as_str),
+            Some("bounded_pack")
+        );
+        assert_eq!(
+            paired.spec.get("pdkRegistry").and_then(JsonValue::as_str),
+            Some("pdk-regs")
+        );
+        let plain = ExperimentStore::open(root.path(), "structural-default").expect("open default");
+        assert!(
+            plain.spec.get("devicePackage").is_none(),
+            "{:?}",
+            plain.spec
+        );
+        assert!(plain.spec.get("pdkRegistry").is_none(), "{:?}", plain.spec);
+
+        // A lone-scaffold setup stored directly (the builder's
+        // gf180 form), for the chip-restoration half below.
+        let mut scaffold_texts = experiment_save_texts_for_tests();
+        scaffold_texts.simulate_structural_package = SimulationStructuralPackageChoice::Gf180;
+        let scaffold_spec =
+            experiment_save_spec("corners", &scaffold_texts).expect("scaffold spec");
+        ExperimentStore::save_new(root.path(), "structural-gf180", "corners", &scaffold_spec)
+            .expect("store scaffold setup");
+        // The direct store save bypasses the GUI save's listing
+        // refresh; refresh so the Show row renders.
+        cx.update(|app| {
+            content.update(app, |workbench, _cx| workbench.refresh_stored());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Immediate load (form exists): the pair's texts land
+            // in the structural fields exactly as stored.
+            window.click("experiment-show-structural-pair", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-sky130")
+                    .selected(),
+                Some(true),
+                "a pack load encodes no scaffold chip"
+            );
+        })
+        .unwrap();
+        let (registry_now, pack_now) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.structural_registry.read(app).value().to_string(),
+                form.structural_pack.read(app).value().to_string(),
+            )
+        });
+        assert_eq!(registry_now, "pdk-regs");
+        assert_eq!(pack_now, "bounded_pack");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Immediate load of the lone scaffold: the chip flips
+            // to gf180 through the apply path.
+            window.click("experiment-show-structural-gf180", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-gf180")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-device-package-sky130")
+                    .selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
     }
 
     /// Through-button model-package selection on the NMOS-load fixture
@@ -53691,6 +55362,128 @@ mod tests {
                 form.corners_supply_volts.clone(),
             )
         })
+    }
+
+    /// The structural registry/pack and simulate-params field
+    /// states of the open session form, in panel order.
+    fn structural_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (Entity<InputState>, Entity<InputState>, Entity<InputState>) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.structural_registry.clone(),
+                form.structural_pack.clone(),
+                form.simulate_params.clone(),
+            )
+        })
+    }
+
+    /// A registry directory holding one hand-built pack,
+    /// `bounded_pack`: the `sky130_style` scaffold exported through
+    /// [`icstudio_pdk::PdkPack::from_device_package`] with the
+    /// `nmos` `w` definition bounded to `[100n, 10u]`, saved with
+    /// [`icstudio_pdk::PdkPack::save`] -- the CLI bounded-pack
+    /// fixture, rebuilt here so the GUI tests exercise the same
+    /// registry semantics through the panel fields. The caller
+    /// removes the directory at the end of its test.
+    fn bounded_pack_registry_for_tests() -> PathBuf {
+        use icstudio_pdk::{DevicePackage, PdkPack};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let registry = std::env::temp_dir().join(format!(
+            "icstudio-ui-bounded-pack-registry-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&registry);
+        std::fs::create_dir_all(&registry).expect("create pack registry");
+        let mut pack =
+            PdkPack::from_device_package(&DevicePackage::sky130_style()).expect("scaffold pack");
+        pack.name = "bounded_pack".to_string();
+        for device in &mut pack.devices {
+            if device.name == "nmos" {
+                for definition in &mut device.parameter_defs {
+                    if definition.name == "w" {
+                        definition.min = Some("100n".to_string());
+                        definition.max = Some("10u".to_string());
+                    }
+                }
+            }
+        }
+        pack.validate().expect("bounded pack is valid");
+        PdkPack::save(&registry.join("bounded_pack"), &pack).expect("bounded pack saves");
+        registry
+    }
+
+    /// The stored CMOS inverter with the NMOS width driven by the
+    /// declared parameter `wv` (default `1u`, inside the bounded
+    /// pack's `[100n, 10u]`): the CLI bad-width fixture shape, so
+    /// `wv=999u` (a `--param` override or a swept corner) resolves
+    /// `MN`'s `w` outside the pack bounds while the unbounded
+    /// default scaffold simulates it normally.
+    fn bounded_width_inverter_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("inverter")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("wv", "1u")
+            .expect("wv")
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .expect("VDD"),
+            )
+            .expect("add VDD")
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.9")
+                    .expect("VIN"),
+            )
+            .expect("add VIN")
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .expect("MP"),
+            )
+            .expect("add MP")
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "0", "0"]),
+                    "nmos",
+                )
+                .expect("MN")
+                .with_parameter("w", "wv")
+                .expect("MN w"),
+            )
+            .expect("add MN")
+            .with_instance(
+                Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p")
+                    .expect("CL"),
+            )
+            .expect("add CL")
     }
 
     /// Temp project holding the [`vdd_parameterized_divider_fixture`]
@@ -72569,6 +74362,9 @@ END LIBRARY
             corners_supply_volts: "".to_string(),
             simulate_temperature: "".to_string(),
             simulate_model_package: SimulationModelPackageChoice::Level1,
+            simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
+            structural_registry: "".to_string(),
+            structural_pack: "".to_string(),
             corners_persist: false,
             monte_carlo_persist: false,
             yield_persist: false,
