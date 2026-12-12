@@ -56,11 +56,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1569,7 +1569,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -1686,6 +1686,33 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// members, appended LAST (after `"modelPackage"` when present; see
 /// [`append_supply_to_history_descriptor`]), only when the pair is
 /// present; the printed output gains no supply member.
+///
+/// `--pss-period S --pss-time-step S` (paired, optional) switches the
+/// measure from an operating point to driven periodic steady state: the
+/// shared parser ([`optional_pss`]) requires both flags together and
+/// finite, strictly positive seconds values (the `simulate --analysis
+/// pss` discipline), parsed after the supply and device-package options
+/// and before `--persist`, with every rejection a named usage error
+/// before any simulation. Present, every measure run and `--persist`
+/// re-run passes [`Analysis::Pss { period, time_step }`] (
+/// [`experiment_measure_analysis`]) with the supplied period/step, and
+/// the measured value is the endpoint (tau = T, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::pss_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its periodic-steady-state endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `pss`). A PSS extraction failure (no PSS
+/// sweep traces, an absent/empty trace, a non-finite endpoint) fails
+/// that corner in its own slot exactly as an operating-point extraction
+/// failure does, before any persist re-run. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte: outputs, run ids,
+/// and the history descriptor are unchanged. Present, the descriptor
+/// gains trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
+/// appended LAST (after the supply pair when present; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains no
+/// PSS member. Scope bound: driven PSS only -- the period is the
+/// caller's supplied stimulus period, and autonomous (solved-period)
+/// PSS measure mode is deferred (no `pss-auto` experiment arm).
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -1810,6 +1837,13 @@ fn experiment_corners_command(
             "experiment corners --pdk-registry requires --device-package",
         ));
     }
+    // Parsed (and validated) here -- after the supply and device-package
+    // options above, before `--persist` -- so an unpaired, unparseable,
+    // non-finite, or non-positive PSS pair is a named usage error that
+    // never starts a run. Absent keeps the legacy operating-point measure
+    // exactly (`Analysis::Op` in every run below).
+    let pss = optional_pss(args, "experiment corners")?;
+    let analysis = experiment_measure_analysis(pss);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -1952,7 +1986,7 @@ fn experiment_corners_command(
                     &flattened,
                     &schematic_name,
                     &models,
-                    &icstudio_spice::Analysis::Op,
+                    &analysis,
                     icstudio_spice::AccuracyMode::Moderate,
                     false,
                     icstudio_spice::SolverKind::Dense,
@@ -1964,28 +1998,7 @@ fn experiment_corners_command(
                     Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
-                match run_summary
-                    .node_voltages()
-                    .iter()
-                    .find(|(node, _)| node == &measure)
-                {
-                    Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                    Some((_, voltage)) => Err(format!(
-                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                         '{schematic_name}'"
-                    )),
-                    None => Err(format!(
-                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
-                         available: {}",
-                        bounded_names(
-                            &run_summary
-                                .node_voltages()
-                                .iter()
-                                .map(|(node, _)| node.clone())
-                                .collect::<Vec<_>>()
-                        )
-                    )),
-                }
+                experiment_measure_voltage(&run_summary, pss.is_some(), &measure, &schematic_name)
             })();
             match measured {
                 Ok(voltage) if persist => {
@@ -2009,7 +2022,7 @@ fn experiment_corners_command(
                         &flattened,
                         &schematic_name,
                         &models,
-                        &icstudio_spice::Analysis::Op,
+                        &analysis,
                         icstudio_spice::AccuracyMode::Moderate,
                         true,
                         icstudio_spice::SolverKind::Dense,
@@ -2071,18 +2084,21 @@ fn experiment_corners_command(
     // the all-failed structured result above); a recording failure only
     // warns on stderr and never fails this command. See
     // `record_experiment_history`.
-    let descriptor = append_supply_to_history_descriptor(
-        append_model_package_to_history_descriptor(
-            experiment_corners_history_descriptor(
-                &schematic_name,
-                &parameter,
-                &values,
-                &measure,
-                temperature_celsius,
+    let descriptor = append_pss_to_history_descriptor(
+        append_supply_to_history_descriptor(
+            append_model_package_to_history_descriptor(
+                experiment_corners_history_descriptor(
+                    &schematic_name,
+                    &parameter,
+                    &values,
+                    &measure,
+                    temperature_celsius,
+                ),
+                &package,
             ),
-            &package,
+            supply.as_ref(),
         ),
-        supply.as_ref(),
+        pss,
     );
     record_experiment_history(
         &path,
@@ -2288,6 +2304,160 @@ fn append_supply_to_history_descriptor(
     }
 }
 
+/// The paired `--pss-period S --pss-time-step S` driven-PSS measure mode
+/// of an `experiment` arm (`command` names it, e.g. `experiment corners`):
+/// the supplied stimulus period and fixed integration step in seconds, or
+/// `None` when the pair is absent (the legacy operating-point measure on
+/// every arm).
+///
+/// Both flags are required together: presence is checked before either
+/// value is inspected (mirroring [`optional_supply`] and the saved-spec
+/// validator's pairing check), so exactly one present is a named usage
+/// error echoing the missing partner (`--pss-period requires
+/// --pss-time-step; ...`, or the mirrored wording). A present pair must
+/// carry finite, strictly positive seconds values -- the
+/// `required_positive_number` discipline the `simulate --analysis pss`
+/// arm enforces (a missing value is the shared `--pss-period requires a
+/// value` error from `take_option`; an unparseable text names the flag
+/// and echoes the input; a non-finite or `<= 0` text likewise). Every
+/// rejection is reported before any schematic load or simulation.
+///
+/// Parsing order on every arm (documented here because it decides which
+/// usage error wins when several flags are wrong at once): the pair is
+/// parsed after the temperature, model-package, supply, and
+/// device-package options -- i.e. after `optional_supply` and after the
+/// `--pdk-registry requires --device-package` check -- and before
+/// `--persist` is taken and `require_empty` runs. Absent is exactly the
+/// legacy behaviour byte-for-byte (see [`experiment_measure_analysis`]).
+fn optional_pss(args: &mut Vec<String>, command: &str) -> Result<Option<(f64, f64)>, CliError> {
+    let period_text = take_option(args, "--pss-period")?;
+    let time_step_text = take_option(args, "--pss-time-step")?;
+    let positive_seconds = |flag: &str, text: &str| -> Result<f64, CliError> {
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| usage(format!("{flag} requires a number, found '{text}'")))?;
+        if !value.is_finite() {
+            return Err(usage(format!(
+                "{flag} requires a finite number, found '{text}'"
+            )));
+        }
+        if value <= 0.0 {
+            return Err(usage(format!(
+                "{flag} must be finite and positive (seconds), found '{text}'"
+            )));
+        }
+        Ok(value)
+    };
+    match (&period_text, &time_step_text) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(usage(format!(
+            "{command} --pss-period requires --pss-time-step; \
+             --pss-period and --pss-time-step must be given together"
+        ))),
+        (None, Some(_)) => Err(usage(format!(
+            "{command} --pss-time-step requires --pss-period; \
+             --pss-period and --pss-time-step must be given together"
+        ))),
+        (Some(period_text), Some(time_step_text)) => Ok(Some((
+            positive_seconds("--pss-period", period_text)?,
+            positive_seconds("--pss-time-step", time_step_text)?,
+        ))),
+    }
+}
+
+/// The spice analysis every measure (and `--persist` re-run) of an
+/// `experiment` arm runs under: the supplied driven PSS when the
+/// `--pss-period`/`--pss-time-step` pair is present
+/// ([`Analysis::Pss`](icstudio_spice::Analysis::Pss)), else the legacy
+/// operating point. Threaded identically into the first measure run and
+/// any persisted re-run, so a persisted PSS run's manifest analysis is
+/// `pss` and its run id folds the period/time-step line.
+///
+/// Scope bound: this is DRIVEN periodic steady state only -- the period
+/// and step are the caller's supplied stimulus period/step; there is no
+/// autonomous (free-running, solved-period) PSS measure mode on any
+/// experiment arm (`pss-auto` remains a `simulate`-only analysis).
+fn experiment_measure_analysis(pss: Option<(f64, f64)>) -> icstudio_spice::Analysis {
+    match pss {
+        Some((period, time_step)) => icstudio_spice::Analysis::Pss { period, time_step },
+        None => icstudio_spice::Analysis::Op,
+    }
+}
+
+/// The measured voltage of one experiment-arm run summary: under the
+/// operating point, the node voltage exactly as the legacy arms read it
+/// (finite check and the unknown-node error naming the available
+/// operating-point nodes included); under driven PSS, the endpoint
+/// (tau = T, last-sample) node voltage through
+/// [`icstudio_spice::pss_endpoint_node_voltage`], whose named failures
+/// (no PSS sweep traces, an absent/empty trace, a non-finite endpoint)
+/// propagate as this measure's error string. Callers route that error
+/// exactly as they routed the operating-point extraction failure before
+/// (per-corner, per-sample, `failedMeasures`, objective, or the
+/// whole-command sensitivity failure), so PSS changes the measured
+/// value, never the failure shape.
+fn experiment_measure_voltage(
+    run_summary: &icstudio_spice::SimulationSummary,
+    pss_measure: bool,
+    measure: &str,
+    schematic_name: &str,
+) -> Result<f64, String> {
+    if pss_measure {
+        return icstudio_spice::pss_endpoint_node_voltage(run_summary, measure)
+            .map_err(|error| error.message().to_string());
+    }
+    match run_summary
+        .node_voltages()
+        .iter()
+        .find(|(node, _)| node.as_str() == measure)
+    {
+        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+        Some((_, voltage)) => Err(format!(
+            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+             '{schematic_name}'"
+        )),
+        None => Err(format!(
+            "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+             available: {}",
+            bounded_names(
+                &run_summary
+                    .node_voltages()
+                    .iter()
+                    .map(|(node, _)| node.clone())
+                    .collect::<Vec<_>>()
+            )
+        )),
+    }
+}
+
+/// Appends the paired driven-PSS extension to an experiment history
+/// descriptor: byte-for-byte the incoming descriptor when no
+/// `--pss-period`/`--pss-time-step` pair was given, so existing history
+/// hashes keep their continuity. When the pair was present the
+/// descriptor gains `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` (the
+/// shared [`json_number`] spellings), appended LAST -- after the supply
+/// pair when present, and after `"modelPackage"` / `"temperatureCelsius"`
+/// otherwise -- keyed on flag presence (the pair's values are always
+/// positive, so presence and value coincide in effect). The structural
+/// `devicePackage` selection is validation-only and never appears in a
+/// descriptor, so the PSS pair is the last member whenever present; the
+/// printed output gains no PSS member.
+fn append_pss_to_history_descriptor(descriptor: String, pss: Option<(f64, f64)>) -> String {
+    match pss {
+        None => descriptor,
+        Some((period, time_step)) => {
+            let base = descriptor
+                .strip_suffix('}')
+                .expect("experiment history descriptor is a JSON object");
+            format!(
+                "{base},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+                json_number(period),
+                json_number(time_step)
+            )
+        }
+    }
+}
+
 /// The `experiment corners` history descriptor: the shared legacy
 /// descriptor ([`experiment_history_corners_descriptor`]) with the
 /// optional temperature extension applied by
@@ -2422,7 +2592,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -2500,6 +2670,33 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// (after `"modelPackage"` when present; see
 /// [`append_supply_to_history_descriptor`]), only when the pair is
 /// present; the printed output gains no supply member.
+///
+/// `--pss-period S --pss-time-step S` (paired, optional) switches the
+/// measure from an operating point to driven periodic steady state: the
+/// shared parser ([`optional_pss`]) requires both flags together and
+/// finite, strictly positive seconds values (the `simulate --analysis
+/// pss` discipline), parsed after the supply and device-package options
+/// and before `--persist`, with every rejection a named usage error
+/// before any simulation. Present, every sample measure and
+/// `--persist` re-run passes [`Analysis::Pss { period, time_step }`] (
+/// [`experiment_measure_analysis`]) with the supplied period/step, and
+/// the measured value is the endpoint (tau = T, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::pss_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its periodic-steady-state endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `pss`). A PSS extraction failure (no PSS
+/// sweep traces, an absent/empty trace, a non-finite endpoint) fails
+/// that sample in its own slot exactly as an operating-point extraction
+/// failure does, before any persist re-run. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte: outputs, run ids,
+/// and the history descriptor are unchanged. Present, the descriptor
+/// gains trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
+/// appended LAST (after the supply pair when present; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains no
+/// PSS member. Scope bound: driven PSS only -- the period is the
+/// caller's supplied stimulus period, and autonomous (solved-period)
+/// PSS measure mode is deferred (no `pss-auto` experiment arm).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -2624,6 +2821,13 @@ fn experiment_montecarlo_command(
             "experiment montecarlo --pdk-registry requires --device-package",
         ));
     }
+    // Parsed (and validated) here -- after the supply and device-package
+    // options above, before `--persist` -- so an unpaired, unparseable,
+    // non-finite, or non-positive PSS pair is a named usage error that
+    // never starts a run. Absent keeps the legacy operating-point measure
+    // exactly (`Analysis::Op` in every run below).
+    let pss = optional_pss(args, "experiment montecarlo")?;
+    let analysis = experiment_measure_analysis(pss);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2674,21 +2878,24 @@ fn experiment_montecarlo_command(
             )));
         }
     }
-    let descriptor = append_supply_to_history_descriptor(
-        append_model_package_to_history_descriptor(
-            append_temperature_celsius_to_history_descriptor(
-                experiment_history_montecarlo_descriptor(
-                    &schematic_name,
-                    &measure,
-                    seed,
-                    samples_count,
-                    &experiment_history_variations(&variations),
+    let descriptor = append_pss_to_history_descriptor(
+        append_supply_to_history_descriptor(
+            append_model_package_to_history_descriptor(
+                append_temperature_celsius_to_history_descriptor(
+                    experiment_history_montecarlo_descriptor(
+                        &schematic_name,
+                        &measure,
+                        seed,
+                        samples_count,
+                        &experiment_history_variations(&variations),
+                    ),
+                    temperature_celsius,
                 ),
-                temperature_celsius,
+                &package,
             ),
-            &package,
+            supply.as_ref(),
         ),
-        supply.as_ref(),
+        pss,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -2780,7 +2987,7 @@ fn experiment_montecarlo_command(
                     &flattened,
                     &schematic_name,
                     &models,
-                    &icstudio_spice::Analysis::Op,
+                    &analysis,
                     icstudio_spice::AccuracyMode::Moderate,
                     false,
                     icstudio_spice::SolverKind::Dense,
@@ -2792,28 +2999,12 @@ fn experiment_montecarlo_command(
                     Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
-                match run_summary
-                    .node_voltages()
-                    .iter()
-                    .find(|(node, _)| node == &measure)
-                {
-                    Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                    Some((_, voltage)) => Err(format!(
-                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                         '{schematic_name}'"
-                    )),
-                    None => Err(format!(
-                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
-                         available: {}",
-                        bounded_names(
-                            &run_summary
-                                .node_voltages()
-                                .iter()
-                                .map(|(node, _)| node.clone())
-                                .collect::<Vec<_>>()
-                        )
-                    )),
-                }
+                experiment_measure_voltage(
+                    &run_summary,
+                    pss.is_some(),
+                    &measure,
+                    &schematic_name,
+                )
             })();
             match measured {
                 Ok(voltage) if persist => {
@@ -2833,7 +3024,7 @@ fn experiment_montecarlo_command(
                         &flattened,
                         &schematic_name,
                         &models,
-                        &icstudio_spice::Analysis::Op,
+                        &analysis,
                         icstudio_spice::AccuracyMode::Moderate,
                         true,
                         icstudio_spice::SolverKind::Dense,
@@ -3071,7 +3262,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -3156,6 +3347,34 @@ fn experiment_montecarlo_json(
 /// (after `"modelPackage"` when present; see
 /// [`append_supply_to_history_descriptor`]), only when the pair is
 /// present; the printed output gains no supply member.
+///
+/// `--pss-period S --pss-time-step S` (paired, optional) switches the
+/// measure from an operating point to driven periodic steady state: the
+/// shared parser ([`optional_pss`]) requires both flags together and
+/// finite, strictly positive seconds values (the `simulate --analysis
+/// pss` discipline), parsed after the supply and device-package options
+/// and before `--persist`, with every rejection a named usage error
+/// before any simulation. Present, every sample measure and
+/// `--persist` re-run passes [`Analysis::Pss { period, time_step }`] (
+/// [`experiment_measure_analysis`]) with the supplied period/step, and
+/// the measured value the `--spec` is applied to is the endpoint
+/// (tau = T, last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::pss_endpoint_node_voltage`] -- so a sine-driven
+/// circuit's periodic-steady-state endpoints are counted against the
+/// spec instead of its DC operating points, and the pair folds into the
+/// persisted run identity (manifest analysis `pss`). A PSS extraction
+/// failure (no PSS sweep traces, an absent/empty trace, a non-finite
+/// endpoint) counts that sample in `failedMeasures` (never passing)
+/// exactly as an operating-point extraction failure does, before any
+/// persist re-run. Absent is exactly the legacy operating-point
+/// behaviour byte-for-byte: outputs, run ids, and the history
+/// descriptor are unchanged. Present, the descriptor gains trailing
+/// `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members appended LAST
+/// (after the supply pair when present; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains no
+/// PSS member. Scope bound: driven PSS only -- the period is the
+/// caller's supplied stimulus period, and autonomous (solved-period)
+/// PSS measure mode is deferred (no `pss-auto` experiment arm).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -3283,6 +3502,13 @@ fn experiment_yield_command(
             "experiment yield --pdk-registry requires --device-package",
         ));
     }
+    // Parsed (and validated) here -- after the supply and device-package
+    // options above, before `--persist` -- so an unpaired, unparseable,
+    // non-finite, or non-positive PSS pair is a named usage error that
+    // never starts a run. Absent keeps the legacy operating-point measure
+    // exactly (`Analysis::Op` in every run below).
+    let pss = optional_pss(args, "experiment yield")?;
+    let analysis = experiment_measure_analysis(pss);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -3334,23 +3560,26 @@ fn experiment_yield_command(
             )));
         }
     }
-    let descriptor = append_supply_to_history_descriptor(
-        append_model_package_to_history_descriptor(
-            append_temperature_celsius_to_history_descriptor(
-                experiment_history_yield_descriptor(
-                    &schematic_name,
-                    &measure,
-                    seed,
-                    samples_count,
-                    &experiment_history_variations(&variations),
-                    spec_low,
-                    spec_high,
+    let descriptor = append_pss_to_history_descriptor(
+        append_supply_to_history_descriptor(
+            append_model_package_to_history_descriptor(
+                append_temperature_celsius_to_history_descriptor(
+                    experiment_history_yield_descriptor(
+                        &schematic_name,
+                        &measure,
+                        seed,
+                        samples_count,
+                        &experiment_history_variations(&variations),
+                        spec_low,
+                        spec_high,
+                    ),
+                    temperature_celsius,
                 ),
-                temperature_celsius,
+                &package,
             ),
-            &package,
+            supply.as_ref(),
         ),
-        supply.as_ref(),
+        pss,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -3443,7 +3672,7 @@ fn experiment_yield_command(
                     &flattened,
                     &schematic_name,
                     &models,
-                    &icstudio_spice::Analysis::Op,
+                    &analysis,
                     icstudio_spice::AccuracyMode::Moderate,
                     false,
                     icstudio_spice::SolverKind::Dense,
@@ -3455,27 +3684,12 @@ fn experiment_yield_command(
                     Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
-                match run_summary
-                    .node_voltages()
-                    .iter()
-                    .find(|(node, _)| node == &measure)
-                {
-                    Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                    Some((_, voltage)) => Err(format!(
-                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                         '{schematic_name}'"
-                    )),
-                    None => Err(format!(
-                        "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                        bounded_names(
-                            &run_summary
-                                .node_voltages()
-                                .iter()
-                                .map(|(node, _)| node.clone())
-                                .collect::<Vec<_>>()
-                        )
-                    )),
-                }
+                experiment_measure_voltage(
+                    &run_summary,
+                    pss.is_some(),
+                    &measure,
+                    &schematic_name,
+                )
             })();
             match measured {
                 Ok(voltage) if persist => {
@@ -3497,7 +3711,7 @@ fn experiment_yield_command(
                         &flattened,
                         &schematic_name,
                         &models,
-                        &icstudio_spice::Analysis::Op,
+                        &analysis,
                         icstudio_spice::AccuracyMode::Moderate,
                         true,
                         icstudio_spice::SolverKind::Dense,
@@ -3715,7 +3929,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -3801,6 +4015,36 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// appended LAST (after `"modelPackage"` when present; see
 /// [`append_supply_to_history_descriptor`]), only when the pair is
 /// present; the printed output gains no supply member.
+///
+/// `--pss-period S --pss-time-step S` (paired, optional) switches the
+/// objective measure from an operating point to driven periodic steady
+/// state: the shared parser ([`optional_pss`]) requires both flags
+/// together and finite, strictly positive seconds values (the
+/// `simulate --analysis pss` discipline), parsed after the supply and
+/// device-package options and before `--persist`, with every rejection
+/// a named usage error before any simulation. Present, every objective
+/// evaluation and the single `--persist` re-run pass
+/// [`Analysis::Pss { period, time_step }`] (
+/// [`experiment_measure_analysis`]) with the supplied period/step, and
+/// the objective is the squared error of the endpoint (tau = T,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::pss_endpoint_node_voltage`] against `--target` --
+/// so the landscape itself is the PSS-endpoint landscape (whose optimum
+/// generally differs from the operating-point optimum), and the pair
+/// folds into the persisted re-run identity (manifest analysis `pss`).
+/// A PSS extraction failure (no PSS sweep traces, an absent/empty
+/// trace, a non-finite endpoint) is an objective error exactly as an
+/// operating-point extraction failure is: minimization stops keeping
+/// the accepted state, a failed first evaluation reports a null
+/// objective and stores nothing. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte: outputs, run ids, and the
+/// history descriptor are unchanged. Present, the descriptor gains
+/// trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
+/// appended LAST (after the supply pair when present; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains no
+/// PSS member. Scope bound: driven PSS only -- the period is the
+/// caller's supplied stimulus period, and autonomous (solved-period)
+/// PSS measure mode is deferred (no `pss-auto` experiment arm).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -3957,6 +4201,13 @@ fn experiment_optimize_command(
             "experiment optimize --pdk-registry requires --device-package",
         ));
     }
+    // Parsed (and validated) here -- after the supply and device-package
+    // options above, before `--persist` -- so an unpaired, unparseable,
+    // non-finite, or non-positive PSS pair is a named usage error that
+    // never starts a run. Absent keeps the legacy operating-point measure
+    // exactly (`Analysis::Op` in every run below).
+    let pss = optional_pss(args, "experiment optimize")?;
+    let analysis = experiment_measure_analysis(pss);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -4042,22 +4293,25 @@ fn experiment_optimize_command(
     // Canonical descriptor for the history `inputHash`: the `--param`
     // specs in sorted order (the run itself is order-independent over the
     // bounded parameters), plus the target and tuning values actually run.
-    let descriptor = append_supply_to_history_descriptor(
-        append_model_package_to_history_descriptor(
-            append_temperature_celsius_to_history_descriptor(
-                experiment_history_optimize_descriptor(
-                    &schematic_name,
-                    &measure,
-                    target,
-                    &param_specs,
-                    max_iterations,
-                    tolerance,
+    let descriptor = append_pss_to_history_descriptor(
+        append_supply_to_history_descriptor(
+            append_model_package_to_history_descriptor(
+                append_temperature_celsius_to_history_descriptor(
+                    experiment_history_optimize_descriptor(
+                        &schematic_name,
+                        &measure,
+                        target,
+                        &param_specs,
+                        max_iterations,
+                        tolerance,
+                    ),
+                    temperature_celsius,
                 ),
-                temperature_celsius,
+                &package,
             ),
-            &package,
+            supply.as_ref(),
         ),
-        supply.as_ref(),
+        pss,
     );
     let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
         CliError::Failure(format!(
@@ -4156,7 +4410,7 @@ fn experiment_optimize_command(
                 &flattened,
                 &schematic_name,
                 &models,
-                &icstudio_spice::Analysis::Op,
+                &analysis,
                 icstudio_spice::AccuracyMode::Moderate,
                 persist_run,
                 icstudio_spice::SolverKind::Dense,
@@ -4168,32 +4422,8 @@ fn experiment_optimize_command(
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-        let voltage = match run_summary
-            .node_voltages()
-            .iter()
-            .find(|(node, _)| node == &measure)
-        {
-            Some((_, voltage)) if voltage.is_finite() => *voltage,
-            Some((_, voltage)) => {
-                return Err(format!(
-                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                     '{schematic_name}'"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "unknown measure node '{measure}' in schematic '{schematic_name}'; \
-                     available: {}",
-                    bounded_names(
-                        &run_summary
-                            .node_voltages()
-                            .iter()
-                            .map(|(node, _)| node.clone())
-                            .collect::<Vec<_>>()
-                    )
-                ));
-            }
-        };
+        let voltage =
+            experiment_measure_voltage(&run_summary, pss.is_some(), &measure, &schematic_name)?;
         let error = voltage - target;
         // Only the post-minimization re-run passes `persist_run=true`;
         // minimization evaluations return no run id here. A persisted
@@ -4465,7 +4695,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -4554,6 +4784,37 @@ fn experiment_optimize_json(
 /// appended LAST (after `"modelPackage"` when present; see
 /// [`append_supply_to_history_descriptor`]), only when the pair is
 /// present; the printed output gains no supply member.
+///
+/// `--pss-period S --pss-time-step S` (paired, optional) switches every
+/// evaluation from an operating point to driven periodic steady state:
+/// the shared parser ([`optional_pss`]) requires both flags together
+/// and finite, strictly positive seconds values (the `simulate
+/// --analysis pss` discipline), parsed after the supply and
+/// device-package options and before `--persist`, with every rejection
+/// a named usage error before any simulation. Present, the nominal,
+/// perturbed, and `--persist` re-run evaluations pass
+/// [`Analysis::Pss { period, time_step }`] (
+/// [`experiment_measure_analysis`]) with the supplied period/step, and
+/// the measured output is the endpoint (tau = T, last-sample) voltage
+/// of `--measure NODE` through
+/// [`icstudio_spice::pss_endpoint_node_voltage`] -- so the nominal
+/// value and every central-difference gradient are those of the PSS
+/// endpoint function (generally different sign/magnitude from the
+/// operating-point function's), and the pair folds into the persisted
+/// nominal run identity (manifest analysis `pss`). A PSS extraction
+/// failure (no PSS sweep traces, an absent/empty trace, a non-finite
+/// endpoint) fails the nominal (or perturbed) evaluation and with it
+/// the WHOLE command named, exactly as an operating-point extraction
+/// failure does, before any persisted re-run: no partial sensitivities,
+/// nothing stored, no history recorded. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte: outputs, run ids, and the
+/// history descriptor are unchanged. Present, the descriptor gains
+/// trailing `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` members
+/// appended LAST (after the supply pair when present; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains no
+/// PSS member. Scope bound: driven PSS only -- the period is the
+/// caller's supplied stimulus period, and autonomous (solved-period)
+/// PSS measure mode is deferred (no `pss-auto` experiment arm).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -4689,6 +4950,13 @@ fn experiment_sensitivity_command(
             "experiment sensitivity --pdk-registry requires --device-package",
         ));
     }
+    // Parsed (and validated) here -- after the supply and device-package
+    // options above, before `--persist` -- so an unpaired, unparseable,
+    // non-finite, or non-positive PSS pair is a named usage error that
+    // never starts a run. Absent keeps the legacy operating-point measure
+    // exactly (`Analysis::Op` in every run below).
+    let pss = optional_pss(args, "experiment sensitivity")?;
+    let analysis = experiment_measure_analysis(pss);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -4771,20 +5039,23 @@ fn experiment_sensitivity_command(
     // Canonical descriptor for the history `inputHash`: the measured
     // parameters (in the map's sorted order) at their nominal values,
     // plus the step scale actually run.
-    let descriptor = append_supply_to_history_descriptor(
-        append_model_package_to_history_descriptor(
-            append_temperature_celsius_to_history_descriptor(
-                experiment_history_sensitivity_descriptor(
-                    &schematic_name,
-                    &measure,
-                    &nominal_parameters,
-                    step_scale,
+    let descriptor = append_pss_to_history_descriptor(
+        append_supply_to_history_descriptor(
+            append_model_package_to_history_descriptor(
+                append_temperature_celsius_to_history_descriptor(
+                    experiment_history_sensitivity_descriptor(
+                        &schematic_name,
+                        &measure,
+                        &nominal_parameters,
+                        step_scale,
+                    ),
+                    temperature_celsius,
                 ),
-                temperature_celsius,
+                &package,
             ),
-            &package,
+            supply.as_ref(),
         ),
-        supply.as_ref(),
+        pss,
     );
     let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
         CliError::Failure(format!(
@@ -4869,7 +5140,7 @@ fn experiment_sensitivity_command(
                 &flattened,
                 &schematic_name,
                 &models,
-                &icstudio_spice::Analysis::Op,
+                &analysis,
                 icstudio_spice::AccuracyMode::Moderate,
                 persist_run,
                 icstudio_spice::SolverKind::Dense,
@@ -4881,32 +5152,8 @@ fn experiment_sensitivity_command(
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-        let voltage = match run_summary
-            .node_voltages()
-            .iter()
-            .find(|(node, _)| node == &measure)
-        {
-            Some((_, voltage)) if voltage.is_finite() => *voltage,
-            Some((_, voltage)) => {
-                return Err(format!(
-                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                         '{schematic_name}'"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "unknown measure node '{measure}' in schematic '{schematic_name}'; \
-                         available: {}",
-                    bounded_names(
-                        &run_summary
-                            .node_voltages()
-                            .iter()
-                            .map(|(node, _)| node.clone())
-                            .collect::<Vec<_>>()
-                    )
-                ));
-            }
-        };
+        let voltage =
+            experiment_measure_voltage(&run_summary, pss.is_some(), &measure, &schematic_name)?;
         // Only the post-gradient nominal re-run passes
         // `persist_run=true`; the nominal and perturbed evaluations
         // return no run id here. A persisted run that produced no
@@ -5313,7 +5560,8 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// name, including an explicit `open_demo_level1`, which the direct
 /// arm accepts identically to absent), in the same field ordering as
 /// the store validator (temperature, then `modelPackage`, then the
-/// supply pair, then the device-package pair, then `persist`); absent
+/// supply pair, then the device-package pair, then the PSS pair, then
+/// `persist`); absent
 /// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
@@ -5331,7 +5579,14 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// text (see [`experiment_setup_device_package_arg`]), so a saved run
 /// validates exactly as the direct arm at the same selection does;
 /// absent synthesizes neither flag and keeps the legacy default
-/// scaffold. A spec of any kind with
+/// scaffold. A spec of any kind with the paired
+/// `"pssPeriod"`/`"pssTimeStep"` synthesizes both `--pss-period` and
+/// `--pss-time-step` with the exact stored texts, after the
+/// device-package synthesis and before `--persist` (see
+/// [`experiment_setup_pss_arg`]), so a saved run measures the PSS
+/// endpoint and hashes exactly as the direct arm at the same pair does;
+/// absent synthesizes neither flag and keeps the legacy
+/// operating-point measure. A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
 /// run(s) and stores runs exactly as the direct `--persist` arm does);
@@ -5483,6 +5738,50 @@ fn experiment_setup_device_package_arg(
     }
 }
 
+/// The stored paired driven-PSS measure selection of a saved experiment
+/// spec, when present: the stored `pssPeriod` and `pssTimeStep` number
+/// texts verbatim (so a saved run measures and hashes exactly as the
+/// direct `--pss-period`/`--pss-time-step` arm at the same pair does).
+/// Both absent is `None` (no flags synthesized, the legacy
+/// operating-point measure). Exactly one present is refused by name
+/// before either value is inspected, mirroring the saved-spec
+/// validator's pairing wording (`'pssPeriod' requires 'pssTimeStep';
+/// pssPeriod and pssTimeStep must be given together`, or the mirrored
+/// form); a wrong-typed/non-finite value is
+/// [`experiment_number_value`]'s `'<key>' must be a finite number`, and
+/// a non-positive one `'<key>' must be positive, found '<text>'` --
+/// the validator's own wording. The store validator applies the same
+/// named refusals at save and at open on every kind, so this is the
+/// same refusal if a spec ever reaches synthesis unvalidated; the CLI
+/// never drops either key.
+fn experiment_setup_pss_arg(spec: &JsonValue) -> Result<Option<(String, String)>, String> {
+    match (spec.get("pssPeriod"), spec.get("pssTimeStep")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(period), Some(time_step)) => {
+            let mut texts = Vec::with_capacity(2);
+            for (value, label) in [(period, "pssPeriod"), (time_step, "pssTimeStep")] {
+                let text = experiment_number_value(value, label)?;
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(format!("'{label}' must be positive, found '{text}'"));
+                }
+                texts.push(text.to_string());
+            }
+            Ok(Some((texts[0].clone(), texts[1].clone())))
+        }
+    }
+}
+
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -5570,6 +5869,12 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
+            // Paired driven-PSS measure: both flags are synthesized
+            // (exact stored texts) only when the spec carries the pair.
+            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--pss-period", period);
+                experiment_push_arg(&mut argv, "--pss-time-step", time_step);
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -5611,6 +5916,12 @@ fn experiment_setup_argv(
                 if let Some(registry) = registry {
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
+            }
+            // Paired driven-PSS measure: both flags are synthesized
+            // (exact stored texts) only when the spec carries the pair.
+            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--pss-period", period);
+                experiment_push_arg(&mut argv, "--pss-time-step", time_step);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -5702,6 +6013,12 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
+            // Paired driven-PSS measure: both flags are synthesized
+            // (exact stored texts) only when the spec carries the pair.
+            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--pss-period", period);
+                experiment_push_arg(&mut argv, "--pss-time-step", time_step);
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -5747,6 +6064,12 @@ fn experiment_setup_argv(
                 if let Some(registry) = registry {
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
+            }
+            // Paired driven-PSS measure: both flags are synthesized
+            // (exact stored texts) only when the spec carries the pair.
+            if let Some((period, time_step)) = experiment_setup_pss_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--pss-period", period);
+                experiment_push_arg(&mut argv, "--pss-time-step", time_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -13818,11 +14141,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -15090,6 +15413,59 @@ mod tests {
             .unwrap()
             .with_instance(
                 Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// Like [`pss_rc_project`], but with the resistor and capacitor as
+    /// declared schematic parameters (`rval` = 1k, `cval` = 1u), so the
+    /// experiment arms can sweep/vary/optimize/perturb them. The sine
+    /// source, 1 kHz period (1 ms), and tau = 1 ms at the declared values
+    /// are unchanged, so the closed-form PSS endpoint below applies.
+    fn pss_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pss-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pss-experiment-demo",
+            icstudio_project::ObjectId::new(0x7777_8888_9999_aaaa, 0xbbbb_cccc_dddd_eeee),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rcsine")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_parameter("cval", "1u")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "cval")
                     .unwrap(),
             )
             .unwrap();
@@ -17478,6 +17854,37 @@ mod tests {
             descriptor.strip_suffix('}').expect("descriptor object"),
             json_string(source),
             volts
+        )
+    }
+
+    /// Continuous-time PSS endpoint of the sine-RC fixture
+    /// ([`pss_experiment_project`]): a unit sine at 1 kHz through R into
+    /// C, sampled at tau = T (phase zero). With x = omega*R*C,
+    /// v_out(T) = -x / (1 + x^2); the operating-point value of the same
+    /// circuit is its 0 V DC offset, i.e. 0 at every R.
+    fn pss_rc_endpoint_analytic(r_ohms: f64, c_farads: f64) -> f64 {
+        let x = 2.0 * std::f64::consts::PI * 1e3 * r_ohms * c_farads;
+        -x / (1.0 + x * x)
+    }
+
+    /// d(v_out(T))/dR of [`pss_rc_endpoint_analytic`]:
+    /// (x^2 - 1) / (1 + x^2)^2 * omega * C.
+    fn pss_rc_endpoint_gradient_analytic(r_ohms: f64, c_farads: f64) -> f64 {
+        let omega = 2.0 * std::f64::consts::PI * 1e3;
+        let x = omega * r_ohms * c_farads;
+        (x * x - 1.0) / (1.0 + x * x).powi(2) * omega * c_farads
+    }
+
+    /// The expected PSS-extended history descriptor for a descriptor
+    /// (legacy, temperature-, package-, or supply-extended) and the
+    /// period/time-step texts, built the documented way (append last,
+    /// after the supply pair) rather than through the production helper.
+    fn extended_pss_descriptor(descriptor: &str, period: &str, time_step: &str) -> String {
+        format!(
+            "{},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            period,
+            time_step
         )
     }
 
@@ -23867,6 +24274,728 @@ mod tests {
     }
 
     /// Writes a saved-experiment spec file under `root` and returns its path.
+    #[test]
+    fn experiment_corners_pss_measures_endpoint_not_operating_point_and_persists() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rcsine", "rval", "1k,2k,3k", "out");
+
+        // Operating point: the sine source's DC offset is 0, so every
+        // corner measures exactly 0 regardless of rval.
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        for value in corners_values(&op_out) {
+            assert!(value.abs() < 1e-9, "OP corner {value}, expected 0");
+        }
+
+        // Driven PSS: each corner measures the endpoint (tau = T) of the
+        // converged periodic steady state. Band derivation: backward
+        // Euler is first order with h = 5e-6 s and tau >= 1 ms (rval >=
+        // 1k at 1 uF), so h/tau <= 5e-3 of the unit swing; the asserted
+        // 1e-2 band is twice that bound (the spice PSS analytic tests
+        // assert the same band at this step).
+        let mut pss_args = base.clone();
+        pss_args.extend(["--pss-period", "1e-3", "--pss-time-step", "5e-6"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_parsed = summary(&pss_out);
+        assert_eq!(
+            pss_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        for key in ["pssPeriod", "pssTimeStep", "pss_period"] {
+            assert!(
+                pss_parsed.get(key).is_none(),
+                "corners output gained '{key}': {pss_out}"
+            );
+        }
+        let pss_values = corners_values(&pss_out);
+        for (actual, r_ohms) in pss_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pss_rc_endpoint_analytic(r_ohms, 1e-6);
+            assert!(
+                (actual - expected).abs() <= 1e-2,
+                "rval={r_ohms}: PSS endpoint {actual} vs analytic {expected}"
+            );
+            assert!(
+                actual.abs() > 0.04,
+                "rval={r_ohms}: PSS endpoint {actual} must differ from the OP value 0"
+            );
+        }
+
+        // Persisted PSS corners store `pss` runs with distinct ids.
+        let mut persist_args = pss_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let run_ids: Vec<&str> = persisted
+            .iter()
+            .map(|run| run.as_str().expect("persisted run id"))
+            .collect();
+        for run in &run_ids {
+            assert!(run.starts_with("rcsine-pss-"), "{run}");
+        }
+        let distinct: std::collections::BTreeSet<&str> = run_ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_ids[0]))
+                .expect("persisted pss manifest");
+        assert_eq!(stored.manifest().analysis, "pss");
+
+        // An unknown measure node under PSS fails per-corner exactly as
+        // under OP: structured errors, null summary, exit 0.
+        let mut missing_args =
+            experiment_corners_args(&path, "rcsine", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(["--pss-period", "1e-3", "--pss-time-step", "5e-6"]);
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; every PSS run
+        // (plain, persisted, all-failed) appends the pair last.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rcsine", "rval", &values, "out");
+        let pss_desc = extended_pss_descriptor(&legacy, &json_number(1e-3), &json_number(5e-6));
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), Some((1e-3, 5e-6))),
+            pss_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rcsine", "rval", &values, "missing-node");
+        let missing_pss_desc =
+            extended_pss_descriptor(&missing_legacy, &json_number(1e-3), &json_number(5e-6));
+        assert_history_hashes(
+            &root,
+            &[legacy, pss_desc.clone(), pss_desc, missing_pss_desc],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_pss_measures_endpoint_not_operating_point() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_montecarlo_args(
+            &path,
+            "rcsine",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+
+        // OP samples of the sine-RC fixture are all its 0 V DC offset.
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        for sample in summary(&op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+        {
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("OP value");
+            assert!(value.abs() < 1e-9, "OP sample {value}, expected 0");
+        }
+
+        // PSS samples measure the analytic endpoint at each draw (the
+        // 1e-2 band is the corners test's BE bound: h/tau <= 5e-3).
+        let mut pss_args = base.clone();
+        pss_args.extend(["--pss-period", "1e-3", "--pss-time-step", "5e-6"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&pss_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("PSS samples array")
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("PSS value");
+            let expected = pss_rc_endpoint_analytic(drawn, 1e-6);
+            assert!(
+                (value - expected).abs() <= 1e-2,
+                "drawn rval {drawn}: PSS endpoint {value} vs analytic {expected}"
+            );
+            assert!(
+                value < -0.03,
+                "PSS sample {value} must differ from the OP value 0"
+            );
+        }
+
+        let legacy = experiment_history_montecarlo_descriptor(
+            "rcsine",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let pss_desc = extended_pss_descriptor(&legacy, &json_number(1e-3), &json_number(5e-6));
+        assert_history_hashes(&root, &[legacy, pss_desc]);
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_yield_pss_counts_endpoints_against_the_spec() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // Spec -0.20:-0.04 contains every analytic endpoint for rval in
+        // [1000, 3000] (endpoints in [-0.156, -0.053]) with margin past
+        // the 1e-2 BE band, and excludes the OP value 0 -- so PSS passes
+        // every sample where OP passes none.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let endpoint = pss_rc_endpoint_analytic(draw["rval"], 1e-6);
+            assert!(
+                endpoint > -0.20 + 1e-2 && endpoint < -0.04 - 1e-2,
+                "analytic endpoint {endpoint} at rval {} is within the BE band of a spec bound",
+                draw["rval"]
+            );
+        }
+        let base = experiment_yield_args(
+            &path,
+            "rcsine",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "-0.20:-0.04",
+        );
+
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let op_parsed = summary(&op_out);
+        assert_eq!(
+            op_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+        assert_eq!(
+            op_parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+
+        let mut pss_args = base.clone();
+        pss_args.extend(["--pss-period", "1e-3", "--pss-time-step", "5e-6"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&pss_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{pss_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{pss_out}");
+
+        let legacy = experiment_history_yield_descriptor(
+            "rcsine",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            -0.2,
+            -0.04,
+        );
+        let pss_desc = extended_pss_descriptor(&legacy, &json_number(1e-3), &json_number(5e-6));
+        assert_history_hashes(&root, &[legacy, pss_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_pss_objective_is_the_endpoint_landscape() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // Target the analytic endpoint at rval = 2000 (the endpoint
+        // increases toward 0 as rval grows past ~159 ohms, so the
+        // optimum moves up from the 1000 start). The run is capped at
+        // 25 iterations: the assertion is that the PSS objective is
+        // finite and improves on its initial value while moving rval
+        // toward the target, not that it fully converges. Under OP the
+        // measure is 0 at every rval, so the OP landscape is flat and
+        // its "optimum" is the start itself -- the PSS optimum differs.
+        let target_text = format!("{}", pss_rc_endpoint_analytic(2000.0, 1e-6));
+        let args = experiment_optimize_args(
+            &path,
+            "rcsine",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &[
+                "--max-iterations",
+                "25",
+                "--pss-period",
+                "1e-3",
+                "--pss-time-step",
+                "5e-6",
+            ],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite PSS objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        assert!(
+            best > 1000.0,
+            "best rval {best} must move from the 1000 start toward the 2000 target: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective < initial_objective,
+            "objective {objective} must improve on the initial {initial_objective}: {out}"
+        );
+        // The initial point (rval = 1000) objective is the squared
+        // endpoint-target gap, within the BE band of the analytic one.
+        let analytic_initial = (pss_rc_endpoint_analytic(1000.0, 1e-6)
+            - pss_rc_endpoint_analytic(2000.0, 1e-6))
+        .powi(2);
+        assert!(
+            (initial_objective.sqrt() - analytic_initial.sqrt()).abs() <= 2e-2,
+            "initial objective {initial_objective} vs analytic {analytic_initial}: {out}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_pss_gradient_matches_the_endpoint_analytic() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+
+        // OP: nominal and gradient are the fixture's flat 0 V offset.
+        let op_args = experiment_sensitivity_args(&path, "rcsine", "out", &["rval"], &[]);
+        let (status, op_out, err) = run_capture(&op_args);
+        assert_eq!(status, 0, "{err} (out: {op_out})");
+        let op_parsed = summary(&op_out);
+        let op_nominal = op_parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("OP nominal");
+        assert!(op_nominal.abs() < 1e-9, "OP nominal {op_nominal}");
+        let op_entry = &op_parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("OP sensitivities")[0];
+        let op_gradient = op_entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("OP gradient");
+        assert!(op_gradient.abs() < 1e-9, "OP gradient {op_gradient}");
+
+        // PSS gradient of the endpoint function at rval = 1000. The
+        // step scale is 1000 (h ~= 1 ohm, 0.1% of nominal): central
+        // truncation is O((h/r)^2) ~ 1e-6 relative and shooting noise
+        // divides by h, while the BE endpoint itself differs from the
+        // continuous one by O(h_step/tau) = 5e-3 relative -- the
+        // asserted 20% band is >40x that bound on every term.
+        let pss_args = experiment_sensitivity_args(
+            &path,
+            "rcsine",
+            "out",
+            &["rval"],
+            &[
+                "--step-scale",
+                "1000",
+                "--pss-period",
+                "1e-3",
+                "--pss-time-step",
+                "5e-6",
+            ],
+        );
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err} (out: {pss_out})");
+        let parsed = summary(&pss_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("PSS nominal");
+        let expected_nominal = pss_rc_endpoint_analytic(1000.0, 1e-6);
+        assert!(
+            (nominal - expected_nominal).abs() <= 1e-2,
+            "PSS nominal {nominal} vs analytic {expected_nominal}: {pss_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("PSS sensitivities");
+        assert_eq!(entries.len(), 1, "{pss_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("PSS gradient");
+        let expected_gradient = pss_rc_endpoint_gradient_analytic(1000.0, 1e-6);
+        assert!(
+            gradient.is_finite() && gradient > 0.0,
+            "gradient {gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.2 * expected_gradient.abs(),
+            "PSS gradient {gradient} vs analytic {expected_gradient} (OP gradient {op_gradient})"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("PSS relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.2,
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{pss_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let op_legacy =
+            experiment_history_sensitivity_descriptor("rcsine", "out", &nominal_parameters, 1.0);
+        let pss_legacy =
+            experiment_history_sensitivity_descriptor("rcsine", "out", &nominal_parameters, 1000.0);
+        let pss_desc = extended_pss_descriptor(&pss_legacy, &json_number(1e-3), &json_number(5e-6));
+        assert_history_hashes(&root, &[op_legacy, pss_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pss_flags_reject_unpaired_and_invalid_before_any_run() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let arms: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "experiment corners",
+                experiment_corners_args(&path, "rcsine", "rval", "1k,2k", "out"),
+            ),
+            (
+                "experiment montecarlo",
+                experiment_montecarlo_args(
+                    &path,
+                    "rcsine",
+                    "out",
+                    "42",
+                    "2",
+                    &["rval=uniform(1000,3000)"],
+                ),
+            ),
+            (
+                "experiment yield",
+                experiment_yield_args(
+                    &path,
+                    "rcsine",
+                    "out",
+                    "42",
+                    "2",
+                    &["rval=uniform(1000,3000)"],
+                    "-0.20:-0.04",
+                ),
+            ),
+            (
+                "experiment optimize",
+                experiment_optimize_args(
+                    &path,
+                    "rcsine",
+                    "out",
+                    "-0.08",
+                    &["rval=500:3000:1000"],
+                    &[],
+                ),
+            ),
+            (
+                "experiment sensitivity",
+                experiment_sensitivity_args(&path, "rcsine", "out", &["rval"], &[]),
+            ),
+        ];
+        for (arm, base) in &arms {
+            // Exactly one of the pair: a named usage error echoing the
+            // missing partner.
+            for (extra, needle) in [
+                (
+                    vec!["--pss-period", "1e-3"],
+                    format!("{arm} --pss-period requires --pss-time-step"),
+                ),
+                (
+                    vec!["--pss-time-step", "5e-6"],
+                    format!("{arm} --pss-time-step requires --pss-period"),
+                ),
+            ] {
+                let mut arguments = base.clone();
+                arguments.extend(extra.iter().copied());
+                let (status, out, err) = run_capture(&arguments);
+                assert_eq!(status, 1, "{arm}: {needle}");
+                assert!(out.is_empty(), "{arm}: {needle}");
+                assert!(err.contains(&needle), "{arm}: {err}");
+                assert!(err.contains("Usage: icstudio"), "{arm}: {err}");
+            }
+            // Non-positive, unparseable, and non-finite values are named
+            // usage errors echoing the flag and the input, on either flag.
+            for value in ["0", "-1", "abc", "inf"] {
+                let mut arguments = base.clone();
+                arguments.extend(["--pss-period", value, "--pss-time-step", "5e-6"]);
+                let (status, out, err) = run_capture(&arguments);
+                assert_eq!(status, 1, "{arm} period {value}");
+                assert!(out.is_empty(), "{arm} period {value}");
+                assert!(err.contains("--pss-period"), "{arm} {value}: {err}");
+                assert!(err.contains(&format!("'{value}'")), "{arm} {value}: {err}");
+                assert!(err.contains("Usage: icstudio"), "{arm} {value}: {err}");
+            }
+            let mut arguments = base.clone();
+            arguments.extend(["--pss-period", "1e-3", "--pss-time-step", "0"]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{arm} step 0");
+            assert!(out.is_empty(), "{arm} step 0");
+            assert!(err.contains("--pss-time-step"), "{arm}: {err}");
+            assert!(err.contains("'0'"), "{arm}: {err}");
+            // A missing value never consumes the next option.
+            let mut arguments = base.clone();
+            arguments.push("--pss-period");
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{arm} missing value");
+            assert!(out.is_empty(), "{arm} missing value");
+            assert!(
+                err.contains("--pss-period requires a value"),
+                "{arm}: {err}"
+            );
+        }
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pss_runs_like_direct() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored number texts (`1e-3`, `5e-6`) are preserved by
+        // the canonical store and synthesized verbatim, so the saved run
+        // is the direct PSS arm's twin (parsed values identical, hence
+        // byte-identical output including the descriptor hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pss-spec.json",
+            r#"{"schematic":"rcsine","param":"rval","values":["1k","2k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pss-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-pss-setup"))
+                .expect("stored setup text");
+        assert!(
+            stored_text.contains("\"pssPeriod\":1e-3"),
+            "stored text lost the exact period spelling: {stored_text}"
+        );
+        assert!(
+            stored_text.contains("\"pssTimeStep\":5e-6"),
+            "stored text lost the exact time-step spelling: {stored_text}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pss-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rcsine", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--pss-period",
+            "0.001",
+            "--pss-time-step",
+            "0.000005",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rcsine-pss-"), "{run_id}");
+        }
+
+        // A direct OP run hashes the legacy descriptor; both PSS runs
+        // hash the PSS-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rcsine", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rcsine", "rval", &values, "out");
+        let pss_desc = extended_pss_descriptor(&legacy, &json_number(1e-3), &json_number(5e-6));
+        assert_history_hashes(&root, &[pss_desc.clone(), pss_desc, legacy]);
+
+        // Unpaired, non-positive, or wrong-typed PSS keys are never
+        // silently dropped: either the store validator refuses the save
+        // (naming the key) or -- if the save succeeds -- `experiment
+        // run` refuses at synthesis (naming the key) and prints nothing.
+        for (setup, file, text, needle) in [
+            (
+                "corners-pss-period-only",
+                "corners-pss-period-only.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3}"#,
+                "pssPeriod",
+            ),
+            (
+                "corners-pss-step-only",
+                "corners-pss-step-only.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssTimeStep":5e-6}"#,
+                "pssTimeStep",
+            ),
+            (
+                "corners-pss-bad-period",
+                "corners-pss-bad-period.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssPeriod":"1e-3","pssTimeStep":5e-6}"#,
+                "pssPeriod",
+            ),
+            (
+                "corners-pss-zero-period",
+                "corners-pss-zero-period.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssPeriod":0,"pssTimeStep":5e-6}"#,
+                "pssPeriod",
+            ),
+            (
+                "corners-pss-negative-step",
+                "corners-pss-negative-step.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":-5e-6}"#,
+                "pssTimeStep",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn experiment_setup_spec_file(root: &Path, file_name: &str, text: &str) -> String {
         let file = root.join(file_name);
         std::fs::write(&file, text).expect("write experiment spec");
