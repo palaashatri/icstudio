@@ -1,6 +1,7 @@
 //! `icstudio-ui` desktop entry point.
 //!
-//! Usage: `icstudio-ui [--project PATH] [--headless]`.
+//! Usage: `icstudio-ui [--project PATH] [--headless]
+//! [--startup-commands FILE]`.
 //!
 //! Mirrors `dev.icstudio.app.ICStudio`: opens a project read-only; in headless
 //! mode (or with `--headless`, `ICSTUDIO_HEADLESS` set, or no display on Linux)
@@ -20,6 +21,7 @@ struct LaunchOptions {
     layout: Option<String>,
     drc_run: Option<String>,
     results: Option<String>,
+    startup_commands: Option<String>,
 }
 
 impl LaunchOptions {
@@ -32,6 +34,7 @@ impl LaunchOptions {
             layout: parse_value(args, "--layout")?,
             drc_run: parse_value(args, "--drc-run")?,
             results: parse_value(args, "--results")?,
+            startup_commands: parse_value(args, "--startup-commands")?,
         })
     }
 
@@ -93,6 +96,17 @@ fn main() -> ExitCode {
             eprintln!("icstudio-ui: {message}");
             return ExitCode::FAILURE;
         }
+    }
+
+    // Console phase 3: after restore/opens complete (the `open_designs`
+    // point above), before headless printing / window show, run any
+    // `--startup-commands` file through the same allowlisted dispatch
+    // as typed console input. Failures (a missing/unreadable file, a
+    // refused or failing line) are named in the workbench's
+    // `workspace_error`/`last_error` slots and logged per line; they
+    // NEVER abort the open -- this call cannot fail the launch.
+    if let Some(file) = &options.startup_commands {
+        workbench.run_startup_commands_file(Path::new(file));
     }
 
     if headless {
@@ -263,6 +277,8 @@ mod tests {
             "drc-1",
             "--results",
             "run-1",
+            "--startup-commands",
+            "/designs/chip/startup.txt",
         ]
         .iter()
         .map(|text| text.to_string())
@@ -273,6 +289,10 @@ mod tests {
         assert_eq!(options.layout.as_deref(), Some("chip"));
         assert_eq!(options.drc_run.as_deref(), Some("drc-1"));
         assert_eq!(options.results.as_deref(), Some("run-1"));
+        assert_eq!(
+            options.startup_commands.as_deref(),
+            Some("/designs/chip/startup.txt")
+        );
         assert!(options.has_design());
 
         assert_eq!(
@@ -282,6 +302,10 @@ mod tests {
         assert!(
             LaunchOptions::parse(&["--schematic".to_string()]).is_err(),
             "a flag without a value is rejected"
+        );
+        assert!(
+            LaunchOptions::parse(&["--startup-commands".to_string()]).is_err(),
+            "the startup-commands flag without a value is rejected"
         );
     }
 }

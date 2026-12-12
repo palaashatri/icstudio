@@ -4050,8 +4050,9 @@ struct ConsoleLogReadout {
     /// [`console_log_line`]), and `argv` is the entry's validated
     /// replay argv (`crate::console_log::entry_argv`) -- `Some`
     /// renders the row's Replay button, `None` (the honest majority:
-    /// ephemeral, route, menu/gesture, malformed-argv and replay
-    /// entries) renders the plain line alone.
+    /// ephemeral, route, menu/gesture, malformed-argv, replay and
+    /// phase-3 `console.input`/`console.startup` entries) renders
+    /// the plain line alone.
     lines: Vec<ConsoleLogReadoutLine>,
     /// Exact number of log entries, including any beyond the cap.
     total: usize,
@@ -4364,6 +4365,100 @@ fn run_replay_argv(argv: &[String]) -> (i32, String, String) {
         replay_first_line(&out.text(), out_truncated),
         replay_first_line(&err.text(), err_truncated),
     )
+}
+
+/// Allowlisted first tokens for typed console input and
+/// `--startup-commands` lines (console phase 3): every top-level
+/// subcommand of the `icstudio-cli` dispatch (`execute` in
+/// `icstudio-cli`) that is a design operation, including the
+/// `tapeout.package` / `tapeout.verify` alias spellings. The argv is
+/// checked by first token only (exact, case-sensitive) and then run
+/// as-is through `icstudio_cli::run` -- the user supplies any
+/// `--path` themselves (stored-files semantics, exactly like a
+/// replayed entry; nothing is force-injected).
+///
+/// Deliberately EXCLUDED (programme-evidence/meta, not design
+/// operations -- see [`CONSOLE_EXCLUDED_COMMANDS`]): `validate`,
+/// `truth`, `capabilities`, `checkpoint` and `resume-check` (the
+/// `ProgrammeEvidence` programme-evidence surface), `license-check`
+/// (dependency-licence evidence) and `sbom` (SBOM reporting), plus
+/// the meta `help` / `--help` / `-h` usage spellings. Any other
+/// first token -- unknown names included -- is refused the same
+/// way: a named refusal, nothing executed.
+const CONSOLE_ALLOWLISTED_COMMANDS: &[&str] = &[
+    "project",
+    "simulate",
+    "experiment",
+    "drc",
+    "lvs",
+    "pex",
+    "schematic",
+    "symbol",
+    "layout",
+    "lef",
+    "technology",
+    "results",
+    "tapeout",
+    "tapeout.package",
+    "tapeout.verify",
+];
+
+/// Top-level CLI commands excluded from the console allowlist (see
+/// [`CONSOLE_ALLOWLISTED_COMMANDS`] for the rationale): the
+/// programme-evidence/meta set, named distinctly in refusals.
+const CONSOLE_EXCLUDED_COMMANDS: &[&str] = &[
+    "validate",
+    "truth",
+    "capabilities",
+    "checkpoint",
+    "resume-check",
+    "license-check",
+    "sbom",
+    "help",
+    "--help",
+    "-h",
+];
+
+/// Whether `first_token` is an allowlisted console command (exact,
+/// case-sensitive match against [`CONSOLE_ALLOWLISTED_COMMANDS`]).
+fn console_command_allowlisted(first_token: &str) -> bool {
+    CONSOLE_ALLOWLISTED_COMMANDS.contains(&first_token)
+}
+
+/// Splits one typed console line into CLI argv (console phase 3):
+/// `split_whitespace` ONLY -- no quotes (quote characters are
+/// literal token characters and group nothing), no globs, no
+/// variable/command expansion or substitution of any kind. An
+/// empty or all-whitespace line yields no tokens and is a no-op for
+/// the caller. Tokens after the first (including dash-values such
+/// as `-1k` or `--param rval=-1k`) pass through verbatim.
+fn split_console_line(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_string).collect()
+}
+
+/// The named refusal for a non-allowlisted first token: known
+/// evidence/meta commands are named as such, anything else as a
+/// plain non-allowlisted command. Nothing is ever executed for
+/// either shape.
+fn console_refusal_summary(first_token: &str) -> String {
+    if CONSOLE_EXCLUDED_COMMANDS.contains(&first_token) {
+        format!(
+            "console command '{first_token}' is not allowlisted \
+             (programme-evidence/meta commands are excluded): nothing was executed"
+        )
+    } else {
+        format!("console command '{first_token}' is not allowlisted: nothing was executed")
+    }
+}
+
+/// Outcome of dispatching one console line (phase 3): an empty
+/// line is the no-op `Empty` (nothing logged, nothing slotted);
+/// otherwise the first-line summary that was logged and slotted.
+#[derive(Debug, Clone, PartialEq)]
+enum ConsoleDispatchOutcome {
+    Empty,
+    Ok(String),
+    Error(String),
 }
 
 /// Runs one simulation with run-only parameter `overrides` applied to the
@@ -8153,7 +8248,16 @@ pub struct Workbench {
     /// Last session-log export failure, rendered as
     /// `error: <message>` in the Session log section; cleared by
     /// the next successful export. Failed exports write nothing.
+    /// Shared as the Session log panel's outcome slot with replay
+    /// and console-input outcomes (phase 2/3 precedent: one
+    /// confirmation slot, one error slot).
     console_log_export_error: Option<String>,
+    /// Typed console command entry of the Session log panel
+    /// (phase 3), created on first render. Typed-but-unsent text is
+    /// session-only UI state; submitting it dispatches the line
+    /// through the allowlisted console dispatch (see
+    /// `Workbench::submit_console_input`).
+    console_input: Option<Entity<InputState>>,
     /// Last cross-probe derived from a canvas selection.
     cross_probe: Option<CrossProbe>,
     /// Docked panel layout of this session.
@@ -9064,6 +9168,7 @@ impl Workbench {
             console_log_export_path: None,
             console_log_export_confirmation: None,
             console_log_export_error: None,
+            console_input: None,
             cross_probe: None,
             workspace: Workspace::default_layout(),
             saved_workspaces: BTreeMap::new(),
@@ -17379,8 +17484,10 @@ impl Workbench {
     /// `experiment.corners` / `experiment.montecarlo` /
     /// `experiment.optimize` / `experiment.sensitivity` /
     /// `experiment.yield`, `route.net`, `route.all`, and
-    /// `signoff.drc` / `signoff.lvs` / `signoff.pex`, and `replay`
-    /// (phase 2, recorded by [`Workbench::replay_console_entry`]).
+    /// `signoff.drc` / `signoff.lvs` / `signoff.pex`, `replay`
+    /// (phase 2, recorded by [`Workbench::replay_console_entry`]),
+    /// and `console.input` / `console.startup` (phase 3, recorded by
+    /// [`Workbench::dispatch_console_line`]).
     /// `outcome` is
     /// `"ok"` or `"error"`; `params_json` is the bounded JSON object
     /// string from [`console_params_json`], built by the caller from
@@ -17585,6 +17692,139 @@ impl Workbench {
         }
     }
 
+    /// Dispatches one console line (console phase 3) -- a typed
+    /// Session log panel line (`kind` = `console.input`, from
+    /// [`Workbench::submit_console_input`]) or one
+    /// `--startup-commands` file line (`kind` = `console.startup`,
+    /// from [`Workbench::run_startup_commands_file`]) -- through the
+    /// one allowlisted in-process dispatch both share.
+    ///
+    /// Grammar: `split_whitespace` ONLY (see [`split_console_line`]:
+    /// no quotes/globs/expansion/substitution). An empty line is a
+    /// no-op: nothing runs, nothing is logged, no slot changes. The
+    /// first token must be allowlisted ([`CONSOLE_ALLOWLISTED_COMMANDS`],
+    /// every design-operation top-level of the CLI dispatch);
+    /// anything else -- the excluded evidence/meta set included --
+    /// is a named refusal ([`console_refusal_summary`]) in the
+    /// panel's error slot (and `last_error`), with NOTHING executed.
+    ///
+    /// An allowlisted line runs synchronously through
+    /// [`run_replay_argv`] (`icstudio_cli::run` with capped writers,
+    /// 64 KiB per stream, exactly like replay) on the user's argv
+    /// AS-IS: no `--path` is force-injected, so the command reads
+    /// STORED project files, never live GUI session copies -- the
+    /// phase-2 replay bound, stated in the panel copy. Exit 0 puts
+    /// the first stdout line in the panel confirmation slot
+    /// (`console_log_export_confirmation`, shared with replay/export)
+    /// and clears `last_error`; a nonzero exit puts the first
+    /// stderr line (stdout's when stderr is empty) in `last_error`
+    /// and the panel error slot.
+    ///
+    /// Every non-empty line records exactly one entry of `kind`
+    /// with `params` exactly `{"argv":[...]}` (tokens verbatim),
+    /// `outcome` `ok`/`error` by exit code (refusals are `error`),
+    /// and `summary` the first line -- refusals included. These
+    /// executions are NOT themselves replayable: `entry_argv`
+    /// excludes both phase-3 kinds explicitly, so no Replay button
+    /// ever renders for them. Recording follows the phase-1
+    /// ordering contract (called after the `last_error` assignment
+    /// is final).
+    fn dispatch_console_line(&mut self, line: &str, kind: &str) -> ConsoleDispatchOutcome {
+        let argv = split_console_line(line);
+        let Some(first) = argv.first() else {
+            return ConsoleDispatchOutcome::Empty;
+        };
+        let params = console_params_with_argv("{}", &argv);
+        if !console_command_allowlisted(first) {
+            let summary = console_refusal_summary(first);
+            self.console_log_export_confirmation = None;
+            self.console_log_export_error = Some(summary.clone());
+            self.last_error = Some(summary.clone());
+            self.record_console_action(kind, &params, "error", &summary);
+            return ConsoleDispatchOutcome::Error(summary);
+        }
+        let (code, out_line, err_line) = run_replay_argv(&argv);
+        if code == 0 {
+            let summary = if out_line.is_empty() {
+                "console ok".to_string()
+            } else {
+                out_line
+            };
+            self.console_log_export_confirmation = Some(summary.clone());
+            self.console_log_export_error = None;
+            self.last_error = None;
+            self.record_console_action(kind, &params, "ok", &summary);
+            ConsoleDispatchOutcome::Ok(summary)
+        } else {
+            let summary = if !err_line.is_empty() {
+                err_line
+            } else if !out_line.is_empty() {
+                out_line
+            } else {
+                format!("console command exited with status {code}")
+            };
+            self.console_log_export_confirmation = None;
+            self.console_log_export_error = Some(summary.clone());
+            self.last_error = Some(summary.clone());
+            self.record_console_action(kind, &params, "error", &summary);
+            ConsoleDispatchOutcome::Error(summary)
+        }
+    }
+
+    /// Runs the line typed into the Session log panel's console
+    /// entry (`inspector-console-log-input`, phase 3) through
+    /// [`Workbench::dispatch_console_line`] as a `console.input`
+    /// execution. An empty/whitespace-only line is a no-op there.
+    fn submit_console_input(&mut self, cx: &mut Context<Self>) {
+        let line = self
+            .console_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default();
+        let _ = self.dispatch_console_line(&line, "console.input");
+    }
+
+    /// Executes one `--startup-commands` file (console phase 3,
+    /// called by the binary after restore/opens complete, before
+    /// the window shows): reads the file's lines, skips blank and
+    /// `#`-comment lines, and dispatches each remaining line
+    /// sequentially through [`Workbench::dispatch_console_line`] as
+    /// a `console.startup` execution (same allowlist, same
+    /// stored-files argv-as-is semantics, each line logged).
+    ///
+    /// NEVER aborts the open: a missing/unreadable file is a named
+    /// error in `workspace_error` and `last_error` (and logs no
+    /// entry -- there are no lines to log); a refused or failing
+    /// line is named in `last_error`/`workspace_error` and logged,
+    /// and the remaining lines still run. This method returns
+    /// nothing and the caller proceeds to open regardless.
+    pub fn run_startup_commands_file(&mut self, path: &Path) {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) => {
+                let message = format!("cannot read startup commands '{}': {error}", path.display());
+                self.workspace_error = Some(message.clone());
+                self.last_error = Some(message);
+                return;
+            }
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match self.dispatch_console_line(line, "console.startup") {
+                ConsoleDispatchOutcome::Error(summary) => {
+                    self.workspace_error = Some(summary);
+                }
+                ConsoleDispatchOutcome::Ok(_) => {
+                    self.workspace_error = None;
+                }
+                ConsoleDispatchOutcome::Empty => {}
+            }
+        }
+    }
+
     fn refresh_console_log(&mut self) {
         match self.console_log_root() {
             Some(root) => match ConsoleLogStore::read(&root) {
@@ -17678,6 +17918,14 @@ impl Workbench {
     fn ensure_console_log_export_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.console_log_export_path.is_none() {
             self.console_log_export_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Creates the typed console command entry (phase 3) on first
+    /// render; an [`InputState`] needs a window.
+    fn ensure_console_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.console_input.is_none() {
+            self.console_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
     }
 
@@ -25749,6 +25997,7 @@ impl Render for Workbench {
         self.ensure_multi_inputs(window, cx);
         self.ensure_waveform_inputs(window, cx);
         self.ensure_console_log_export_input(window, cx);
+        self.ensure_console_input(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
         self.canvas_size = (
@@ -33472,6 +33721,7 @@ fn dock_content(
                         .console_log_export_confirmation
                         .as_deref(),
                     console_log_export_error: workbench.console_log_export_error.as_deref(),
+                    console_input: workbench.console_input.as_ref(),
                 },
                 cx,
             ));
@@ -38709,6 +38959,8 @@ struct InspectorPanels<'a> {
     console_log_export_confirmation: Option<&'a str>,
     /// Last session-log export failure.
     console_log_export_error: Option<&'a str>,
+    /// Typed console command entry, created on first render.
+    console_input: Option<&'a Entity<InputState>>,
 }
 
 /// Hierarchy labels of a layout canvas's primary selection: a shape's
@@ -38783,6 +39035,76 @@ fn push_console_log_entry<E: ParentElement>(
     }
 }
 
+/// Appends the typed console input row (console phase 3) to the
+/// Session log section: when the input state exists, the command
+/// entry plus its Run button
+/// (`inspector-console-log-input-button`, dispatching through
+/// [`Workbench::submit_console_input`]).
+///
+/// This lives outside `inspector` for the same frame-size reason
+/// as [`push_console_log_entry`] (phase 2): constructing the field
+/// and button (and the run listener) inline in `inspector` grows
+/// that function's stack frame toward the default-stack overflow
+/// the layout chop test guards. `inspector` itself only forwards
+/// `console_input` here.
+#[inline(never)]
+fn push_console_input<E: ParentElement>(
+    section: E,
+    input: Option<&Entity<InputState>>,
+    cx: &mut Context<Workbench>,
+) -> E {
+    // No extra info rows: each added inspector row measurably
+    // shifts the headless canvas fit the drag tests assert on
+    // (the phase-2 lesson -- copy folded into existing rows/the
+    // tooltip instead). The grammar + stored-files bounds ride on
+    // the field label and the Run tooltip below (panel copy), and
+    // in full in the code docs on `split_console_line` /
+    // `Workbench::dispatch_console_line`.
+    match input {
+        None => section,
+        Some(input) => section.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(gpui_kit::px(space.sm))
+                .child(text_field(
+                    "inspector-console-log-input",
+                    // Short on purpose: a long label's intrinsic
+                    // width would flex the field past the panel
+                    // edge and push the Run button out of the
+                    // 288 px inspector (the fuller grammar +
+                    // stored-files copy rides on the tooltip).
+                    "console command (stored files)",
+                    input,
+                ))
+                .child(
+                    Button::new("inspector-console-log-input-button")
+                        .label("Run")
+                        .compact()
+                        .tooltip(
+                            "Run the typed line through the allowlisted CLI \
+                             dispatch: split on whitespace only (no quotes, \
+                             globs, or expansion), argv as-is against stored \
+                             project files (not live session copies; type \
+                             --path as needed); first token must be \
+                             allowlisted, evidence/meta commands are refused",
+                        )
+                        .accessibility_label("Run typed console command")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.submit_console_input(cx);
+                                cx.notify();
+                            },
+                        )),
+                ),
+        ),
+    }
+}
+
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
     let InspectorPanels {
         snapshot,
@@ -38814,6 +39136,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         console_log_export_path,
         console_log_export_confirmation,
         console_log_export_error,
+        console_input,
     } = panels;
 
     let mut panel = div()
@@ -40950,6 +41273,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             }
             section = section.child(readout_div);
         }
+        // Phase-3 typed console input, rendered after the readout
+        // so it pushes no existing control (Refresh/Replay) down;
+        // construction lives in `push_console_input` (frame-size
+        // rule, see its docs).
+        section = push_console_input(section, console_input, cx);
         panel = panel.child(inspector_section("Session log", section));
     }
 
@@ -56603,6 +56931,58 @@ mod tests {
         (root, window, content)
     }
 
+    /// Like [`open_very_tall_workbench`] in an 8000 px window: the
+    /// phase-3 console input row renders after the readout (last
+    /// in the Session log section), below the Refresh/Replay
+    /// controls the 6000 px window already strains to fit, so its
+    /// Run button needs the extra headroom to stay clickable.
+    fn open_ultra_tall_workbench(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::EDITOR.0), px(8000.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open ultra-tall test window")
+        })
+    }
+
+    /// Like `console_replay_schematic_workbench`, but in the
+    /// ultra-tall window so the phase-3 console input Run button
+    /// (rendered after the readout) stays clickable.
+    fn console_input_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_ultra_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
     /// Like `saved_experiment_load_workbench`, but in the
     /// very-tall window so the Session log Refresh/Replay
     /// controls below the Simulation section stay clickable.
@@ -57200,6 +57580,316 @@ mod tests {
         );
         assert_eq!(replay_first_line("one\ntwo\n", false), "one");
         assert_eq!(replay_first_line("", false), "");
+    }
+
+    #[test]
+    fn console_line_tokenisation_is_whitespace_only_and_allowlist_is_first_token() {
+        // Extra whitespace (spaces and tabs) collapses; tokens pass
+        // through verbatim, dash-values included.
+        assert_eq!(
+            split_console_line("  project   show\t--path  /tmp/x "),
+            vec!["project", "show", "--path", "/tmp/x"]
+        );
+        assert_eq!(
+            split_console_line("simulate --path /p --analysis op --param rval=-1k"),
+            vec![
+                "simulate",
+                "--path",
+                "/p",
+                "--analysis",
+                "op",
+                "--param",
+                "rval=-1k"
+            ]
+        );
+        // No quote grouping: quote characters are literal token
+        // characters, so a quoted path with a space splits at the
+        // space (the documented bound -- panel copy says so).
+        assert_eq!(
+            split_console_line(r#"project show --path "/tmp/x y""#),
+            vec!["project", "show", "--path", "\"/tmp/x", "y\""]
+        );
+        // Empty / all-whitespace is the no-op shape.
+        assert!(split_console_line("").is_empty());
+        assert!(split_console_line("   \t ").is_empty());
+        let mut workbench = Workbench::new(None, None);
+        assert_eq!(
+            workbench.dispatch_console_line("   ", "console.input"),
+            ConsoleDispatchOutcome::Empty
+        );
+        assert!(workbench.console_log_memory.is_empty());
+
+        // Every design-operation top-level of the CLI dispatch is
+        // allowlisted (aliases included); case matters.
+        for allowed in [
+            "project",
+            "simulate",
+            "experiment",
+            "drc",
+            "lvs",
+            "pex",
+            "schematic",
+            "symbol",
+            "layout",
+            "lef",
+            "technology",
+            "results",
+            "tapeout",
+            "tapeout.package",
+            "tapeout.verify",
+        ] {
+            assert!(
+                console_command_allowlisted(allowed),
+                "{allowed} must be allowlisted"
+            );
+        }
+        // The excluded evidence/meta set (plus unknown spellings,
+        // a leading option, and wrong case) is never allowlisted.
+        for refused in CONSOLE_EXCLUDED_COMMANDS.iter().copied() {
+            assert!(
+                !console_command_allowlisted(refused),
+                "{refused} must be excluded"
+            );
+            assert!(
+                console_refusal_summary(refused).contains("programme-evidence/meta"),
+                "known exclusions are named as evidence/meta: {refused}"
+            );
+        }
+        for refused in ["PROJECT", "projectt", "--project-root", ""] {
+            assert!(
+                !console_command_allowlisted(refused),
+                "{refused:?} must not be allowlisted"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_commands_file_runs_allowlisted_lines_and_never_aborts_on_bad_ones() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "startup-proj",
+            ObjectId::new(0x2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let show = format!("project show --path {}", root.path().display());
+        let missing = format!(
+            "project show --path {}",
+            root.path().join("does-not-exist").display()
+        );
+        let file = root.path().join("startup.txt");
+        std::fs::write(
+            &file,
+            format!("# a comment line\n\n{show}\ntruth\n{missing}\n{show}\n"),
+        )
+        .expect("write startup file");
+
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench.run_startup_commands_file(&file);
+
+        // Comment/blank skipped; the two `project show` lines ran
+        // (`ok`), the refused `truth` line and the failing
+        // allowlisted line logged `error` entries, and execution
+        // continued past both failures to the last line.
+        let entries = console_entries(root.path());
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        let kinds: Vec<&str> = entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["console.startup"; 4]);
+        let outcomes: Vec<&str> = entries.iter().map(|e| e.outcome.as_str()).collect();
+        assert_eq!(outcomes, vec!["ok", "error", "error", "ok"]);
+        assert!(entries[0].summary.contains("startup-proj"), "{entries:?}");
+        assert!(entries[1].summary.contains("'truth'"), "{entries:?}");
+        assert!(
+            entries[1].summary.contains("not allowlisted"),
+            "{entries:?}"
+        );
+        // Startup entries are audit records, never replayable.
+        for entry in &entries {
+            assert_eq!(crate::console_log::entry_argv(entry), None, "{entry:?}");
+        }
+        // The final line succeeded, clearing the named slots the
+        // earlier failures filled.
+        assert!(workbench.last_error.is_none());
+        assert!(workbench.workspace_error.is_none());
+    }
+
+    #[test]
+    fn startup_commands_missing_file_is_named_and_open_proceeds() {
+        let root = TempRoot::new();
+        let missing = root.path().join("no-such-startup.txt");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench.run_startup_commands_file(&missing);
+        let named = workbench
+            .workspace_error
+            .clone()
+            .expect("missing startup file is named in workspace_error");
+        assert!(named.contains("cannot read startup commands"), "{named}");
+        assert!(named.contains("no-such-startup.txt"), "{named}");
+        assert_eq!(workbench.last_error.as_deref(), Some(named.as_str()));
+        assert!(
+            console_entries(root.path()).is_empty(),
+            "a missing startup file logs no entries"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn console_input_run_executes_allowlisted_command_and_logs_ok_entry(cx: &mut TestAppContext) {
+        let (root, window, _content) = console_input_workbench(cx, "console-input-show");
+        let line = format!("project show --path {}", root.path().display());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-console-log-input", &line);
+            window.click("inspector-console-log-input-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // The first output line is shown in the panel's
+            // confirmation slot.
+            let confirmation = window
+                .find("inspector-console-log-export-confirmation")
+                .value()
+                .expect("console input confirmation")
+                .to_string();
+            assert!(
+                confirmation.contains("console-input-show"),
+                "{confirmation}"
+            );
+        })
+        .unwrap();
+
+        // Exactly one `console.input` ok entry, params exactly the
+        // typed argv, summary the first output line -- and never
+        // replayable.
+        let entries = console_entries(root.path());
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].kind, "console.input");
+        assert_eq!(entries[0].outcome, "ok");
+        assert_eq!(
+            crate::console_log::entry_argv(&entries[0]),
+            None,
+            "console.input entries are never replayable"
+        );
+        let JsonValue::Array(items) = entries[0].params.get("argv").expect("argv") else {
+            panic!("params.argv must be an array: {:?}", entries[0].params);
+        };
+        let recorded: Vec<String> = items
+            .iter()
+            .map(|item| item.as_str().expect("argv string").to_string())
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "project".to_string(),
+                "show".to_string(),
+                "--path".to_string(),
+                root.path().display().to_string(),
+            ]
+        );
+        assert!(entries[0].summary.contains("console-input-show"));
+
+        // After Refresh the row renders with no Replay button.
+        cx.update_window(window, |_, window, cx| {
+            window.click("inspector-console-log-refresh-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-console-log-1").is_some());
+            assert!(
+                window.try_find("inspector-console-log-replay-1").is_none(),
+                "a console.input entry never gets a Replay button"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_input_refuses_non_allowlisted_first_token_and_executes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = console_input_workbench(cx, "console-input-refused");
+        let input_state = cx.update(|app| {
+            content
+                .read(app)
+                .console_input
+                .clone()
+                .expect("console input state")
+        });
+        let probe = root.path().join("probe-capabilities.txt");
+        let probe_line = format!("capabilities --output {}", probe.display());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // `truth` is an excluded evidence command: named
+            // refusal, logged error entry, nothing executed.
+            type_into(window, cx, "inspector-console-log-input", "truth");
+            window.click("inspector-console-log-input-button", cx);
+            window.render_frame(cx);
+            let slot_error = window
+                .find("inspector-console-log-export-error")
+                .value()
+                .expect("refusal in the panel error slot")
+                .to_string();
+            assert!(slot_error.contains("'truth'"), "{slot_error}");
+            assert!(slot_error.contains("not allowlisted"), "{slot_error}");
+            let top_error = window
+                .find("inspector-error")
+                .value()
+                .expect("refusal also named in last_error")
+                .to_string();
+            assert!(top_error.contains("'truth'"), "{top_error}");
+
+            // `capabilities --output FILE` would write a file if it
+            // ran; as a refused line it must create nothing.
+            set_input_value(window, cx, &input_state, &probe_line);
+            window.click("inspector-console-log-input-button", cx);
+            window.render_frame(cx);
+            assert!(!probe.exists(), "a refused line executes nothing");
+        })
+        .unwrap();
+
+        let entries = console_entries(root.path());
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].kind, "console.input");
+        assert_eq!(entries[0].outcome, "error");
+        assert!(entries[0].summary.contains("'truth'"), "{entries:?}");
+        assert_eq!(crate::console_log::entry_argv(&entries[0]), None);
+        assert_eq!(entries[1].kind, "console.input");
+        assert_eq!(entries[1].outcome, "error");
+        assert!(entries[1].summary.contains("'capabilities'"), "{entries:?}");
+        assert!(!probe.exists());
+    }
+
+    #[gpui_kit::test]
+    fn console_input_empty_line_is_a_noop(cx: &mut TestAppContext) {
+        let (root, window, content) = console_input_workbench(cx, "console-input-empty");
+        let input_state = cx.update(|app| {
+            content
+                .read(app)
+                .console_input
+                .clone()
+                .expect("console input state")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Whitespace-only and untouched-empty submissions run
+            // nothing and log nothing.
+            set_input_value(window, cx, &input_state, "   ");
+            window.click("inspector-console-log-input-button", cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &input_state, "");
+            window.click("inspector-console-log-input-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        assert!(
+            console_entries(root.path()).is_empty(),
+            "empty console lines are no-ops"
+        );
     }
 
     #[gpui_kit::test]
@@ -74716,6 +75406,24 @@ END LIBRARY
         (root, window)
     }
 
+    /// Like [`editable_tall_window`] in the extra-tall (2400 px)
+    /// window, for the three exact-Y drag/move tests only: the
+    /// phase-3 console input row in the Session log section (one
+    /// added inspector row, rendered last) shifts the headless
+    /// canvas fit at 1800 px by a few pixels, failing their
+    /// exact-Y assertions (the same documented mechanism as
+    /// `editable_tall_window` above). The taller window keeps the
+    /// fit stable without touching those assertions.
+    fn editable_extra_tall_window(
+        cx: &mut TestAppContext,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_extra_tall_workbench(cx, workbench);
+        (root, window)
+    }
+
     /// Saves `schematic` in a fresh temp project and opens it in a window.
     fn schematic_window(
         cx: &mut TestAppContext,
@@ -75791,9 +76499,10 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn move_mode_repositions_and_persists_schematic_instances(cx: &mut TestAppContext) {
-        // The taller window: see `editable_tall_window` (the corners row
-        // shifts the canvas fit at the default height).
-        let (root, window) = editable_tall_window(cx);
+        // The extra-tall window: see `editable_extra_tall_window`
+        // (the phase-3 console input row shifts the canvas fit at
+        // the 1800 px tall height).
+        let (root, window) = editable_extra_tall_window(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -77225,9 +77934,10 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn drag_move_instance_commits_one_set_position(cx: &mut TestAppContext) {
-        // The taller window: see `editable_tall_window` (the corners row
-        // shifts the canvas fit at the default height).
-        let (root, window) = editable_tall_window(cx);
+        // The extra-tall window: see `editable_extra_tall_window`
+        // (the phase-3 console input row shifts the canvas fit at
+        // the 1800 px tall height).
+        let (root, window) = editable_extra_tall_window(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -77259,9 +77969,10 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn escape_cancels_drag_move_without_a_revision_change(cx: &mut TestAppContext) {
-        // The taller window: see `editable_tall_window` (the corners row
-        // shifts the canvas fit at the default height).
-        let (root, window) = editable_tall_window(cx);
+        // The extra-tall window: see `editable_extra_tall_window`
+        // (the phase-3 console input row shifts the canvas fit at
+        // the 1800 px tall height).
+        let (root, window) = editable_extra_tall_window(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);

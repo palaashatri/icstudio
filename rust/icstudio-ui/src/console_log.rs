@@ -93,7 +93,13 @@ pub struct ConsoleLogEntry {
 /// array of non-empty strings, and the entry itself must not be a
 /// `replay` entry (a replay entry records the argv it ran in its
 /// `params` for the record, but is never itself replayable -- that
-/// guard is what prevents replay recursion). Anything else --
+/// guard is what prevents replay recursion), nor a `console.input`
+/// or `console.startup` entry (console phase 3: a typed panel line
+/// or a `--startup-commands` line already ran its argv through the
+/// CLI dispatch when it was entered, and its recorded `argv` is the
+/// audit record of that run, never a replay affordance -- there is
+/// deliberately no argv-as-replayable distinction for them).
+/// Anything else --
 /// a missing member, a non-array, a non-string or empty element, an
 /// empty array -- is malformed as far as replay is concerned and
 /// yields `None`: the entry renders as a plain log line and never
@@ -103,7 +109,7 @@ pub struct ConsoleLogEntry {
 /// unchanged (it validates the entry envelope, not `argv`): a
 /// malformed `argv` is a non-replayable entry, not a corrupt log.
 pub fn entry_argv(entry: &ConsoleLogEntry) -> Option<Vec<String>> {
-    if entry.kind == "replay" {
+    if entry.kind == "replay" || entry.kind == "console.input" || entry.kind == "console.startup" {
         return None;
     }
     let JsonValue::Array(items) = entry.params.get("argv")? else {
@@ -673,5 +679,18 @@ mod tests {
             )),
             None
         );
+        // Console phase 3: typed-input and startup executions record
+        // their argv for the audit trail but are never replayable --
+        // they already ran through the CLI dispatch when entered.
+        for kind in ["console.input", "console.startup"] {
+            assert_eq!(
+                entry_argv(&entry(
+                    kind,
+                    r#"{"argv":["project","show","--path","/tmp/p"]}"#
+                )),
+                None,
+                "{kind} entries must never be replayable"
+            );
+        }
     }
 }
