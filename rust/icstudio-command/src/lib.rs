@@ -63,17 +63,26 @@ impl ProjectCommand for AddView {
     }
 }
 
-/// Library/cell manager operation: a copy, rename, or delete of one
-/// library or one cell.
+/// Library/cell/view manager operation: a copy, rename, or delete of
+/// one library, one cell, or one view.
 ///
 /// [`ManagerOperation::apply`] delegates to the landed S0 model
 /// operations (`Project::with_library_copied`,
 /// `Project::with_library_renamed`, `Project::with_library_removed`,
-/// and their cell analogues) and, like those operations, does *not*
-/// change the revision: revision increment happens exactly once in
-/// the commit paths ([`CommandBus::apply`] for the plain command bus,
+/// their cell analogues, and the view analogues
+/// `Project::with_view_copied` / `Project::with_view_renamed` /
+/// `Project::with_view_removed`) and, like those operations, does
+/// *not* change the revision: revision increment happens exactly
+/// once in the commit paths ([`CommandBus::apply`] for the plain
+/// command bus,
 /// [`TransactionalProjectService::commit_manager_operation`] for the
 /// registry-aware manager path).
+///
+/// View-level operations touch the view-links registry only. The
+/// library-technology registry is keyed by library/cell, so a view
+/// rename/delete/copy does not affect any of its entries and is not
+/// re-saved for view operations (see
+/// [`TransactionalProjectService::commit_manager_operation`]).
 ///
 /// The same type also implements [`ProjectCommand`], so it can ride
 /// the plain [`TransactionalProjectService::commit`] bus for a
@@ -108,6 +117,29 @@ pub enum ManagerOperation {
         cell_name: String,
         cascade: bool,
     },
+    /// Rename a view, keeping its id and kind.
+    RenameView {
+        library: String,
+        cell: String,
+        old_name: String,
+        new_name: String,
+    },
+    /// Delete a view.
+    DeleteView {
+        library: String,
+        cell: String,
+        name: String,
+    },
+    /// Copy a view to another (or the same) cell under a new name,
+    /// re-deriving the view id and preserving its kind.
+    CopyView {
+        source_library: String,
+        source_cell: String,
+        source_view: String,
+        dest_library: String,
+        dest_cell: String,
+        dest_view: String,
+    },
 }
 
 impl ManagerOperation {
@@ -118,11 +150,16 @@ impl ManagerOperation {
         apply_manager_operation(self, project)
     }
 
-    /// Applies the corresponding [`ViewLinks`] fix-up verb to `links`:
-    /// copy duplicates the same stored-artifact targets, rename
-    /// rekeys, delete drops. The S0 verbs check destination
-    /// collisions before mutating, so a collision errors with the map
-    /// unchanged.
+    /// Applies the corresponding [`ViewLinks`] fix-up verb to `links`
+    /// at every rung: library (`copy_library` / `rename_library` /
+    /// `drop_library`), cell (`copy_cell` / `rename_cell` /
+    /// `drop_cell`), and view (`copy_view` / `rename_view` /
+    /// `drop_view`). Copy duplicates the same stored-artifact
+    /// targets, rename rekeys, delete drops. The S0 verbs check
+    /// destination collisions before mutating, so a collision errors
+    /// with the map unchanged; they are also idempotent (no source
+    /// entry, or a copy onto an identical destination, returns `0`
+    /// and leaves the map unchanged).
     fn apply_view_links_fixup(&self, links: &mut ViewLinks) -> Result<(), ViewLinksError> {
         match self {
             ManagerOperation::CopyLibrary { source, new_name } => {
@@ -154,6 +191,38 @@ impl ManagerOperation {
             } => {
                 links.drop_cell(library, cell_name)?;
             }
+            ManagerOperation::RenameView {
+                library,
+                cell,
+                old_name,
+                new_name,
+            } => {
+                links.rename_view(library, cell, old_name, new_name)?;
+            }
+            ManagerOperation::DeleteView {
+                library,
+                cell,
+                name,
+            } => {
+                links.drop_view(library, cell, name)?;
+            }
+            ManagerOperation::CopyView {
+                source_library,
+                source_cell,
+                source_view,
+                dest_library,
+                dest_cell,
+                dest_view,
+            } => {
+                links.copy_view(
+                    source_library,
+                    source_cell,
+                    source_view,
+                    dest_library,
+                    dest_cell,
+                    dest_view,
+                )?;
+            }
         }
         Ok(())
     }
@@ -167,6 +236,12 @@ impl ManagerOperation {
     /// a rename/drop with no source entry and a copy onto an
     /// identical destination return `0` and leave the registry
     /// unchanged (so the commit path does not re-save it).
+    ///
+    /// View operations are a deliberate no-op here: the registry is
+    /// keyed by library/cell, so renaming, deleting, or copying a
+    /// view does not affect any entry. The clone therefore always
+    /// equals the loaded registry for a view operation and the
+    /// commit path does not re-save the file.
     fn apply_library_technologies_fixup(
         &self,
         registry: &mut LibraryTechnologies,
@@ -201,6 +276,13 @@ impl ManagerOperation {
             } => {
                 registry.drop_cell(library, cell_name)?;
             }
+            // View operations do not affect the library/cell-keyed
+            // technology registry (see the method docs): no entry
+            // moves, is dropped, or is duplicated, so the registry
+            // is never re-saved for a view operation.
+            ManagerOperation::RenameView { .. }
+            | ManagerOperation::DeleteView { .. }
+            | ManagerOperation::CopyView { .. } => {}
         }
         Ok(())
     }
@@ -242,6 +324,32 @@ fn apply_manager_operation(
             cell_name,
             cascade,
         } => project.with_cell_removed(library, cell_name, *cascade),
+        ManagerOperation::RenameView {
+            library,
+            cell,
+            old_name,
+            new_name,
+        } => project.with_view_renamed(library, cell, old_name, new_name.clone()),
+        ManagerOperation::DeleteView {
+            library,
+            cell,
+            name,
+        } => project.with_view_removed(library, cell, name),
+        ManagerOperation::CopyView {
+            source_library,
+            source_cell,
+            source_view,
+            dest_library,
+            dest_cell,
+            dest_view,
+        } => project.with_view_copied(
+            source_library,
+            source_cell,
+            source_view,
+            dest_library,
+            dest_cell,
+            dest_view.clone(),
+        ),
     }
 }
 
@@ -472,14 +580,19 @@ impl TransactionalProjectService {
 
     /// `TransactionalProjectService.commitManagerOperation`.
     ///
-    /// Applies one [`ManagerOperation`] and keeps the two registries
-    /// that are keyed by library/cell names in step with the snapshot:
-    /// `view-links.json` ([`ViewLinks`] fix-ups for every operation)
-    /// and `library-technology.json` ([`LibraryTechnologies`] fix-ups
-    /// for every operation: library operations move/copy/drop the
+    /// Applies one [`ManagerOperation`] and keeps the registries in
+    /// step with the snapshot: `view-links.json` ([`ViewLinks`]
+    /// fix-ups for every operation at every rung — library, cell,
+    /// and view alike) and `library-technology.json`
+    /// ([`LibraryTechnologies`] fix-ups for library and cell
+    /// operations: library operations move/copy/drop the
     /// library-rung entry, cell operations move/copy/drop the
-    /// per-cell entry). A registry is re-saved only when its fix-up
-    /// changed it (see step 4).
+    /// per-cell entry). View operations touch `ViewLinks` only: the
+    /// technology registry is keyed by library/cell, so a view
+    /// rename/delete/copy does not affect any of its entries, its
+    /// validated clone always equals the loaded registry, and its
+    /// file is not re-saved. A registry is re-saved only when its
+    /// fix-up changed it (see step 4).
     ///
     /// Orchestration, under the same exclusive commit lock as
     /// [`TransactionalProjectService::commit`].
@@ -493,7 +606,9 @@ impl TransactionalProjectService {
     /// revision check as `commit` (a mismatch is a
     /// [`CommandError::RevisionConflict`] carrying the semantic
     /// [`ProjectDiff`]), applies the operation via its S0 model op,
-    /// and dry-runs the fix-ups on clones of both registries. A
+    /// and dry-runs the fix-ups on clones of both registries (the
+    /// view-level fix-up included, so a stale view link already
+    /// sitting at a rename/copy destination is caught here too). A
     /// fix-up collision discovered here (for example a stale view
     /// link or technology assignment — library-rung or per-cell —
     /// already sitting at the destination) is also a named pre-write
@@ -513,7 +628,12 @@ impl TransactionalProjectService {
     /// `drop_cell` / `copy_cell` returning `1` changes the entries
     /// (clone differs, so the file is re-saved), while one returning
     /// `0` (no source entry, or a copy onto an identical destination)
-    /// leaves the clone equal and nothing is re-saved. A save failure
+    /// leaves the clone equal and nothing is re-saved. The same
+    /// detection covers the view verbs (`rename_view` / `drop_view`
+    /// returning `0` for a view with no link, `copy_view` returning
+    /// `0` onto an identical destination), and for view operations
+    /// the technology clone never differs, so that file is never
+    /// re-saved. A save failure
     /// here is *post-commit*: the snapshot (and the other registry,
     /// if it saved) is already durable, so the error is
     /// [`CommandError::ManagerOperationCommittedButFixupsFailed`],
@@ -539,6 +659,10 @@ impl TransactionalProjectService {
     /// replayed `copy_cell` onto a destination cell already holding
     /// the identical technology is skipped, and a replayed
     /// `rename_cell` / `drop_cell` with no source cell entry affects
+    /// nothing. View fix-ups converge idempotently like the others:
+    /// a replayed `copy_view` onto a destination view already
+    /// holding the identical link is skipped, and a replayed
+    /// `rename_view` / `drop_view` with no source view link affects
     /// nothing.
     pub fn commit_manager_operation(
         &mut self,

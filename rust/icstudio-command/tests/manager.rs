@@ -1,4 +1,4 @@
-//! Library/cell manager operations: `ManagerOperation` apply +
+//! Library/cell/view manager operations: `ManagerOperation` apply +
 //! `ProjectCommand` bus path, and
 //! `TransactionalProjectService::commit_manager_operation`
 //! (snapshot commit + view-links / library-technology fix-ups under
@@ -1298,6 +1298,343 @@ fn cell_technology_destination_collision_aborts_before_any_write() {
         }
         other => panic!("expected library-technology destination error, got {other}"),
     }
+    assert_eq!(svc.snapshot().revision, Revision(3));
+    assert_eq!(snapshot_bytes(&root), before.0, "no snapshot write");
+    assert_eq!(view_links_bytes(&root), before.1, "no registry write");
+    assert_eq!(technologies_bytes(&root), before.2, "no registry write");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rename_view_rekeys_link_and_leaves_technology_registry_untouched() {
+    let (root, mut svc) = setup("rename-view");
+    let technologies_before = technologies_bytes(&root);
+    let view_id = svc.snapshot().libraries["analog"].cells["inv"].views["schematic"].id;
+
+    let revision = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-rename-view",
+            "agent",
+            &ManagerOperation::RenameView {
+                library: "analog".into(),
+                cell: "inv".into(),
+                old_name: "schematic".into(),
+                new_name: "sch".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4), "exactly one revision increment");
+    let snapshot = svc.snapshot();
+    assert_eq!(snapshot.revision, Revision(4));
+    let views = &snapshot.libraries["analog"].cells["inv"].views;
+    assert!(views.contains_key("sch"));
+    assert!(!views.contains_key("schematic"));
+    assert_eq!(views["sch"].id, view_id, "rename keeps the view id");
+    assert_eq!(views["sch"].kind, "schematic", "rename keeps the view kind");
+
+    // View-links fix-up: the link is rekeyed to the new view name,
+    // pointing at the same stored artifact; other links untouched.
+    let links = load_links(&root);
+    assert_eq!(
+        links.get("analog", "inv", "sch").map(|l| l.name.as_str()),
+        Some("inv_sch")
+    );
+    assert_eq!(links.get("analog", "inv", "schematic"), None);
+    assert_eq!(
+        links
+            .get("analog", "inv", "layout")
+            .map(|l| l.name.as_str()),
+        Some("inv_layout")
+    );
+    assert_eq!(links.len(), 4);
+
+    // The technology registry is keyed by library/cell: a view rename
+    // does not affect it, and the file is not even re-saved.
+    assert_eq!(technologies_bytes(&root), technologies_before);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delete_view_drops_its_link_only() {
+    let (root, mut svc) = setup("delete-view");
+    let technologies_before = technologies_bytes(&root);
+
+    let revision = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-delete-view",
+            "agent",
+            &ManagerOperation::DeleteView {
+                library: "analog".into(),
+                cell: "inv".into(),
+                name: "layout".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4), "exactly one revision increment");
+    let snapshot = svc.snapshot();
+    let views = &snapshot.libraries["analog"].cells["inv"].views;
+    assert!(!views.contains_key("layout"));
+    assert!(views.contains_key("schematic"), "sibling view intact");
+
+    let links = load_links(&root);
+    assert_eq!(links.get("analog", "inv", "layout"), None);
+    assert_eq!(
+        links
+            .get("analog", "inv", "schematic")
+            .map(|l| l.name.as_str()),
+        Some("inv_sch")
+    );
+    assert_eq!(links.len(), 3);
+    assert_eq!(technologies_bytes(&root), technologies_before);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copy_view_duplicates_same_artifact_and_rerun_skips_identical() {
+    let (root, mut svc) = setup("copy-view");
+    let technologies_before = technologies_bytes(&root);
+    let dest_cell_id = svc.snapshot().libraries["digital"].cells["nand"].id;
+    let source_view_id = svc.snapshot().libraries["analog"].cells["inv"].views["schematic"].id;
+
+    let revision = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-copy-view",
+            "agent",
+            &ManagerOperation::CopyView {
+                source_library: "analog".into(),
+                source_cell: "inv".into(),
+                source_view: "schematic".into(),
+                dest_library: "digital".into(),
+                dest_cell: "nand".into(),
+                dest_view: "layout_copy".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4), "exactly one revision increment");
+    let snapshot = svc.snapshot();
+    let copied = &snapshot.libraries["digital"].cells["nand"].views["layout_copy"];
+    assert_eq!(
+        copied.id,
+        ProjectIds::derive(dest_cell_id, "view/layout_copy/schematic"),
+        "copy re-derives the view id from the destination cell"
+    );
+    assert_ne!(copied.id, source_view_id);
+    assert_eq!(copied.kind, "schematic", "copy preserves the source kind");
+    assert!(
+        snapshot.libraries["analog"].cells["inv"]
+            .views
+            .contains_key("schematic"),
+        "source intact"
+    );
+
+    // View-links fix-up: the destination duplicates the SAME stored
+    // artifact as the source.
+    let links = load_links(&root);
+    assert_eq!(
+        links.get("digital", "nand", "layout_copy"),
+        links.get("analog", "inv", "schematic")
+    );
+    assert_eq!(
+        links
+            .get("digital", "nand", "layout_copy")
+            .map(|l| l.name.as_str()),
+        Some("inv_sch")
+    );
+    assert_eq!(links.len(), 5);
+    assert_eq!(technologies_bytes(&root), technologies_before);
+
+    // Identical-skip on rerun (the crash-replay path): replaying the
+    // fix-up inserts nothing and converges.
+    let mut rerun = load_links(&root);
+    assert_eq!(
+        rerun
+            .copy_view(
+                "analog",
+                "inv",
+                "schematic",
+                "digital",
+                "nand",
+                "layout_copy"
+            )
+            .unwrap(),
+        0,
+        "identical destination is skipped"
+    );
+    assert_eq!(rerun, links);
+    assert_eq!(rerun.len(), 5);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_revision_on_view_op_leaves_snapshot_and_view_links_byte_identical() {
+    let (root, mut svc) = setup("stale-view");
+    let before = (
+        snapshot_bytes(&root),
+        view_links_bytes(&root),
+        technologies_bytes(&root),
+    );
+
+    let error = svc
+        .commit_manager_operation(
+            Revision(2),
+            "req-stale-view",
+            "agent",
+            &ManagerOperation::RenameView {
+                library: "analog".into(),
+                cell: "inv".into(),
+                old_name: "schematic".into(),
+                new_name: "sch".into(),
+            },
+        )
+        .unwrap_err();
+    match &error {
+        CommandError::RevisionConflict {
+            expected, current, ..
+        } => {
+            assert_eq!(expected, "2");
+            assert_eq!(current, "3");
+        }
+        other => panic!("expected revision conflict, got {other}"),
+    }
+    assert_eq!(svc.snapshot().revision, Revision(3));
+    assert!(
+        svc.snapshot().libraries["analog"].cells["inv"]
+            .views
+            .contains_key("schematic")
+    );
+    assert_eq!(snapshot_bytes(&root), before.0, "snapshot byte-identical");
+    assert_eq!(
+        view_links_bytes(&root),
+        before.1,
+        "view-links byte-identical"
+    );
+    assert_eq!(
+        technologies_bytes(&root),
+        before.2,
+        "library-technology byte-identical"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rename_view_link_destination_collision_aborts_in_dry_run_before_any_write() {
+    let (root, mut svc) = setup("view-collision");
+    // Stale view link already sitting at the rename destination with
+    // a different target. The snapshot op itself would succeed
+    // (there is no `sch` view in `analog/inv`), so only the
+    // pre-commit view-links fix-up dry-run on the cloned registry
+    // can catch this. The seeded links cannot be extended via
+    // `link()` (it validates against the snapshot, which has no
+    // `sch` view), so the file is rewritten wholesale.
+    let with_stale = ViewLinks::from_json(
+        "{\"schemaVersion\":1,\"links\":[\
+         {\"library\":\"analog\",\"cell\":\"amp\",\"view\":\"schematic\",\"kind\":\"schematic\",\"name\":\"amp_sch\"},\
+         {\"library\":\"analog\",\"cell\":\"inv\",\"view\":\"layout\",\"kind\":\"layout\",\"name\":\"inv_layout\"},\
+         {\"library\":\"analog\",\"cell\":\"inv\",\"view\":\"schematic\",\"kind\":\"schematic\",\"name\":\"inv_sch\"},\
+         {\"library\":\"analog\",\"cell\":\"inv\",\"view\":\"sch\",\"kind\":\"schematic\",\"name\":\"other_sch\"},\
+         {\"library\":\"digital\",\"cell\":\"nand\",\"view\":\"schematic\",\"kind\":\"schematic\",\"name\":\"nand_sch\"}]}",
+    )
+    .unwrap();
+    with_stale.save_to(&root).unwrap();
+
+    let before = (
+        snapshot_bytes(&root),
+        view_links_bytes(&root),
+        technologies_bytes(&root),
+    );
+    let error = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-view-collision",
+            "agent",
+            &ManagerOperation::RenameView {
+                library: "analog".into(),
+                cell: "inv".into(),
+                old_name: "schematic".into(),
+                new_name: "sch".into(),
+            },
+        )
+        .unwrap_err();
+    match &error {
+        CommandError::ViewLinks(ViewLinksError::DestinationExists(message)) => {
+            assert!(
+                message.contains("view link destination view 'analog/inv/sch'"),
+                "{message}"
+            );
+        }
+        other => panic!("expected view-link destination error, got {other}"),
+    }
+    assert_eq!(svc.snapshot().revision, Revision(3));
+    assert_eq!(snapshot_bytes(&root), before.0, "no snapshot write");
+    assert_eq!(view_links_bytes(&root), before.1, "no registry write");
+    assert_eq!(technologies_bytes(&root), before.2, "no registry write");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unknown_view_is_named_error_and_writes_nothing() {
+    let (root, mut svc) = setup("unknown-view");
+    let before = (
+        snapshot_bytes(&root),
+        view_links_bytes(&root),
+        technologies_bytes(&root),
+    );
+
+    // Rename of a view that does not exist.
+    let error = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-unknown-view-rename",
+            "agent",
+            &ManagerOperation::RenameView {
+                library: "analog".into(),
+                cell: "inv".into(),
+                old_name: "nope".into(),
+                new_name: "sch".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, CommandError::Project(_)));
+    assert_eq!(error.to_string(), "view 'analog/inv/nope' does not exist");
+
+    // Delete of a view that does not exist.
+    let error = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-unknown-view-delete",
+            "agent",
+            &ManagerOperation::DeleteView {
+                library: "analog".into(),
+                cell: "inv".into(),
+                name: "nope".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, CommandError::Project(_)));
+    assert_eq!(error.to_string(), "view 'analog/inv/nope' does not exist");
+
+    // Copy from a view that does not exist.
+    let error = svc
+        .commit_manager_operation(
+            Revision(3),
+            "req-unknown-view-copy",
+            "agent",
+            &ManagerOperation::CopyView {
+                source_library: "analog".into(),
+                source_cell: "inv".into(),
+                source_view: "nope".into(),
+                dest_library: "digital".into(),
+                dest_cell: "nand".into(),
+                dest_view: "layout_copy".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, CommandError::Project(_)));
+    assert_eq!(error.to_string(), "view 'analog/inv/nope' does not exist");
+
     assert_eq!(svc.snapshot().revision, Revision(3));
     assert_eq!(snapshot_bytes(&root), before.0, "no snapshot write");
     assert_eq!(view_links_bytes(&root), before.1, "no registry write");
