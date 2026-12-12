@@ -698,6 +698,29 @@ impl McpServer {
     /// carries the `pss` counters block; every legacy summary is
     /// byte-identical and carries no such block.
     ///
+    /// The `pss-auto` analysis is autonomous (free-running oscillator)
+    /// periodic steady state by shooting over `(state, period)` (see
+    /// the `icstudio-spice` `pss` module): `period` is the initial
+    /// period guess in seconds -- the period is solved, not given --
+    /// and `timeStep` is the step divisor, so steps per period is
+    /// `round(period / timeStep)` (at least 2, otherwise `-32602`
+    /// echoing both values) and the integration step inside one period
+    /// evaluation is `T / steps` for the trial period `T`. The phase
+    /// condition fixing the period freedom is internal (no argument).
+    /// Both arguments are required finite positive numbers, validated
+    /// exactly like `pss` (`-32602` naming the field, before the
+    /// active-project `-32003`); a `period` present with any other
+    /// analysis is `-32602` naming `period`, and the existing adaptive
+    /// guard rejects `pss-auto` with `adaptive` as `-32602`. Driven
+    /// circuits are rejected by the core by name (`-32001`, periodic
+    /// source: use driven PSS `pss`); a lossless LC tank likewise
+    /// fails by name (singular / did not converge with
+    /// `residual_ratio`) rather than succeeding. Accuracy, solver,
+    /// temperature, `verilogA`, and package arguments compose exactly
+    /// as for `pss` on every branch, because all branches share the
+    /// one analysis value; a `pss-auto` summary carries the `pss`
+    /// counters block with the solved period.
+    ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
     /// `simulate --param` discipline: it is a named `-32602` refusal with
@@ -932,18 +955,18 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // `period` belongs to `pss` alone: present with a known legacy
-        // analysis it is refused by name here (before the `-32003`),
-        // mirroring the CLI's refusal of a leftover `--period`. An
-        // unknown analysis name falls through to the unsupported-
-        // analysis refusal below.
+        // `period` belongs to `pss` and `pss-auto` alone: present with a
+        // known legacy analysis it is refused by name here (before the
+        // `-32003`), mirroring the CLI's refusal of a leftover
+        // `--period`. An unknown analysis name falls through to the
+        // unsupported-analysis refusal below.
         if matches!(analysis.as_str(), "op" | "dc" | "tran" | "ac" | "noise")
             && arguments.get("period").is_some()
         {
             return error_response(
                 id,
                 -32602,
-                "invalid 'period': 'period' is only supported for pss analysis",
+                "invalid 'period': 'period' is only supported for pss and pss-auto analysis",
             );
         }
         let package_name = match optional_string(arguments, "package") {
@@ -1083,6 +1106,48 @@ impl McpServer {
                 };
                 Analysis::Pss { period, time_step }
             }
+            "pss-auto" => {
+                let period = match required_positive_finite_number(arguments, "period") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let time_step = match required_positive_finite_number(arguments, "timeStep") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                // `timeStep` is the step divisor: the fixed step count
+                // per period is `round(period / timeStep)`, exactly as
+                // `SimulationRequest::pss_autonomous` carries it (the
+                // schematic branch builds through that builder below).
+                let steps = (period / time_step).round();
+                if steps < 2.0 {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "invalid 'period'/'timeStep': round(period/timeStep)={steps} \
+                             steps per period is below the minimum 2 \
+                             (period={period}, timeStep={time_step})"
+                        ),
+                    );
+                }
+                if !steps.is_finite() || steps > f64::from(u32::MAX) {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "invalid 'period'/'timeStep': round(period/timeStep)={steps} \
+                             steps per period exceeds the maximum {} \
+                             (period={period}, timeStep={time_step})",
+                            u32::MAX
+                        ),
+                    );
+                }
+                Analysis::PssAutonomous {
+                    initial_period: period,
+                    steps_per_period: steps as u32,
+                }
+            }
             "ac" => {
                 let start_frequency = match required_number(arguments, "startFrequency") {
                     Ok(value) => value,
@@ -1136,7 +1201,7 @@ impl McpServer {
                     id,
                     -32602,
                     &format!(
-                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', or 'pss'"
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', or 'pss-auto'"
                     ),
                 );
             }
@@ -1368,15 +1433,33 @@ impl McpServer {
                 ),
             };
         }
-        let request = SimulationRequest {
-            schematic_name: name,
-            analysis,
-            device_package: binding_package_name,
-            model_package: model_package_name,
-            persist,
-            solver,
-            adaptive,
-            temperature_k,
+        // Schematic branch: `pss-auto` builds through the
+        // `SimulationRequest::pss_autonomous` builder (then the same
+        // package/model/persist/solver/adaptive/temperature plumbing
+        // as every other analysis); the netlist and parameters
+        // branches above already consumed the same `analysis` value
+        // through the shared wrapper, as for `pss`.
+        let request = match analysis {
+            Analysis::PssAutonomous {
+                initial_period,
+                steps_per_period,
+            } => SimulationRequest::pss_autonomous(name, initial_period, steps_per_period)
+                .with_device_package(binding_package_name)
+                .with_model_package(model_package_name)
+                .with_persist(persist)
+                .with_solver(solver)
+                .with_adaptive(adaptive)
+                .with_temperature_k(temperature_k),
+            analysis => SimulationRequest {
+                schematic_name: name,
+                analysis,
+                device_package: binding_package_name,
+                model_package: model_package_name,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+            },
         };
         match run_simulation_with_accuracy_and_device_package(
             active,
@@ -5990,8 +6073,8 @@ fn required_number(object: &JsonValue, key: &str) -> Result<f64, String> {
     }
 }
 
-/// Reads a required finite positive number member (the `pss` `period`
-/// and `timeStep`, in seconds), naming `key` on every refusal: missing, wrong-typed
+/// Reads a required finite positive number member (the `pss`/`pss-auto`
+/// `period` and `timeStep`, in seconds), naming `key` on every refusal: missing, wrong-typed
 /// (including `null`), non-finite (such as `1e999`), or at/below zero.
 /// Mirrors the core PSS scalar validation wording, but at this
 /// boundary so the refusal is `-32602` before the active-project
@@ -8467,6 +8550,322 @@ mod simulate_device_package_tests {
         assert_eq!(error_code(&response), -32003, "{response:?}");
     }
 
+    /// Stored three-inverter ring schematic, mirroring the
+    /// `icstudio-spice` `pss_autonomous` ring fixture (the
+    /// `tests/modules.rs` ring pattern via a stored schematic, the
+    /// fixture shape existing MCP simulate tests use): 1.8 V rail,
+    /// 10 pF loads, one-shot kick. Chosen over a hand-written netlist
+    /// for this MCP test because the bounded MCP summary preview
+    /// (16 points) cannot supply a crossing estimate; the estimate is
+    /// computed in-test from a direct `load_circuit` transient on
+    /// this same stored schematic, and the parameters-override
+    /// branch below exercises the flattened-netlist wrapper.
+    fn ring() -> Schematic {
+        let mut schematic = Schematic::new("ring")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap();
+        let nodes = ["n1", "n2", "n3"];
+        for index in 0..3 {
+            let input = nodes[index];
+            let output = nodes[(index + 1) % 3];
+            schematic = schematic
+                .with_instance(
+                    Instance::primitive(
+                        format!("MN{index}"),
+                        DeviceKind::Mosfet,
+                        nets(&[output, input, "0", "0"]),
+                        "nmos",
+                    )
+                    .unwrap()
+                    .with_parameter("w", "1u")
+                    .unwrap()
+                    .with_parameter("l", "0.15u")
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        format!("MP{index}"),
+                        DeviceKind::Mosfet,
+                        nets(&[output, input, "vdd", "vdd"]),
+                        "pmos",
+                    )
+                    .unwrap()
+                    .with_parameter("w", "2u")
+                    .unwrap()
+                    .with_parameter("l", "0.15u")
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        format!("CL{index}"),
+                        DeviceKind::Capacitor,
+                        nets(&[output, "0"]),
+                        "10p",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        schematic
+            .with_instance(
+                Instance::primitive("KICK", DeviceKind::CurrentSource, nets(&["n1", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "pulse:0,100u,0,0,2n,0")
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn ring_project(label: &str) -> PathBuf {
+        let root = unique_temp(label);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "simulate-pss-auto-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .unwrap();
+        let saved = SchematicStore::save(&root, 0, &ring()).unwrap();
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    fn rising_crossings(times: &[f64], values: &[f64], level: f64) -> Vec<f64> {
+        let mut crossings = Vec::new();
+        for index in 1..values.len() {
+            if values[index - 1] < level && values[index] >= level {
+                let span = values[index] - values[index - 1];
+                let fraction = if span > 0.0 {
+                    (level - values[index - 1]) / span
+                } else {
+                    0.0
+                };
+                crossings.push(times[index - 1] + fraction * (times[index] - times[index - 1]));
+            }
+        }
+        crossings
+    }
+
+    /// Crossing-estimated period of the stored ring from a fine
+    /// fixed-step transient on the loaded circuit (the last four
+    /// rising crossings of `n1` at half-rail), mirroring the spice
+    /// `pss_autonomous` estimate.
+    fn ring_crossing_estimate(root: &std::path::Path) -> f64 {
+        let circuit = icstudio_spice::load_circuit(
+            root,
+            "ring",
+            icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+            icstudio_spice::DEFAULT_MODEL_PACKAGE,
+        )
+        .unwrap();
+        let tran = circuit.transient(5.0e-12, 2.0e-7).unwrap();
+        let crossings = rising_crossings(&tran.times, tran.trace("n1").unwrap(), 0.9);
+        assert!(crossings.len() >= 3, "schematic ring does not oscillate");
+        let tail = &crossings[crossings.len() - 4..];
+        (tail.last().unwrap() - tail.first().unwrap()) / (tail.len() - 1) as f64
+    }
+
+    fn assert_ring_pss_auto(summary: &JsonValue, estimated: f64) {
+        assert_eq!(
+            summary.get("analysis").and_then(JsonValue::as_str),
+            Some("pss-auto"),
+            "{summary:?}"
+        );
+        let pss = summary.get("pss").expect("pss counters block");
+        let period = pss
+            .get("period")
+            .and_then(JsonValue::as_f64)
+            .expect("pss period");
+        for key in ["shootingIterations", "periodEvaluations", "residualRatio"] {
+            assert!(pss.get(key).is_some(), "pss block missing '{key}'");
+        }
+        let residual = pss
+            .get("residualRatio")
+            .and_then(JsonValue::as_f64)
+            .expect("residual ratio");
+        assert!(residual <= 1.0, "residual ratio {residual}");
+        assert!(
+            ((period - estimated) / estimated).abs() < 0.2,
+            "solved period {period} vs crossing estimate {estimated}"
+        );
+    }
+
+    #[test]
+    fn simulate_pss_auto_ring_matches_crossing_estimate_and_is_stable() {
+        let root = ring_project("pss-auto-ring");
+        let estimated = ring_crossing_estimate(&root);
+        // 200 steps per period: timeStep = estimate / 200, so
+        // round(period/timeStep) = 200 exactly.
+        let time_step = estimated / 200.0;
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Schematic mode: solved period in the 20% band, pss block,
+        // stable run id.
+        let schematic_args = format!(
+            "{{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":{estimated:e},\
+             \"timeStep\":{time_step:e}}}"
+        );
+        let response = call(&server, 1, "simulate", &schematic_args);
+        let first = structured(&response).clone();
+        assert_ring_pss_auto(&first, estimated);
+        let response = call(&server, 2, "simulate", &schematic_args);
+        assert_eq!(structured(&response), &first, "pss-auto run is not stable");
+
+        // The parameters-override (flattened netlist) branch composes
+        // through the same analysis value.
+        let response = call(
+            &server,
+            3,
+            "simulate",
+            &format!(
+                "{{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":{estimated:e},\
+                 \"timeStep\":{time_step:e},\"parameters\":{{\"unused\":\"1\"}}}}"
+            ),
+        );
+        assert_ring_pss_auto(structured(&response), estimated);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_auto_driven_sine_is_rejected_by_name() {
+        let root = rcsine_project("pss-auto-driven");
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let response = call(
+            &server,
+            1,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":2e-6}",
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        let message = error_message(&response);
+        assert!(message.contains("periodic source"), "{message}");
+        assert!(message.contains("V1"), "{message}");
+        assert!(message.contains("driven"), "{message}");
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_auto_arguments_are_32602_before_the_active_project_check() {
+        let unconfigured = McpServer::new(unique_temp("pss-auto-unconfigured"), None);
+        // Missing period (timeStep present).
+        let response = call(
+            &unconfigured,
+            1,
+            "simulate",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"timeStep\":2e-6}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("period"),
+            "{}",
+            error_message(&response)
+        );
+        // Invalid period shapes: string, null, zero, negative, non-finite.
+        for arguments in [
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":\"1ms\",\"timeStep\":2e-6}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":null,\"timeStep\":2e-6}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":0,\"timeStep\":2e-6}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":-1,\"timeStep\":2e-6}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e999,\"timeStep\":2e-6}",
+        ] {
+            let response = call(&unconfigured, 2, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            assert!(
+                error_message(&response).contains("'period'"),
+                "{arguments}: {}",
+                error_message(&response)
+            );
+        }
+        // Missing timeStep with a valid period names timeStep.
+        let response = call(
+            &unconfigured,
+            3,
+            "simulate",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("timeStep"),
+            "{}",
+            error_message(&response)
+        );
+        // Invalid timeStep shapes are -32602 naming timeStep.
+        for arguments in [
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":\"2us\"}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":null}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":0}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":-1}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":1e999}",
+        ] {
+            let response = call(&unconfigured, 4, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            assert!(
+                error_message(&response).contains("'timeStep'"),
+                "{arguments}: {}",
+                error_message(&response)
+            );
+        }
+        // Step count below 2: -32602 echoing both values.
+        for arguments in [
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":1e-3}",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":7e-9,\"timeStep\":5e-9}",
+        ] {
+            let response = call(&unconfigured, 5, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            let message = error_message(&response);
+            assert!(message.contains("'period'"), "{arguments}: {message}");
+            assert!(message.contains("'timeStep'"), "{arguments}: {message}");
+            assert!(
+                message.contains("below the minimum 2"),
+                "{arguments}: {message}"
+            );
+            assert!(
+                message.contains("period=") && message.contains("timeStep="),
+                "{arguments}: {message}"
+            );
+        }
+        // Adaptive stays tran-only: the existing guard rejects pss-auto.
+        let response = call(
+            &unconfigured,
+            6,
+            "simulate",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\
+             \"timeStep\":2e-6,\"adaptive\":true}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("adaptive is only supported for tran"),
+            "{}",
+            error_message(&response)
+        );
+        // A period with a legacy analysis is refused by name.
+        for arguments in [
+            "{\"name\":\"ring\",\"analysis\":\"op\",\"period\":1e-3}",
+            "{\"name\":\"ring\",\"analysis\":\"tran\",\"period\":1e-3,\"timeStep\":2e-6,\"stopTime\":1e-3}",
+        ] {
+            let response = call(&unconfigured, 7, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            let message = error_message(&response);
+            assert!(message.contains("'period'"), "{arguments}: {message}");
+            assert!(message.contains("pss-auto"), "{arguments}: {message}");
+        }
+        // Well-formed pss-auto arguments without an active project are -32003.
+        let response = call(
+            &unconfigured,
+            8,
+            "simulate",
+            "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":2e-6}",
+        );
+        assert_eq!(error_code(&response), -32003, "{response:?}");
+    }
+
     #[test]
     fn tools_list_advertises_simulate_pss_period_without_requiring_it() {
         let server = McpServer::new(unique_temp("tools-list-pss"), None);
@@ -8499,7 +8898,28 @@ mod simulate_device_package_tests {
             .filter_map(JsonValue::as_str)
             .collect();
         assert!(analyses.contains(&"pss"), "analyses {analyses:?}");
+        assert!(analyses.contains(&"pss-auto"), "analyses {analyses:?}");
         let properties = schema.get("properties").unwrap();
+        let period_description = properties
+            .get("period")
+            .and_then(|property| property.get("description"))
+            .and_then(JsonValue::as_str)
+            .expect("period description");
+        assert!(
+            period_description.contains("pss-auto")
+                && period_description.contains("initial period guess"),
+            "period description {period_description:?}"
+        );
+        let time_step_description = properties
+            .get("timeStep")
+            .and_then(|property| property.get("description"))
+            .and_then(JsonValue::as_str)
+            .expect("timeStep description");
+        assert!(
+            time_step_description.contains("pss-auto")
+                && time_step_description.contains("round(period/timeStep)"),
+            "timeStep description {time_step_description:?}"
+        );
         assert_eq!(
             properties
                 .get("period")

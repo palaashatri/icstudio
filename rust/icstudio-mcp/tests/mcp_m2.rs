@@ -274,7 +274,10 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
         .iter()
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(analyses, ["op", "dc", "tran", "pss", "ac", "noise"]);
+    assert_eq!(
+        analyses,
+        ["op", "dc", "tran", "pss", "pss-auto", "ac", "noise"]
+    );
     for parameter in [
         "name",
         "netlist",
