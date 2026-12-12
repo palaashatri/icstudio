@@ -969,12 +969,14 @@ fn resolve_layout_route_options(
 /// The effective technology name for `layout_name`, resolved by the
 /// shared [`effective_technology_for_layout`] helper with the
 /// precedence: per-layout sidecar ([`LayoutStore::technology`])
-/// first, then the per-library registry assignment for a library
-/// the layout is view-linked from, then the workspace-session
-/// attachment ([`attached_technology_name`]), then `None` when no
-/// rung records one. An unlinked layout (or one whose linked
-/// libraries are stale or unassigned) skips the library rung
-/// silently and falls through to the workspace attachment.
+/// first, then the per-cell registry assignment for a cell the
+/// layout is view-linked from, then the per-library registry
+/// assignment for a library the layout is view-linked from, then
+/// the workspace-session attachment ([`attached_technology_name`]),
+/// then `None` when no rung records one. An unlinked layout (or one
+/// whose linked libraries/cells are stale or unassigned) skips the
+/// cell and library rungs silently and falls through to the
+/// workspace attachment.
 ///
 /// This is the MCP loader around the helper: it supplies the
 /// authoritative project, the view links, the library-technology
@@ -998,15 +1000,19 @@ fn resolve_layout_route_options(
 /// present-but-broken, exactly as a present sidecar naming a
 /// deleted technology is the store-open error in
 /// [`effective_layout_technology_library`] and never falls back
-/// either. An ambiguous library rung (the layout linked from
-/// libraries with different assigned technologies) is likewise a
-/// named error with no fallback to the workspace name. A
+/// either. An ambiguous cell rung (the layout linked from cells
+/// with different assigned technologies) or library rung (the
+/// layout linked from libraries with different assigned
+/// technologies) is likewise a named error with no fallback past
+/// that rung. A
 /// malformed workspace session keeps its previous place in the
 /// precedence: the extraction error is held back while the helper
 /// runs (with no workspace name), so a sidecar or library name
 /// still wins over it exactly as before, and it surfaces verbatim
 /// only when no higher rung supplied a name. Callers report every
-/// error here as `-32001` and route/run nothing.
+/// error here as `-32001` and route/run nothing. The cell rung is
+/// internal to the shared helper, so `layout.route` consumers inherit
+/// it automatically (sidecar > cell > library > workspace).
 pub(crate) fn effective_technology_name(
     active: &Path,
     layout_name: &str,
@@ -1072,9 +1078,10 @@ pub(crate) fn effective_technology_name(
 /// is the attachment consulted; the `drc.run` caller invokes it AFTER
 /// the active-project check and the stored-layout load, only on that
 /// explicit opt-in. The name resolves by per-layout sidecar >
-/// per-library registry > workspace attachment precedence
-/// ([`effective_technology_name`]): a corrupt sidecar or an
-/// ambiguous library rung is its named error and never falls back,
+/// per-cell registry > per-library registry > workspace attachment
+/// precedence ([`effective_technology_name`]): a corrupt sidecar or
+/// an ambiguous cell or library rung is its named error and never
+/// falls back,
 /// and an attached-but-deleted (or otherwise unopenable) technology
 /// is the store's named error (for a deleted name, `unknown
 /// technology '<name>'`, as on the `layout.import` DEF fallback),

@@ -4871,3 +4871,89 @@ fn layout_route_malformed_snapshot_is_named_error_and_routes_nothing() {
     assert_eq!(revision, 1, "nothing routed for a malformed snapshot");
     assert_eq!(on_disk.cells["TOP"].shapes.len(), 2, "only wall + dummy");
 }
+
+/// Sets the per-cell registry assignment `(library, cell)` of `root`.
+fn set_cell_technology_assignment(
+    root: &std::path::Path,
+    library: &str,
+    cell: &str,
+    technology: &str,
+) {
+    let mut registry = LibraryTechnologies::load(root).unwrap();
+    registry.set_cell(library, cell, technology).unwrap();
+    registry.save_to(root).unwrap();
+}
+
+#[test]
+fn layout_route_cell_rung_precedence_sidecar_beats_cell_beats_library_beats_workspace() {
+    let run = |library_tech: &str,
+               cell_tech: &str,
+               workspace: Option<&str>,
+               sidecar: Option<&str>|
+     -> Vec<i64> {
+        let root = linked_route_project(
+            &library_rung_wall_layout(),
+            &route_single_schematic(),
+            &["analog"],
+            &[("analog", library_tech)],
+        );
+        store_library_rung_technologies(&root);
+        set_cell_technology_assignment(&root, "analog", "inv", cell_tech);
+        if let Some(name) = workspace {
+            attach_technology(&root, name);
+        }
+        if let Some(name) = sidecar {
+            LayoutStore::set_technology(&root, "route", Some(name)).unwrap();
+        }
+        run_library_rung_wall_route(&root).1
+    };
+    // Cell (200) beats library (100) and workspace (300) geometrically.
+    let extents = run("routetech", "midtech", Some("bigtech"), None);
+    assert!(
+        extents.iter().all(|extent| *extent == 200),
+        "cell rung wins over library and workspace: {extents:?}"
+    );
+    // Sidecar (100) beats cell (300), library (200), and workspace (200).
+    let extents = run("midtech", "bigtech", Some("midtech"), Some("routetech"));
+    assert!(
+        extents.iter().all(|extent| *extent == 100),
+        "sidecar wins over cell, library, and workspace: {extents:?}"
+    );
+}
+
+#[test]
+fn layout_route_ambiguous_cell_link_is_named_error_and_routes_nothing() {
+    // The layout is linked from two cells whose cell-rung assignments
+    // name different technologies: the shared resolver's ambiguous
+    // error surfaces verbatim as `-32001`, with no fallback to the
+    // (agreeing) library rung or the valid workspace attachment, and
+    // nothing is routed.
+    let root = linked_route_project(
+        &library_rung_wall_layout(),
+        &route_single_schematic(),
+        &["analog", "digital"],
+        &[("analog", "routetech"), ("digital", "routetech")],
+    );
+    store_library_rung_technologies(&root);
+    set_cell_technology_assignment(&root, "analog", "inv", "routetech");
+    set_cell_technology_assignment(&root, "digital", "inv", "bigtech");
+    attach_technology(&root, "midtech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            403,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0,\"width\":40}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        error_message(&responses[0]),
+        "layout 'route' is linked from multiple libraries with different \
+         attached technologies: analog/inv=routetech, digital/inv=bigtech"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for an ambiguous cell rung");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 2, "only wall + dummy");
+}

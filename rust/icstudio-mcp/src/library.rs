@@ -14,18 +14,21 @@
 //! shape the CLI `project add-*` mutations print and `project.inspect`
 //! returns.
 //!
-//! The library-technology tools read and write the per-library
-//! assignment registry ([`icstudio_project::LibraryTechnologies`],
-//! `.icstudio/library-technology.json`) that binds one library name to
-//! one stored technology name. `library.attachTechnology` validates the
-//! library against the authoritative snapshot and the technology
-//! against the technology store before anything is written;
-//! `library.detachTechnology` clears the assignment idempotently;
+//! The library-technology tools read and write the per-library (and,
+//! optionally, per-cell) assignment registry
+//! ([`icstudio_project::LibraryTechnologies`],
+//! `.icstudio/library-technology.json`) that binds one library name —
+//! and, for a cell entry, one cell within it — to one stored
+//! technology name. `library.attachTechnology` validates the library
+//! (and the cell, when given) against the authoritative snapshot and
+//! the technology against the technology store before anything is
+//! written; `library.detachTechnology` clears the assignment
+//! idempotently (the cell rung only when `cell` is given);
 //! `library.attachedTechnology` reports the assignment and whether the
 //! named technology is still stored. Unlike `technology.attach`, these
-//! records are per-library assignments in a registry the manager
-//! fix-ups maintain: they are not the workspace-session record, and
-//! they never enter the authoritative project snapshot.
+//! records are per-library/per-cell assignments in a registry the
+//! manager fix-ups maintain: they are not the workspace-session
+//! record, and they never enter the authoritative project snapshot.
 
 use icstudio_command::{ManagerOperation, TransactionalProjectService};
 use icstudio_platform::json::JsonValue;
@@ -118,6 +121,21 @@ fn require_snapshot_library(
         Ok(())
     } else {
         Err(format!("library '{library}' does not exist"))
+    }
+}
+
+/// Requires `cell` to name a cell of `library` in `snapshot`, with the
+/// project model's own `cell '<library>/<cell>' does not exist`
+/// wording. Callers validate the library first, so an unknown library
+/// never reaches this check.
+fn require_snapshot_cell(
+    snapshot: &icstudio_project::ProjectSnapshot,
+    library: &str,
+    cell: &str,
+) -> Result<(), String> {
+    match snapshot.libraries.get(library) {
+        Some(library_entry) if library_entry.cells.contains_key(cell) => Ok(()),
+        _ => Err(format!("cell '{library}/{cell}' does not exist")),
     }
 }
 
@@ -359,30 +377,42 @@ impl McpServer {
     }
 
     /// `library.attachTechnology`: record the stored technology `name`
-    /// as the technology of the project library `library` in the
-    /// per-library assignment registry
+    /// as the technology of the project library `library` — or, with
+    /// the optional `cell` argument, of the one cell `cell` of that
+    /// library — in the per-library/per-cell assignment registry
     /// ([`icstudio_project::LibraryTechnologies`],
-    /// `.icstudio/library-technology.json`).
+    /// `.icstudio/library-technology.json`). The cell rung takes
+    /// precedence over the library rung in the effective-technology
+    /// resolution for `layout.route` and `drc.run` (sidecar > cell >
+    /// library > workspace); attaching one rung never touches the
+    /// other.
     ///
-    /// A missing or wrong-typed `library` or `name` is an invalid
-    /// parameter (`-32602` naming the field), checked before the
-    /// active-project requirement (`-32003`), as in the neighbouring
-    /// technology tools. The library is validated against the
-    /// authoritative snapshot FIRST (`library '<library>' does not
-    /// exist`, the project model's wording), then the technology
-    /// against the store (the `technology.attach` membership check,
-    /// `unknown technology '<name>'`) -- both before anything is
-    /// written, so an unknown library or technology, a malformed
-    /// registry, or any store failure is a named `-32001` and leaves
-    /// the registry untouched. On success the assignment is persisted
-    /// atomically (replacing any previous assignment of the library)
-    /// and the structured result is
-    /// `{"library":"<library>","technology":"<name>"}`. No project
-    /// revision is bumped: the registry is separate from the
-    /// authoritative snapshot.
+    /// A missing or wrong-typed `library` or `name`, and a
+    /// wrong-typed `cell`, are invalid parameters (`-32602` naming
+    /// the field), checked before the active-project requirement
+    /// (`-32003`), as in the neighbouring technology tools. The
+    /// library is validated against the authoritative snapshot FIRST
+    /// (`library '<library>' does not exist`, the project model's
+    /// wording), then the cell (when given, `cell '<library>/<cell>'
+    /// does not exist`), then the technology against the store (the
+    /// `technology.attach` membership check, `unknown technology
+    /// '<name>'`) -- all before anything is written, so an unknown
+    /// library, cell, or technology, a malformed registry, or any
+    /// store failure is a named `-32001` and leaves the registry
+    /// untouched. On success the assignment is persisted atomically
+    /// (replacing any previous assignment of the addressed rung) and
+    /// the structured result is
+    /// `{"library":"<library>","technology":"<name>"}` for the library
+    /// rung, or `{"library":"<library>","cell":"<cell>","technology":
+    /// "<name>"}` for the cell rung. No project revision is bumped:
+    /// the registry is separate from the authoritative snapshot.
     pub(crate) fn library_attach_technology_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let library = match named_required_string(arguments, "library") {
             Ok(library) => library,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let cell = match named_optional_string(arguments, "cell") {
+            Ok(cell) => cell,
             Err(message) => return error_response(id, -32602, &message),
         };
         let name = match named_required_string(arguments, "name") {
@@ -399,6 +429,11 @@ impl McpServer {
         if let Err(message) = require_snapshot_library(&snapshot, &library) {
             return error_response(id, -32001, &message);
         }
+        if let Some(cell) = &cell
+            && let Err(message) = require_snapshot_cell(&snapshot, &library, cell)
+        {
+            return error_response(id, -32001, &message);
+        }
         let technologies = match TechnologyStore::list(active) {
             Ok(technologies) => technologies,
             Err(error) => return error_response(id, -32001, &error.to_string()),
@@ -410,17 +445,29 @@ impl McpServer {
             Ok(registry) => registry,
             Err(error) => return error_response(id, -32001, &error.to_string()),
         };
-        if let Err(error) = registry.set(&library, &name) {
+        let assigned = match &cell {
+            Some(cell) => registry.set_cell(&library, cell, &name),
+            None => registry.set(&library, &name),
+        };
+        if let Err(error) = assigned {
             return error_response(id, -32001, &error.to_string());
         }
         match LibraryTechnologies::save(active, &registry) {
             Ok(()) => tool_result(
                 id,
-                &format!(
-                    "{{\"library\":{},\"technology\":{}}}",
-                    json_string(&library),
-                    json_string(&name)
-                ),
+                &match &cell {
+                    Some(cell) => format!(
+                        "{{\"library\":{},\"cell\":{},\"technology\":{}}}",
+                        json_string(&library),
+                        json_string(cell),
+                        json_string(&name)
+                    ),
+                    None => format!(
+                        "{{\"library\":{},\"technology\":{}}}",
+                        json_string(&library),
+                        json_string(&name)
+                    ),
+                },
             ),
             Err(error) => error_response(id, -32001, &error.to_string()),
         }
@@ -430,23 +477,35 @@ impl McpServer {
     /// assignment of `library`
     /// ([`icstudio_project::LibraryTechnologies`]), so the library has
     /// no assigned technology until a later
-    /// `library.attachTechnology`.
+    /// `library.attachTechnology`. With the optional `cell` argument
+    /// only that cell's rung assignment is cleared; the library rung
+    /// (and every other cell) is untouched, so the cell falls back to
+    /// the library rung in the effective-technology precedence
+    /// (sidecar > cell > library > workspace).
     ///
-    /// A missing or wrong-typed `library` is an invalid parameter
-    /// (`-32602` naming the field), checked before the active-project
-    /// requirement (`-32003`). The library is validated against the
-    /// authoritative snapshot before anything is written: an unknown
+    /// A missing or wrong-typed `library`, and a wrong-typed `cell`,
+    /// are invalid parameters (`-32602` naming the field), checked
+    /// before the active-project requirement (`-32003`). The library
+    /// is validated against the authoritative snapshot before
+    /// anything is written (and the cell too, when given): an unknown
     /// library is the project model's `library '<library>' does not
-    /// exist` as a `-32001`, as are a malformed registry and any save
-    /// failure (with the registry wording verbatim), and each leaves
-    /// the registry untouched. The detach is idempotent: a library
-    /// with no assignment succeeds unchanged (nothing is written, and
-    /// no registry file is created). On success the structured result
-    /// is `{"library":"<library>","technology":null}` and no project
-    /// revision is bumped.
+    /// exist` as a `-32001`, an unknown cell is `cell
+    /// '<library>/<cell>' does not exist`, as are a malformed registry
+    /// and any save failure (with the registry wording verbatim), and
+    /// each leaves the registry untouched. The detach is idempotent:
+    /// a library (or cell) with no assignment succeeds unchanged
+    /// (nothing is written, and no registry file is created). On
+    /// success the structured result is
+    /// `{"library":"<library>","technology":null}`, with a `"cell"`
+    /// member added for the cell rung, and no project revision is
+    /// bumped.
     pub(crate) fn library_detach_technology_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let library = match named_required_string(arguments, "library") {
             Ok(library) => library,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let cell = match named_optional_string(arguments, "cell") {
+            Ok(cell) => cell,
             Err(message) => return error_response(id, -32602, &message),
         };
         let Some(active) = &self.active_project else {
@@ -459,16 +518,26 @@ impl McpServer {
         if let Err(message) = require_snapshot_library(&snapshot, &library) {
             return error_response(id, -32001, &message);
         }
+        if let Some(cell) = &cell
+            && let Err(message) = require_snapshot_cell(&snapshot, &library, cell)
+        {
+            return error_response(id, -32001, &message);
+        }
         let mut registry = match LibraryTechnologies::load(active) {
             Ok(registry) => registry,
             Err(error) => return error_response(id, -32001, &error.to_string()),
         };
-        let cleared = match registry.clear(&library) {
+        let cleared = match &cell {
+            Some(cell) => registry.clear_cell(&library, cell),
+            None => registry.clear(&library),
+        };
+        let cleared = match cleared {
             Ok(cleared) => cleared,
             Err(error) => return error_response(id, -32001, &error.to_string()),
         };
-        // Idempotent: a library with no assignment succeeds unchanged
-        // and writes nothing (no registry file is created either).
+        // Idempotent: a library (or cell) with no assignment succeeds
+        // unchanged and writes nothing (no registry file is created
+        // either).
         if cleared.is_some()
             && let Err(error) = LibraryTechnologies::save(active, &registry)
         {
@@ -476,10 +545,17 @@ impl McpServer {
         }
         tool_result(
             id,
-            &format!(
-                "{{\"library\":{},\"technology\":null}}",
-                json_string(&library)
-            ),
+            &match &cell {
+                Some(cell) => format!(
+                    "{{\"library\":{},\"cell\":{},\"technology\":null}}",
+                    json_string(&library),
+                    json_string(cell)
+                ),
+                None => format!(
+                    "{{\"library\":{},\"technology\":null}}",
+                    json_string(&library)
+                ),
+            },
         )
     }
 
@@ -488,15 +564,24 @@ impl McpServer {
     /// registry ([`icstudio_project::LibraryTechnologies`],
     /// `.icstudio/library-technology.json`), as
     /// `{"library":"<library>","technology":<name|null>,"exists":<bool>}`.
+    /// With the optional `cell` argument it instead echoes the cell
+    /// rung entry for `(library, cell)` as
+    /// `{"library":"<library>","cell":"<cell>","technology":<name|null>,
+    /// "exists":<bool>}` (the cell rung outranks the library rung in
+    /// the effective-technology precedence sidecar > cell > library >
+    /// workspace, but this read reports exactly the addressed rung and
+    /// never falls through to the other).
     ///
-    /// A missing or wrong-typed `library` is an invalid parameter
-    /// (`-32602` naming the field), checked before the active-project
-    /// requirement (`-32003`). The library is validated against the
-    /// authoritative snapshot: an unknown library is the project
-    /// model's `library '<library>' does not exist` as a `-32001`, as
-    /// are a malformed registry and any store failure (with their
-    /// wording verbatim). `technology` is the assigned name, or `null`
-    /// when the library has no assignment; `exists` is whether the
+    /// A missing or wrong-typed `library`, and a wrong-typed `cell`,
+    /// are invalid parameters (`-32602` naming the field), checked
+    /// before the active-project requirement (`-32003`). The library
+    /// is validated against the authoritative snapshot (and the cell
+    /// too, when given): an unknown library is the project model's
+    /// `library '<library>' does not exist` as a `-32001`, an unknown
+    /// cell is `cell '<library>/<cell>' does not exist`, as are a
+    /// malformed registry and any store failure (with their wording
+    /// verbatim). `technology` is the assigned name, or `null` when
+    /// the addressed rung has no assignment; `exists` is whether the
     /// technology store currently lists that name (`false` when
     /// nothing is assigned, and `false` -- still a success -- when the
     /// assigned technology is no longer stored). Nothing is written.
@@ -509,6 +594,10 @@ impl McpServer {
             Ok(library) => library,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let cell = match named_optional_string(arguments, "cell") {
+            Ok(cell) => cell,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
@@ -519,11 +608,19 @@ impl McpServer {
         if let Err(message) = require_snapshot_library(&snapshot, &library) {
             return error_response(id, -32001, &message);
         }
+        if let Some(cell) = &cell
+            && let Err(message) = require_snapshot_cell(&snapshot, &library, cell)
+        {
+            return error_response(id, -32001, &message);
+        }
         let registry = match LibraryTechnologies::load(active) {
             Ok(registry) => registry,
             Err(error) => return error_response(id, -32001, &error.to_string()),
         };
-        let technology = registry.get(&library).map(str::to_string);
+        let technology = match &cell {
+            Some(cell) => registry.get_cell(&library, cell).map(str::to_string),
+            None => registry.get(&library).map(str::to_string),
+        };
         let exists = match &technology {
             Some(name) => match TechnologyStore::list(active) {
                 Ok(names) => names.contains(name),
@@ -537,10 +634,17 @@ impl McpServer {
         };
         tool_result(
             id,
-            &format!(
-                "{{\"library\":{},\"technology\":{technology_json},\"exists\":{exists}}}",
-                json_string(&library)
-            ),
+            &match &cell {
+                Some(cell) => format!(
+                    "{{\"library\":{},\"cell\":{},\"technology\":{technology_json},\"exists\":{exists}}}",
+                    json_string(&library),
+                    json_string(cell)
+                ),
+                None => format!(
+                    "{{\"library\":{},\"technology\":{technology_json},\"exists\":{exists}}}",
+                    json_string(&library)
+                ),
+            },
         )
     }
 }

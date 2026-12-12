@@ -916,3 +916,71 @@ fn drc_run_rules_from_attached_uses_library_rung() {
         "library-only deck: {summary:?}"
     );
 }
+
+/// Sets the per-cell registry assignment `analog/inv` of `root` to
+/// `technology` (`Some`) or clears it (`None`).
+fn set_cell_assignment(root: &Path, technology: Option<&str>) {
+    let mut registry = LibraryTechnologies::load(root).unwrap();
+    match technology {
+        Some(name) => {
+            registry.set_cell("analog", "inv", name).unwrap();
+        }
+        None => {
+            registry.clear_cell("analog", "inv").unwrap();
+        }
+    }
+    registry.save_to(root).unwrap();
+}
+
+#[test]
+fn drc_run_rules_from_attached_cell_rung_beats_library_and_sidecar_beats_cell() {
+    // The library-rung fixture: workspace `tech1` (spacing 100) and
+    // library `analog -> libtech` (spacing 40). The workspace deck
+    // alone loses to the library deck (see the library-rung test),
+    // so a flip back to the 2-violation spacing-100 deck can only
+    // come from the cell rung supplying `tech1`.
+    let root = project_with_library_rung();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let run = |id: u64| {
+        let responses = serve(
+            &server,
+            &[tool_call(
+                id,
+                "drc.run",
+                "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true}",
+            )],
+        );
+        structured(&responses[0]).clone()
+    };
+
+    set_cell_assignment(&root, Some("tech1"));
+    let summary = run(60);
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(2),
+        "cell spacing 100 beats library spacing 40: {summary:?}"
+    );
+    let by_rule = summary.get("byRule").unwrap();
+    assert_eq!(by_rule.get("metal1.SPACE").unwrap().as_i64(), Some(1));
+    assert_eq!(by_rule.get("metal2.WIDTH").unwrap().as_i64(), Some(1));
+
+    // Sidecar (libtech, spacing 40) beats the cell rung (tech1).
+    LayoutStore::set_technology(&root, "drc_attached_demo", Some("libtech")).unwrap();
+    let summary = run(61);
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(1),
+        "sidecar spacing 40 beats cell spacing 100: {summary:?}"
+    );
+
+    // Clearing the cell assignment (and the sidecar) restores the
+    // library deck.
+    LayoutStore::set_technology(&root, "drc_attached_demo", None).unwrap();
+    set_cell_assignment(&root, None);
+    let summary = run(62);
+    assert_eq!(
+        summary.get("violationCount").unwrap().as_i64(),
+        Some(1),
+        "library deck again after clearing cell and sidecar: {summary:?}"
+    );
+}

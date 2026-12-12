@@ -874,4 +874,393 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
         )
     );
     assert_eq!(required(attached), ["library"]);
+
+    // The optional cell argument is advertised on all three
+    // library-technology tools (never required), and the attach
+    // description names the cell rung in the precedence.
+    for name in [
+        "library.attachTechnology",
+        "library.detachTechnology",
+        "library.attachedTechnology",
+    ] {
+        let tool = find(name);
+        let properties = tool
+            .get("inputSchema")
+            .and_then(|schema| schema.get("properties"))
+            .expect("inputSchema properties");
+        let cell = properties
+            .get("cell")
+            .unwrap_or_else(|| panic!("{name} advertises a cell property"));
+        assert_eq!(
+            cell.get("type").and_then(|value| value.as_str()),
+            Some("string"),
+            "{name} cell property"
+        );
+        assert!(
+            !required(tool).iter().any(|field| field == "cell"),
+            "{name} must not require cell"
+        );
+    }
+    let attach_description = find("library.attachTechnology")
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("attach description");
+    assert!(
+        attach_description.contains("sidecar > cell > library > workspace"),
+        "attach description names the cell rung precedence: {attach_description}"
+    );
+}
+
+#[test]
+fn library_cell_attach_detach_attached_round_trip_leaves_library_rung() {
+    let root = manager_project();
+    TechnologyStore::save_new(&root, "other", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let registry_path = LibraryTechnologies::file_path(&root);
+
+    // Attach the cell rung (analog/inv -> other); the library rung
+    // (analog -> demo from the fixture) is untouched.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "library.attachTechnology",
+            "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"other\"}",
+        )],
+    );
+    let attached = structured(&responses[0]).clone();
+    assert_eq!(
+        attached.get("library").and_then(|value| value.as_str()),
+        Some("analog")
+    );
+    assert_eq!(
+        attached.get("cell").and_then(|value| value.as_str()),
+        Some("inv")
+    );
+    assert_eq!(
+        attached.get("technology").and_then(|value| value.as_str()),
+        Some("other")
+    );
+    // The persisted registry is schema version 2 with a cell entry.
+    let text = std::fs::read_to_string(&registry_path).unwrap();
+    assert!(text.contains("\"schemaVersion\": 2"), "{text}");
+    assert!(text.contains("\"cell\": \"inv\""), "{text}");
+    let registry = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(registry.get("analog"), Some("demo"));
+    assert_eq!(registry.get_cell("analog", "inv"), Some("other"));
+
+    // attachedTechnology with cell echoes the cell rung; without
+    // cell it still reports the library rung exactly as before.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                2,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\"}",
+            ),
+            tool_call(3, "library.attachedTechnology", "{\"library\":\"analog\"}"),
+        ],
+    );
+    let cell_entry = structured(&responses[0]).clone();
+    assert_eq!(
+        cell_entry.get("cell").and_then(|value| value.as_str()),
+        Some("inv")
+    );
+    assert_eq!(
+        cell_entry
+            .get("technology")
+            .and_then(|value| value.as_str()),
+        Some("other")
+    );
+    assert_eq!(cell_entry.get("exists"), Some(&JsonValue::Bool(true)));
+    let library_entry = structured(&responses[1]).clone();
+    assert_eq!(
+        library_entry
+            .get("technology")
+            .and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert!(library_entry.get("cell").is_none(), "{library_entry:?}");
+
+    // Detaching the cell clears only the cell rung; a second cell
+    // detach is idempotent and writes nothing.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            4,
+            "library.detachTechnology",
+            "{\"library\":\"analog\",\"cell\":\"inv\"}",
+        )],
+    );
+    let detached = structured(&responses[0]).clone();
+    assert_eq!(
+        detached.get("cell").and_then(|value| value.as_str()),
+        Some("inv")
+    );
+    assert_eq!(detached.get("technology"), Some(&JsonValue::Null));
+    assert_eq!(
+        LibraryTechnologies::load(&root).unwrap().get("analog"),
+        Some("demo"),
+        "library entry survives a cell detach"
+    );
+    let after_detach = std::fs::read(&registry_path).unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                5,
+                "library.detachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\"}",
+            ),
+            tool_call(
+                6,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\"}",
+            ),
+            tool_call(7, "library.attachedTechnology", "{\"library\":\"analog\"}"),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), &detached);
+    assert_eq!(
+        structured(&responses[1]).get("technology"),
+        Some(&JsonValue::Null)
+    );
+    assert_eq!(
+        structured(&responses[1]).get("exists"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        structured(&responses[2])
+            .get("technology")
+            .and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert_eq!(std::fs::read(&registry_path).unwrap(), after_detach);
+
+    // Detaching the library rung (no cell) leaves a cell entry alone.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            8,
+            "library.attachTechnology",
+            "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"other\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let responses = serve(
+        &server,
+        &[tool_call(
+            9,
+            "library.detachTechnology",
+            "{\"library\":\"analog\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let registry = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(registry.get("analog"), None);
+    assert_eq!(registry.get_cell("analog", "inv"), Some("other"));
+}
+
+#[test]
+fn library_cell_unknown_library_cell_or_technology_leaves_registry_untouched() {
+    let root = manager_project();
+    TechnologyStore::save_new(&root, "other", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let registry_path = LibraryTechnologies::file_path(&root);
+    let before = std::fs::read(&registry_path).unwrap();
+
+    let responses = serve(
+        &server,
+        &[
+            // Unknown cell (validated before the technology).
+            tool_call(
+                1,
+                "library.attachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"nope\",\"name\":\"demo\"}",
+            ),
+            tool_call(
+                2,
+                "library.attachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"nope\",\"name\":\"missing\"}",
+            ),
+            // Unknown library wins over an unknown cell.
+            tool_call(
+                3,
+                "library.attachTechnology",
+                "{\"library\":\"nope\",\"cell\":\"inv\",\"name\":\"demo\"}",
+            ),
+            // Unknown technology for a known cell.
+            tool_call(
+                4,
+                "library.attachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"missing\"}",
+            ),
+            tool_call(
+                5,
+                "library.detachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"nope\"}",
+            ),
+            tool_call(
+                6,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":\"nope\"}",
+            ),
+            tool_call(
+                7,
+                "library.detachTechnology",
+                "{\"library\":\"nope\",\"cell\":\"inv\"}",
+            ),
+            tool_call(
+                8,
+                "library.attachedTechnology",
+                "{\"library\":\"nope\",\"cell\":\"inv\"}",
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32001, "{response:?}");
+    }
+    assert_eq!(
+        error_message(&responses[0]),
+        "cell 'analog/nope' does not exist"
+    );
+    assert_eq!(
+        error_message(&responses[1]),
+        "cell 'analog/nope' does not exist"
+    );
+    assert_eq!(
+        error_message(&responses[2]),
+        "library 'nope' does not exist"
+    );
+    assert_eq!(error_message(&responses[3]), "unknown technology 'missing'");
+    assert_eq!(
+        error_message(&responses[4]),
+        "cell 'analog/nope' does not exist"
+    );
+    assert_eq!(
+        error_message(&responses[5]),
+        "cell 'analog/nope' does not exist"
+    );
+    assert_eq!(
+        error_message(&responses[6]),
+        "library 'nope' does not exist"
+    );
+    assert_eq!(
+        error_message(&responses[7]),
+        "library 'nope' does not exist"
+    );
+    assert_eq!(std::fs::read(&registry_path).unwrap(), before);
+}
+
+#[test]
+fn library_cell_bad_arg_types_are_32602_before_no_active_project() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "library.attachTechnology",
+                "{\"library\":\"analog\",\"cell\":42,\"name\":\"demo\"}",
+            ),
+            tool_call(
+                2,
+                "library.detachTechnology",
+                "{\"library\":\"analog\",\"cell\":true}",
+            ),
+            tool_call(
+                3,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":null}",
+            ),
+            tool_call(
+                4,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":[\"inv\"]}",
+            ),
+            // A well-typed cell without an active project is -32003.
+            tool_call(
+                5,
+                "library.attachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"demo\"}",
+            ),
+            tool_call(
+                6,
+                "library.detachTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\"}",
+            ),
+            tool_call(
+                7,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\"}",
+            ),
+        ],
+    );
+    for response in &responses[..4] {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+        assert!(
+            error_message(response).contains("'cell'"),
+            "bad cell type names the field: {response:?}"
+        );
+    }
+    for response in &responses[4..] {
+        assert_eq!(error_code(response), -32003, "{response:?}");
+    }
+}
+
+#[test]
+fn library_v1_registry_fixture_resolves_the_library_rung() {
+    let root = manager_project();
+    TechnologyStore::save_new(&root, "other", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    let registry_path = LibraryTechnologies::file_path(&root);
+    // A schema-version-1 fixture as written before the cell rung:
+    // no cell keys, library rung only.
+    std::fs::write(
+        &registry_path,
+        "{\n  \"schemaVersion\": 1,\n  \"libraries\": [\n    {\n      \"library\": \"analog\",\n      \"technology\": \"demo\"\n    }\n  ]\n}\n",
+    )
+    .unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(1, "library.attachedTechnology", "{\"library\":\"analog\"}"),
+            tool_call(
+                2,
+                "library.attachedTechnology",
+                "{\"library\":\"analog\",\"cell\":\"inv\"}",
+            ),
+        ],
+    );
+    let library_entry = structured(&responses[0]).clone();
+    assert_eq!(
+        library_entry
+            .get("technology")
+            .and_then(|value| value.as_str()),
+        Some("demo"),
+        "v1 fixture resolves the library rung: {library_entry:?}"
+    );
+    assert_eq!(library_entry.get("exists"), Some(&JsonValue::Bool(true)));
+    let cell_entry = structured(&responses[1]).clone();
+    assert_eq!(cell_entry.get("technology"), Some(&JsonValue::Null));
+    assert_eq!(cell_entry.get("exists"), Some(&JsonValue::Bool(false)));
+
+    // Attaching a cell upgrades the file to version 2 and preserves
+    // the library rung loaded from version 1.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            3,
+            "library.attachTechnology",
+            "{\"library\":\"analog\",\"cell\":\"inv\",\"name\":\"other\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let registry = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(registry.get("analog"), Some("demo"));
+    assert_eq!(registry.get_cell("analog", "inv"), Some("other"));
+    let text = std::fs::read_to_string(&registry_path).unwrap();
+    assert!(text.contains("\"schemaVersion\": 2"), "{text}");
 }
