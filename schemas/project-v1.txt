@@ -85,11 +85,38 @@ A transaction runs under the exclusive `.icstudio/commit.lock` sentinel
 4. Write and fsync `project.icst.tmp`, rename it over `project.icst`.
 5. Remove the ready journal record.
 
+Manager operations committed through `commit_manager_operation` (the
+registry-aware path) additionally publish a companion intent record
+`.icstudio/journal/revision-<20-digit>.mgrready` (staged as
+`revision-<20-digit>.mgrready.tmp`, write, flush, fsync, then renamed),
+but only when the operation changes at least one registry
+(`view-links.json` or `library-technology.json`); snapshot-only commits
+publish none. The intent carries that revision and the complete
+post-operation contents (after-images) of each changed registry, and is
+published before the snapshot journal record (step 3 above). It is
+retired only after the snapshot and both registries are durable: the
+`.ready` record first, then the `.mgrready` record (step 5). Direct
+single-file registry writers publish no intent, so this protocol covers
+manager-operation commits through `commit_manager_operation` only. The
+companion file is additive: readers that know only `.ready`/`.tmp`
+records ignore it.
+
 Recovery also runs under the commit lock: it deletes every `.tmp` journal
 record, decodes every `.ready` record, replays those whose revision is newer
 than the snapshot (in unsigned revision order), and removes all `.ready`
 records afterwards. Branch copies reuse this exact format at
 `.icstudio/branches/<name>/project.icst`.
+
+Manager intents are then replayed in revision order against the
+recovered snapshot: an intent whose revision is newer than the snapshot
+crashed before the snapshot journal committed, so it is removed without
+touching the registries (the operation is fully absent); an intent whose
+revision is not newer is rolled forward by saving its registry
+after-images (idempotent, so recovery may safely re-apply them) and then
+removed. If a registry save fails during roll-forward the intent is
+deferred: it stays on disk, the snapshot remains authoritative, recovery
+still succeeds, and later manager commits refuse to proceed until the
+intent applies.
 
 History: v1, 2026-12-08 - refreshed against the Rust implementation
 (rust/icstudio-project/src/codec.rs, ids.rs, names.rs, store.rs and
