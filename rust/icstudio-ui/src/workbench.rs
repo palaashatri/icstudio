@@ -36,16 +36,16 @@ use icstudio_platform::json::JsonValue;
 use icstudio_project::{
     DefDesign, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore, Geometry,
     Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore, LayoutStoreError, LefLibrary,
-    LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions, RoutingLayer,
-    StoredExperiment, TechnologyStore, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks,
-    experiment_history_corners_descriptor, experiment_history_input_hash,
-    experiment_history_montecarlo_descriptor, experiment_history_number,
-    experiment_history_optimize_descriptor, experiment_history_sensitivity_descriptor,
-    experiment_history_yield_descriptor, experiment_integer_value, experiment_number_value,
-    experiment_optional_bool, experiment_required, experiment_spec_array, experiment_spec_integer,
-    experiment_spec_number, experiment_spec_string, experiment_string_value, parse_def, parse_lef,
-    read_gds, read_oasis, route_nets as route_layout_nets, write_def, write_gds, write_lef,
-    write_oasis,
+    LibraryTechnologies, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
+    RoutingLayer, StoredExperiment, TechnologyStore, Transform as LayoutTransform, ViaSpec,
+    ViewLink, ViewLinks, effective_technology_for_layout, experiment_history_corners_descriptor,
+    experiment_history_input_hash, experiment_history_montecarlo_descriptor,
+    experiment_history_number, experiment_history_optimize_descriptor,
+    experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
+    experiment_integer_value, experiment_number_value, experiment_optional_bool,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, parse_def, parse_lef, read_gds, read_oasis,
+    route_nets as route_layout_nets, write_def, write_gds, write_lef, write_oasis,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst, read_vcd,
@@ -7933,9 +7933,12 @@ pub struct Workbench {
     /// Project/workspace-session record only: attaching records the
     /// shown technology's name here and persists it through the
     /// existing workspace save flow; it is NOT a per-library or
-    /// per-cell attachment (that remains #29). It is the FALLBACK rung
-    /// of the effective-attachment resolution (per-layout sidecar for
-    /// the open layout first, then this record, then none; see
+    /// per-cell attachment (the per-library registry is the separate
+    /// `library-technology.json` record the shared resolver reads).
+    /// It is the LAST rung of the effective-attachment resolution
+    /// (per-layout sidecar for the open layout first, then the
+    /// per-library assignment for a library linking to that layout,
+    /// then this record, then none; see
     /// [`Workbench::attached_lef_library`]). Its consumers are
     /// precisely bounded to three GUI paths: DEF layout import with a
     /// blank LEF field, which opens this stored technology in place
@@ -7944,17 +7947,19 @@ pub struct Workbench {
     /// the layout being imported is not yet stored or open, so no
     /// open-layout sidecar applies to it), the GUI routing actions
     /// and the signoff from-attached path, which resolve the EFFECTIVE
-    /// name (sidecar over this record) at action time through
+    /// name (sidecar, then per-library, then this record) at action
+    /// time through
     /// [`Workbench::attached_lef_library`] and apply only its
     /// preferred-direction and CUT-derived via-size overrides (routing)
     /// or generated DECK rules (signoff) for stack pairs that map by
     /// exact `(gds_layer, gds_datatype)` under the LEF included-order
     /// numbering (see [`Workbench::route_selected_net`]: no effective
     /// attachment routes byte-identically to before, and a broken
-    /// effective attachment -- corrupt sidecar, or a deleted
-    /// technology named by either rung -- is a named error that
-    /// routes/runs nothing rather than a silent fallback to the other
-    /// rung), and the LSW row labels, which read the cached
+    /// effective attachment -- corrupt sidecar, ambiguous library
+    /// rung, or a deleted technology named by any rung -- is a
+    /// named error that routes/runs nothing rather than a silent
+    /// fallback to another rung), and the LSW row labels, which
+    /// read the cached
     /// exact-pair LEF names in `attached_lef_layer_names` (names only,
     /// refreshed at attach toggles, restore, and layout open -- never
     /// opened per render). No other DRC or simulation/engine consumer
@@ -7976,12 +7981,13 @@ pub struct Workbench {
     /// `attached_lef_layer_names`: layout open/install, workspace and
     /// per-layout attach toggles, and session restore. This is the
     /// TOP rung of the effective-attachment resolution in
-    /// [`Workbench::attached_lef_library`] (sidecar over the workspace
-    /// record [`Workbench::technology_attached`]): when present it
+    /// [`Workbench::attached_lef_library`] (sidecar over the
+    /// per-library rung over the workspace record
+    /// [`Workbench::technology_attached`]): when present it
     /// wins for routing, the signoff from-attached deck, and the LSW
     /// names, and a sidecar that is corrupt or names a deleted
     /// technology is a named error at those actions with NO fallback
-    /// to the workspace record. Cached here only for the
+    /// to a lower rung. Cached here only for the
     /// `technology-layout-attached-label` indicator (with `(missing)`
     /// semantics against the store listing, mirroring the workspace
     /// indicator); the routing/signoff resolver re-reads the sidecar
@@ -8009,7 +8015,9 @@ pub struct Workbench {
     /// open/install, and session-restore points
     /// ([`Workbench::refresh_attached_lef_layer_names`]), never per
     /// render, and always from the EFFECTIVE attachment (open
-    /// layout's sidecar over the workspace record). Staleness bound:
+    /// layout's sidecar, then its per-library assignment, then the
+    /// workspace record; with no layout open, the workspace record
+    /// alone). Staleness bound:
     /// a technology deleted, or a sidecar changed, externally after
     /// a successful refresh leaves these names in place until the
     /// next attach toggle, layout open, or restore (a failed refresh
@@ -9074,9 +9082,11 @@ impl Workbench {
         });
         // Refresh the cached per-layout attachment and the LSW LEF
         // names from the EFFECTIVE technology for the layout just
-        // opened (its sidecar over the workspace record), so a layout
-        // opened with a sidecar shows that technology's LSW names
-        // without any workspace attachment. This is a layout-open
+        // opened (its sidecar, then its per-library assignment,
+        // then the workspace record), so a layout opened with a
+        // sidecar (or a library assignment) shows that technology's
+        // LSW names without any workspace attachment. This is a
+        // layout-open
         // refresh point alongside the attach-toggle and restore
         // points (see `attached_lef_layer_names` for the staleness
         // bound an external sidecar change is subject to).
@@ -12093,83 +12103,156 @@ impl Workbench {
             .or_else(|| self.project_root.clone())
     }
 
+    /// The in-memory snapshot as the shared resolver's
+    /// [`icstudio_project::Project`] argument (see
+    /// [`Workbench::effective_attached_technology_name`]): the
+    /// snapshot's own fields, verbatim. With no snapshot in memory
+    /// (the `open_layout` entry point and headless constructions)
+    /// this is an empty project with no libraries, so the resolver's
+    /// per-library rung can verify no linked library against the
+    /// snapshot and contributes nothing -- exactly the resolver's
+    /// stale-library rule (a library the snapshot does not contain
+    /// is ignored), never an error.
+    fn snapshot_project(&self) -> icstudio_project::Project {
+        match &self.snapshot {
+            Some(snapshot) => icstudio_project::Project {
+                id: snapshot.project_id,
+                name: snapshot.name.clone(),
+                revision: snapshot.revision,
+                libraries: snapshot.libraries.clone(),
+            },
+            None => icstudio_project::Project {
+                id: icstudio_project::ObjectId::ZERO,
+                name: String::new(),
+                revision: icstudio_project::Revision::ZERO,
+                libraries: BTreeMap::new(),
+            },
+        }
+    }
+
     /// The EFFECTIVE attached technology name for the currently open
-    /// layout, by precedence: the open layout's per-layout sidecar
-    /// ([`LayoutStore::technology`] for the open layout session)
-    /// first, then the canvas workspace attachment
+    /// layout, resolved by the shared library resolver
+    /// ([`effective_technology_for_layout`]) in
+    /// `icstudio-project` -- the one implementation CLI, MCP, and
+    /// this GUI share, in precedence: the open layout's per-layout
+    /// sidecar ([`LayoutStore::technology`] for the open layout
+    /// session) first, then the per-library registry rung (the
+    /// libraries that link to this layout, reverse-looked-up in the
+    /// view links, each contributing its
+    /// [`LibraryTechnologies`](icstudio_project::LibraryTechnologies)
+    /// assignment), then the canvas workspace attachment
     /// ([`Workbench::technology_attached`]), then `None`.
     ///
+    /// Inputs are loaded FRESH from the open layout session's root
+    /// on every call -- the view links and the per-library registry
+    /// are cheap small files, and the callers are actions (routing,
+    /// signoff) and LSW refresh points (attach toggles, layout
+    /// open/install, restore), never renders -- so an external edit
+    /// to either file takes effect at the next such point, exactly
+    /// as an external sidecar change already did. The project
+    /// hierarchy, by contrast, is the in-memory
+    /// [`Workbench::snapshot`] (see [`Workbench::snapshot_project`]):
+    /// its documented staleness bound is the GUI's existing one for
+    /// link validation (a hierarchy change made elsewhere is seen
+    /// after the project is reopened), and the resolver's stale
+    /// rules absorb the lag between that snapshot and the two
+    /// freshly loaded files. A fresh load failure of either file
+    /// (for example a corrupt `view-links.json`) is a named `Err`
+    /// under the same routing prefix below, with NO fallback to the
+    /// in-memory links or the other rungs.
+    ///
     /// Resolution is strictly first-hit with NO fallback past a
-    /// broken sidecar: a corrupt sidecar (non-UTF-8, or content that
-    /// is not a valid technology name) is a named `Err` carrying the
-    /// store's own wording verbatim after the routing-context prefix
-    /// `attached technology for layout '<layout>' cannot be opened
-    /// for routing: …` -- the workspace attachment is never consulted
-    /// on that path (the signoff caller rewrites the `for routing`
-    /// context to `for signoff`, as before). Only a missing or
-    /// whitespace-only sidecar reads as `None` from the store and
-    /// falls through to the workspace record; a blank workspace name
-    /// likewise counts as no attachment. With no editable layout
-    /// open there is no sidecar rung, so this is the workspace record
-    /// alone (the restore-time case); the routing and signoff actions
-    /// themselves already require an open layout before calling.
+    /// broken rung: a corrupt sidecar (non-UTF-8, or content that
+    /// is not a valid technology name) or an ambiguous per-library
+    /// rung (linked libraries naming different technologies) is a
+    /// named `Err` carrying the resolver error's own wording
+    /// verbatim ([`icstudio_project::EffectiveTechnologyError`]'s
+    /// `Display`) after the routing-context prefix `attached
+    /// technology for layout '<layout>' cannot be opened for
+    /// routing: …` -- neither lower rung is consulted on those
+    /// paths (the signoff caller rewrites the `for routing` context
+    /// to `for signoff`, as before). Only a missing or
+    /// whitespace-only sidecar falls through; an unlinked layout
+    /// (no kind-`layout` link naming it, or linked libraries absent
+    /// from the snapshot or unassigned in the registry) skips the
+    /// library rung silently to the workspace record, and a blank
+    /// workspace name likewise counts as no attachment.
+    ///
+    /// With no editable layout open there is no layout to resolve
+    /// FOR (the shared resolver needs a layout name), so this keeps
+    /// the pre-library-rung behaviour WITHOUT calling the helper:
+    /// the workspace record alone (the restore-time case, where the
+    /// LSW names are seeded before any layout opens). The routing
+    /// and signoff actions themselves already require an open
+    /// layout before calling.
     ///
     /// This resolves the NAME only: whether the named technology
     /// still opens is [`Workbench::attached_lef_library`]'s named
     /// error, likewise with no fallback to the other rung.
     fn effective_attached_technology_name(&self) -> Result<Option<String>, String> {
-        if let Some((session_root, layout_name)) = self.open_layout_identity() {
-            match LayoutStore::technology(&session_root, &layout_name) {
-                Ok(Some(name)) => return Ok(Some(name)),
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(format!(
-                        "attached technology for layout '{layout_name}' cannot be \
-                         opened for routing: {error}"
-                    ));
-                }
-            }
-        }
-        Ok(self
-            .technology_attached
-            .clone()
-            .filter(|name| !name.trim().is_empty()))
+        let Some((session_root, layout_name)) = self.open_layout_identity() else {
+            return Ok(self
+                .technology_attached
+                .clone()
+                .filter(|name| !name.trim().is_empty()));
+        };
+        let prefix =
+            format!("attached technology for layout '{layout_name}' cannot be opened for routing");
+        let view_links =
+            ViewLinks::load(&session_root).map_err(|error| format!("{prefix}: {error}"))?;
+        let registry = LibraryTechnologies::load(&session_root)
+            .map_err(|error| format!("{prefix}: {error}"))?;
+        let project = self.snapshot_project();
+        effective_technology_for_layout(
+            &session_root,
+            &layout_name,
+            &project,
+            &view_links,
+            &registry,
+            self.technology_attached.as_deref(),
+        )
+        .map_err(|error| format!("{prefix}: {error}"))
     }
 
     /// The LEF library of the EFFECTIVE attached technology (see
     /// [`Workbench::effective_attached_technology_name`]: the open
-    /// layout's sidecar over the canvas workspace attachment), opened
-    /// at route time: `Ok(None)` when neither rung attaches anything
-    /// (the legacy routing behaviour, byte-identical),
-    /// `Ok(Some(library))` when the effective name names a stored
-    /// technology that opens successfully, and a named `Err` when an
-    /// effective attachment is present but cannot be opened.
+    /// layout's sidecar, then its per-library assignment, then the
+    /// canvas workspace attachment), opened at route time:
+    /// `Ok(None)` when no rung attaches anything (the legacy
+    /// routing behaviour, byte-identical), `Ok(Some(library))` when
+    /// the effective name names a stored technology that opens
+    /// successfully, and a named `Err` when an effective attachment
+    /// is present but cannot be opened.
     ///
     /// The workspace rung is the canvas session state, NOT a re-read
     /// of the workspace file, so a workspace attach/detach toggle in
     /// this session takes effect immediately at the next route click
     /// (the DEF-import fallback precedent in
-    /// [`Workbench::import_layout`]); the sidecar rung, by contrast,
-    /// IS read fresh from disk on every call, so an external sidecar
-    /// change while a layout is open takes effect at the next
-    /// routing/signoff action even though the cached LSW names stay
-    /// stale until a refresh point. The named technology is opened
-    /// fresh with [`TechnologyStore::open`] under the project root on
-    /// every call; callers load it once per route action, before any
-    /// net is routed, and the signoff from-attached path loads it
-    /// once per run (rewriting the `for routing` error context to
-    /// `for signoff`).
+    /// [`Workbench::import_layout`]); the sidecar, per-library
+    /// registry, and view-links rungs, by contrast, ARE read fresh
+    /// from disk on every call (see
+    /// [`Workbench::effective_attached_technology_name`]), so an
+    /// external change to any of them while a layout is open takes
+    /// effect at the next routing/signoff action even though the
+    /// cached LSW names stay stale until a refresh point. The named
+    /// technology is opened fresh with [`TechnologyStore::open`]
+    /// under the project root on every call; callers load it once
+    /// per route action, before any net is routed, and the signoff
+    /// from-attached path loads it once per run (rewriting the
+    /// `for routing` error context to `for signoff`).
     ///
-    /// A corrupt sidecar is the named error from
-    /// [`Workbench::effective_attached_technology_name`] (store
+    /// A corrupt sidecar or an ambiguous per-library rung is the
+    /// named error from
+    /// [`Workbench::effective_attached_technology_name`] (resolver
     /// wording verbatim, routing prefix). An effective-but-deleted
-    /// (or otherwise unopenable) technology -- named by sidecar OR
-    /// by the workspace record -- is the named error
+    /// (or otherwise unopenable) technology -- named by sidecar,
+    /// by the per-library registry, OR by the workspace record --
+    /// is the named error
     /// `attached technology '<name>' cannot be opened for routing: …`
     /// carrying the store's own named reason (for a deleted
     /// technology, `unknown technology '<name>'`). Callers must
     /// surface that error and route/run nothing: a broken effective
-    /// attachment never silently falls back to the other rung or to
+    /// attachment never silently falls back to another rung or to
     /// legacy behaviour. With no project root open while a name is
     /// effective, the same prefix names that precondition instead.
     fn attached_lef_library(&self) -> Result<Option<LefLibrary>, String> {
@@ -12197,17 +12280,25 @@ impl Workbench {
     ///
     /// Called only at attach-toggle points (workspace and
     /// per-layout), layout open/install, and session-restore points
-    /// -- never per render, so rendering opens no store. Any failure
-    /// to resolve/open (no effective attachment, no project root, a
-    /// corrupt sidecar, or an externally deleted technology) empties
-    /// the name map (and a corrupt/unreadable sidecar caches no
-    /// layout-attached indicator name): routing/signoff still
-    /// re-resolve per action and name that error, but these cosmetic
-    /// labels fall back to synthesized names until a later successful
-    /// refresh. A technology deleted, or a sidecar changed,
-    /// externally *after* a successful refresh leaves the cached
-    /// names stale until the next toggle, layout open, or restore;
-    /// see the field documentation on `attached_lef_layer_names`.
+    /// -- never per render, so rendering opens no store. With a
+    /// layout open the effective name resolves through the shared
+    /// resolver (sidecar, then per-library, then workspace; see
+    /// [`Workbench::effective_attached_technology_name`]), loading
+    /// the view links and per-library registry fresh at exactly
+    /// these points; with no layout open (restore before any layout
+    /// is installed) it is the workspace record alone, without
+    /// calling the resolver. Any failure to resolve/open (no
+    /// effective attachment, no project root, a corrupt sidecar,
+    /// an ambiguous per-library rung, or an externally deleted
+    /// technology) empties the name map (and a corrupt/unreadable
+    /// sidecar caches no layout-attached indicator name):
+    /// routing/signoff still re-resolve per action and name that
+    /// error, but these cosmetic labels fall back to synthesized
+    /// names until a later successful refresh. A technology
+    /// deleted, or a sidecar/registry/link changed, externally
+    /// *after* a successful refresh leaves the cached names stale
+    /// until the next toggle, layout open, or restore; see the
+    /// field documentation on `attached_lef_layer_names`.
     fn refresh_attached_lef_layer_names(&mut self) {
         self.technology_attached_to_open_layout = match self.open_layout_identity() {
             Some((session_root, layout_name)) => {
@@ -12270,7 +12361,8 @@ impl Workbench {
     /// # Attached-technology LEF overrides
     ///
     /// When an effective technology is attached (the open layout's
-    /// sidecar over the session workspace attachment; see
+    /// sidecar, then its per-library assignment, then the session
+    /// workspace attachment; see
     /// [`Workbench::attached_lef_library`]), its LEF library is
     /// loaded once via that resolver before the router runs and
     /// consumed through [`route_options_for_stack_with_lef`]: a
@@ -12381,8 +12473,9 @@ impl Workbench {
             // legacy options exactly (see `route_options_for_stack_with`).
             let stack = routing_stack(layout, (layer, datatype))?;
             // Effective attached-technology LEF overrides (open
-            // layout's sidecar over the session workspace attachment,
-            // re-resolved fresh at route time), loaded once and
+            // layout's sidecar, then per-library, then the session
+            // workspace attachment, re-resolved fresh at route
+            // time), loaded once and
             // before the router runs: no effective attachment keeps
             // the legacy options byte-identically, while a broken
             // effective attachment is the named error above and routes
@@ -12490,7 +12583,8 @@ impl Workbench {
     /// # Attached-technology LEF overrides (whole-action pre-flight)
     ///
     /// The EFFECTIVE attached technology's LEF library (open layout's
-    /// sidecar over the session workspace attachment) is loaded ONCE
+    /// sidecar, then per-library, then the session workspace
+    /// attachment) is loaded ONCE
     /// per action, through [`Workbench::attached_lef_library`],
     /// before the one `route_nets` batch call routes any net, and
     /// consumed through [`route_options_for_stack_with_lef`] exactly
@@ -13590,8 +13684,8 @@ impl Workbench {
     ///   attached technology's [`LefLibrary::drc_deck_text`] over
     ///   [`icstudio_project::layout_dbu_per_micron`] of the open layout,
     ///   loaded through [`Workbench::attached_lef_library`] (open
-    ///   layout's sidecar over the workspace attachment, re-resolved
-    ///   fresh per run). The
+    ///   layout's sidecar, then per-library, then the workspace
+    ///   attachment, re-resolved fresh per run). The
     ///   generated deck is a PARTIAL base deck only -- ROUTING layers
     ///   emit `min_width`/`min_spacing` from LEF `WIDTH`/`SPACING`
     ///   treated as minima, CUT layers are counted in the numbering but
@@ -25944,7 +26038,8 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// create-only, updating is revision-checked against the revision
 /// captured by Show (with the store's no-journal `.lef`-then-`.rev`
 /// crash window), and the stored bytes are canonical. Attachment is
-/// resolved EFFECTIVELY (per-layout sidecar over workspace record):
+/// resolved EFFECTIVELY (per-layout sidecar, then per-library, then
+/// workspace record):
 /// Attach records the shown technology's name in the workspace file
 /// (`attachedTechnology`, the fallback rung), "Attach to layout"
 /// records it in the open layout's sidecar (the top rung), and the
@@ -26236,8 +26331,9 @@ fn stored_technology_controls(
                     "Attach the shown stored technology to the currently \
                      open layout (click again while it is that layout's \
                      attached technology to detach it from the layout); \
-                     the per-layout sidecar wins over the workspace \
-                     attachment for routing, signoff, and LSW names",
+                     the per-layout sidecar wins over the per-library \
+                     and workspace attachments for routing, signoff, \
+                     and LSW names",
                 )
                 .accessibility_label("Attach shown stored technology to open layout")
                 .on_click(cx.listener(
@@ -69165,6 +69261,328 @@ END LIBRARY
         assert_eq!(workbench.attached_technology(), Some("techB"));
     }
 
+    /// A snapshot holding one `layout` view on cell `inv` in each of
+    /// `libraries`, for the shared-resolver library-rung tests: the
+    /// hierarchy the resolver reverse-looks-up against.
+    fn library_rung_snapshot(libraries: &[&str]) -> ProjectSnapshot {
+        let mut project =
+            Project::restore(ObjectId::new(1, 2), "demo", Revision::ZERO, BTreeMap::new())
+                .expect("restore library-rung project");
+        for library in libraries {
+            project = project
+                .with_library_added(*library)
+                .expect("add library")
+                .with_cell_added(library, "inv")
+                .expect("add cell")
+                .with_view_added(library, "inv", "layout", "layout")
+                .expect("add layout view");
+        }
+        project.snapshot()
+    }
+
+    /// Persists layout view links (`library`/`inv`/`layout` ->
+    /// `layout_name`) through `ViewLinks::save`, as a lagging
+    /// persisted file presents them.
+    fn write_layout_view_links(root: &Path, entries: &[(&str, &str)]) {
+        let items: Vec<String> = entries
+            .iter()
+            .map(|(library, name)| {
+                format!(
+                    "{{\"library\":\"{library}\",\"cell\":\"inv\",\"view\":\"layout\",\
+                     \"kind\":\"layout\",\"name\":\"{name}\"}}"
+                )
+            })
+            .collect::<Vec<_>>();
+        let links = ViewLinks::from_json(&format!(
+            "{{\"schemaVersion\":1,\"links\":[{}]}}",
+            items.join(",")
+        ))
+        .expect("build view links");
+        ViewLinks::save(root, &links).expect("save view links");
+    }
+
+    /// Persists per-library technology assignments through
+    /// `LibraryTechnologies::save`.
+    fn write_library_technologies(root: &Path, entries: &[(&str, &str)]) {
+        let mut registry = LibraryTechnologies::new();
+        for (library, technology) in entries {
+            registry
+                .set(library, technology)
+                .expect("set library technology");
+        }
+        LibraryTechnologies::save(root, &registry).expect("save library technologies");
+    }
+
+    /// Stores `techA` ([`ROUTE_LEF_OVERRIDES`], CUT via 100 DBU,
+    /// `metal*` names) and `techB` ([`ROUTE_LEF_OVERRIDES_B`], CUT
+    /// via 50 DBU, `mb*` names) under `root`.
+    fn store_route_techs(root: &TempRoot) {
+        let library_a = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse techA LEF fixture");
+        TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
+        let library_b = parse_lef(ROUTE_LEF_OVERRIDES_B).expect("parse techB LEF fixture");
+        TechnologyStore::save_new(root.path(), "techB", &library_b).expect("store techB");
+    }
+
+    /// A workbench bound to `root` with `snapshot` in memory and the
+    /// stored layout `layout` open -- the production open path
+    /// (snapshot loaded at project open, then a layout installed),
+    /// so a layout-open LSW refresh runs the shared resolver
+    /// against that in-memory snapshot.
+    fn workbench_with_snapshot_layout(
+        root: &TempRoot,
+        snapshot: ProjectSnapshot,
+        layout: &str,
+    ) -> Workbench {
+        Workbench::new(Some(snapshot), Some(root.path().to_path_buf()))
+            .with_layout(root.path(), layout)
+            .expect("open layout")
+    }
+
+    /// The diagonal routing fixture opened in a snapshot-bound
+    /// workbench, probed on `out` at active layer (1, 0) with a free
+    /// via, ready for `route_selected_net`.
+    fn diagonal_route_workbench(root: &TempRoot, snapshot: ProjectSnapshot) -> Workbench {
+        let mut workbench = workbench_with_snapshot_layout(root, snapshot, "route");
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+        workbench
+    }
+
+    /// Library rung routing: a linked layout with NO sidecar routes
+    /// with its library's technology -- here the CUT via rectangles
+    /// carry the library technology's 100-DBU size, geometrically
+    /// distinct from the workspace attachment's 50-DBU technology.
+    #[test]
+    fn route_net_with_library_technology_beats_workspace_geometrically() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            None,
+            "no sidecar in this test"
+        );
+        workbench.technology_attached = Some("techB".to_string());
+
+        workbench
+            .route_selected_net()
+            .expect("route with library LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                // The library rung's 100-DBU CUT size wins
+                // geometrically over the workspace rung's 50-DBU size.
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_ne!(
+                    rect.max_x - rect.min_x,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+    }
+
+    /// The library rung beats the workspace record at the resolver
+    /// itself: with no sidecar, the effective library is the linked
+    /// library's assigned technology, not the workspace attachment.
+    #[test]
+    fn attached_lef_library_prefers_library_rung_over_workspace() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = workbench_with_snapshot_layout(&root, snapshot, "route");
+        workbench.technology_attached = Some("techB".to_string());
+
+        assert_eq!(
+            workbench
+                .effective_attached_technology_name()
+                .expect("effective name resolves"),
+            Some("techA".to_string()),
+            "the library rung supplies the name"
+        );
+        let library = workbench
+            .attached_lef_library()
+            .expect("effective library resolves")
+            .expect("library-rung library present");
+        assert_eq!(
+            library.via_sizes_for_stack(&[(1, 0), (3, 2)]),
+            vec![Some(ROUTE_LEF_VIA_SIZE_DBU)],
+            "techA's CUT size, not techB's workspace size"
+        );
+    }
+
+    /// Sidecar beats library: with a sidecar naming techB, a linked
+    /// library assignment naming techA, and a workspace attachment
+    /// also naming techA, the committed via rectangles carry the
+    /// sidecar's 50-DBU CUT size.
+    #[test]
+    fn route_net_with_sidecar_beats_library_technology_geometrically() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techA")]);
+        LayoutStore::set_technology(root.path(), "route", Some("techB"))
+            .expect("write sidecar attachment");
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            Some("techB")
+        );
+        workbench.technology_attached = Some("techA".to_string());
+
+        workbench
+            .route_selected_net()
+            .expect("route with sidecar LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                // The sidecar's 50-DBU CUT size wins geometrically
+                // over the library rung's 100-DBU size.
+                assert_eq!(
+                    rect.max_x - rect.min_x,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+                assert_eq!(
+                    rect.max_y - rect.min_y,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+                assert_ne!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+    }
+
+    /// Ambiguous library rung: the layout is linked from two
+    /// libraries naming different technologies, so routing is the
+    /// named resolver error under the routing prefix (helper wording
+    /// verbatim), the revision is unchanged, and the valid workspace
+    /// attachment is NOT consulted as a fallback.
+    #[test]
+    fn route_net_with_ambiguous_library_technologies_is_named_error() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route"), ("digital", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techA"), ("digital", "techB")]);
+        let snapshot = library_rung_snapshot(&["analog", "digital"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        workbench.technology_attached = Some("techA".to_string());
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(error.contains("for routing"), "{error}");
+        assert!(
+            error.contains(
+                "layout 'route' is linked from multiple libraries with different \
+                 attached technologies: analog=techA, digital=techB"
+            ),
+            "{error}"
+        );
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "ambiguous library rung routes nothing");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            1,
+            "only the far obstacle; no fallback route was committed"
+        );
+    }
+
+    /// A library assignment naming a deleted technology is the
+    /// named `unknown technology` route error: nothing is routed,
+    /// the revision is unchanged, and the valid workspace attachment
+    /// is NOT consulted as a fallback.
+    #[test]
+    fn route_net_with_deleted_library_technology_is_named_error_without_fallback() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "ghosttech")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        workbench.technology_attached = Some("techA".to_string());
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(
+            error.contains("attached technology 'ghosttech' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unknown technology 'ghosttech'"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "deleted library ref routes nothing");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1);
+    }
+
+    /// LSW names from the library rung on layout open: with no
+    /// sidecar, opening a linked layout whose library assigns techA
+    /// refreshes the cached LSW names from techA even though the
+    /// workspace record names techB (whose `mb*` names differ).
+    #[test]
+    fn attached_lef_names_refresh_on_layout_open_from_library() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &lef_lsw_layout()).expect("save LSW layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "leflsw")]);
+        write_library_technologies(root.path(), &[("analog", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = Workbench::new(Some(snapshot), Some(root.path().to_path_buf()));
+        workbench.technology_attached = Some("techB".to_string());
+        let workbench = workbench
+            .with_layout(root.path(), "leflsw")
+            .expect("open layout");
+
+        assert_eq!(
+            workbench.attached_technology(),
+            Some("techB"),
+            "workspace record untouched"
+        );
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            None,
+            "no sidecar in this test"
+        );
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names(),
+            "layout open refreshed the LSW names from the library rung"
+        );
+        assert_eq!(
+            workbench
+                .effective_attached_technology_name()
+                .expect("effective name resolves"),
+            Some("techA".to_string())
+        );
+    }
+
     #[gpui_kit::test]
     fn route_net_attached_but_deleted_is_a_named_error_without_a_revision(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -75930,6 +76348,96 @@ END LIBRARY
                     .map(|value| value.to_string()),
                 Some(kept)
             );
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    /// Signoff from-attached via the library rung: with NO sidecar,
+    /// a linked layout whose library assigns the analytic-fixture
+    /// technology generates that 2-violation / 3-rule deck, even
+    /// though the workspace attachment names a second technology
+    /// whose deck would check the same layout clean (0 violations).
+    #[gpui_kit::test]
+    fn signoff_drc_from_attached_uses_library_technology(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout(
+                "attchip",
+                1e-9,
+                vec![
+                    rectangle(1, 0, 0, 0, 200, 200),
+                    rectangle(1, 0, 250, 0, 450, 200),
+                    rectangle(3, 2, 0, 250, 50, 350),
+                ],
+            ),
+        )
+        .expect("save layout");
+        // techA (library rung): the analytic fixture deck (2
+        // violations, 3 rules).
+        let library_a = parse_lef(SIGNOFF_ATTACHED_LEF).expect("parse techA LEF");
+        TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
+        // techB (workspace rung): minima so small the same layout
+        // checks clean -- a 0-violation readout would prove the
+        // workspace record was consulted instead.
+        const SIGNOFF_ATTACHED_LEF_B: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.01 ;
+  SPACING 0.01 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.01 ;
+  SPACING 0.01 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.01 ;
+END metal2
+END LIBRARY
+"#;
+        let library_b = parse_lef(SIGNOFF_ATTACHED_LEF_B).expect("parse techB LEF");
+        TechnologyStore::save_new(root.path(), "techB", &library_b).expect("store techB");
+        write_layout_view_links(root.path(), &[("analog", "attchip")]);
+        write_library_technologies(root.path(), &[("analog", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = Workbench::new(Some(snapshot), Some(root.path().to_path_buf()));
+        workbench.technology_attached = Some("techB".to_string());
+        let workbench = workbench
+            .with_layout(root.path(), "attchip")
+            .expect("open layout");
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            None,
+            "no sidecar in this test"
+        );
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names(),
+            "the layout-open LSW refresh already resolved the library rung"
+        );
+
+        let (window, _content) = signoff_window(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("2 violation"), "library deck: {readout}");
+            assert!(readout.contains("3 rule"), "{readout}");
+            assert!(readout.contains("3 shape"), "{readout}");
         })
         .unwrap();
         assert!(!root.path().join(".icstudio/drc").exists());
