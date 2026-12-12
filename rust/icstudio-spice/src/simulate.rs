@@ -1648,6 +1648,105 @@ pub fn noise_node_density(summary: &SimulationSummary, node: &str) -> Result<f64
     Ok(density)
 }
 
+/// The `k = 0` PAC magnitude of `node` at the first input frequency:
+/// `|V(node)|` of the `k = 0` sideband at `start_frequency` of a PAC
+/// measure run.
+///
+/// This is the measure value under a PAC experiment: the `k = 0`
+/// sideband magnitude at the measure node at the first input
+/// frequency, read from the PAC summary sweep preview signal
+/// `<node>|mag|`. This definition is the documented
+/// invented-but-precise measure semantics for the PAC mode, in the
+/// same precedent as [`ac_node_magnitude`] and
+/// [`noise_node_density`]: the `k = 0` magnitude at the first input
+/// frequency, never an interpolation between swept frequencies and
+/// never a fallback to another sideband or another analysis.
+///
+/// The summary shape it adapts to, read from the landed code: a PAC
+/// summary carries a [`PacSummary`] block (`summary.pac`, with the LO
+/// period, harmonic count, resolved input source, and convergence
+/// counters -- no per-sideband traces) together with a sweep summary
+/// holding one `<node>|mag|` signal per non-ground node over the
+/// input-frequency axis, built by `pac_k0_summary` in the PAC arm of
+/// `run_bound` from the `k = 0` sideband magnitudes (`<node>|mag|`
+/// is the AC precedent in preview form; the persisted result set
+/// carries every sideband as `<node>|sb{k:+d}|mag|`, which this
+/// helper never reads). The strict gate is therefore the block's
+/// presence together with a sweep (mirroring
+/// [`noise_node_density`]).
+///
+/// First-frequency semantics, pinned to the code: the PAC arm builds
+/// the input-frequency axis with the core's `ac_frequencies`
+/// (`start_frequency`/`stop_frequency`/`points`, log-spaced), whose
+/// first element is exactly `start_frequency` (index 0 is the start
+/// endpoint; a single point is `[start]`). `pac_k0_summary` feeds
+/// those frequencies and the per-frequency `k = 0` magnitudes to
+/// `signal_summary`, whose `first` is `values.first()` -- the
+/// magnitude at the first input frequency -- and whose bounded
+/// `preview` is built by `sample_indices`, which always includes
+/// index 0 (the `kept == 1` case returns `[0]`, and the striding
+/// case maps preview index 0 to sample index 0), so `preview[0]` is
+/// provably `(axis[0], first)`: the preview downsampling can never
+/// drop or replace the first point. This helper therefore returns
+/// [`SignalSummary::first`], the first-frequency sample, and --
+/// unlike the single-frequency AC/noise helpers -- carries no
+/// multi-point refusal: the preview is multi-point by design, and
+/// the first sample is defined at every point count.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no PAC sweep traces (a non-PAC run: no PAC
+///   block, or no sweep at all, as for an operating-point summary;
+///   OP, DC, tran, PSS, HB, AC, and noise summaries all land here,
+///   never falling back to operating-point voltages, a DC summary,
+///   or a tran/PSS/HB/AC sweep whose traces look similar);
+/// - `node` has no `<node>|mag|` magnitude signal in the sweep
+///   traces (including a node dropped by the
+///   [`MAX_SUMMARY_SIGNALS`] cap, and a plainly named trace: only
+///   the `k = 0` preview magnitude signal counts);
+/// - the node's magnitude trace is empty;
+/// - the first-frequency magnitude value itself is non-finite.
+pub fn pac_k0_node_magnitude(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    if summary.pac.is_none() || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no PAC sweep traces for analysis '{}'; \
+             pac k=0 node magnitude requires a PAC run summary",
+            summary.analysis
+        )));
+    }
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal_name = format!("{node}|mag|");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == signal_name)
+        .ok_or_else(|| {
+            SimulationError::runtime(format!(
+                "unknown node '{node}' in PAC sweep traces \
+                 (expected magnitude signal '{signal_name}')"
+            ))
+        })?;
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "PAC k=0 magnitude trace for node '{node}' ('{signal_name}') is empty"
+        )));
+    }
+    // `first` is provably the first-frequency sample and equals
+    // `preview[0].1` (see the docs above); multi-point previews are
+    // the design here, so no single-point bound applies.
+    let magnitude = signal.first;
+    if !magnitude.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "PAC k=0 magnitude for node '{node}' is a non-finite value {magnitude}"
+        )));
+    }
+    Ok(magnitude)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -5473,6 +5572,228 @@ mod tests {
                 "noise density for node 'out' is a non-finite value NaN"
             );
         }
+    }
+
+    #[test]
+    fn pac_k0_node_magnitude_is_the_first_frequency_sample_via_run_bound() {
+        // The LTI RC + probe PAC fixture (`pac_rc_sine_circuit` /
+        // `pac_test_analysis`: R = 1 k, C = 1 uF, tau = 1 ms,
+        // fc = 159.15... Hz; input frequencies 300..1700 Hz over two
+        // points, so the first input frequency is the 300 Hz start).
+        // For this LTI circuit the `k = 0` sideband reproduces the AC
+        // magnitude at each input frequency (the landed
+        // `pac_run_bound_lti_matches_ac_and_persists_every_sideband`
+        // pin, band 5e-9 against `Circuit::ac`), and the analytic
+        // first-frequency magnitude is `1 / sqrt(1 + (f_start/fc)^2)`.
+        // The 1e-12 S gmin shunt perturbs that by ~1e-9 relative, so
+        // the derived absolute band against the analytic value is
+        // 1e-6 (the `tests/analog.rs` AC tolerance, as in the AC
+        // helper test above). The preview is multi-point by design:
+        // the helper returns its first sample with no multi-point
+        // refusal.
+        const BAND: f64 = 1.0e-6;
+        let root = package_unique_temp();
+        let (circuit, period) = pac_rc_sine_circuit(false);
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_test_analysis(period),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pac summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pac");
+        assert!(summary.pac().is_some());
+        let sweep = summary.sweep().expect("pac sweep");
+        assert_eq!(sweep.points, 2, "two-point input sweep");
+        assert_eq!(sweep.start, 300.0, "first input frequency is the start");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out|mag|")
+            .expect("out k=0 magnitude signal");
+        assert_eq!(signal.samples, 2, "multi-point preview by design");
+        assert_eq!(signal.preview[0].0, 300.0);
+        // First-sample semantics pinned both ways: `first` and
+        // `preview[0]` are the same sample (see the helper docs).
+        assert_eq!(signal.preview[0].1, signal.first);
+
+        let magnitude = pac_k0_node_magnitude(&summary, "out").unwrap();
+        assert_eq!(magnitude, signal.first);
+        assert_eq!(magnitude, signal.preview[0].1);
+        let cutoff = 1.0 / (2.0 * std::f64::consts::PI * 1e-3);
+        let expected = 1.0 / (1.0 + (300.0 / cutoff).powi(2)).sqrt();
+        println!("pac k=0 magnitude {magnitude}, analytic expected {expected}");
+        assert!(
+            (magnitude - expected).abs() <= BAND,
+            "analytic k=0 magnitude at start_frequency {magnitude} vs {expected}"
+        );
+        // The driven input node carries the unit probe phasor at k=0
+        // in this fixture's AC-reference sense (see the landed PAC
+        // LTI test): its first magnitude is the analytic RC transfer
+        // input value, pinned via the out node above; the in node is
+        // the probe node itself and must read finite and positive.
+        let input_magnitude = pac_k0_node_magnitude(&summary, "in").unwrap();
+        assert!(
+            input_magnitude.is_finite() && input_magnitude > 0.0,
+            "input k=0 magnitude {input_magnitude}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_k0_node_magnitude_names_no_pac_missing_node_empty_and_non_finite() {
+        const NO_PAC: &str = "summary has no PAC sweep traces for analysis";
+        const REQUIRES: &str = "pac k=0 node magnitude requires a PAC run summary";
+        // An operating-point summary has node voltages but no sweep
+        // and no PAC block: the named no-PAC-sweep error, never a
+        // fallback to the OP voltage.
+        let op = endpoint_test_summary("op", None, None);
+        let error = pac_k0_node_magnitude(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), format!("{NO_PAC} 'op'; {REQUIRES}"));
+
+        // AC, tran, PSS, HB, DC, and noise summaries are not PAC runs
+        // however similar their traces look: the strict PAC-block
+        // gate refuses each by name, sweeps included.
+        let times = vec![0.0, 1.0];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let ac_signal = signal_summary("out|mag|", "V", &[1_000.0], &[0.5]);
+        let ac_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![ac_signal],
+        };
+        let ac = endpoint_test_summary("ac", None, Some(ac_sweep));
+        let error = pac_k0_node_magnitude(&ac, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'ac'; {REQUIRES}"));
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let error = pac_k0_node_magnitude(&tran, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), format!("{NO_PAC} 'tran'; {REQUIRES}"));
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let error = pac_k0_node_magnitude(&pss, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'pss'; {REQUIRES}"));
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let error = pac_k0_node_magnitude(&hb, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'hb'; {REQUIRES}"));
+        let dc = dc_endpoint_test_summary(
+            vec![signal_summary("out", "V", &[0.0, 1.0], &[0.0, 1.0])],
+            2,
+            1.0,
+        );
+        let error = pac_k0_node_magnitude(&dc, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'dc'; {REQUIRES}"));
+        let mut noise = endpoint_test_summary("noise", None, Some(sweep()));
+        noise.noise = Some(endpoint_noise_block());
+        let error = pac_k0_node_magnitude(&noise, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'noise'; {REQUIRES}"));
+
+        // A pac-named summary with neither block nor sweep, and one
+        // with a block but no sweep, are likewise refused.
+        let bare = endpoint_test_summary("pac", None, None);
+        let error = pac_k0_node_magnitude(&bare, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'pac'; {REQUIRES}"));
+        let mut block_only = endpoint_test_summary("pac", None, None);
+        block_only.pac = Some(endpoint_pac_block());
+        let error = pac_k0_node_magnitude(&block_only, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PAC} 'pac'; {REQUIRES}"));
+
+        // A valid multi-point PAC sweep: the first-frequency sample,
+        // not the last and not a selection among points.
+        let valid_signal = signal_summary(
+            "out|mag|",
+            "V",
+            &[300.0, 1_000.0, 1_700.0],
+            &[0.5, 0.25, 0.125],
+        );
+        assert_eq!(valid_signal.first, valid_signal.preview[0].1);
+        assert_eq!(valid_signal.preview[0].0, 300.0);
+        let valid_sweep = SweepSummary {
+            points: 3,
+            sampled: 3,
+            start: 300.0,
+            stop: 1_700.0,
+            truncated: false,
+            signals: vec![valid_signal],
+        };
+        let mut valid = endpoint_test_summary("pac", None, Some(valid_sweep));
+        valid.pac = Some(endpoint_pac_block());
+        assert_eq!(pac_k0_node_magnitude(&valid, "out").unwrap(), 0.5);
+
+        // Missing node in an otherwise valid PAC sweep: the refusal
+        // names the expected `<node>|mag|` magnitude lookup.
+        let error = pac_k0_node_magnitude(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'nope' in PAC sweep traces \
+             (expected magnitude signal 'nope|mag|')"
+        );
+
+        // A plainly named trace is not a magnitude signal: only
+        // `<node>|mag|` counts, so a tran-shaped `out` trace under a
+        // pac block is still the named unknown-node refusal.
+        let mut plain = endpoint_test_summary("pac", None, Some(sweep()));
+        plain.pac = Some(endpoint_pac_block());
+        let error = pac_k0_node_magnitude(&plain, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "unknown node 'out' in PAC sweep traces \
+             (expected magnitude signal 'out|mag|')"
+        );
+
+        // Empty trace for the named node.
+        let empty_signal = signal_summary("out|mag|", "V", &[], &[]);
+        assert_eq!(empty_signal.samples, 0);
+        let empty_sweep = SweepSummary {
+            points: 0,
+            sampled: 0,
+            start: 0.0,
+            stop: 0.0,
+            truncated: false,
+            signals: vec![empty_signal],
+        };
+        let mut empty = endpoint_test_summary("pac", None, Some(empty_sweep));
+        empty.pac = Some(endpoint_pac_block());
+        let error = pac_k0_node_magnitude(&empty, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "PAC k=0 magnitude trace for node 'out' ('out|mag|') is empty"
+        );
+
+        // A non-finite first magnitude is a named error, never a
+        // silently returned NaN (later samples stay finite here).
+        let failed_signal = signal_summary("out|mag|", "V", &[300.0, 1_700.0], &[f64::NAN, 0.5]);
+        assert!(failed_signal.first.is_nan());
+        let failed_sweep = SweepSummary {
+            points: 2,
+            sampled: 2,
+            start: 300.0,
+            stop: 1_700.0,
+            truncated: false,
+            signals: vec![failed_signal],
+        };
+        let mut failed = endpoint_test_summary("pac", None, Some(failed_sweep));
+        failed.pac = Some(endpoint_pac_block());
+        let error = pac_k0_node_magnitude(&failed, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "PAC k=0 magnitude for node 'out' is a non-finite value NaN"
+        );
     }
 
     /// RC low-pass (R = 1 k, C = 1 uF, tau = 1 ms) driven by a unit sine

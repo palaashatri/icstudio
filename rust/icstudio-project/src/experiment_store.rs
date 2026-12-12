@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,7 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`.
+//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
 //!
 //! A spec of any kind may also carry the all-or-none optional keys
 //! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
@@ -266,7 +266,7 @@
 //! in each branch's ordering after the HB pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then device-package
 //! pair, then the driven PSS pair, then the autonomous PSS pair, then
-//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then `persist`. Precedence pinned
+//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`. Precedence pinned
 //! by the ordering: the driven/autonomous mutual exclusion wins over
 //! the PSS/HB mutual exclusion, which wins over the DC mutual
 //! exclusion, which wins over the DC pairing, which wins over the DC
@@ -274,7 +274,8 @@
 //! the tran pairing, which wins over the tran values, which win over
 //! the AC mutual exclusion, which wins over the `acFreq` value, which
 //! wins over the noise mutual exclusion, which wins over the
-//! `noiseFreq` value, which wins over `persist`.
+//! `noiseFreq` value, which wins over the PAC mutual exclusion, the
+//! PAC grouping, the PAC values, and `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `tranStop` and `tranStep`: a fixed-step transient stop time and
@@ -322,7 +323,7 @@
 //! quad and before `persist`: temperature, then `modelPackage`, then
 //! supply, then device-package pair, then the driven PSS pair, then
 //! the autonomous PSS pair, then the HB pair, then the DC quad, then
-//! the tran pair, then the AC frequency, then the noise frequency, then `persist`.
+//! the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `acFreq`: a small-signal AC frequency in hertz, threaded into every
@@ -368,11 +369,12 @@
 //! then `modelPackage`, then supply, then device-package pair, then
 //! the driven PSS pair, then the autonomous PSS pair, then the HB
 //! pair, then the DC quad, then the tran pair, then the AC frequency,
-//! then the noise frequency, then `persist`. Precedence pinned by
+//! then the noise frequency, then the PAC keys, then `persist`. Precedence pinned by
 //! the ordering: every earlier check (including all tran errors)
 //! wins over the AC mutual exclusion, which wins over the `acFreq`
 //! value, which wins over the noise mutual exclusion, the
-//! `noiseFreq` value, and `persist`.
+//! `noiseFreq` value, the PAC mutual exclusion, the PAC grouping,
+//! the PAC values, and `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `noiseFreq`: a small-signal noise frequency in hertz, threaded
@@ -430,10 +432,105 @@
 //! then device-package pair, then the driven PSS pair, then the
 //! autonomous PSS pair, then the HB pair, then the DC quad, then the
 //! tran pair, then the AC frequency, then the noise frequency, then
-//! `persist`. Precedence pinned by the ordering: every earlier
-//! check (including all tran and AC errors) wins over the noise
-//! mutual exclusion, which wins over the `noiseFreq` value, which
-//! wins over `persist`.
+//! the PAC keys, then `persist`. Precedence pinned by the ordering:
+//! every earlier check (including all tran and AC errors) wins over
+//! the noise mutual exclusion, which wins over the `noiseFreq`
+//! value, which wins over the PAC mutual exclusion, the PAC grouping,
+//! the PAC values, and `persist`.
+//!
+//! A spec of any kind may also carry the required-together keys
+//! `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
+//! `pacStopFrequency`, and `pacPoints`, plus the optional string
+//! `pacInputSource`: a periodic-AC (PAC) stimulus -- LO period in
+//! seconds, retained sideband count, and a log-spaced input-frequency
+//! sweep from `pacStartFrequency` to `pacStopFrequency` over
+//! `pacPoints` points -- threaded into every measure evaluation by
+//! the surfaces as a periodic-AC run about the HB trajectory whose
+//! measure value is the documented invented-but-precise PAC measure
+//! definition: the `k = 0` sideband magnitude at the measure node at
+//! the first input frequency, which is `pacStartFrequency` by the
+//! core `ac_frequencies` construction, read from the PAC summary
+//! sweep's `<node>|mag|` preview first sample
+//! (`icstudio_spice::pac_k0_node_magnitude`). The summary preview is
+//! multi-point by design (`k = 0` magnitudes under the summary point
+//! cap, with both endpoints always kept, so downsampling can never
+//! drop the first sample) and the first sample is defined at every
+//! point count, so -- unlike the single-frequency AC/noise measures
+//! -- there is no multi-point refusal. The PAC keys are mutually
+//! exclusive with every prior measure selection: after the noise
+//! frequency above has been validated, a spec carrying any PAC key
+//! together with any of `pssPeriod`/`pssTimeStep` (driven wording
+//! first), then any of `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, then any of `dcSource`/`dcStart`/
+//! `dcStop`/`dcStep`, then any of `tranStop`/`tranStep`, then
+//! `acFreq`, then `noiseFreq`, is refused at save (and at read) with
+//! `'pssPeriod'/'pacPeriod' are mutually exclusive;
+//! pssPeriod/pssTimeStep and
+//! pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource
+//! must not be given together` (or the autonomous / HB / DC / tran /
+//! AC / noise analog naming the prior selection against the full PAC
+//! key list), before the PAC grouping or any PAC value is examined
+//! and before `persist`. The five required keys must be given
+//! together: any one present without all five -- and
+//! `pacInputSource` alone, which counts as PAC presence -- is
+//! refused before any PAC value is examined, naming the first
+//! present key and the first missing key in `pacPeriod`,
+//! `pacHarmonics`, `pacStartFrequency`, `pacStopFrequency`,
+//! `pacPoints`, `pacInputSource` order (a present `null` counts as
+//! present for the mutual exclusion and the grouping and is then
+//! wrong-typed): `'<present>' requires '<missing>'; pacPeriod,
+//! pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints
+//! must be given together`, mirroring the DC quad's voice. When all
+//! five keys are present, `pacPeriod` must be a finite number
+//! (otherwise `'pacPeriod' must be a finite number`, the wording of
+//! [`experiment_number_value`] -- a present `null`, boolean, or
+//! string is wrong-typed, and a number text such as `1e999` is
+//! non-finite) and positive (otherwise `'pacPeriod' must be
+//! positive, found '<text>'`); `pacHarmonics` must be an integer in
+//! `1..=10` through [`experiment_integer_value`] (otherwise
+//! `'pacHarmonics' must be an unsigned 64-bit integer`, with an
+//! integral out-of-range value refused as `'pacHarmonics' must be
+//! between 1 and 10, found '<text>'`, the `hbHarmonics` wording);
+//! `pacStartFrequency` and `pacStopFrequency` must each be finite
+//! and positive (`'<key>' must be a finite number` / `'<key>' must be
+//! positive, found '<text>'`); and `pacPoints` must be an integer in
+//! `1..=64` through [`experiment_integer_value`] (otherwise
+//! `'pacPoints' must be an unsigned 64-bit integer`, with an
+//! integral out-of-range value refused as `'pacPoints' must be
+//! between 1 and 64, found '<text>'`). The progression bound mirrors
+//! the core `ac_frequencies` rule `0 < start <= stop` as a pure
+//! function of the two stored frequencies (each already proved
+//! finite and positive): `pacStopFrequency` must not be less than
+//! `pacStartFrequency`, refused with `'pacStopFrequency' must be
+//! greater than or equal to 'pacStartFrequency', found
+//! pacStartFrequency '<start text>' and pacStopFrequency '<stop
+//! text>'`, in the DC progression voice. The optional sixth key
+//! `pacInputSource` must, when present, be a string (otherwise
+//! `'pacInputSource' must be a string`); any string -- including `""`
+//! and whitespace-only text -- is kept verbatim, and an absent,
+//! empty, or whitespace-only source is the core `resolve()` default
+//! (the first independent source) at run time, so no non-empty rule
+//! is imposed here (contrast `dcSource`). This validator mirrors
+//! pure-value constraints only: the DC-crossing rejection (a swept
+//! input frequency landing on a `f_in + k*f0 = 0` sideband) and the
+//! graded work cap (`pacPoints * ((2*pacHarmonics + 1) * n)^3 <=
+//! 2e9`, needing the circuit unknown count `n` -- as does the shared
+//! HB block cap `(2H + 1) * n <= 900`) are NOT mirrored here; the
+//! core's `PacOptions::validate` enforces them at run time, named
+//! through the simulate arm channels. All six PAC keys absent stays
+//! valid everywhere (byte-identical legacy specs). The check applies
+//! on every kind (corners, montecarlo, optimize, sensitivity, and
+//! yield), at the same point in each branch's ordering after the
+//! noise frequency and before `persist`: temperature, then
+//! `modelPackage`, then supply, then device-package pair, then the
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair,
+//! then the DC quad, then the tran pair, then the AC frequency, then
+//! the noise frequency, then the PAC keys, then `persist`.
+//! Precedence pinned by the ordering: every earlier check (including
+//! all tran, AC, and noise errors -- a `noiseFreq` error wins over a
+//! PAC/noise mutual-exclusion refusal) wins over the PAC mutual
+//! exclusion, which wins over the PAC grouping, which wins over the
+//! PAC values, which win over `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -478,7 +575,14 @@
 //! with the DC quad, and with the tran pair, and a single optional
 //! positive finite `noiseFreq` on every kind, mutually exclusive
 //! with either PSS pair, with the HB pair, with the DC quad, with
-//! the tran pair, and with `acFreq`). Full
+//! the tran pair, and with `acFreq`, and a required-together
+//! `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/
+//! `pacPoints` set (finite positive period and frequencies, integer
+//! harmonics in `1..=10`, integer points in `1..=64`, stop not less
+//! than start) with an optional string `pacInputSource` on every
+//! kind, mutually exclusive with every prior measure selection --
+//! the DC-crossing and graded-work-cap bounds stay runtime-only, in
+//! the core's `PacOptions::validate`). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -512,7 +616,11 @@
 //! the tran pair), and the validated single optional `noiseFreq`
 //! handling (also on every kind, mutually exclusive with either PSS
 //! pair, with the HB pair, with the DC quad, with the tran pair, and
-//! with `acFreq`).
+//! with `acFreq`), and the validated required-together
+//! `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/
+//! `pacPoints` handling with the optional `pacInputSource` (also on
+//! every kind, mutually exclusive with every prior measure
+//! selection).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -2230,6 +2338,231 @@ fn experiment_validate_optional_noise_freq(spec: &JsonValue) -> Result<(), Strin
     Ok(())
 }
 
+/// Required-together PAC keys (plus the optional input-source key) on
+/// every kind, mutually exclusive with every prior measure selection:
+/// all six absent is valid (the legacy non-PAC measure, byte-identical
+/// specs when every prior selection is also absent); any PAC key
+/// present alongside any driven key, then any autonomous key, then
+/// any HB key, then any DC key, then any tran key, then `acFreq`,
+/// then `noiseFreq` is refused by name before the PAC grouping or any
+/// PAC value is examined (`'pssPeriod'/'pacPeriod' are mutually
+/// exclusive; pssPeriod/pssTimeStep and
+/// pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource
+/// must not be given together`, or the autonomous / HB / DC / tran /
+/// AC / noise analog, the last two naming `acFreq` / `noiseFreq`
+/// against the full PAC key list). Every kind branch calls this
+/// immediately after [`experiment_validate_optional_noise_freq`], so
+/// every earlier check (including all tran, AC, and noise errors)
+/// wins over the PAC mutual exclusion -- in particular a `noiseFreq`
+/// error wins over a PAC/noise mutual-exclusion refusal -- the PAC
+/// mutual exclusion wins over the PAC grouping, the PAC values, and
+/// `persist`, and the PAC values win over `persist`. The five keys
+/// `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
+/// `pacStopFrequency`, and `pacPoints` must be given together: any
+/// of them present without all five -- and `pacInputSource` alone,
+/// which counts as PAC presence -- is refused by name before any PAC
+/// value is examined, naming the first present key and the first
+/// missing key in `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
+/// `pacStopFrequency`, `pacPoints`, `pacInputSource` order (a
+/// present `null` counts as present for the mutual exclusion and the
+/// grouping and is then wrong-typed) -- `'<present>' requires
+/// '<missing>'; pacPeriod, pacHarmonics, pacStartFrequency,
+/// pacStopFrequency and pacPoints must be given together`, mirroring
+/// [`experiment_validate_optional_dc_quad`]'s voice. When all five
+/// keys are present, `pacPeriod` must be a finite number
+/// ([`experiment_number_value`]'s `'pacPeriod' must be a finite
+/// number`) and positive (`'pacPeriod' must be positive, found
+/// '<text>'`, naming the stored number text); `pacHarmonics` must be
+/// an integer in `1..=10` through [`experiment_integer_value`]
+/// (`'pacHarmonics' must be an unsigned 64-bit integer` for a present
+/// string, `null`, boolean, non-finite number text such as `1e999`,
+/// or non-integer number), with an integral out-of-range value
+/// refused as `'pacHarmonics' must be between 1 and 10, found
+/// '<text>'` (the `hbHarmonics` range wording); `pacStartFrequency`
+/// and `pacStopFrequency` must each be finite (`'<key>' must be a
+/// finite number`) and positive (`'<key>' must be positive, found
+/// '<text>'`); and `pacPoints` must be an integer in `1..=64`
+/// (`'pacPoints' must be an unsigned 64-bit integer`), with an
+/// integral out-of-range value refused as `'pacPoints' must be
+/// between 1 and 64, found '<text>'`. The optional sixth key
+/// `pacInputSource` must, when present, be a string
+/// (`'pacInputSource' must be a string`); any string -- including
+/// `""` and whitespace-only text, kept verbatim -- is stored
+/// untouched, and an absent, empty, or whitespace-only source is the
+/// core's `resolve()` default (the first independent source) at run
+/// time, so no non-empty rule is imposed here. The progression bound
+/// mirrors the core's `ac_frequencies` (`0 < start <= stop`) as a pure
+/// function of the two stored frequencies (each already proved
+/// finite and positive above): `pacStopFrequency` must not be less
+/// than `pacStartFrequency`, refused with `'pacStopFrequency' must
+/// be greater than or equal to 'pacStartFrequency', found
+/// pacStartFrequency '<start text>' and pacStopFrequency '<stop
+/// text>'` in the DC progression voice. That is the whole of this
+/// validator's PAC scope -- pure-value constraints only. The
+/// DC-crossing rejection and the graded work cap
+/// (`points * ((2H + 1) * n)^3 <= 2e9`, which needs the circuit
+/// unknown count `n`, as does the shared HB block cap) are NOT
+/// mirrored here: they are enforced at run time by the core's
+/// `PacOptions::validate`, named through the simulate arm channels.
+/// The measure value is the documented invented-but-precise PAC
+/// definition: the `k = 0` sideband magnitude at the measure node at
+/// the first input frequency -- `start_frequency` by the
+/// `ac_frequencies` construction -- read from the PAC summary
+/// sweep's `<node>|mag|` preview first sample
+/// (`icstudio_spice::pac_k0_node_magnitude`); the preview is
+/// multi-point by design and the first sample is defined at every
+/// point count, so no single-point bound applies.
+fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String> {
+    /// Stored-spec spelling of the optional PAC key group as it
+    /// appears in the mutual-exclusion refusals.
+    const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                            pacPoints/pacInputSource";
+    let keys = [
+        ("pacPeriod", spec.get("pacPeriod")),
+        ("pacHarmonics", spec.get("pacHarmonics")),
+        ("pacStartFrequency", spec.get("pacStartFrequency")),
+        ("pacStopFrequency", spec.get("pacStopFrequency")),
+        ("pacPoints", spec.get("pacPoints")),
+        ("pacInputSource", spec.get("pacInputSource")),
+    ];
+    if keys.iter().all(|(_, value)| value.is_none()) {
+        return Ok(());
+    }
+    if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+        return Err(format!(
+            "'pssPeriod'/'pacPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and {PAC_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+        return Err(format!(
+            "'pssAutoPeriod'/'pacPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+        return Err(format!(
+            "'hbPeriod'/'pacPeriod' are mutually exclusive; \
+             hbPeriod/hbHarmonics and {PAC_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("dcSource").is_some()
+        || spec.get("dcStart").is_some()
+        || spec.get("dcStop").is_some()
+        || spec.get("dcStep").is_some()
+    {
+        return Err(format!(
+            "'dcSource'/'pacPeriod' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and {PAC_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+        return Err(format!(
+            "'tranStop'/'pacPeriod' are mutually exclusive; \
+             tranStop/tranStep and {PAC_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("acFreq").is_some() {
+        return Err(format!(
+            "'acFreq'/'pacPeriod' are mutually exclusive; \
+             acFreq and {PAC_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("noiseFreq").is_some() {
+        return Err(format!(
+            "'noiseFreq'/'pacPeriod' are mutually exclusive; \
+             noiseFreq and {PAC_KEYS} must not be given together"
+        ));
+    }
+    // The five required keys are all-or-none; `pacInputSource` alone
+    // still counts as present (it is the last entry of `keys`), so it
+    // names itself against the first missing required key.
+    let required = &keys[..5];
+    if required.iter().any(|(_, value)| value.is_none()) {
+        let present = keys
+            .iter()
+            .find(|(_, value)| value.is_some())
+            .map(|(name, _)| *name)
+            .expect("a PAC key is present");
+        let missing = required
+            .iter()
+            .find(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .expect("a required PAC key is missing");
+        return Err(format!(
+            "'{present}' requires '{missing}'; pacPeriod, pacHarmonics, \
+             pacStartFrequency, pacStopFrequency and pacPoints must be given together"
+        ));
+    }
+    let period = keys[0].1.expect("all required PAC keys present");
+    let harmonics = keys[1].1.expect("all required PAC keys present");
+    let start = keys[2].1.expect("all required PAC keys present");
+    let stop = keys[3].1.expect("all required PAC keys present");
+    let points = keys[4].1.expect("all required PAC keys present");
+    let period_text = experiment_number_value(period, "pacPeriod")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is the core PAC period bound.
+    let period_value = period_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !period_value.is_finite() || period_value <= 0.0 {
+        return Err(format!(
+            "'pacPeriod' must be positive, found '{period_text}'"
+        ));
+    }
+    let harmonics_value = experiment_integer_value(harmonics, "pacHarmonics")?;
+    if !(1..=10).contains(&harmonics_value) {
+        // `experiment_integer_value` already proved the value is a
+        // JSON number, so its stored text is available for the named
+        // range refusal (the `hbHarmonics` precedent).
+        let found = match harmonics {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pacHarmonics' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pacHarmonics' must be between 1 and 10, found '{found}'"
+        ));
+    }
+    let start_text = experiment_number_value(start, "pacStartFrequency")?;
+    let start_value = start_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !start_value.is_finite() || start_value <= 0.0 {
+        return Err(format!(
+            "'pacStartFrequency' must be positive, found '{start_text}'"
+        ));
+    }
+    let stop_text = experiment_number_value(stop, "pacStopFrequency")?;
+    let stop_value = stop_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !stop_value.is_finite() || stop_value <= 0.0 {
+        return Err(format!(
+            "'pacStopFrequency' must be positive, found '{stop_text}'"
+        ));
+    }
+    let points_value = experiment_integer_value(points, "pacPoints")?;
+    if !(1..=64).contains(&points_value) {
+        let found = match points {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pacPoints' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pacPoints' must be between 1 and 64, found '{found}'"
+        ));
+    }
+    // The optional sixth key: a string when present (any string,
+    // kept verbatim -- absent/empty/whitespace resolves to the
+    // core default at run time; see the doc comment above).
+    if let Some(source) = keys[5].1 {
+        experiment_string_value(source, "pacInputSource")?;
+    }
+    // The `ac_frequencies` progression bound (each bound already
+    // proved finite and positive above), in the DC progression voice.
+    if stop_value < start_value {
+        return Err(format!(
+            "'pacStopFrequency' must be greater than or equal to \
+             'pacStartFrequency', found pacStartFrequency '{start_text}' \
+             and pacStopFrequency '{stop_text}'"
+        ));
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -2375,6 +2708,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
+            experiment_validate_optional_pac_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2395,6 +2729,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
+            experiment_validate_optional_pac_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -2456,6 +2791,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
+            experiment_validate_optional_pac_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2480,6 +2816,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_tran_pair(spec)?;
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
+            experiment_validate_optional_pac_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -6845,6 +7182,644 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-noise-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pac_keys_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        // A full valid PAC extra (the five required keys), built from
+        // raw JSON value texts so wrong-type cases stay exact.
+        let pac = |period: &str, harmonics: &str, start: &str, stop: &str, points: &str| {
+            format!(
+                r##","pacPeriod":{period},"pacHarmonics":{harmonics},"pacStartFrequency":{start},"pacStopFrequency":{stop},"pacPoints":{points}"##
+            )
+        };
+        let valid_pac = pac("1e-3", "1", "300", "1700", "2");
+        // A valid PAC extra with one required key omitted.
+        let pac_missing = |missing: &str| {
+            let entries = [
+                ("pacPeriod", "1e-3"),
+                ("pacHarmonics", "1"),
+                ("pacStartFrequency", "300"),
+                ("pacStopFrequency", "1700"),
+                ("pacPoints", "2"),
+            ];
+            let mut extra = String::new();
+            for (key, value) in entries {
+                if key != missing {
+                    extra.push_str(&format!(r##","{key}":{value}"##));
+                }
+            }
+            extra
+        };
+        const MUTUAL_DRIVEN_PAC: &str = "'pssPeriod'/'pacPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource must not be given together";
+        const MUTUAL_AUTO_PAC: &str = "'pssAutoPeriod'/'pacPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource must not be given together";
+        const MUTUAL_HB_PAC: &str = "'hbPeriod'/'pacPeriod' are mutually exclusive; \
+             hbPeriod/hbHarmonics and pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource must not be given together";
+        const MUTUAL_DC_PAC: &str = "'dcSource'/'pacPeriod' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource must not be given together";
+        const MUTUAL_TRAN_PAC: &str = "'tranStop'/'pacPeriod' are mutually exclusive; \
+             tranStop/tranStep and pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource must not be given together";
+        const MUTUAL_AC_PAC: &str = "'acFreq'/'pacPeriod' are mutually exclusive; \
+             acFreq and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+             pacPoints/pacInputSource must not be given together";
+        const MUTUAL_NOISE_PAC: &str = "'noiseFreq'/'pacPeriod' are mutually exclusive; \
+             noiseFreq and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+             pacPoints/pacInputSource must not be given together";
+        const MUTUAL_DRIVEN_NOISE: &str = "'pssPeriod'/'noiseFreq' are mutually exclusive; \
+             pssPeriod/pssTimeStep and noiseFreq must not be given together";
+        const MUTUAL_AC_NOISE: &str = "'acFreq'/'noiseFreq' are mutually exclusive; \
+             acFreq and noiseFreq must not be given together";
+        const GROUP_SUFFIX: &str = "pacPeriod, pacHarmonics, pacStartFrequency, \
+             pacStopFrequency and pacPoints must be given together";
+        // Absent, a valid five-key PAC set, and a valid set with the
+        // optional source (named, empty, and whitespace-only -- every
+        // string kept verbatim) round-trip save/open on every kind
+        // with their exact stored texts preserved; the absent specs
+        // store no PAC key at all (byte-identical legacy). Equal
+        // start/stop is the core's legal single-frequency-span case
+        // and validates too.
+        let root = temporary("pac-keys-ok");
+        for (kind, template) in templates {
+            for (suffix, extra, needle) in [
+                ("absent", "".to_string(), None),
+                ("five", valid_pac.clone(), Some("\"pacPoints\":2")),
+                (
+                    "source",
+                    format!(r#"{valid_pac},"pacInputSource":"VPROBE""#),
+                    Some(r#""pacInputSource":"VPROBE""#),
+                ),
+                (
+                    "source-empty",
+                    format!(r#"{valid_pac},"pacInputSource":"""#),
+                    Some(r#""pacInputSource":"""#),
+                ),
+                (
+                    "source-ws",
+                    format!(r#"{valid_pac},"pacInputSource":"  ""#),
+                    Some(r#""pacInputSource":"  ""#),
+                ),
+                (
+                    "equal",
+                    pac("1e-3", "10", "300", "300", "1"),
+                    Some(r#""pacStopFrequency":300"#),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-pac-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                match needle {
+                    Some(needle) => {
+                        assert!(text.contains(needle), "{kind} {suffix}: {text}");
+                    }
+                    None => {
+                        assert!(!text.contains("pacPeriod"), "{kind}: {text}");
+                        assert!(!text.contains("pacInputSource"), "{kind}: {text}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Each missing required key (and `pacInputSource` alone,
+        // empty or null) is the named pairing refusal -- first
+        // present key and first missing key in key order -- at
+        // validate, at save (storing nothing), and at open of a
+        // hand-written stored file, on every kind.
+        let missing_cases: Vec<(String, String)> = vec![
+            (
+                pac_missing("pacPeriod"),
+                format!("'pacHarmonics' requires 'pacPeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pac_missing("pacHarmonics"),
+                format!("'pacPeriod' requires 'pacHarmonics'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pac_missing("pacStartFrequency"),
+                format!("'pacPeriod' requires 'pacStartFrequency'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pac_missing("pacStopFrequency"),
+                format!("'pacPeriod' requires 'pacStopFrequency'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pac_missing("pacPoints"),
+                format!("'pacPeriod' requires 'pacPoints'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pacInputSource":"VPROBE""##.to_string(),
+                format!("'pacInputSource' requires 'pacPeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pacInputSource":"""##.to_string(),
+                format!("'pacInputSource' requires 'pacPeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pacInputSource":null"##.to_string(),
+                format!("'pacInputSource' requires 'pacPeriod'; {GROUP_SUFFIX}"),
+            ),
+            // A present null counts as present for the grouping (and
+            // is then not examined as a value).
+            (
+                r##","pacPeriod":null"##.to_string(),
+                format!("'pacPeriod' requires 'pacHarmonics'; {GROUP_SUFFIX}"),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &missing_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pac-keys-missing");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), *needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+        // The same missing-key refusals fire at open on a few kinds.
+        let root = temporary("pac-keys-missing-open");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (index, (extra, needle)) in missing_cases.iter().enumerate() {
+                let name = format!("missing{index}-pac-{kind}");
+                let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Wrong-typed, non-finite, out-of-range, and misordered
+        // values are the named refusals on every kind, storing
+        // nothing.
+        let value_cases: Vec<(String, String)> = vec![
+            (
+                pac(r#""1e-3""#, "1", "300", "1700", "2"),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pac("null", "1", "300", "1700", "2"),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pac("true", "1", "300", "1700", "2"),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e999", "1", "300", "1700", "2"),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pac("0", "1", "300", "1700", "2"),
+                "'pacPeriod' must be positive, found '0'".to_string(),
+            ),
+            (
+                pac("-1e-3", "1", "300", "1700", "2"),
+                "'pacPeriod' must be positive, found '-1e-3'".to_string(),
+            ),
+            (
+                pac("1e-3", "1.5", "300", "1700", "2"),
+                "'pacHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", r#""5""#, "300", "1700", "2"),
+                "'pacHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", "null", "300", "1700", "2"),
+                "'pacHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", "1e999", "300", "1700", "2"),
+                "'pacHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", "0", "300", "1700", "2"),
+                "'pacHarmonics' must be between 1 and 10, found '0'".to_string(),
+            ),
+            (
+                pac("1e-3", "11", "300", "1700", "2"),
+                "'pacHarmonics' must be between 1 and 10, found '11'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", r#""300""#, "1700", "2"),
+                "'pacStartFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "null", "1700", "2"),
+                "'pacStartFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "1e999", "1700", "2"),
+                "'pacStartFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "0", "1700", "2"),
+                "'pacStartFrequency' must be positive, found '0'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "-300", "1700", "2"),
+                "'pacStartFrequency' must be positive, found '-300'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", r#""1700""#, "2"),
+                "'pacStopFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "null", "2"),
+                "'pacStopFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1e999", "2"),
+                "'pacStopFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "0", "2"),
+                "'pacStopFrequency' must be positive, found '0'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "-1700", "2"),
+                "'pacStopFrequency' must be positive, found '-1700'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1700", "0"),
+                "'pacPoints' must be between 1 and 64, found '0'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1700", "65"),
+                "'pacPoints' must be between 1 and 64, found '65'".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1700", "1.5"),
+                "'pacPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1700", r#""2""#),
+                "'pacPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1700", "null"),
+                "'pacPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "300", "1700", "1e999"),
+                "'pacPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                format!(r#"{valid_pac},"pacInputSource":123"#),
+                "'pacInputSource' must be a string".to_string(),
+            ),
+            (
+                format!(r#"{valid_pac},"pacInputSource":null"#),
+                "'pacInputSource' must be a string".to_string(),
+            ),
+            (
+                format!(r#"{valid_pac},"pacInputSource":true"#),
+                "'pacInputSource' must be a string".to_string(),
+            ),
+            (
+                pac("1e-3", "1", "1700", "300", "2"),
+                "'pacStopFrequency' must be greater than or equal to \
+                 'pacStartFrequency', found pacStartFrequency '1700' \
+                 and pacStopFrequency '300'"
+                    .to_string(),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &value_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pac-keys-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), *needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Any PAC key together with either PSS pair, the HB pair,
+        // the DC quad, the tran pair, `acFreq`, or `noiseFreq` is the
+        // named PAC mutual-exclusion refusal on every kind, driven
+        // wording first, then autonomous, then HB, then DC, then
+        // tran, then AC, then noise. The mutual exclusion fires
+        // before the PAC grouping and values: an incomplete PAC set
+        // (and a wrong-typed PAC value) alongside a prior selection
+        // still gets the mutual wording.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    format!(r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{valid_pac}"##),
+                    MUTUAL_DRIVEN_PAC,
+                ),
+                (
+                    format!(r##","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11{valid_pac}"##),
+                    MUTUAL_AUTO_PAC,
+                ),
+                (
+                    format!(r##","hbPeriod":1.25e-3,"hbHarmonics":5{valid_pac}"##),
+                    MUTUAL_HB_PAC,
+                ),
+                (
+                    format!(
+                        r##","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3{valid_pac}"##
+                    ),
+                    MUTUAL_DC_PAC,
+                ),
+                (
+                    format!(r##","tranStop":0.0011,"tranStep":0.00001{valid_pac}"##),
+                    MUTUAL_TRAN_PAC,
+                ),
+                (format!(r##","acFreq":1000{valid_pac}"##), MUTUAL_AC_PAC),
+                (
+                    format!(r##","noiseFreq":1000{valid_pac}"##),
+                    MUTUAL_NOISE_PAC,
+                ),
+                // Incomplete PAC set + prior selection: mutual wins
+                // over grouping.
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pacPeriod":1e-3"##.to_string(),
+                    MUTUAL_DRIVEN_PAC,
+                ),
+                (
+                    r##","acFreq":1000,"pacInputSource":"VPROBE""##.to_string(),
+                    MUTUAL_AC_PAC,
+                ),
+                // Wrong-typed PAC value + prior selection: mutual
+                // wins over the value.
+                (
+                    format!(
+                        r##","tranStop":0.0011,"tranStep":0.00001{}"##,
+                        pac(r#""bad""#, "1", "300", "1700", "2")
+                    ),
+                    MUTUAL_TRAN_PAC,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pac-keys-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): every noise error wins over
+        // the PAC mutual exclusion; the PAC mutual exclusion wins
+        // over the PAC grouping, the PAC values, and `persist`; the
+        // PAC grouping wins over the PAC values and `persist`; the
+        // PAC values (including the progression bound) win over
+        // `persist`; a valid PAC set with a bad `persist` reaches
+        // `persist`.
+        let ordering: Vec<(String, String)> = vec![
+            // Noise mutual (driven/noise) wins over PAC mutual.
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"noiseFreq":1000{valid_pac}}}"#
+                ),
+                MUTUAL_DRIVEN_NOISE.to_string(),
+            ),
+            // AC/noise mutual wins over PAC mutual (ac/pac).
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":1000,"noiseFreq":1000{valid_pac}}}"#
+                ),
+                MUTUAL_AC_NOISE.to_string(),
+            ),
+            // A bad `noiseFreq` value wins over the PAC/noise mutual.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":"bad"{valid_pac}}}"##
+                ),
+                "'noiseFreq' must be a finite number".to_string(),
+            ),
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":-5{valid_pac}}}"#
+                ),
+                "'noiseFreq' must be positive, found '-5'".to_string(),
+            ),
+            // An earlier tran pairing error wins over PAC mutual.
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011{valid_pac}}}"#
+                ),
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be given together"
+                    .to_string(),
+            ),
+            // An `acFreq` value error wins over PAC mutual.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":"bad"{valid_pac}}}"##
+                ),
+                "'acFreq' must be a finite number".to_string(),
+            ),
+            // PAC mutual (noise) wins over grouping and `persist`.
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"pacPeriod":1e-3,"persist":"yes"}"#.to_string(),
+                MUTUAL_NOISE_PAC.to_string(),
+            ),
+            // PAC mutual (driven) wins over values and `persist`.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{},"persist":"yes"}}"##,
+                    pac(r#""bad""#, "1", "300", "1700", "2")
+                ),
+                MUTUAL_DRIVEN_PAC.to_string(),
+            ),
+            // PAC grouping wins over values and `persist`.
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPoints":2,"persist":"yes"}"#.to_string(),
+                format!("'pacPoints' requires 'pacPeriod'; {GROUP_SUFFIX}"),
+            ),
+            // PAC values win over `persist`.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    pac(r#""bad""#, "1", "300", "1700", "2")
+                ),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"#,
+                    pac("1e-3", "1", "1700", "300", "2")
+                ),
+                "'pacStopFrequency' must be greater than or equal to \
+                 'pacStartFrequency', found pacStartFrequency '1700' \
+                 and pacStopFrequency '300'"
+                    .to_string(),
+            ),
+            // A valid PAC set reaches `persist`.
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pac},"persist":"yes"}}"#
+                ),
+                "'persist' must be a boolean".to_string(),
+            ),
+        ];
+        for (text, needle) in &ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored
+        // file on every kind; absent and valid PAC specs (exact
+        // text preserved, source verbatim including `""`) open.
+        let root = temporary("pac-keys-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-pac-{kind}"), "".to_string()),
+                (format!("good-pac-{kind}"), valid_pac.clone()),
+                (
+                    format!("good-pac-source-{kind}"),
+                    format!(r#"{valid_pac},"pacInputSource":"""#),
+                ),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "bad-points",
+                    pac("1e-3", "1", "300", "1700", "65"),
+                    "'pacPoints' must be between 1 and 64, found '65'".to_string(),
+                ),
+                (
+                    "missing-points",
+                    pac_missing("pacPoints"),
+                    format!("'pacPeriod' requires 'pacPoints'; {GROUP_SUFFIX}"),
+                ),
+                (
+                    "start-after-stop",
+                    pac("1e-3", "1", "1700", "300", "2"),
+                    "'pacStopFrequency' must be greater than or equal to \
+                     'pacStartFrequency', found pacStartFrequency '1700' \
+                     and pacStopFrequency '300'"
+                        .to_string(),
+                ),
+                (
+                    "source-number",
+                    format!(r#"{valid_pac},"pacInputSource":123"#),
+                    "'pacInputSource' must be a string".to_string(),
+                ),
+                (
+                    "driven-and-pac",
+                    format!(r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{valid_pac}"##),
+                    MUTUAL_DRIVEN_PAC.to_string(),
+                ),
+                (
+                    "noise-and-pac",
+                    format!(r##","noiseFreq":1000{valid_pac}"##),
+                    MUTUAL_NOISE_PAC.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-pac-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),
