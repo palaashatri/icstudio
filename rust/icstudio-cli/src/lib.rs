@@ -116,7 +116,10 @@ Commands:\n\
 \x20 project delete-cell --path PATH --library LIB --name CELL [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]\n\
 \x20 project attach-library-technology --path PATH --library LIB --name TECH [--cell CELL]\n\
 \x20 project detach-library-technology --path PATH --library LIB [--cell CELL]\n\
-\x20 project library-technology --path PATH [--library LIB] [--cell CELL]\n";
+\x20 project library-technology --path PATH [--library LIB] [--cell CELL]\n\
+\x20 project rename-view --path PATH --library LIB --cell CELL --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project delete-view --path PATH --library LIB --cell CELL --name VIEW --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project copy-view --path PATH --library LIB --cell CELL --name VIEW --new-name VIEW2 [--dest-library LIB2] [--dest-cell CELL2] --expected-revision N [--request-id ID] [--actor ACTOR]\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -507,6 +510,73 @@ fn project_command(
                     library,
                     cell_name: name,
                     cascade,
+                },
+            )
+        }
+        "rename-view" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project rename-view requires --library"))?;
+            let cell = take_option(args, "--cell")?
+                .ok_or_else(|| usage("project rename-view requires --cell"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project rename-view requires --name"))?;
+            let new_name = take_option(args, "--new-name")?
+                .ok_or_else(|| usage("project rename-view requires --new-name"))?;
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::RenameView {
+                    library,
+                    cell,
+                    old_name: name,
+                    new_name,
+                },
+            )
+        }
+        "delete-view" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project delete-view requires --library"))?;
+            let cell = take_option(args, "--cell")?
+                .ok_or_else(|| usage("project delete-view requires --cell"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project delete-view requires --name"))?;
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::DeleteView {
+                    library,
+                    cell,
+                    name,
+                },
+            )
+        }
+        "copy-view" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project copy-view requires --library"))?;
+            let cell = take_option(args, "--cell")?
+                .ok_or_else(|| usage("project copy-view requires --cell"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project copy-view requires --name"))?;
+            let new_name = take_option(args, "--new-name")?
+                .ok_or_else(|| usage("project copy-view requires --new-name"))?;
+            // The destination library and cell default to the source
+            // library and cell when the flags are absent.
+            let dest_library =
+                take_option(args, "--dest-library")?.unwrap_or_else(|| library.clone());
+            let dest_cell = take_option(args, "--dest-cell")?.unwrap_or_else(|| cell.clone());
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::CopyView {
+                    source_library: library,
+                    source_cell: cell,
+                    source_view: name,
+                    dest_library,
+                    dest_cell,
+                    dest_view: new_name,
                 },
             )
         }
@@ -13352,6 +13422,9 @@ mod tests {
             "project attach-library-technology --path PATH --library LIB --name TECH [--cell CELL]",
             "project detach-library-technology --path PATH --library LIB [--cell CELL]",
             "project library-technology --path PATH [--library LIB] [--cell CELL]",
+            "project rename-view --path PATH --library LIB --cell CELL --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project delete-view --path PATH --library LIB --cell CELL --name VIEW --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project copy-view --path PATH --library LIB --cell CELL --name VIEW --new-name VIEW2 [--dest-library LIB2] [--dest-cell CELL2] --expected-revision N [--request-id ID] [--actor ACTOR]",
             "lef inspect --input FILE",
             "lef emit --input FILE --output FILE",
             "lef technology --input FILE [--name NAME]",

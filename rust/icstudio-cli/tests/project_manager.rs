@@ -1,5 +1,5 @@
 //! `project copy-library|rename-library|delete-library|copy-cell|
-//! rename-cell|delete-cell` and `project
+//! rename-cell|delete-cell|rename-view|delete-view|copy-view` and `project
 //! attach-library-technology|detach-library-technology|
 //! library-technology`: manager operations and per-library technology
 //! assignments, created and asserted through the CLI itself (plus the
@@ -1263,6 +1263,394 @@ fn cell_attach_and_detach_unknowns_leave_registry_untouched() {
     ]);
     assert!(err.contains("library 'missing' does not exist"), "{err}");
     assert_untouched(status, &out, &err);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn rename_view_rekeys_links() {
+    let (root, revision) = project_with_hierarchy("rename-view");
+    let path = root.to_string_lossy().to_string();
+    link_schematic_view(&root);
+
+    let out = run_ok(&[
+        "project",
+        "rename-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--new-name",
+        "sch",
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    assert_eq!(revision_of(&out), revision + 1, "{out}");
+    assert!(out.contains("\"views\":2"), "{out}");
+
+    let snapshot = ProjectStore::open_snapshot(&root).unwrap();
+    let views = &snapshot.libraries["analog"].cells["inv"].views;
+    assert!(views.contains_key("sch"), "{views:?}");
+    assert!(!views.contains_key("schematic"), "{views:?}");
+    assert_eq!(views["sch"].kind, "schematic");
+    assert!(views.contains_key("layout"), "{views:?}");
+
+    let entries = links(&root);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(field(&entries[0], "library"), Some("analog"));
+    assert_eq!(field(&entries[0], "cell"), Some("inv"));
+    assert_eq!(field(&entries[0], "view"), Some("sch"));
+    assert_eq!(field(&entries[0], "kind"), Some("schematic"));
+    assert_eq!(field(&entries[0], "name"), Some("inv_sch"));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn delete_view_drops_link() {
+    let (root, revision) = project_with_hierarchy("delete-view");
+    let path = root.to_string_lossy().to_string();
+    link_schematic_view(&root);
+
+    let out = run_ok(&[
+        "project",
+        "delete-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    assert_eq!(revision_of(&out), revision + 1, "{out}");
+    assert!(out.contains("\"views\":1"), "{out}");
+
+    let snapshot = ProjectStore::open_snapshot(&root).unwrap();
+    let views = &snapshot.libraries["analog"].cells["inv"].views;
+    assert!(!views.contains_key("schematic"), "{views:?}");
+    assert!(views.contains_key("layout"), "{views:?}");
+    assert!(links(&root).is_empty());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn copy_view_same_cell_and_cross_library_duplicates_links() {
+    let (root, revision) = project_with_hierarchy("copy-view");
+    let path = root.to_string_lossy().to_string();
+    link_schematic_view(&root);
+
+    // Same cell (destination defaults to the source library and cell).
+    let out = run_ok(&[
+        "project",
+        "copy-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--new-name",
+        "schematic_copy",
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    let revision = revision_of(&out);
+    assert_eq!(revision, 5, "{out}"); // fixture revision 4, +1
+    assert!(out.contains("\"views\":3"), "{out}");
+
+    // Destination library and cell, so the copy lands across libraries.
+    let out = run_ok(&[
+        "project",
+        "add-library",
+        "--path",
+        &path,
+        "--name",
+        "digital",
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    let revision = revision_of(&out);
+    let out = run_ok(&[
+        "project",
+        "add-cell",
+        "--path",
+        &path,
+        "--library",
+        "digital",
+        "--name",
+        "inv",
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    let revision = revision_of(&out);
+    let out = run_ok(&[
+        "project",
+        "copy-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--new-name",
+        "schematic",
+        "--dest-library",
+        "digital",
+        "--dest-cell",
+        "inv",
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    assert_eq!(revision_of(&out), revision + 1, "{out}");
+    assert!(out.contains("\"libraries\":2"), "{out}");
+    assert!(out.contains("\"views\":4"), "{out}");
+
+    let snapshot = ProjectStore::open_snapshot(&root).unwrap();
+    let dest_views = &snapshot.libraries["digital"].cells["inv"].views;
+    assert!(dest_views.contains_key("schematic"), "{dest_views:?}");
+    assert_eq!(dest_views["schematic"].kind, "schematic");
+
+    // Every copy carries the same link to the same stored target.
+    let entries = links(&root);
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    let keys: Vec<(Option<&str>, Option<&str>, Option<&str>)> = entries
+        .iter()
+        .map(|e| (field(e, "library"), field(e, "cell"), field(e, "view")))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (Some("analog"), Some("inv"), Some("schematic")),
+            (Some("analog"), Some("inv"), Some("schematic_copy")),
+            (Some("digital"), Some("inv"), Some("schematic")),
+        ]
+    );
+    for entry in &entries {
+        assert_eq!(field(entry, "name"), Some("inv_sch"));
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stale_revision_view_operation_conflicts_and_writes_nothing() {
+    let (root, revision) = project_with_hierarchy("stale-view");
+    let path = root.to_string_lossy().to_string();
+    link_schematic_view(&root);
+    let before = persisted_bytes(&root);
+
+    let (status, out, err) = run(&[
+        "project",
+        "rename-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--new-name",
+        "sch",
+        "--expected-revision",
+        "0",
+    ]);
+    assert_eq!(status, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        err,
+        format!("icstudio: revision conflict: expected 0, current {revision}\n")
+    );
+    // Snapshot and view-links (and the technology registry) are
+    // byte-identical: nothing was written.
+    assert_eq!(persisted_bytes(&root), before, "nothing was written");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn view_operations_unknown_names_are_named_and_write_nothing() {
+    let (root, revision) = project_with_hierarchy("view-unknowns");
+    let path = root.to_string_lossy().to_string();
+    link_schematic_view(&root);
+    let before = persisted_bytes(&root);
+    let expected = revision.to_string();
+
+    // Missing --new-name on rename-view is a usage error.
+    let (status, out, err) = run(&[
+        "project",
+        "rename-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--expected-revision",
+        &expected,
+    ]);
+    assert_eq!(status, 1);
+    assert!(out.is_empty());
+    assert!(
+        err.contains("project rename-view requires --new-name"),
+        "{err}"
+    );
+
+    // Unknown library / cell / view on rename-view.
+    for (library, cell, view, named) in [
+        (
+            "missing",
+            "inv",
+            "schematic",
+            "library 'missing' does not exist",
+        ),
+        (
+            "analog",
+            "missing",
+            "schematic",
+            "cell 'analog/missing' does not exist",
+        ),
+        (
+            "analog",
+            "inv",
+            "missing",
+            "view 'analog/inv/missing' does not exist",
+        ),
+    ] {
+        let (status, out, err) = run(&[
+            "project",
+            "rename-view",
+            "--path",
+            &path,
+            "--library",
+            library,
+            "--cell",
+            cell,
+            "--name",
+            view,
+            "--new-name",
+            "sch",
+            "--expected-revision",
+            &expected,
+        ]);
+        assert_eq!(status, 1, "{err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(named), "{err}");
+    }
+
+    // Unknown view on delete-view and copy-view.
+    let (status, out, err) = run(&[
+        "project",
+        "delete-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "missing",
+        "--expected-revision",
+        &expected,
+    ]);
+    assert_eq!(status, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("view 'analog/inv/missing' does not exist"),
+        "{err}"
+    );
+
+    let (status, out, err) = run(&[
+        "project",
+        "copy-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "missing",
+        "--new-name",
+        "schematic_copy",
+        "--expected-revision",
+        &expected,
+    ]);
+    assert_eq!(status, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("view 'analog/inv/missing' does not exist"),
+        "{err}"
+    );
+
+    // Unknown destination library / cell on copy-view.
+    let (status, out, err) = run(&[
+        "project",
+        "copy-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--new-name",
+        "schematic",
+        "--dest-library",
+        "missing",
+        "--dest-cell",
+        "inv",
+        "--expected-revision",
+        &expected,
+    ]);
+    assert_eq!(status, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("library 'missing' does not exist"), "{err}");
+
+    let (status, out, err) = run(&[
+        "project",
+        "copy-view",
+        "--path",
+        &path,
+        "--library",
+        "analog",
+        "--cell",
+        "inv",
+        "--name",
+        "schematic",
+        "--new-name",
+        "schematic_copy",
+        "--dest-library",
+        "analog",
+        "--dest-cell",
+        "missing",
+        "--expected-revision",
+        &expected,
+    ]);
+    assert_eq!(status, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("cell 'analog/missing' does not exist"),
+        "{err}"
+    );
+
+    assert_eq!(persisted_bytes(&root), before, "nothing was written");
 
     let _ = std::fs::remove_dir_all(root);
 }
