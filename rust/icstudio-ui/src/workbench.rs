@@ -1450,6 +1450,25 @@ const TRAN_STOP_TIME: f64 = 1e-9;
 /// error on Simulate (the temperature-field precedent; see
 /// [`parse_simulate_pss_period`]). Like Op, PSS clears adaptive step
 /// control (see [`SimulationControls::set_analysis`]).
+///
+/// The fourth chip, `PssAuto`, is the autonomous (free-running
+/// oscillator) shooting PSS: the engine solves for the period itself
+/// over `(state, period)`, so the shared period field is only the
+/// *initial period guess* (its label says so under this chip) and the
+/// shared time-step field only derives the fixed step count per period
+/// (`round(period / time_step)`, at least 2 -- see
+/// [`pss_autonomous_steps_per_period`]); the phase condition is internal
+/// (the shooting window starts at a seed-trajectory crossing, never a
+/// typed phase). The readout's PSS row therefore prints the *solved*
+/// period from the run summary, not the typed guess (see the readout in
+/// `simulation_section`). A lossless LC tank has a family of periodic
+/// orbits and the discrete shooting map dissipates, so it fails by name
+/// (singular / did-not-converge) rather than converging to a spurious
+/// period -- see the `icstudio-spice` PSS module docs. Like driven PSS,
+/// `PssAuto` clears adaptive step control and reuses the same two
+/// fields, blank-as-named-error rule, and `--param` override path (the
+/// override runner hands the request's analysis verbatim, so an
+/// autonomous run with overrides re-runs autonomously).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -1461,14 +1480,19 @@ enum SimulationAnalysisChoice {
     /// Driven periodic steady state at the typed period/time step (see
     /// the type docs).
     Pss,
+    /// Autonomous periodic steady state: typed period is the initial
+    /// guess, typed time step derives the steps per period, and the
+    /// solved period comes back in the readout (see the type docs).
+    PssAuto,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 3] = [
+    const ALL: [SimulationAnalysisChoice; 4] = [
         SimulationAnalysisChoice::Op,
         SimulationAnalysisChoice::Tran,
         SimulationAnalysisChoice::Pss,
+        SimulationAnalysisChoice::PssAuto,
     ];
 
     /// Visible chip text.
@@ -1477,6 +1501,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Op => "Op",
             SimulationAnalysisChoice::Tran => "Tran",
             SimulationAnalysisChoice::Pss => "Pss",
+            SimulationAnalysisChoice::PssAuto => "Pss auto",
         }
     }
 
@@ -1486,6 +1511,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Op => "inspector-simulate-analysis-op",
             SimulationAnalysisChoice::Tran => "inspector-simulate-analysis-tran",
             SimulationAnalysisChoice::Pss => "inspector-simulate-analysis-pss",
+            SimulationAnalysisChoice::PssAuto => "inspector-simulate-analysis-pss-auto",
         }
     }
 
@@ -1495,10 +1521,30 @@ impl SimulationAnalysisChoice {
         matches!(self, SimulationAnalysisChoice::Tran)
     }
 
-    /// Whether this is the periodic-steady-state analysis (the one whose
-    /// period/time-step fields the Simulation section shows).
+    /// Whether this is a periodic-steady-state analysis (driven `Pss` or
+    /// autonomous `PssAuto`): the one whose shared period/time-step
+    /// fields the Simulation section shows and parses.
     fn is_pss(self) -> bool {
-        matches!(self, SimulationAnalysisChoice::Pss)
+        matches!(
+            self,
+            SimulationAnalysisChoice::Pss | SimulationAnalysisChoice::PssAuto
+        )
+    }
+
+    /// Whether this is the autonomous periodic-steady-state analysis
+    /// (the period field is an initial guess there, not a given period).
+    fn is_pss_autonomous(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::PssAuto)
+    }
+
+    /// Label of the shared period field under this choice: driven PSS
+    /// keeps the historical `pss period (s)` text byte-identically,
+    /// while autonomous PSS names the initial-guess semantics.
+    fn pss_period_label(self) -> &'static str {
+        match self {
+            SimulationAnalysisChoice::PssAuto => "pss-auto initial period guess (s)",
+            _ => "pss period (s)",
+        }
     }
 }
 
@@ -1588,15 +1634,18 @@ impl SimulationModelPackageChoice {
 /// The default is the historical workbench behaviour: operating point,
 /// dense solver, fixed step, `open_demo_level1` model package. Adaptive
 /// step control is only ever effective for a transient analysis:
-/// selecting Op or Pss clears it, toggling it under Op/Pss is a no-op,
-/// and [`Self::request`]/[`Self::pss_request`] never build an adaptive
-/// non-Tran request, so an adaptive flag can never be silently applied
-/// to (or rejected by) the shared runner from this state. The PSS
+/// selecting Op, Pss, or PssAuto clears it, toggling it under any of
+/// those is a no-op, and [`Self::request`]/[`Self::pss_request`]/
+/// [`Self::pss_autonomous_request`] never build an adaptive non-Tran
+/// request, so an adaptive flag can never be silently applied to (or
+/// rejected by) the shared runner from this state. The PSS
 /// period/time step are not state here either: like the temperature,
 /// they are Simulation-section form text parsed on every Simulate click
 /// (see [`parse_simulate_pss_period`]) and threaded into
-/// [`Self::pss_request`]; experiment arms are operating-point only and
-/// never read them.
+/// [`Self::pss_request`] (driven) or [`Self::pss_autonomous_request`]
+/// (autonomous, with the step count derived by
+/// [`pss_autonomous_steps_per_period`]); experiment arms are
+/// operating-point only and never read them.
 ///
 /// The model package ([`SimulationModelPackageChoice`]) is a closed
 /// two-chip list (`open_demo_level1` default, `open_demo_bsim4`): at the
@@ -1676,10 +1725,10 @@ impl SimulationControls {
     /// Solvers in chip order.
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
-    /// Selects an analysis. Switching to a non-Tran analysis (Op or Pss)
-    /// clears adaptive step control: it is disabled (with a hint) there,
-    /// never carried silently into an operating-point or steady-state
-    /// request.
+    /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
+    /// or PssAuto) clears adaptive step control: it is disabled (with a
+    /// hint) there, never carried silently into an operating-point or
+    /// steady-state request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
         self.analysis = analysis;
         if !analysis.is_tran() {
@@ -1745,14 +1794,15 @@ impl SimulationControls {
     /// PSS is not built here: its period/time step are click-time form
     /// text (the temperature precedent -- blank means a named error, no
     /// silent default), threaded by the Simulate handler through
-    /// [`Self::pss_request`] after parsing. The PSS arm below therefore
-    /// carries non-finite period/step placeholders: it exists only so
-    /// this builder stays total for analysis-independent reads (the
-    /// device-package lookup in `session_structural_device_package`,
+    /// [`Self::pss_request`] (driven) or [`Self::pss_autonomous_request`]
+    /// (autonomous) after parsing. The PSS arms below therefore carry
+    /// invalid placeholders (non-finite period, zero steps): they exist
+    /// only so this builder stays total for analysis-independent reads
+    /// (the device-package lookup in `session_structural_device_package`,
     /// which never runs the request), and a run built this way is
-    /// rejected by name by the spice PSS validator (non-finite period)
-    /// rather than silently simulating at a default. The handler never
-    /// runs a Pss request built here.
+    /// rejected by name by the spice PSS validator (non-finite period /
+    /// steps below 2) rather than silently simulating at a default. The
+    /// handler never runs a Pss/PssAuto request built here.
     fn request(&self, schematic_name: &str) -> SimulationRequest {
         let request = match self.analysis {
             SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
@@ -1761,6 +1811,9 @@ impl SimulationControls {
             }
             SimulationAnalysisChoice::Pss => {
                 SimulationRequest::pss(schematic_name, f64::NAN, f64::NAN)
+            }
+            SimulationAnalysisChoice::PssAuto => {
+                SimulationRequest::pss_autonomous(schematic_name, f64::NAN, 0)
             }
         };
         self.with_shared_choices(request)
@@ -1782,6 +1835,37 @@ impl SimulationControls {
     /// parameter overrides simulates the PSS analysis it names.
     fn pss_request(&self, schematic_name: &str, period: f64, time_step: f64) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pss(schematic_name, period, time_step))
+    }
+
+    /// The shared autonomous PSS [`SimulationRequest`] for a stored
+    /// schematic at the already-parsed `initial_period` (seconds; the
+    /// handler parses the shared period field as an initial guess, see
+    /// [`parse_simulate_pss_period`]) and `steps_per_period` (derived by
+    /// the handler from the shared time-step field via
+    /// [`pss_autonomous_steps_per_period`], at least 2), through the
+    /// same `with_*` setters as the Op/Tran/driven-PSS arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (PSS-auto is not Tran). The
+    /// temperature hook is applied by the handler on top, exactly as for
+    /// Op/Tran. Both Simulate paths consume this request: the plain
+    /// `run_simulation` path and the `--param` override runner, which
+    /// re-runs the overridden netlist with the passed request's analysis
+    /// verbatim (`run_simulation_with_parameter_overrides` hands
+    /// `request.analysis` to the spice netlist runner), so an autonomous
+    /// PSS run with parameter overrides re-runs the autonomous analysis
+    /// it names (pinned by
+    /// `simulate_pss_auto_with_parameter_overrides_runs_pss_auto_analysis`).
+    fn pss_autonomous_request(
+        &self,
+        schematic_name: &str,
+        initial_period: f64,
+        steps_per_period: u32,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::pss_autonomous(
+            schematic_name,
+            initial_period,
+            steps_per_period,
+        ))
     }
 
     /// Inspector text naming the transient defaults in use.
@@ -2059,6 +2143,46 @@ fn parse_simulate_pss_period(text: &str) -> Result<f64, String> {
 /// seconds): see [`parse_simulate_pss_seconds`].
 fn parse_simulate_pss_time_step(text: &str) -> Result<f64, String> {
     parse_simulate_pss_seconds("time-step", text)
+}
+
+/// Derives the autonomous PSS step count from the shared period/time-step
+/// fields: `round(period / time_step)`, the `u32` steps-per-period the
+/// [`SimulationRequest::pss_autonomous`] builder carries (there is no
+/// fixed time step in the autonomous analysis -- the integration step
+/// inside a period evaluation is `T / steps_per_period` for the period
+/// iterate `T`, and the typed period is only the initial guess the
+/// shooting solves from).
+///
+/// A period/time-step ratio below 2 is a named inspector error before
+/// anything is simulated (the shared PSS field errors' slot; the
+/// previous readout is kept): fewer than two steps per period cannot
+/// represent even one oscillation period, and the spice validator's
+/// `steps_per_period must be at least 2` bound would otherwise be the
+/// first word. A non-finite ratio (only reachable by calling this
+/// directly with extreme finite fields) and a rounded count beyond
+/// `u32` are named here too, for the same reason. The phase condition
+/// is internal to the engine (a seed-trajectory crossing), so no phase
+/// is derived or typed here; a lossless LC tank's singular /
+/// non-convergence failure is the engine's named error in the same
+/// slot (see [`SimulationAnalysisChoice`]).
+fn pss_autonomous_steps_per_period(period: f64, time_step: f64) -> Result<u32, String> {
+    let ratio = period / time_step;
+    if !ratio.is_finite() || ratio < 2.0 {
+        return Err(format!(
+            "simulate PSS-auto period/time-step must give at least 2 steps per period \
+             (period/time-step ratio at least 2), found period {period:e} s and \
+             time-step {time_step:e} s (ratio {ratio:e})"
+        ));
+    }
+    let steps = ratio.round();
+    if steps > f64::from(u32::MAX) {
+        return Err(format!(
+            "simulate PSS-auto steps per period is too large for u32: period \
+             {period:e} s and time-step {time_step:e} s give ratio {ratio:e} \
+             ({steps:e} steps)"
+        ));
+    }
+    Ok(steps as u32)
 }
 
 /// Parses the temperature field for a corners sweep: the
@@ -4341,12 +4465,16 @@ fn console_params_with_argv(params_json: &str, argv: &[String]) -> String {
 /// records no argv at all.
 ///
 /// PSS entries go through [`simulate_replay_argv_with_pss`] instead
-/// (this wrapper passes blank PSS texts, so its PSS arm is never
+/// (this wrapper passes blank PSS texts, so its PSS arms are never
 /// taken): the handler reaches argv construction only after a
-/// successful PSS parse, carrying `--analysis pss --period <exact
-/// typed text> --time-step <exact typed text>` (the trimmed field
-/// texts, the temperature precedent). A PSS parse failure exits
-/// before argv construction and records none (phase-2 honest rule).
+/// successful PSS parse (and, for autonomous PSS, a successful
+/// steps-per-period derivation), carrying `--analysis pss --period
+/// <exact typed text> --time-step <exact typed text>` for driven PSS
+/// or `--analysis pss-auto --period <exact typed text> --time-step
+/// <exact typed text>` for autonomous PSS (the trimmed field texts,
+/// the temperature precedent; under `pss-auto` the period text is the
+/// typed initial guess). A PSS parse failure exits before argv
+/// construction and records none (phase-2 honest rule).
 /// Test-only: production goes through the `_with_pss` form, which
 /// this delegates to with blank PSS texts (the pre-PSS call shape the
 /// replay-argv test pins).
@@ -4372,13 +4500,18 @@ fn simulate_replay_argv(
 }
 
 /// [`simulate_replay_argv`] with the PSS period/time-step field texts:
-/// under a PSS selection the argv carries `--analysis pss --period
+/// under a driven PSS selection the argv carries `--analysis pss
+/// --period <exact typed text> --time-step <exact typed text>`, and
+/// under an autonomous PSS selection `--analysis pss-auto --period
 /// <exact typed text> --time-step <exact typed text>` (the validated
-/// trimmed texts, verbatim like the temperature element); Op/Tran
-/// arms are byte-identical to [`simulate_replay_argv`]. Only the
-/// Simulate handler calls this with non-blank PSS texts, and only
-/// after [`parse_simulate_pss_period`] /
-/// [`parse_simulate_pss_time_step`] accepted them.
+/// trimmed texts, verbatim like the temperature element; under
+/// `pss-auto` the period text is the typed initial guess the CLI
+/// re-derives the step count from); Op/Tran arms are byte-identical
+/// to [`simulate_replay_argv`]. Only the Simulate handler calls this
+/// with non-blank PSS texts, and only after
+/// [`parse_simulate_pss_period`] / [`parse_simulate_pss_time_step`]
+/// accepted them (and, for `pss-auto`,
+/// [`pss_autonomous_steps_per_period`] accepted their ratio).
 #[allow(clippy::too_many_arguments)]
 fn simulate_replay_argv_with_pss(
     root: &Path,
@@ -4409,6 +4542,13 @@ fn simulate_replay_argv_with_pss(
         }
         SimulationAnalysisChoice::Pss => {
             argv.push("pss".to_string());
+            argv.push("--period".to_string());
+            argv.push(pss_period_text.trim().to_string());
+            argv.push("--time-step".to_string());
+            argv.push(pss_time_step_text.trim().to_string());
+        }
+        SimulationAnalysisChoice::PssAuto => {
+            argv.push("pss-auto".to_string());
             argv.push("--period".to_string());
             argv.push(pss_period_text.trim().to_string());
             argv.push("--time-step".to_string());
@@ -8506,12 +8646,15 @@ struct SchematicForm {
     /// so it is deliberately *not* prefilled with 27.
     simulate_temperature: Entity<InputState>,
     /// Run-only PSS period in seconds (`inspector-simulate-pss-period-input`),
-    /// rendered only when the PSS analysis chip is selected and read by
-    /// every Simulate run under that selection (never by the experiment
-    /// arms, which are operating-point only), and never applied to the
-    /// schematic. Prefilled blank by the temperature precedent's inverse:
-    /// PSS has no sane default period, so a blank field is the named
-    /// blank-field error on Simulate, never a silent default (see
+    /// rendered only when a PSS-family analysis chip (driven Pss or
+    /// autonomous PssAuto) is selected and read by every Simulate run
+    /// under that selection (never by the experiment arms, which are
+    /// operating-point only), and never applied to the schematic. Under
+    /// PssAuto the same field is the *initial period guess* (its label
+    /// says so; the readout prints the solved period). Prefilled blank
+    /// by the temperature precedent's inverse: PSS has no sane default
+    /// period, so a blank field is the named blank-field error on
+    /// Simulate, never a silent default (see
     /// [`parse_simulate_pss_period`]).
     simulate_pss_period: Entity<InputState>,
     /// Run-only PSS fixed time step in seconds
@@ -16367,7 +16510,8 @@ impl Workbench {
     }
 
     /// Selects the analysis of the Simulation section (Op, Tran at the
-    /// documented defaults, or PSS at the typed period/time step).
+    /// documented defaults, driven PSS at the typed period/time step, or
+    /// autonomous PSS-auto at the typed initial period guess/time step).
     /// Selecting a non-Tran analysis clears adaptive step control.
     fn set_simulation_analysis(&mut self, analysis: SimulationAnalysisChoice) {
         if let Some(canvas) = self.schematic.as_mut() {
@@ -17128,9 +17272,9 @@ impl Workbench {
     /// Run-only PSS period/time step (the Simulation section's
     /// `inspector-simulate-pss-period-input` /
     /// `inspector-simulate-pss-time-step-input` fields, seconds; shown
-    /// only under the PSS chip): parsed after the temperature, before
-    /// anything runs and before any replay argv is constructed -- a
-    /// blank, non-numeric, non-finite, or non-positive field lands in
+    /// only under the PSS/Pss-auto chips): parsed after the temperature,
+    /// before anything runs and before any replay argv is constructed --
+    /// a blank, non-numeric, non-finite, or non-positive field lands in
     /// `last_error` naming the field and the found text and nothing is
     /// simulated, leaving the previous summary and pin annotations
     /// untouched, exactly like a malformed params/temperature field.
@@ -17148,6 +17292,23 @@ impl Workbench {
     /// readout kept. A PSS summary carries no operating-point node
     /// voltages, so (like Tran) it leaves existing pin annotations
     /// untouched; the inspector's PSS row shows its shooting counters.
+    ///
+    /// Autonomous PSS (`PssAuto`) reuses the same two fields and parsers
+    /// (see above) but with different semantics: the period text is the
+    /// *initial period guess* and the time-step text only derives the
+    /// fixed step count, `round(period / time_step)` via
+    /// [`pss_autonomous_steps_per_period`] -- a ratio below 2 is the same
+    /// named-error-before-simulating (and before argv construction, so
+    /// the console entry records the plain params) discipline. The
+    /// request then goes through
+    /// [`SimulationControls::pss_autonomous_request`] with the identical
+    /// shared setters/temperature/override-runner treatment; the
+    /// phase condition is internal, and the inspector's PSS row prints
+    /// the *solved* period from the summary, never the typed guess. A
+    /// well-formed autonomous request the engine refuses (periodic
+    /// source present, no limit-cycle candidate, non-converging --
+    /// including a lossless LC tank's singular map) lands in the same
+    /// slot as the runner's named error, previous readout kept.
     ///
     /// Ephemeral schematics are unchanged: the GUI Simulate action never
     /// supported them (there is no Simulate button or Simulation section
@@ -17205,9 +17366,10 @@ impl Workbench {
             self.record_console_action("simulate", "{}", "error", "no editable schematic is open");
             return;
         };
-        // The PSS field texts ride the recorded params only under the
-        // PSS chip: Op/Tran entries stay byte-identical to the
-        // pre-PSS params.
+        // The PSS field texts ride the recorded params only under a
+        // PSS-family chip (driven Pss or autonomous PssAuto, which
+        // reuses the same fields): Op/Tran entries stay byte-identical
+        // to the pre-PSS params.
         let mut console_param_pairs: Vec<(&str, &str)> = vec![
             ("schematic", &name),
             ("params", &params_text),
@@ -17240,9 +17402,16 @@ impl Workbench {
         };
         // PSS period/time step parse after the temperature (the field
         // order in the handler, though the three never interact), and
-        // only under the PSS chip: a blank/invalid field names itself
-        // in the same error slot and nothing is simulated, in either
-        // mode. Under Op/Tran the hidden fields are not parsed at all.
+        // only under a PSS-family chip: a blank/invalid field names
+        // itself in the same error slot and nothing is simulated, in
+        // either mode. Under Op/Tran the hidden fields are not parsed
+        // at all. Under PssAuto the same two parses run first (the
+        // period is the initial guess there), then the step count is
+        // derived from the pair -- a ratio below 2 names itself in the
+        // same slot, still before argv construction below, so its
+        // console entry records the plain params like every other
+        // parse failure.
+        let mut pss_auto_steps: Option<u32> = None;
         let pss_period_step = if controls.analysis.is_pss() {
             let period = match parse_simulate_pss_period(&pss_period_text) {
                 Ok(period) => period,
@@ -17260,6 +17429,16 @@ impl Workbench {
                     return;
                 }
             };
+            if controls.analysis.is_pss_autonomous() {
+                pss_auto_steps = match pss_autonomous_steps_per_period(period, time_step) {
+                    Ok(steps) => Some(steps),
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                };
+            }
             Some((period, time_step))
         } else {
             None
@@ -17286,9 +17465,12 @@ impl Workbench {
                 &pss_time_step_text,
             ),
         );
-        let request = match pss_period_step {
-            Some((period, time_step)) => controls.pss_request(&name, period, time_step),
-            None => controls.request(&name),
+        let request = match (pss_period_step, pss_auto_steps) {
+            (Some((period, _)), Some(steps_per_period)) => {
+                controls.pss_autonomous_request(&name, period, steps_per_period)
+            }
+            (Some((period, time_step)), None) => controls.pss_request(&name, period, time_step),
+            _ => controls.request(&name),
         }
         .with_temperature_k(temperature_k);
         let result = if overrides.is_empty() {
@@ -41774,6 +41956,40 @@ fn session_log_section(
     inspector_section("Session log", section)
 }
 
+/// The shared PSS period/time-step micro-row (`simulation_section`),
+/// shown only under a PSS-family chip (driven `Pss` or autonomous
+/// `PssAuto`). The field ids are the driven PSS slice's, unchanged for
+/// both chips; only the period field's *label* is conditional
+/// ([`SimulationAnalysisChoice::pss_period_label`]): driven PSS keeps
+/// `pss period (s)` byte-identically, while autonomous PSS reads
+/// `pss-auto initial period guess (s)` -- the typed period is an initial
+/// guess there and the solved period comes back in the readout -- while
+/// the time-step
+/// label is shared (under `PssAuto` it only derives the step count per
+/// period, see [`pss_autonomous_steps_per_period`]). Blank stays a
+/// named error on Simulate for both chips (see
+/// [`parse_simulate_pss_period`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn pss_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> impl IntoElement {
+    field_row([
+        text_field(
+            "inspector-simulate-pss-period-input",
+            analysis.pss_period_label(),
+            &form.simulate_pss_period,
+        ),
+        text_field(
+            "inspector-simulate-pss-time-step-input",
+            "pss time-step (s)",
+            &form.simulate_pss_time_step,
+        ),
+    ])
+}
+
 /// Simulation section: the analysis/solver/adaptive controls and
 /// experiment rows for an editable schematic (when present), the
 /// last simulation summary readouts, and the waveform summary
@@ -42109,7 +42325,9 @@ fn simulation_section(
                     &form.corners_values,
                 ),
             ]));
-            // PSS period/time-step fields (only under the PSS chip):
+            // PSS period/time-step fields (only under a PSS-family chip,
+            // driven Pss or autonomous PssAuto -- the same shared fields
+            // and ids, with the period label conditional on the chip):
             // their own micro-row directly below the first field row.
             // Joining that row was measured against the 288 px
             // inspector in the supply-pair precedent above: six
@@ -42117,25 +42335,16 @@ fn simulation_section(
             // the later inputs fall outside the inspector, so two
             // fields alone is the minimum placement that stays in view
             // (the two-field supply micro-row below). The row renders
-            // only when PSS is selected, so the Op/Tran panel height --
-            // and every fold-sensitive test above the Simulate button
-            // -- is byte-identical; the PSS tests use the taller window
-            // helper (`open_tall_workbench`), assertions unchanged.
-            // Blank = named error on Simulate (no silent default; see
-            // `parse_simulate_pss_period`).
+            // only when a PSS-family chip is selected, so the Op/Tran
+            // panel height -- and every fold-sensitive test above the
+            // Simulate button -- is byte-identical; the PSS tests use
+            // the taller window helper (`open_tall_workbench`),
+            // assertions unchanged. Blank = named error on Simulate
+            // (no silent default; see `parse_simulate_pss_period`).
+            // Construction lives in `pss_fields_row` (`#[inline(never)]`,
+            // outside `inspector`; see its docs).
             if controls.analysis.is_pss() {
-                simulation = simulation.child(field_row([
-                    text_field(
-                        "inspector-simulate-pss-period-input",
-                        "pss period (s)",
-                        &form.simulate_pss_period,
-                    ),
-                    text_field(
-                        "inspector-simulate-pss-time-step-input",
-                        "pss time-step (s)",
-                        &form.simulate_pss_time_step,
-                    ),
-                ]));
+                simulation = simulation.child(pss_fields_row(form, controls.analysis));
             }
             simulation = simulation.child(
                 div()
@@ -42971,6 +43180,9 @@ fn simulation_section(
                 ),
             ));
         }
+        // The PSS row prints the summary period: the typed stimulus
+        // period for driven PSS, the *solved* period for autonomous
+        // PSS-auto (never the typed initial guess).
         if let Some(pss) = summary.pss() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-pss",
@@ -51459,6 +51671,592 @@ mod tests {
                 Some(kept_run),
                 "blank time-step must keep the previous readout"
             );
+        })
+        .unwrap();
+    }
+
+    /// Stored three-inverter ring oscillator for autonomous PSS: the
+    /// `icstudio-spice` `pss_autonomous` ring fixture shape (1.8 V rail,
+    /// `w`/`l`-sized NMOS/PMOS inverters closed into a loop, 10 pF load
+    /// capacitors, one-shot current kick breaking the metastable
+    /// point), expressed as a stored schematic -- the GUI simulate
+    /// surface is schematic-mode only, and the driven-PSS GUI tests'
+    /// `SchematicStore::save` precedent (`pss_rc_workbench`) is the
+    /// fixture machinery here. The load value rides the declared
+    /// `cload` parameter (10 pF default) so the `--param` override test
+    /// below can re-run the ring through the override runner; at the
+    /// default the circuit is the spice fixture's, whose settled period
+    /// is ~7.8 ns (`pss_ring_crossing_estimate` derives it in-test).
+    fn pss_ring_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let mut schematic = Schematic::new("ring")
+            .expect("schematic")
+            .with_parameter("cload", "10p")
+            .expect("cload")
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .expect("VDD"),
+            )
+            .expect("add VDD");
+        let nodes = ["n1", "n2", "n3"];
+        for index in 0..3 {
+            let input = nodes[index];
+            let output = nodes[(index + 1) % 3];
+            schematic = schematic
+                .with_instance(
+                    Instance::primitive(
+                        format!("MN{index}"),
+                        DeviceKind::Mosfet,
+                        nets(&[output, input, "0", "0"]),
+                        "nmos",
+                    )
+                    .expect("MN")
+                    .with_parameter("w", "1u")
+                    .expect("MN w")
+                    .with_parameter("l", "0.15u")
+                    .expect("MN l"),
+                )
+                .expect("add MN")
+                .with_instance(
+                    Instance::primitive(
+                        format!("MP{index}"),
+                        DeviceKind::Mosfet,
+                        nets(&[output, input, "vdd", "vdd"]),
+                        "pmos",
+                    )
+                    .expect("MP")
+                    .with_parameter("w", "2u")
+                    .expect("MP w")
+                    .with_parameter("l", "0.15u")
+                    .expect("MP l"),
+                )
+                .expect("add MP")
+                .with_instance(
+                    Instance::primitive(
+                        format!("CL{index}"),
+                        DeviceKind::Capacitor,
+                        nets(&[output, "0"]),
+                        "cload",
+                    )
+                    .expect("CL"),
+                )
+                .expect("add CL");
+        }
+        schematic
+            .with_instance(
+                Instance::primitive("KICK", DeviceKind::CurrentSource, nets(&["n1", "0"]), "0")
+                    .expect("KICK")
+                    .with_parameter("waveform", "pulse:0,100u,0,0,2n,0")
+                    .expect("KICK waveform"),
+            )
+            .expect("add KICK")
+    }
+
+    /// Settled period of the stored ring from a long fine-step transient
+    /// on the loaded circuit (derivation, the `icstudio-spice`
+    /// autonomous-PSS test's way): linearly interpolated rising
+    /// crossings of `n1` at half-rail (0.9 V) over a 200 ns, 5 ps-step
+    /// transient; the estimate is the mean spacing of the last four
+    /// crossings, by when the kick-settled limit cycle is periodic.
+    /// The solved autonomous period is asserted within the 20% band
+    /// around this estimate (backward-Euler period shift at 200
+    /// steps/period is ~0.1%, so 20% is the loose ring-test band, not
+    /// a tight identity).
+    fn pss_ring_crossing_estimate(root: &Path) -> f64 {
+        let circuit = icstudio_spice::load_circuit(
+            root,
+            "ring",
+            icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+            icstudio_spice::DEFAULT_MODEL_PACKAGE,
+        )
+        .expect("load ring circuit");
+        let tran = circuit.transient(5.0e-12, 2.0e-7).expect("ring tran");
+        let values = tran.trace("n1").expect("n1 trace");
+        let mut crossings = Vec::new();
+        for index in 1..values.len() {
+            if values[index - 1] < 0.9 && values[index] >= 0.9 {
+                let span = values[index] - values[index - 1];
+                let fraction = if span > 0.0 {
+                    (0.9 - values[index - 1]) / span
+                } else {
+                    0.0
+                };
+                crossings.push(
+                    tran.times[index - 1] + fraction * (tran.times[index] - tran.times[index - 1]),
+                );
+            }
+        }
+        assert!(
+            crossings.len() >= 4,
+            "ring does not oscillate: {crossings:?}"
+        );
+        let tail = &crossings[crossings.len() - 4..];
+        (tail.last().unwrap() - tail.first().unwrap()) / (tail.len() - 1) as f64
+    }
+
+    /// Temp project holding the stored ring schematic, opened in a
+    /// tall workbench (the PSS fields' micro-row renders only under a
+    /// PSS-family chip and pushes the Simulate button below the
+    /// default window's fold -- the driven-PSS rationale), plus the
+    /// crossing-estimated period derived in-test from the root.
+    fn pss_ring_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>, f64) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &pss_ring_fixture()).expect("save ring");
+        let estimated = pss_ring_crossing_estimate(root.path());
+        let workbench = Workbench::open_schematic(root.path(), "ring").expect("open ring");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content, estimated)
+    }
+
+    #[test]
+    fn simulate_pss_auto_steps_per_period_rounds_and_names_ratio_below_two() {
+        // Exact ratios and rounding to the nearest step count.
+        assert_eq!(
+            pss_autonomous_steps_per_period(8e-9, 4e-11).expect("200 steps"),
+            200
+        );
+        assert_eq!(
+            pss_autonomous_steps_per_period(1e-3, 2e-6).expect("500 steps"),
+            500
+        );
+        assert_eq!(
+            pss_autonomous_steps_per_period(5.2e-9, 2e-9).expect("ratio 2.6 rounds to 3"),
+            3
+        );
+        assert_eq!(
+            pss_autonomous_steps_per_period(4.8e-9, 2e-9).expect("ratio 2.4 rounds to 2"),
+            2
+        );
+        assert_eq!(
+            pss_autonomous_steps_per_period(8e-9, 4e-9).expect("ratio exactly 2"),
+            2
+        );
+        // Ratio below 2 (including 1, which would round to a single
+        // step) is the named PSS-auto error naming the bound and both
+        // field values.
+        for (period, time_step) in [(8e-9, 8e-9), (8e-9, 4.5e-9), (1e-3, 6e-4)] {
+            let error = pss_autonomous_steps_per_period(period, time_step)
+                .expect_err("ratio below 2 must be named");
+            assert!(
+                error.contains("simulate PSS-auto")
+                    && error.contains("at least 2 steps per period")
+                    && error.contains("ratio"),
+                "{period:e}/{time_step:e}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulation_controls_pss_auto_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then PssAuto selected: cleared (the
+        // non-Tran clearing rule applies to the fourth chip too), and
+        // the autonomous request carries the same package/solver
+        // setters as Op/Tran/driven-PSS with adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::PssAuto);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        let request = controls.pss_autonomous_request("ring", 8e-9, 200);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::PssAutonomous {
+                initial_period: 8e-9,
+                steps_per_period: 200,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        // Solver/package choices thread identically on the auto arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.pss_autonomous_request("ring", 8e-9, 200);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+    }
+
+    #[test]
+    fn simulate_pss_auto_replay_argv_carries_exact_period_and_step_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::PssAuto);
+        let overrides: BTreeMap<String, String> = [("cload".to_string(), "12p".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the temperature
+        // element), period/step immediately after `--analysis pss-auto`;
+        // under pss-auto the period text is the initial guess.
+        let argv = simulate_replay_argv_with_pss(
+            Path::new("/tmp/proj"),
+            "ring",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            " 8e-9 ",
+            "4e-11",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "ring",
+                "--analysis",
+                "pss-auto",
+                "--period",
+                "8e-9",
+                "--time-step",
+                "4e-11",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "cload=12p",
+            ]
+        );
+    }
+
+    /// Autonomous PSS through the `--param` override runner: the runner
+    /// hands `request.analysis` verbatim to the spice netlist runner
+    /// (verified in `run_simulation_with_parameter_overrides`), so the
+    /// overridden run must name analysis `pss-auto` and solve the ring
+    /// period -- an Op/Tran/driven fallthrough would carry a different
+    /// analysis. The override restates the declared `cload` default
+    /// (10 pF), so the solved period keeps the crossing estimate's
+    /// band while still proving the override branch ran.
+    #[test]
+    fn simulate_pss_auto_with_parameter_overrides_runs_pss_auto_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-pss-auto-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pss_ring_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save ring");
+        let estimated = pss_ring_crossing_estimate(root.path());
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::PssAuto);
+        let request = controls.pss_autonomous_request("ring", 8e-9, 200);
+        let overrides: BTreeMap<String, String> = [("cload".to_string(), "10p".to_string())]
+            .into_iter()
+            .collect();
+        let summary = run_simulation_with_parameter_overrides(
+            root.path(),
+            "ring",
+            &fixture,
+            &overrides,
+            &request,
+        )
+        .expect("pss-auto override run");
+        assert_eq!(summary.analysis(), "pss-auto");
+        let counters = summary.pss().expect("pss counters");
+        println!(
+            "pss-auto-override: period {:e} vs crossing estimate {estimated:e}",
+            counters.period
+        );
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(
+            ((counters.period - estimated) / estimated).abs() < 0.2,
+            "solved period {} vs crossing estimate {estimated}",
+            counters.period
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pss_auto_on_ring_solves_period_from_initial_guess(cx: &mut TestAppContext) {
+        let (_root, window, content, estimated) =
+            pss_ring_workbench(cx, "simulate-pss-auto-ring-demo");
+        println!("gui pss-auto ring: crossing-estimated period {estimated:e}");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No PSS fields under the default Op selection; the fourth
+            // chip renders (and stays inside the 288 px inspector).
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-period-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-analysis-pss-auto")
+                    .selected(),
+                Some(false)
+            );
+            assert!(
+                window
+                    .find("inspector-simulate-analysis-pss-auto")
+                    .visible()
+            );
+
+            // Baseline Tran run (adaptive on), for the clearing check.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: ring-tran-"), "{tran_run}");
+
+            // Selecting PssAuto clears adaptive, shows the shared
+            // fields with the initial-guess period label, and hides
+            // the Tran defaults row.
+            window.click("inspector-simulate-analysis-pss-auto", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-analysis-pss-auto")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pss").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            assert!(window.find("inspector-simulate-pss-period-input").visible());
+            assert!(
+                window
+                    .find("inspector-simulate-pss-time-step-input")
+                    .visible()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pss-period-input-label")
+                    .value(),
+                Some("pss-auto initial period guess (s)")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pss-time-step-input-label")
+                    .value(),
+                Some("pss time-step (s)")
+            );
+
+            // 8 ns initial guess, 200 steps per period.
+            type_into(window, cx, "inspector-simulate-pss-period-input", "8e-9");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pss-time-step-input",
+                "4e-11",
+            );
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss-auto run label")
+                .to_string();
+            assert!(run.starts_with("run: ring-pss-auto-"), "{run}");
+            assert_ne!(run, tran_run, "pss-auto identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: pss-auto")
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+
+            // The readout prints the summary's solved period (not the
+            // typed 8e-9 guess), within 20% of the crossing estimate
+            // derived in-test above.
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pss-auto summary");
+            assert_eq!(summary.analysis(), "pss-auto");
+            let counters = summary.pss().expect("pss counters");
+            println!(
+                "gui pss-auto ring: solved period {:e} vs estimate {estimated:e}, residual {:e}",
+                counters.period, counters.residual_ratio
+            );
+            assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+            assert!(
+                ((counters.period - estimated) / estimated).abs() < 0.2,
+                "solved period {} vs crossing estimate {estimated}",
+                counters.period
+            );
+            let pss_row = window
+                .find("inspector-simulate-pss")
+                .value()
+                .expect("pss readout row")
+                .to_string();
+            assert!(
+                pss_row.starts_with(&format!("pss: period {:e} s,", counters.period)),
+                "{pss_row}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pss_auto_blank_invalid_and_ratio_errors_keep_the_readout(cx: &mut TestAppContext) {
+        let (_root, window, content, _estimated) =
+            pss_ring_workbench(cx, "simulate-pss-auto-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: ring-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pss-auto", cx);
+            let period_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pss_period.clone())
+                .expect("pss period field");
+            let step_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pss_time_step.clone())
+                .expect("pss time-step field");
+            macro_rules! assert_readout_kept {
+                () => {
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-run")
+                            .value()
+                            .map(|value| value.to_string()),
+                        Some(kept_run.clone()),
+                        "pss-auto field failure must keep the previous readout"
+                    )
+                };
+            }
+
+            // Blank period: named blank-field error, nothing simulated.
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pss-time-step-input",
+                "4e-11",
+            );
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Invalid period text: named, echoing the typed text.
+            set_input_value(window, cx, &period_state, "abc");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period") && error.contains("'abc'"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Valid period, blank time step: the step names itself.
+            set_input_value(window, cx, &period_state, "8e-9");
+            set_input_value(window, cx, &step_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank time-step error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS time-step is required"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Ratio below 2 steps per period: the PSS-auto derivation
+            // names itself before anything is simulated.
+            set_input_value(window, cx, &step_state, "8e-9");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("ratio below two error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS-auto")
+                    && error.contains("at least 2 steps per period"),
+                "{error}"
+            );
+            assert_readout_kept!();
         })
         .unwrap();
     }
