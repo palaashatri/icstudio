@@ -6750,6 +6750,34 @@ struct LayoutRouteOutcome {
     shapes_added: usize,
 }
 
+/// The workspace-attached LEF library for one `layout route`
+/// invocation, when a technology is attached in the session of
+/// `project`.
+///
+/// `None` when no technology is attached (missing workspace file, or
+/// an absent/null/blank `attachedTechnology`): the caller then
+/// routes with the legacy synthesized directions and via sizes,
+/// byte-identical to having no attachment support at all. A present
+/// name reuses [`attached_technology_name`] verbatim -- same
+/// malformed-session semantics and named errors -- and is opened
+/// with [`icstudio_project::TechnologyStore::open`], so an
+/// attached-but-deleted technology surfaces the store's named
+/// `unknown technology '<name>'` error. The caller loads this
+/// exactly once per invocation, after typed-option resolution (see
+/// [`layout_route_command`] for the documented ordering), and
+/// applies its overrides to the one shared stack/options the batch
+/// router consumes.
+fn attached_route_library(
+    project: &Path,
+) -> Result<Option<icstudio_project::LefLibrary>, CliError> {
+    match attached_technology_name(project)? {
+        Some(name) => Ok(Some(icstudio_project::TechnologyStore::open(
+            project, &name,
+        )?)),
+        None => Ok(None),
+    }
+}
+
 /// `layout route --path PATH --name LAYOUT --schematic SCHEMATIC
 /// (--net NET | --all) [--width N] [--clearance N] [--via-cost N]
 /// [--ripup N] [--grid N] [--layer LAYER[/DATATYPE]]`.
@@ -6814,6 +6842,61 @@ struct LayoutRouteOutcome {
 /// has no layer concept, so `stack[0]` still comes only from
 /// `--layer` or the terminal-shape fallback.
 ///
+/// # Attached-technology routing overrides
+///
+/// When a technology is attached in the workspace session
+/// (`attachedTechnology` in `<path>/.icstudio/workspace.json`), this
+/// command additionally consumes that technology's LEF routing
+/// evidence -- preferred directions and via sizes -- through
+/// [`icstudio_project::LefLibrary::preferred_directions_for_stack`]
+/// and [`icstudio_project::LefLibrary::via_sizes_for_stack`]. The
+/// attachment is opt-in by its presence alone: an absent, null, or
+/// blank attachment (or a missing workspace file) routes exactly as
+/// before -- byte-identical legacy routing with the synthesized
+/// direction alternation and via size equal to the typed width --
+/// because no overrides are applied at all.
+///
+/// Ordering: the attached library is loaded once per invocation,
+/// after the typed-option resolution above (explicit flag >
+/// workspace `routerOptions` > built-in defaults), for both `--net`
+/// and `--all` (the batch path applies the one loaded library's
+/// overrides to its shared stack/options, never per net). Loading
+/// after option resolution preserves `routerOptions`
+/// atomic-validation precedence: a malformed `routerOptions` record
+/// is reported before any attachment error, even though both live
+/// in the same session file. The load itself reuses
+/// [`attached_technology_name`] verbatim (same
+/// missing/malformed semantics and named errors, e.g. a non-string
+/// `attachedTechnology`) and
+/// [`icstudio_project::TechnologyStore::open`], so an
+/// attached-but-deleted technology is the store's named
+/// `unknown technology '<name>'` error. On either failure nothing
+/// is routed and the layout revision is unchanged: the error
+/// surfaces before `execute_layout_route` runs any routing or
+/// commit.
+///
+/// What the overrides change -- and what they do not: stack
+/// membership, order, active-first selection and the four-layer cap
+/// are unchanged, as is typed-option resolution. A `Some` preferred
+/// direction replaces the alternation for that stack entry,
+/// including `stack[0]`; a `None` entry keeps the alternation. The
+/// replacement is a soft preference only -- router semantics are
+/// unchanged, so the router penalizes (does not forbid) steps
+/// against it. A `Some` via size replaces the synthesized
+/// typed-width size for that adjacent stack pair; via spacing stays
+/// the typed clearance, and a pair with no qualifying LEF via keeps
+/// the synthesized size. The helpers map a stack
+/// `(gds_layer, gds_datatype)` pair to a LEF layer only on an exact
+/// D1-convention match (included index `i` denotes `(i + 1, i)`,
+/// MASTERSLICE layers excluded before indexing; see the `lefdef`
+/// module and method documentation for the numbering and its
+/// mislabelling risk: a foreign layout's coincidental pair such as
+/// `(1, 0)` can denote a different metal than the LEF layer it
+/// matches, so these overrides are truthful only under DEF-import
+/// provenance or an asserted LEF-order numbering). Pairs that do
+/// not match exactly (foreign numbering such as `(68, 20)`) receive
+/// no override and route legacy.
+///
 /// # Output
 ///
 /// On success (including partial success under `--all`, whose failures
@@ -6833,7 +6916,11 @@ struct LayoutRouteOutcome {
 /// `optionsSource` field): that keeps the legacy output
 /// byte-identical when no workspace session file supplies defaults,
 /// and when workspace defaults do apply the routed shapes committed
-/// to disk carry the effective values instead.
+/// to disk carry the effective values instead. The same precedent
+/// covers attached-technology overrides: the output gains no
+/// provenance/source member for them either -- the committed routed
+/// geometry is the record, and an absent attachment leaves the
+/// output byte-identical to legacy routing.
 fn layout_route_command(
     path: &Path,
     args: &mut Vec<String>,
@@ -6869,6 +6956,14 @@ fn layout_route_command(
     require_empty(args)?;
     let options =
         resolve_layout_route_options(path, width, clearance, grid, via_cost, ripup_iterations)?;
+    // The attached technology is loaded exactly once per invocation
+    // (single-net and `--all` alike), after typed-option resolution
+    // above so a malformed `routerOptions` record keeps its
+    // validation precedence over attachment errors, and before any
+    // routing or commit so a malformed or deleted attachment routes
+    // nothing (see the handler docs). `None` (no attachment) leaves
+    // `execute_layout_route` on the legacy synthesized values.
+    let attached_library = attached_route_library(path)?;
     let outcome = execute_layout_route(
         path,
         &layout_name,
@@ -6876,6 +6971,7 @@ fn layout_route_command(
         net.as_deref(),
         &options,
         layer,
+        attached_library.as_ref(),
     )?;
     writeln!(
         out,
@@ -7246,7 +7342,15 @@ fn workspace_router_option_u64(value: &JsonValue, key: &str) -> Result<u64, Stri
 /// zero via cost, so the typed via cost is inert there); a larger
 /// stack carries one via for each pair of consecutive layers with the
 /// typed width as its size, the typed clearance as its spacing and
-/// the typed via cost.
+/// the typed via cost. When an attached LEF library is supplied
+/// (`attached_library`, loaded once by [`layout_route_command`]),
+/// its preferred-direction and via-size overrides are then applied
+/// to this derived stack and its conversions -- stack membership,
+/// order, active-first selection and the cap themselves are
+/// unchanged, and an absent library (`None`) leaves both the
+/// alternation and the synthesized via sizes exactly as derived
+/// here (see [`apply_layout_route_attached_overrides`] and the
+/// handler docs for the D1 exact-pair mapping and its limits).
 ///
 /// # Obstacles and commit
 ///
@@ -7270,6 +7374,7 @@ fn execute_layout_route(
     net: Option<&str>,
     options: &LayoutRouteOptions,
     selected_layer: Option<LayoutRouteLayerSelection>,
+    attached_library: Option<&icstudio_project::LefLibrary>,
 ) -> Result<LayoutRouteOutcome, CliError> {
     // Same named error as `layout show` for an unknown layout, then
     // the revision-checked open the commit is based on.
@@ -7336,10 +7441,18 @@ fn execute_layout_route(
     // shape of the first attempted net supplies the fallback pair.
     let first_shape = &flat[enumeration.attempted[0].shape_indices[0]];
     let fallback_active = (first_shape.layer, first_shape.datatype);
-    let stack =
+    let mut stack =
         layout_route_stack(&layout, selected_layer, fallback_active).map_err(CliError::Failure)?;
+    // Attached-technology overrides (when a library was loaded by
+    // the caller) refine the derived stack in place: `Some`
+    // directions replace the alternation (including `stack[0]`) and
+    // the returned via sizes are aligned with `stack.windows(2)`.
+    // With no library this is a no-op returning no overrides, so
+    // routing is the legacy derivation exactly. Derivation itself
+    // (membership, order, active-first, cap) is untouched above.
+    let via_size_overrides = apply_layout_route_attached_overrides(&mut stack, attached_library);
     let active = (stack[0].layer, stack[0].datatype);
-    let router_options = layout_route_router_options(active, &stack, options);
+    let router_options = layout_route_router_options(active, &stack, options, &via_size_overrides);
 
     let top_cell = layout.cells.get(&layout.top).ok_or_else(|| {
         CliError::Failure(format!(
@@ -8103,6 +8216,48 @@ fn layout_route_stack(
     Ok(stack)
 }
 
+/// Applies an attached LEF library's routing overrides to a derived
+/// `layout route` stack in place and returns its via-size overrides.
+///
+/// With `library` present, each stack entry's preferred direction is
+/// replaced by the library's
+/// [`LefLibrary::preferred_directions_for_stack`] entry for its
+/// `(layer, datatype)` pair wherever that entry is `Some` --
+/// including `stack[0]` -- and kept at its synthesized alternation
+/// wherever it is `None`. The returned sizes are the library's
+/// [`LefLibrary::via_sizes_for_stack`] result, aligned with
+/// `stack.windows(2)` (see [`layout_route_router_options`] for how a
+/// `Some` size is consumed). Stack membership, order, the
+/// active-first entry and the cap are not touched here: this helper
+/// only refines directions and collects via sizes after
+/// [`layout_route_stack`] derivation.
+///
+/// With no library (`None`) -- no technology attached -- the stack
+/// is left exactly as derived and an empty override list is
+/// returned, so the caller synthesizes every via size from the
+/// typed width and routing is byte-identical to the legacy path.
+fn apply_layout_route_attached_overrides(
+    stack: &mut [RoutingLayer],
+    library: Option<&icstudio_project::LefLibrary>,
+) -> Vec<Option<i64>> {
+    let Some(library) = library else {
+        return Vec::new();
+    };
+    let pairs: Vec<(u16, u16)> = stack
+        .iter()
+        .map(|entry| (entry.layer, entry.datatype))
+        .collect();
+    for (entry, direction) in stack
+        .iter_mut()
+        .zip(library.preferred_directions_for_stack(&pairs))
+    {
+        if let Some(direction) = direction {
+            entry.preferred_direction = direction;
+        }
+    }
+    library.via_sizes_for_stack(&pairs)
+}
+
 /// Router options for one `layout route` stack with `active` as the
 /// terminal layer and the typed `options`, mirroring the GUI
 /// `route_options_for_stack_with` exactly: a one-layer stack takes
@@ -8112,17 +8267,31 @@ fn layout_route_stack(
 /// in stack order (`size` is the typed width, `spacing` the typed
 /// clearance, cost the typed via cost whenever the via list is
 /// non-empty).
+///
+/// `via_size_overrides` is aligned with `stack.windows(2)` (as
+/// returned by [`apply_layout_route_attached_overrides`]): a `Some`
+/// entry replaces the typed-width size for that adjacent pair --
+/// the LEF CUT-derived size -- while spacing always stays the typed
+/// clearance. A `None` entry, a missing/short override list (the
+/// no-attachment case passes an empty list), or a one-layer stack
+/// (which has no pairs) synthesizes the size exactly as before.
 fn layout_route_router_options(
     active: (u16, u16),
     stack: &[RoutingLayer],
     options: &LayoutRouteOptions,
+    via_size_overrides: &[Option<i64>],
 ) -> RouterOptions {
     let vias: Vec<ViaSpec> = stack
         .windows(2)
-        .map(|pair| ViaSpec {
+        .enumerate()
+        .map(|(index, pair)| ViaSpec {
             from_layer: pair[0].layer,
             to_layer: pair[1].layer,
-            size: options.width,
+            size: via_size_overrides
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(options.width),
             spacing: options.clearance,
         })
         .collect();
@@ -28019,6 +28188,207 @@ END LIBRARY
             .collect()
     }
 
+    /// LEF fixture for attached-technology `layout route` tests:
+    /// routing/CUT layers interleaved in file order, so under the
+    /// D1 convention (MASTERSLICE excluded, included index `i` =
+    /// `(i + 1, i)`) `metal1` is `(1, 0)`, the CUT layer is
+    /// `(2, 1)` and `metal2` is `(3, 2)`. Both routing directions
+    /// are chosen against the synthesized alternation for a
+    /// `(1,0)`-first stack (which would be H then V): `metal1` is
+    /// `VERTICAL`, and `metal2` takes the caller's direction
+    /// (`HORIZONTAL` in the base fixture, against alternation).
+    /// At 1000 DBU/um the `VIA12` CUT rect
+    /// `(-0.04,-0.03)-(0.04,0.03)` has extents 0.08 x 0.06 um, so
+    /// the CUT-derived via size is `max(0.08, 0.06) * 1000 = 80`
+    /// DBU -- distinct from the typed default width 20.
+    fn route_attached_lef(metal2_direction: &str) -> String {
+        format!(
+            r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION {metal2_direction} ;
+END metal2
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.04 -0.04 0.04 0.04 ;
+  LAYER via1 ;
+  RECT -0.04 -0.03 0.04 0.03 ;
+  LAYER metal2 ;
+  RECT -0.04 -0.04 0.04 0.04 ;
+END VIA12
+END LIBRARY
+"#
+        )
+    }
+
+    /// Stores `lef_text` as technology `routetech` through
+    /// `TechnologyStore::save_new` (via the shared fixture helper)
+    /// and attaches it in the workspace session, exactly the
+    /// stored+attached state the opt-in consumes.
+    fn attach_route_lef(root: &Path, lef_text: &str) {
+        store_def_import_technology(root, "routetech", lef_text);
+        write_attached_workspace(root, r#"{"attachedTechnology":"routetech"}"#);
+    }
+
+    /// Single-net attached-routing layout: pads on `pad_pair` under
+    /// the instance named `out` (centres (50, 50) and (450, 50)),
+    /// a wall on the same pair in TOP spanning x 200..300 and
+    /// `wall_min_y..wall_max_y` between them, and one far-away shape
+    /// on `other_pair` so that pair enters the derived stack.
+    /// With convention pairs the stack is `[(1,0), (3,2)]`; with
+    /// foreign pairs the same geometry exercises the no-match path.
+    fn route_attached_layout(
+        pad_pair: (u16, u16),
+        other_pair: (u16, u16),
+        wall_min_y: i64,
+        wall_max_y: i64,
+    ) -> icstudio_project::Layout {
+        use icstudio_project::{Instance as LayoutInstance, Transform};
+        let leaf = icstudio_project::LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                route_rectangle(pad_pair.0, pad_pair.1, 0, 0, 100, 100),
+                route_rectangle(pad_pair.0, pad_pair.1, 400, 0, 500, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let top = icstudio_project::LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                route_rectangle(pad_pair.0, pad_pair.1, 200, wall_min_y, 300, wall_max_y),
+                route_rectangle(other_pair.0, other_pair.1, 2000, 2000, 2100, 2100),
+            ],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = std::collections::BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        icstudio_project::Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Two-net batch version of [`route_attached_layout`] on the
+    /// convention pairs: `aaa` pads at y=50 and `bbb` pads at
+    /// y=550 (centres snapped to the 50-DBU grid), one tall wall
+    /// on `(1, 0)` blocking both straight runs, and a far-away
+    /// `(3, 2)` shape bringing that pair into the stack.
+    fn route_attached_all_layout() -> icstudio_project::Layout {
+        use icstudio_project::{Instance as LayoutInstance, Transform};
+        fn pads(name: &str, y: i64) -> icstudio_project::LayoutCell {
+            icstudio_project::LayoutCell {
+                name: name.to_string(),
+                shapes: vec![
+                    route_rectangle(1, 0, 0, y, 100, y + 100),
+                    route_rectangle(1, 0, 400, y, 500, y + 100),
+                ],
+                instances: Vec::new(),
+            }
+        }
+        let top = icstudio_project::LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                route_rectangle(1, 0, 200, -1000, 300, 1000),
+                route_rectangle(3, 2, 2000, 2000, 2100, 2100),
+            ],
+            instances: vec![
+                LayoutInstance {
+                    name: "aaa".to_string(),
+                    cell: "LEAF_A".to_string(),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                },
+                LayoutInstance {
+                    name: "bbb".to_string(),
+                    cell: "LEAF_B".to_string(),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                },
+            ],
+        };
+        let mut cells = std::collections::BTreeMap::new();
+        cells.insert("LEAF_A".to_string(), pads("LEAF_A", 0));
+        cells.insert("LEAF_B".to_string(), pads("LEAF_B", 500));
+        cells.insert("TOP".to_string(), top);
+        icstudio_project::Layout {
+            name: "routeall".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    fn route_attached_all_schematic() -> icstudio_schematic::Schematic {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic};
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["aaa".into(), "bbb".into()],
+            "10k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["bbb".into(), "aaa".into()],
+            "20k",
+        )
+        .expect("R2");
+        Schematic::new("routeall")
+            .expect("schematic")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2")
+    }
+
+    /// Total `(horizontal, vertical)` wire length of the path
+    /// shapes on `layer` among `shapes` (the committed route slice).
+    fn route_run_lengths(shapes: &[icstudio_project::LayoutShape], layer: u16) -> (i64, i64) {
+        let mut lengths = (0i64, 0i64);
+        for shape in shapes.iter().filter(|shape| shape.layer == layer) {
+            if let icstudio_project::Geometry::Path { points, .. } = &shape.geometry {
+                for pair in points.windows(2) {
+                    lengths.0 += (pair[0].0 - pair[1].0).abs();
+                    lengths.1 += (pair[0].1 - pair[1].1).abs();
+                }
+            }
+        }
+        lengths
+    }
+
+    /// `(width, height)` extents of the rectangle shapes among
+    /// `shapes` (the committed route slice: via squares).
+    fn route_via_extents(shapes: &[icstudio_project::LayoutShape]) -> Vec<(i64, i64)> {
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.geometry {
+                icstudio_project::Geometry::Rectangle(rect) => {
+                    Some((rect.max_x - rect.min_x, rect.max_y - rect.min_y))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn layout_route_builder_emits_consecutive_vias() {
         use icstudio_project::{PreferredDirection, RoutingLayer, ViaSpec};
@@ -28039,7 +28409,7 @@ END LIBRARY
 
         // One layer: legacy options (empty layers/vias, zero via cost).
         let single = vec![layer(1, PreferredDirection::Horizontal)];
-        let built = layout_route_router_options((1, 0), &single, &options);
+        let built = layout_route_router_options((1, 0), &single, &options, &[]);
         assert!(built.layers.is_empty(), "legacy single-layer stack");
         assert_eq!(built.vias, Vec::<ViaSpec>::new());
         assert_eq!(built.via_cost, 0, "typed via cost ignored on one layer");
@@ -28051,7 +28421,7 @@ END LIBRARY
             layer(10, PreferredDirection::Horizontal),
             layer(11, PreferredDirection::Vertical),
         ];
-        let built = layout_route_router_options((10, 0), &two, &options);
+        let built = layout_route_router_options((10, 0), &two, &options, &[]);
         assert_eq!(built.layers, two);
         assert_eq!(
             built.vias,
@@ -28070,7 +28440,7 @@ END LIBRARY
             layer(11, PreferredDirection::Vertical),
             layer(12, PreferredDirection::Horizontal),
         ];
-        let built = layout_route_router_options((10, 0), &three, &options);
+        let built = layout_route_router_options((10, 0), &three, &options, &[]);
         assert_eq!(built.layers, three);
         assert_eq!(
             built.vias,
@@ -28098,7 +28468,7 @@ END LIBRARY
             layer(12, PreferredDirection::Horizontal),
             layer(13, PreferredDirection::Vertical),
         ];
-        let built = layout_route_router_options((10, 0), &four, &options);
+        let built = layout_route_router_options((10, 0), &four, &options, &[]);
         assert_eq!(built.layers, four);
         assert_eq!(
             built.vias,
@@ -28130,6 +28500,468 @@ END LIBRARY
             "typed values carried through"
         );
         assert_eq!(built.max_ripup_iterations, 3);
+    }
+
+    #[test]
+    fn layout_route_attached_overrides_apply_directions_and_via_sizes() {
+        use icstudio_project::{PreferredDirection, RoutingLayer, ViaSpec};
+        fn alternation_stack() -> Vec<RoutingLayer> {
+            vec![
+                RoutingLayer {
+                    layer: 1,
+                    datatype: 0,
+                    preferred_direction: PreferredDirection::Horizontal,
+                },
+                RoutingLayer {
+                    layer: 3,
+                    datatype: 2,
+                    preferred_direction: PreferredDirection::Vertical,
+                },
+            ]
+        }
+        let options = LayoutRouteOptions {
+            width: 20,
+            clearance: 30,
+            grid: 50,
+            via_cost: 50,
+            ripup_iterations: 0,
+        };
+
+        // Base fixture: metal1 VERTICAL and metal2 HORIZONTAL both
+        // replace the alternation (stack[0] included); the
+        // CUT-derived size 80 replaces the typed width 20 while
+        // spacing stays the typed clearance 30.
+        let library =
+            icstudio_project::parse_lef(&route_attached_lef("HORIZONTAL")).expect("parse LEF");
+        let mut stack = alternation_stack();
+        let sizes = apply_layout_route_attached_overrides(&mut stack, Some(&library));
+        assert_eq!(
+            stack
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![PreferredDirection::Vertical, PreferredDirection::Horizontal],
+            "LEF directions replace alternation including stack[0]"
+        );
+        assert_eq!(sizes, vec![Some(80)], "CUT extent 0.08um at 1000 DBU/um");
+        let built = layout_route_router_options((1, 0), &stack, &options, &sizes);
+        assert_eq!(
+            built.vias,
+            vec![ViaSpec {
+                from_layer: 1,
+                to_layer: 3,
+                size: 80,
+                spacing: 30,
+            }],
+            "LEF size overrides typed width; spacing stays typed clearance"
+        );
+        assert_eq!(built.layers, stack);
+
+        // A `None` size and a missing/short override list both
+        // synthesize the typed width, as on the legacy path.
+        for overrides in [vec![None], Vec::new()] {
+            let built = layout_route_router_options((1, 0), &stack, &options, &overrides);
+            assert_eq!(
+                built.vias,
+                vec![ViaSpec {
+                    from_layer: 1,
+                    to_layer: 3,
+                    size: 20,
+                    spacing: 30,
+                }],
+                "overrides {overrides:?} must synthesize the typed width"
+            );
+        }
+
+        // Flipping only metal2's LEF direction flips only its
+        // entry; metal1's override and the via size are unchanged.
+        let flipped =
+            icstudio_project::parse_lef(&route_attached_lef("VERTICAL")).expect("parse LEF");
+        let mut flipped_stack = alternation_stack();
+        let flipped_sizes =
+            apply_layout_route_attached_overrides(&mut flipped_stack, Some(&flipped));
+        assert_eq!(
+            flipped_stack
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![PreferredDirection::Vertical, PreferredDirection::Vertical]
+        );
+        assert_eq!(flipped_sizes, vec![Some(80)]);
+
+        // Foreign pairs (68,20)/(69,20) match no D1 pair: directions
+        // keep the alternation and the via size is `None`.
+        let mut foreign = vec![
+            RoutingLayer {
+                layer: 68,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 69,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+        ];
+        let foreign_sizes = apply_layout_route_attached_overrides(&mut foreign, Some(&library));
+        assert_eq!(
+            foreign
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![PreferredDirection::Horizontal, PreferredDirection::Vertical],
+            "foreign pairs receive no direction override"
+        );
+        assert_eq!(foreign_sizes, vec![None]);
+
+        // No library (no attachment): stack untouched, no overrides.
+        let mut plain = alternation_stack();
+        assert_eq!(
+            apply_layout_route_attached_overrides(&mut plain, None),
+            Vec::<Option<i64>>::new()
+        );
+        assert_eq!(plain, alternation_stack(), "legacy stack unchanged");
+    }
+
+    #[test]
+    fn layout_route_attached_technology_via_size_from_lef_cut() {
+        // Tall wall on (1,0): detouring around its ends on (1,0)
+        // costs ~48 steps, which would beat two default-cost (50)
+        // vias, so `--via-cost 5` pins the hop to the clear (3,2)
+        // layer as the chosen route. The emitted via rectangles
+        // must then carry the LEF CUT-derived size 80, not the
+        // typed default width 20.
+        let root = layout_route_project(
+            "clirouteattachedvia",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        attach_route_lef(&root, &route_attached_lef("HORIZONTAL"));
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(
+            layout_route_string_array(reported.get("routed").expect("routed")),
+            ["out"]
+        );
+        assert_eq!(
+            reported.get("revision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        assert_eq!(
+            reported.get("shapesAdded").and_then(|value| value.as_i64()),
+            Some(routed.len() as i64),
+            "{out}"
+        );
+        let extents = route_via_extents(routed);
+        assert!(!extents.is_empty(), "via rectangles committed: {routed:?}");
+        assert!(
+            extents.iter().all(|&extent| extent == (80, 80)),
+            "every via rectangle is the LEF CUT-derived 80x80, not typed width 20: {extents:?} in {routed:?}"
+        );
+        assert!(
+            routed.iter().any(|shape| shape.layer == 3
+                && matches!(shape.geometry, icstudio_project::Geometry::Path { .. })),
+            "route carries (3,2) wire shapes: {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_attached_direction_flips_via_trunk_with_lef_direction() {
+        // Direction observability from the router's soft-penalty
+        // semantics (one extra cost unit per step against the
+        // preferred direction; bends cost 1 each; vias cost
+        // `--via-cost`). Short wall x200..300, y-100..100 blocks
+        // the straight (50,50)->(450,50) run on (1,0). Two pure
+        // alternatives (8 horizontal grid steps of travel):
+        //  - detour on (1,0) via the y=150 lane: 12 steps, 3 bends,
+        //    8 horizontal steps penalized when (1,0) prefers
+        //    VERTICAL (the fixture) => cost 23;
+        //  - via-hop to (3,2) for the horizontal trunk: 8 steps,
+        //    2 vias at cost 5, no bends => cost 18 when (3,2)
+        //    prefers HORIZONTAL (trunk steps free, vias placed at
+        //    the terminals), but 26 when (3,2) prefers VERTICAL
+        //    (optimal split still penalizes 4 trunk steps on (3,2)
+        //    plus 4 stub steps on (1,0)).
+        // So with `--via-cost 5` the HORIZONTAL fixture routes its
+        // trunk on (3,2) while the VERTICAL flip detours on (1,0):
+        // the (3,2) runs are predominantly (in fact entirely)
+        // along the LEF-preferred direction exactly when the
+        // fixture says HORIZONTAL.
+        for (label, metal2_direction, expect_trunk) in [
+            ("clirouteattacheddirh", "HORIZONTAL", true),
+            ("clirouteattacheddirv", "VERTICAL", false),
+        ] {
+            let root = layout_route_project(
+                label,
+                &route_attached_layout((1, 0), (3, 2), -100, 100),
+                &route_single_schematic(),
+            );
+            attach_route_lef(&root, &route_attached_lef(metal2_direction));
+            let path = root.to_string_lossy().to_string();
+            let (status, _out, err) = run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+                "--via-cost",
+                "5",
+            ]);
+            assert_eq!(status, 0, "{label} ({metal2_direction}): {err}");
+            let (on_disk, revision) =
+                icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+            assert_eq!(revision, 2, "{label}: one revision committed");
+            let routed = &on_disk.cells["TOP"].shapes[2..];
+            let trunk_lengths = route_run_lengths(routed, 3);
+            let base_lengths = route_run_lengths(routed, 1);
+            if expect_trunk {
+                assert!(
+                    trunk_lengths.0 >= 200 && trunk_lengths.0 > trunk_lengths.1,
+                    "{label}: (3,2) trunk predominantly horizontal (LEF HORIZONTAL): \
+                     lengths {trunk_lengths:?} in {routed:?}"
+                );
+                let extents = route_via_extents(routed);
+                assert!(
+                    !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+                    "{label}: via rectangles at LEF size: {extents:?} in {routed:?}"
+                );
+            } else {
+                assert_eq!(
+                    trunk_lengths,
+                    (0, 0),
+                    "{label}: flipped VERTICAL fixture leaves (3,2) unused: {routed:?}"
+                );
+                assert!(
+                    route_via_extents(routed).is_empty(),
+                    "{label}: detour route has no vias: {routed:?}"
+                );
+                assert!(
+                    base_lengths.1 > 0,
+                    "{label}: detour carries vertical runs on (1,0): \
+                     lengths {base_lengths:?} in {routed:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn layout_route_attached_technology_no_override_for_foreign_pairs() {
+        // Pairs (68,20)/(69,20) match no D1 convention pair of the
+        // fixture, so even with the technology stored and attached
+        // the committed route must be identical to the same run
+        // with no attachment at all -- including the via size,
+        // which stays the typed width 20 on the via-hop this
+        // tall-wall geometry forces (pinned by `--via-cost 5`, as
+        // in the via-size test, so the hop is the chosen route).
+        let plain_root = layout_route_project(
+            "clirouteforeignplain",
+            &route_attached_layout((68, 20), (69, 20), -1000, 1000),
+            &route_single_schematic(),
+        );
+        let attached_root = layout_route_project(
+            "clirouteforeignattached",
+            &route_attached_layout((68, 20), (69, 20), -1000, 1000),
+            &route_single_schematic(),
+        );
+        attach_route_lef(&attached_root, &route_attached_lef("HORIZONTAL"));
+        let mut routed_by_case = Vec::new();
+        for root in [&plain_root, &attached_root] {
+            let path = root.to_string_lossy().to_string();
+            let (status, _out, err) = run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+                "--via-cost",
+                "5",
+            ]);
+            assert_eq!(status, 0, "{err}");
+            let (on_disk, revision) =
+                icstudio_project::LayoutStore::open(root, "route").expect("reopen");
+            assert_eq!(revision, 2);
+            routed_by_case.push(
+                on_disk.cells["TOP"].shapes[2..]
+                    .iter()
+                    .map(|shape| (shape.layer, shape.datatype, shape.geometry.clone()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            routed_by_case[1], routed_by_case[0],
+            "attached foreign pairs route identically to no attachment"
+        );
+        let extents: Vec<(i64, i64)> = routed_by_case[1]
+            .iter()
+            .filter_map(|(_, _, geometry)| match geometry {
+                icstudio_project::Geometry::Rectangle(rect) => {
+                    Some((rect.max_x - rect.min_x, rect.max_y - rect.min_y))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (20, 20)),
+            "foreign-pair vias keep the typed width 20: {extents:?}"
+        );
+        let _ = std::fs::remove_dir_all(plain_root);
+        let _ = std::fs::remove_dir_all(attached_root);
+    }
+
+    #[test]
+    fn layout_route_attached_but_deleted_or_malformed_errors_without_a_revision() {
+        let root = layout_route_project(
+            "clirouteattachedmissing",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        let route_once = |root: &Path| {
+            let path = root.to_string_lossy().to_string();
+            run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+            ])
+        };
+        let assert_unchanged = |err: &str| {
+            let (on_disk, revision) =
+                icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+            assert_eq!(revision, 1, "revision unchanged after: {err}");
+            assert_eq!(
+                on_disk.cells["TOP"].shapes.len(),
+                1,
+                "nothing routed after: {err}"
+            );
+        };
+
+        // Attached but deleted from the store: the store's named
+        // unknown-technology error, verbatim.
+        write_attached_workspace(&root, r#"{"attachedTechnology":"ghost-tech"}"#);
+        let (status, out, err) = route_once(&root);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown technology 'ghost-tech'"), "{err}");
+        assert_unchanged(&err);
+
+        // Malformed attachedTechnology (a number): the reused
+        // helper's named error, verbatim.
+        write_attached_workspace(&root, r#"{"attachedTechnology":42}"#);
+        let (status, out, err) = route_once(&root);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("attachedTechnology is not a string"), "{err}");
+        assert_unchanged(&err);
+
+        // Ordering: a malformed routerOptions record in the same
+        // session file is validated (and reported) before the
+        // deleted attachment, because the library loads only after
+        // typed-option resolution.
+        write_attached_workspace(
+            &root,
+            r#"{"attachedTechnology":"ghost-tech","routerOptions":7}"#,
+        );
+        let (status, out, err) = route_once(&root);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("routerOptions is not an object"),
+            "routerOptions validation takes precedence: {err}"
+        );
+        assert!(
+            !err.contains("unknown technology"),
+            "attachment must not be consulted first: {err}"
+        );
+        assert_unchanged(&err);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_all_applies_attached_via_size() {
+        // Batch `--all` over two nets that both via-hop the tall
+        // wall (`--via-cost 5` pins the hop, as in the via-size
+        // test): the one library loaded per invocation applies its
+        // via-size override to the shared batch options, spot-
+        // checked on the committed via rectangles.
+        let root = layout_route_project(
+            "clirouteattachedall",
+            &route_attached_all_layout(),
+            &route_attached_all_schematic(),
+        );
+        attach_route_lef(&root, &route_attached_lef("HORIZONTAL"));
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "routeall",
+            "--schematic",
+            "routeall",
+            "--all",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(
+            layout_route_string_array(reported.get("routed").expect("routed")),
+            ["aaa", "bbb"],
+            "{out}"
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "routeall").expect("reopen");
+        assert_eq!(revision, 2, "batch commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        assert_eq!(
+            reported.get("shapesAdded").and_then(|value| value.as_i64()),
+            Some(routed.len() as i64),
+            "{out}"
+        );
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "batch via rectangles at the LEF CUT-derived 80x80: {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
