@@ -13,6 +13,10 @@ publish = false
 gpui-kit = { version = "=0.12.0" }
 # Authoritative Rust project kernel (ADR-0002 R2).
 icstudio-project = { path = "../icstudio-project" }
+# Revision-checked transactional commits for the Hierarchy library/cell
+# manager controls (cycle-free: icstudio-command depends only on
+# icstudio-project).
+icstudio-command = { path = "../icstudio-command" }
 # Persisted DRC reports rendered by the marker browser (M3).
 icstudio-drc = { path = "../icstudio-drc" }
 # Summary statistics behind the waveform statistics readout (same

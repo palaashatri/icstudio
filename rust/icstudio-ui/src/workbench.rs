@@ -20,6 +20,7 @@ use gpui_kit::{
     Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
     Window, canvas as paint_canvas, div, point, quad, size,
 };
+use icstudio_command::{AddCell, ManagerOperation, TransactionalProjectService};
 use icstudio_connectivity::{
     DevicePin, ErcNetlist, ErcReport, ErcRules, Net as ErcNet, PinDirection as ErcPinDirection,
     PinMap, Port, Terminal, check as erc_check,
@@ -100,8 +101,8 @@ use crate::waveform_view::{
     WaveformView, normalize, smith_grid,
 };
 use crate::workspace::{
-    Activity, Dock, PanelKind, StoredRouterOptions, StoredWaveformExpression, Workspace,
-    WorkspaceFile,
+    Activity, Dock, PanelKind, StoredLswActiveLayer, StoredRouterOptions, StoredWaveformExpression,
+    Workspace, WorkspaceFile,
 };
 
 /// Placeholder text shown in the empty engineering canvas.
@@ -1278,6 +1279,21 @@ impl SelectionKind {
             SelectionKind::View => "view",
         }
     }
+}
+
+/// Hierarchy-manager delete awaiting its inline cascade confirmation:
+/// the library or cell a first (unconfirmed) Delete click refused,
+/// mirroring the inspector's `pending_merge` precedent (an inline
+/// armed state with Confirm/Cancel beside it, no modal). While armed
+/// the manager controls render the confirm row; a successful confirm
+/// (or Cancel, a selection change away, or reopening a project)
+/// clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManagerDeleteTarget {
+    /// Delete library `<name>` with cascade.
+    Library(String),
+    /// Delete cell `<library>/<cell>` with cascade.
+    Cell(String, String),
 }
 
 /// UI-only selection of an object in the open snapshot.
@@ -7780,6 +7796,37 @@ pub struct Workbench {
     /// Hierarchy panel. A corrupt links file leaves `view_links` empty
     /// and records its error here without breaking the panel.
     view_link_error: Option<String>,
+    /// Per-library technology assignments (`library-technology.json`),
+    /// loaded when the project root is opened and reloaded after
+    /// every successful Hierarchy manager operation and library-tech
+    /// toggle (see [`Workbench::toggle_library_technology`]). The
+    /// Hierarchy panel's per-library `tech:` label reads this cache;
+    /// a missing file loads as no assignments. Staleness bound: an
+    /// external registry edit while a project is open is seen only
+    /// after the next manager commit or project reopen (the same
+    /// bound as the display `snapshot`), while the toggle itself
+    /// always loads the registry fresh from disk before writing.
+    library_technologies: LibraryTechnologies,
+    /// Name entry of the Hierarchy manager controls (the new
+    /// library/cell name for Copy/Rename/New cell), created on first
+    /// render. Typed-but-unsent text is session-only UI state.
+    manager_name_input: Option<Entity<InputState>>,
+    /// Destination-library entry of the Hierarchy manager controls
+    /// for copying a cell (blank: the cell's own library), created
+    /// on first render.
+    manager_dest_library_input: Option<Entity<InputState>>,
+    /// Hierarchy-manager delete of a non-empty library/cell awaiting
+    /// its inline cascade confirmation (see
+    /// [`ManagerDeleteTarget`]); `None` when no delete is armed.
+    manager_delete_confirm: Option<ManagerDeleteTarget>,
+    /// LSW active (picked) layer/datatype pair remembered in the
+    /// workspace session file (`lswActiveLayer`), mirroring the open
+    /// layout canvas's `active_layer`. Written whenever the LSW
+    /// active pair changes ([`Workbench::set_lsw_active_layer`]) and
+    /// restored at session load; a layout installed afterwards
+    /// starts with this pair picked. Kept even with no layout open,
+    /// so the pair survives interim workspace saves.
+    lsw_active_layer: Option<(u16, u16)>,
     /// Last DRC run id loaded into the marker database.
     last_drc_run: Option<String>,
     /// Project-root entry of the Hierarchy panel, created on first render.
@@ -8555,6 +8602,11 @@ impl Workbench {
             stored: StoredDesigns::default(),
             view_links: ViewLinks::new(),
             view_link_error: None,
+            library_technologies: LibraryTechnologies::new(),
+            manager_name_input: None,
+            manager_dest_library_input: None,
+            manager_delete_confirm: None,
+            lsw_active_layer: None,
             last_drc_run: None,
             project_path: None,
             layout_create_name: None,
@@ -8609,6 +8661,7 @@ impl Workbench {
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
+        workbench.refresh_library_technologies();
         workbench.restore_session_fields_from_workspace_file();
         workbench
     }
@@ -8631,6 +8684,31 @@ impl Workbench {
             }
             Err(error) => {
                 self.view_links = ViewLinks::new();
+                self.view_link_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Re-reads the per-library technology assignments of the project
+    /// root into the cache the Hierarchy `tech:` labels render.
+    ///
+    /// A missing registry file loads as no assignments
+    /// ([`LibraryTechnologies::load`]); a corrupt one leaves the
+    /// cache empty and records the error in the shared Hierarchy
+    /// error slot (`view_link_error`, mirrored into `last_error` by
+    /// the manager actions) instead of failing the open. The next
+    /// successful manager commit or tech toggle reloads it.
+    fn refresh_library_technologies(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            self.library_technologies = LibraryTechnologies::new();
+            return;
+        };
+        match LibraryTechnologies::load(&root) {
+            Ok(registry) => {
+                self.library_technologies = registry;
+            }
+            Err(error) => {
+                self.library_technologies = LibraryTechnologies::new();
                 self.view_link_error = Some(error.to_string());
             }
         }
@@ -8775,6 +8853,568 @@ impl Workbench {
                 self.view_link_error = Some(message.clone());
                 self.last_error = Some(message);
             }
+        }
+    }
+
+    /// Records one Hierarchy-manager outcome in the shared error
+    /// slots, following [`Workbench::link_current_design`]: success
+    /// clears both, failure sets both to the same message (the panel
+    /// label reads `view_link_error`; the inspector reads
+    /// `last_error`).
+    fn record_manager_outcome(&mut self, outcome: Result<(), String>) {
+        match outcome {
+            Ok(()) => {
+                self.view_link_error = None;
+                self.last_error = None;
+            }
+            Err(message) => {
+                self.view_link_error = Some(message.clone());
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    /// The fresh on-disk snapshot for a manager commit, with the
+    /// stale-revision guard.
+    ///
+    /// The GUI's display `snapshot` is a cached read: it can go
+    /// stale when the project file changes outside this workbench
+    /// (documented staleness bound: the display snapshot is only
+    /// refreshed at project open and after a successful manager
+    /// commit here). The cached revision is therefore never trusted
+    /// blindly as the commit's expected revision: the snapshot is
+    /// re-read fresh at commit time, and only when the fresh
+    /// revision equals the cached one is it used as the expected
+    /// revision. A moved revision is a conflict: the semantic
+    /// [`ProjectDiff::between`] of the cached (expected) snapshot
+    /// and the fresh (current) snapshot -- its `to_text()` -- is the
+    /// error, and nothing is written. This is the same wording the
+    /// commit's own `RevisionConflict` path produces (see
+    /// [`Workbench::commit_manager_inner`], whose fresh-opened
+    /// service cannot itself observe the pre-commit staleness, so
+    /// the guard must run against the display snapshot here).
+    fn manager_fresh_snapshot(&self, root: &Path) -> Result<ProjectSnapshot, String> {
+        let cached = self
+            .snapshot
+            .clone()
+            .ok_or_else(|| "no project is open".to_string())?;
+        let fresh = ProjectStore::open_snapshot(root).map_err(|error| error.to_string())?;
+        if fresh.revision != cached.revision {
+            let text = icstudio_project::ProjectDiff::between(&cached, &fresh).to_text();
+            return Err(if text.is_empty() {
+                format!(
+                    "revision conflict: expected {}, current {}",
+                    cached.revision.to_unsigned_string(),
+                    fresh.revision.to_unsigned_string()
+                )
+            } else {
+                text
+            });
+        }
+        Ok(fresh)
+    }
+
+    /// Commits one [`ManagerOperation`] through a
+    /// [`TransactionalProjectService`] opened fresh at commit time
+    /// (see [`Workbench::manager_fresh_snapshot`] for the expected
+    /// revision discipline) and, on success, replaces the display
+    /// snapshot with the service's, refreshes the view links and
+    /// the library-technology registry from disk, clears any armed
+    /// delete confirmation, and re-points the selection (by new
+    /// path after a rename, cleared when its target is gone). A
+    /// `RevisionConflict` from the service itself (a writer racing
+    /// between the fresh read and the commit lock) surfaces its
+    /// `conflict_diff().to_text()` and changes nothing else. On any
+    /// error the snapshot, selection, and both registries are left
+    /// exactly as they were and nothing has been written.
+    fn commit_manager_inner(&mut self, operation: &ManagerOperation) -> Result<(), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let fresh = self.manager_fresh_snapshot(&root)?;
+        let mut service =
+            TransactionalProjectService::open(&root).map_err(|error| error.to_string())?;
+        let request_id = format!(
+            "ui-{}-{}",
+            std::process::id(),
+            fresh.revision.to_unsigned_string()
+        );
+        match service.commit_manager_operation(fresh.revision, &request_id, "ui", operation) {
+            Ok(_) => {
+                self.snapshot = Some(service.snapshot());
+                self.manager_delete_confirm = None;
+                self.refresh_view_links();
+                self.refresh_library_technologies();
+                self.repoint_selection_after_manager(operation);
+                Ok(())
+            }
+            Err(error) => Err(match error.conflict_diff() {
+                Some(diff) => {
+                    let text = diff.to_text();
+                    if text.is_empty() {
+                        error.to_string()
+                    } else {
+                        text
+                    }
+                }
+                None => error.to_string(),
+            }),
+        }
+    }
+
+    /// Re-points the hierarchy selection after a successful manager
+    /// operation: a selection inside a renamed library/cell follows
+    /// to the new path, a selection inside a deleted target clears,
+    /// and any other selection is rebuilt from the new snapshot by
+    /// id (cleared when its id no longer exists).
+    fn repoint_selection_after_manager(&mut self, operation: &ManagerOperation) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.selection = None;
+            return;
+        };
+        let Some(selection) = self.selection.clone() else {
+            return;
+        };
+        // Deleted target containing the selection: clear it.
+        let deleted_path = match operation {
+            ManagerOperation::DeleteLibrary { name, .. } => Some(name.clone()),
+            ManagerOperation::DeleteCell {
+                library, cell_name, ..
+            } => Some(format!("{library}/{cell_name}")),
+            _ => None,
+        };
+        if let Some(deleted) = deleted_path
+            && (selection.path == deleted
+                || selection
+                    .path
+                    .strip_prefix(&deleted)
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            self.selection = None;
+            return;
+        }
+        // Renamed ancestor: follow to the new path.
+        let renamed_path = match operation {
+            ManagerOperation::RenameLibrary { old_name, new_name } => {
+                selection.path.strip_prefix(old_name).and_then(|rest| {
+                    if rest.is_empty() || rest.starts_with('/') {
+                        Some(format!("{new_name}{rest}"))
+                    } else {
+                        None
+                    }
+                })
+            }
+            ManagerOperation::RenameCell {
+                library,
+                old_name,
+                new_name,
+            } => {
+                let old_prefix = format!("{library}/{old_name}");
+                selection.path.strip_prefix(&old_prefix).and_then(|rest| {
+                    if rest.is_empty() || rest.starts_with('/') {
+                        Some(format!("{library}/{new_name}{rest}"))
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        };
+        if let Some(path) = renamed_path
+            && let Some(found) = Self::selection_in_snapshot(&snapshot, selection.kind, &path)
+        {
+            self.selection = Some(found);
+            return;
+        }
+        // Otherwise keep the selection by identity, rebuilt from
+        // the new snapshot; gone ids clear it.
+        self.selection = Self::selection_by_id(&snapshot, selection.id);
+    }
+
+    /// The selection for (`kind`, `path`) in `snapshot`, if it exists.
+    fn selection_in_snapshot(
+        snapshot: &ProjectSnapshot,
+        kind: SelectionKind,
+        path: &str,
+    ) -> Option<Selection> {
+        for library in snapshot.libraries.values() {
+            if kind == SelectionKind::Library && library.name == path {
+                return Some(Selection {
+                    kind,
+                    name: library.name.clone(),
+                    path: library.name.clone(),
+                    id: library.id,
+                });
+            }
+            for cell in library.cells.values() {
+                let cell_path = format!("{}/{}", library.name, cell.name);
+                if kind == SelectionKind::Cell && cell_path == path {
+                    return Some(Selection {
+                        kind,
+                        name: cell.name.clone(),
+                        path: cell_path,
+                        id: cell.id,
+                    });
+                }
+                for view in cell.views.values() {
+                    let view_path = format!("{}/{}/{}", library.name, cell.name, view.name);
+                    if kind == SelectionKind::View && view_path == path {
+                        return Some(Selection {
+                            kind,
+                            name: view.name.clone(),
+                            path: view_path,
+                            id: view.id,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The selection with `id` in `snapshot` (rebuilt path/name), if any.
+    fn selection_by_id(snapshot: &ProjectSnapshot, id: ObjectId) -> Option<Selection> {
+        for library in snapshot.libraries.values() {
+            if library.id == id {
+                return Some(Selection {
+                    kind: SelectionKind::Library,
+                    name: library.name.clone(),
+                    path: library.name.clone(),
+                    id: library.id,
+                });
+            }
+            for cell in library.cells.values() {
+                if cell.id == id {
+                    return Some(Selection {
+                        kind: SelectionKind::Cell,
+                        name: cell.name.clone(),
+                        path: format!("{}/{}", library.name, cell.name),
+                        id: cell.id,
+                    });
+                }
+                for view in cell.views.values() {
+                    if view.id == id {
+                        return Some(Selection {
+                            kind: SelectionKind::View,
+                            name: view.name.clone(),
+                            path: format!("{}/{}/{}", library.name, cell.name, view.name),
+                            id: view.id,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Copies library `source` to `new_name` via the Hierarchy
+    /// manager controls. See [`Workbench::commit_manager_inner`]
+    /// for the commit, refresh, and error-slot semantics.
+    pub fn manager_copy_library(&mut self, source: &str, new_name: &str) {
+        let operation = ManagerOperation::CopyLibrary {
+            source: source.to_string(),
+            new_name: new_name.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Renames library `old_name` to `new_name` via the Hierarchy
+    /// manager controls; a selection inside the library follows to
+    /// the new path. See [`Workbench::commit_manager_inner`].
+    pub fn manager_rename_library(&mut self, old_name: &str, new_name: &str) {
+        let operation = ManagerOperation::RenameLibrary {
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Deletes library `name` via the Hierarchy manager controls.
+    ///
+    /// Without `cascade`, a non-empty library is refused before
+    /// anything is written: the named `cannot delete library
+    /// '<name>': <k> cells (use cascade)` error (the S0 wording) is
+    /// recorded and the inline cascade confirmation is armed for
+    /// [`Workbench::manager_confirm_delete`]. An empty library
+    /// deletes directly. With `cascade` the library, its cells, and
+    /// their view links/technology assignments go through
+    /// `commit_manager_operation` (which keeps both registries in
+    /// step).
+    pub fn manager_delete_library(&mut self, name: &str, cascade: bool) {
+        let outcome = self.delete_library_inner(name, cascade);
+        self.record_manager_outcome(outcome);
+    }
+
+    fn delete_library_inner(&mut self, name: &str, cascade: bool) -> Result<(), String> {
+        if !cascade {
+            let snapshot = self
+                .snapshot
+                .clone()
+                .ok_or_else(|| "no project is open".to_string())?;
+            let library = snapshot
+                .libraries
+                .get(name)
+                .ok_or_else(|| format!("library '{name}' does not exist"))?;
+            if !library.cells.is_empty() {
+                self.manager_delete_confirm = Some(ManagerDeleteTarget::Library(name.to_string()));
+                return Err(format!(
+                    "cannot delete library '{name}': {} cells (use cascade)",
+                    library.cells.len()
+                ));
+            }
+        }
+        let operation = ManagerOperation::DeleteLibrary {
+            name: name.to_string(),
+            cascade,
+        };
+        self.commit_manager_inner(&operation)
+    }
+
+    /// Copies cell `source_cell` of `source_library` to `dest_cell`
+    /// in `dest_library` (the same library when the caller passes
+    /// it) via the Hierarchy manager controls. See
+    /// [`Workbench::commit_manager_inner`].
+    pub fn manager_copy_cell(
+        &mut self,
+        source_library: &str,
+        source_cell: &str,
+        dest_library: &str,
+        dest_cell: &str,
+    ) {
+        let operation = ManagerOperation::CopyCell {
+            source_library: source_library.to_string(),
+            source_cell: source_cell.to_string(),
+            dest_library: dest_library.to_string(),
+            dest_cell: dest_cell.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Renames cell `old_name` in `library` to `new_name` via the
+    /// Hierarchy manager controls; a selection of the cell (or a
+    /// view under it) follows to the new path. See
+    /// [`Workbench::commit_manager_inner`].
+    pub fn manager_rename_cell(&mut self, library: &str, old_name: &str, new_name: &str) {
+        let operation = ManagerOperation::RenameCell {
+            library: library.to_string(),
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Deletes cell `cell_name` in `library` via the Hierarchy
+    /// manager controls: the cell analogue of
+    /// [`Workbench::manager_delete_library`] (views require the
+    /// inline cascade confirmation).
+    pub fn manager_delete_cell(&mut self, library: &str, cell_name: &str, cascade: bool) {
+        let outcome = self.delete_cell_inner(library, cell_name, cascade);
+        self.record_manager_outcome(outcome);
+    }
+
+    fn delete_cell_inner(
+        &mut self,
+        library: &str,
+        cell_name: &str,
+        cascade: bool,
+    ) -> Result<(), String> {
+        if !cascade {
+            let snapshot = self
+                .snapshot
+                .clone()
+                .ok_or_else(|| "no project is open".to_string())?;
+            let library_row = snapshot
+                .libraries
+                .get(library)
+                .ok_or_else(|| format!("library '{library}' does not exist"))?;
+            let cell = library_row
+                .cells
+                .get(cell_name)
+                .ok_or_else(|| format!("cell '{library}/{cell_name}' does not exist"))?;
+            if !cell.views.is_empty() {
+                self.manager_delete_confirm = Some(ManagerDeleteTarget::Cell(
+                    library.to_string(),
+                    cell_name.to_string(),
+                ));
+                return Err(format!(
+                    "cannot delete cell '{library}/{cell_name}': {} views (use cascade)",
+                    cell.views.len()
+                ));
+            }
+        }
+        let operation = ManagerOperation::DeleteCell {
+            library: library.to_string(),
+            cell_name: cell_name.to_string(),
+            cascade,
+        };
+        self.commit_manager_inner(&operation)
+    }
+
+    /// Creates the empty cell `name` in `library` via the Hierarchy
+    /// "New cell" control, and selects it.
+    ///
+    /// There is no `ManagerOperation` variant for adding a cell, so
+    /// this rides the same revision-checked
+    /// [`TransactionalProjectService::commit`] bus with an
+    /// [`AddCell`] command (the CLI/MCP `project add-cell` shape):
+    /// a brand-new cell has no view links or technology assignment,
+    /// so no registry fix-up applies. The stale-revision guard,
+    /// snapshot replacement, registry refresh, and error-slot
+    /// semantics are exactly [`Workbench::commit_manager_inner`]'s.
+    pub fn manager_new_cell(&mut self, library: &str, name: &str) {
+        let outcome = self.new_cell_inner(library, name);
+        self.record_manager_outcome(outcome);
+    }
+
+    fn new_cell_inner(&mut self, library: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("enter a cell name for the new cell".to_string());
+        }
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let fresh = self.manager_fresh_snapshot(&root)?;
+        let mut service =
+            TransactionalProjectService::open(&root).map_err(|error| error.to_string())?;
+        let request_id = format!(
+            "ui-{}-{}",
+            std::process::id(),
+            fresh.revision.to_unsigned_string()
+        );
+        let commands: Vec<Box<dyn icstudio_command::ProjectCommand>> = vec![Box::new(AddCell {
+            library: library.to_string(),
+            name: name.to_string(),
+        })];
+        match service.commit(
+            fresh.revision,
+            &request_id,
+            "ui",
+            &commands,
+            icstudio_command::CommitFailpoint::None,
+        ) {
+            Ok(_) => {
+                self.snapshot = Some(service.snapshot());
+                self.manager_delete_confirm = None;
+                self.refresh_view_links();
+                self.refresh_library_technologies();
+                if let Some(snapshot) = self.snapshot.clone() {
+                    let path = format!("{library}/{name}");
+                    self.selection =
+                        Self::selection_in_snapshot(&snapshot, SelectionKind::Cell, &path);
+                }
+                Ok(())
+            }
+            Err(error) => Err(match error.conflict_diff() {
+                Some(diff) => {
+                    let text = diff.to_text();
+                    if text.is_empty() {
+                        error.to_string()
+                    } else {
+                        text
+                    }
+                }
+                None => error.to_string(),
+            }),
+        }
+    }
+
+    /// Confirms the armed Hierarchy-manager cascade delete (the
+    /// inline "Delete anyway" button): commits the armed target
+    /// with `cascade: true`. With nothing armed this is the named
+    /// error `no delete is awaiting confirmation`.
+    pub fn manager_confirm_delete(&mut self) {
+        let outcome = match self.manager_delete_confirm.clone() {
+            Some(ManagerDeleteTarget::Library(name)) => self.delete_library_inner(&name, true),
+            Some(ManagerDeleteTarget::Cell(library, cell)) => {
+                self.delete_cell_inner(&library, &cell, true)
+            }
+            None => Err("no delete is awaiting confirmation".to_string()),
+        };
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Cancels the armed Hierarchy-manager cascade delete (the
+    /// inline Cancel button), leaving the target untouched.
+    pub fn manager_cancel_delete(&mut self) {
+        self.manager_delete_confirm = None;
+    }
+
+    /// Toggles the currently shown stored technology's assignment
+    /// to library `library` in the per-library registry
+    /// (`library-technology.json`), through a fresh
+    /// [`LibraryTechnologies::load`] / `set`/`clear` /
+    /// [`LibraryTechnologies::save`] round-trip on disk; the cached
+    /// registry is replaced with the saved one.
+    ///
+    /// The attached name is the selection
+    /// [`Workbench::show_technology`] remembered (as the workspace
+    /// Attach trusts its selection): a technology deleted from the
+    /// store since it was shown is still recordable here -- the
+    /// registry then names a missing technology and the panel label
+    /// renders it `(missing)`, mirroring the workspace toggle's
+    /// stance. Toggling the shown name when it is already the
+    /// library's assignment clears the assignment; any other shown
+    /// name replaces it. With no technology shown this is the named
+    /// error `no technology is selected to attach to library
+    /// '<library>'`; an unknown library is `library '<name>' does
+    /// not exist`. Success returns `attached technology '<shown>'
+    /// to library '<library>'` (or the `detached …` wording) and
+    /// clears the shared Hierarchy error slots; failure records
+    /// its message there and writes nothing (see
+    /// [`Workbench::link_current_design`] for the slot precedent).
+    pub fn toggle_library_technology(&mut self, library: &str) -> Result<String, String> {
+        let outcome = self.toggle_library_technology_inner(library);
+        match &outcome {
+            Ok(_) => {
+                self.view_link_error = None;
+                self.last_error = None;
+            }
+            Err(message) => {
+                self.view_link_error = Some(message.clone());
+                self.last_error = Some(message.clone());
+            }
+        }
+        outcome
+    }
+
+    fn toggle_library_technology_inner(&mut self, library: &str) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        if let Some(snapshot) = &self.snapshot
+            && !snapshot.libraries.contains_key(library)
+        {
+            return Err(format!("library '{library}' does not exist"));
+        }
+        let shown = self
+            .technology_selected
+            .clone()
+            .ok_or_else(|| format!("no technology is selected to attach to library '{library}'"))?;
+        let mut registry = LibraryTechnologies::load(&root).map_err(|error| error.to_string())?;
+        if registry.get(library) == Some(shown.as_str()) {
+            registry.clear(library).map_err(|error| error.to_string())?;
+            LibraryTechnologies::save(&root, &registry).map_err(|error| error.to_string())?;
+            self.library_technologies = registry;
+            Ok(format!(
+                "detached technology '{shown}' from library '{library}'"
+            ))
+        } else {
+            registry
+                .set(library, &shown)
+                .map_err(|error| error.to_string())?;
+            LibraryTechnologies::save(&root, &registry).map_err(|error| error.to_string())?;
+            self.library_technologies = registry;
+            Ok(format!(
+                "attached technology '{shown}' to library '{library}'"
+            ))
         }
     }
 
@@ -9058,7 +9698,9 @@ impl Workbench {
             can_undo,
             can_redo,
             hidden_layers: BTreeSet::new(),
-            active_layer: None,
+            // The session-remembered LSW active pair (restored at
+            // session load, or None when none was ever picked).
+            active_layer: self.lsw_active_layer,
             draw_tool: DrawTool::Rectangle,
             draw_drag: None,
             draw_points: Vec::new(),
@@ -19524,6 +20166,7 @@ impl Workbench {
                 let attached_technology = file.attached_technology;
                 let waveform_expressions = file.waveform_expressions;
                 let waveform_family_runs = file.waveform_family_runs;
+                let lsw_active_layer = file.lsw_active_layer;
                 self.workspace = file.current;
                 self.saved_workspaces = file.saved;
                 self.workspace_error = None;
@@ -19531,12 +20174,14 @@ impl Workbench {
                 self.restore_router_options(router_options);
                 self.restore_attached_technology(attached_technology);
                 self.restore_waveform_session(waveform_expressions, waveform_family_runs);
+                self.restore_lsw_active_layer(lsw_active_layer);
             }
             Ok(None) => {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
                 self.restore_attached_technology(None);
                 self.restore_waveform_session(Vec::new(), Vec::new());
+                self.restore_lsw_active_layer(None);
             }
             Err(error) => {
                 self.workspace = Workspace::default_layout();
@@ -19545,6 +20190,7 @@ impl Workbench {
                 self.restore_router_options(None);
                 self.restore_attached_technology(None);
                 self.restore_waveform_session(Vec::new(), Vec::new());
+                self.restore_lsw_active_layer(None);
             }
         }
     }
@@ -19587,6 +20233,53 @@ impl Workbench {
     fn restore_attached_technology(&mut self, remembered: Option<String>) {
         self.technology_attached = remembered.filter(|name| !name.trim().is_empty());
         self.refresh_attached_lef_layer_names();
+    }
+
+    /// Restores the LSW active layer/datatype pair remembered in
+    /// the workspace file: the pair becomes
+    /// [`Workbench::lsw_active_layer`] verbatim (the file parser
+    /// already bounds the numbers to the `u16` range) and, when a
+    /// layout canvas is already open, its `active_layer` too. With
+    /// no canvas open the pair waits in session state and the next
+    /// installed layout starts with it picked (see
+    /// [`Workbench::install_layout`]). Absent/null remembered values
+    /// restore `None` exactly like the routing-options restore.
+    fn restore_lsw_active_layer(&mut self, remembered: Option<StoredLswActiveLayer>) {
+        self.lsw_active_layer = remembered.and_then(|pair| {
+            Some((
+                u16::try_from(pair.layer).ok()?,
+                u16::try_from(pair.datatype).ok()?,
+            ))
+        });
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.active_layer = self.lsw_active_layer;
+        }
+    }
+
+    /// Sets the LSW active (picked) layer/datatype pair: the open
+    /// layout canvas's `active_layer` and the session mirror
+    /// [`Workbench::lsw_active_layer`] move together, and the pair
+    /// is persisted through the workspace save flow
+    /// (`lswActiveLayer`) so the next open restores it. This is the
+    /// one change site behind the LSW row click.
+    pub fn set_lsw_active_layer(&mut self, pair: Option<(u16, u16)>) {
+        self.lsw_active_layer = pair;
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.active_layer = pair;
+        }
+        self.persist_workspace();
+    }
+
+    /// The LSW active pair to persist: the open canvas's picked
+    /// layer when one is open, else the session mirror (a canvas
+    /// picks through [`Workbench::set_lsw_active_layer`], so the
+    /// two agree; the mirror additionally survives having no
+    /// layout open).
+    fn lsw_active_pair(&self) -> Option<(u16, u16)> {
+        self.layout
+            .as_ref()
+            .and_then(|canvas| canvas.active_layer)
+            .or(self.lsw_active_layer)
     }
 
     /// The expression stack to persist and to recompute statistics
@@ -19764,9 +20457,9 @@ impl Workbench {
     }
 
     /// Restores only the remembered display path, routing options,
-    /// attached technology, and waveform session lists from the
-    /// workspace file, without touching the panel layout (which
-    /// `restore_workspace` owns).
+    /// attached technology, waveform session lists, and LSW active
+    /// layer from the workspace file, without touching the panel
+    /// layout (which `restore_workspace` owns).
     ///
     /// `Workbench::new` calls this so every entry point (`open_layout`,
     /// `open_schematic`, `open_project`) reopens with the remembered
@@ -19786,16 +20479,19 @@ impl Workbench {
                 let attached_technology = file.attached_technology;
                 let waveform_expressions = file.waveform_expressions;
                 let waveform_family_runs = file.waveform_family_runs;
+                let lsw_active_layer = file.lsw_active_layer;
                 self.restore_display_resources(display_resources_path);
                 self.restore_router_options(router_options);
                 self.restore_attached_technology(attached_technology);
                 self.restore_waveform_session(waveform_expressions, waveform_family_runs);
+                self.restore_lsw_active_layer(lsw_active_layer);
             }
             Ok(None) => {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
                 self.restore_attached_technology(None);
                 self.restore_waveform_session(Vec::new(), Vec::new());
+                self.restore_lsw_active_layer(None);
             }
             Err(_) => {}
         }
@@ -19832,6 +20528,10 @@ impl Workbench {
                 self.restore_workspace(root);
                 self.refresh_stored();
                 self.refresh_view_links();
+                self.refresh_library_technologies();
+                // An armed cascade confirmation belongs to the
+                // previous project's tree.
+                self.manager_delete_confirm = None;
                 // Keep a display restore failure surfaced, as in install_layout.
                 self.last_error = self.display_error.clone();
                 if let Some(state) = self.project_path.clone() {
@@ -19881,6 +20581,12 @@ impl Workbench {
             attached_technology: self.technology_attached.clone(),
             waveform_expressions: self.waveform_expression_stack(),
             waveform_family_runs: self.waveform_family_run_ids(),
+            lsw_active_layer: self.lsw_active_pair().map(|(layer, datatype)| {
+                StoredLswActiveLayer {
+                    layer: u64::from(layer),
+                    datatype: u64::from(datatype),
+                }
+            }),
         }
     }
 
@@ -19945,6 +20651,17 @@ impl Workbench {
     fn ensure_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_name.is_none() {
             self.workspace_name = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Creates the Hierarchy manager name and destination-library
+    /// inputs on first render.
+    fn ensure_manager_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manager_name_input.is_none() {
+            self.manager_name_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.manager_dest_library_input.is_none() {
+            self.manager_dest_library_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
     }
 
@@ -23221,6 +23938,7 @@ impl Render for Workbench {
         self.ensure_layout_form(window, cx);
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
+        self.ensure_manager_inputs(window, cx);
         self.ensure_project_path(window, cx);
         self.ensure_layout_create_name(window, cx);
         self.ensure_schematic_create_name(window, cx);
@@ -24625,6 +25343,20 @@ struct HierarchyPanels<'a> {
     stored: &'a StoredDesigns,
     view_links: &'a ViewLinks,
     view_link_error: Option<&'a str>,
+    /// Per-library technology assignments for the `tech:` labels
+    /// under selected library rows.
+    library_technologies: &'a LibraryTechnologies,
+    /// Name entry of the manager controls under a selected
+    /// library/cell row.
+    manager_name: Option<&'a Entity<InputState>>,
+    /// Destination-library entry of the cell manager controls.
+    manager_dest_library: Option<&'a Entity<InputState>>,
+    /// Armed cascade-delete confirmation, if any, rendered inline
+    /// under its target row.
+    manager_delete_confirm: Option<&'a ManagerDeleteTarget>,
+    /// Stored technology most recently shown (the library-tech
+    /// toggle attaches/detaches this name).
+    technology_selected: Option<&'a str>,
     current_design: Option<&'a (LinkKind, String)>,
     project_path: Option<&'a Entity<InputState>>,
     /// New-layout name entry of the Stored designs section.
@@ -24672,6 +25404,11 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         stored,
         view_links,
         view_link_error,
+        library_technologies,
+        manager_name,
+        manager_dest_library,
+        manager_delete_confirm,
+        technology_selected,
         current_design,
         project_path,
         layout_create_name,
@@ -24734,6 +25471,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
             };
 
             for library in snapshot.libraries.values() {
+                let library_selected = is_selected(SelectionKind::Library, library.id);
                 content = content.child(hierarchy_row(
                     cx,
                     Selection {
@@ -24744,9 +25482,28 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                     },
                     library.name.clone(),
                     0,
-                    is_selected(SelectionKind::Library, library.id),
+                    library_selected,
                 ));
+                if library_selected {
+                    content = content.child(library_technology_controls(
+                        cx,
+                        &library.name,
+                        library_technologies,
+                        &stored.technologies,
+                        technology_selected,
+                    ));
+                    let armed = manager_delete_confirm.is_some_and(|target| {
+                        *target == ManagerDeleteTarget::Library(library.name.clone())
+                    });
+                    content = content.child(manager_library_controls(
+                        cx,
+                        &library.name,
+                        manager_name,
+                        armed,
+                    ));
+                }
                 for cell in library.cells.values() {
+                    let cell_selected = is_selected(SelectionKind::Cell, cell.id);
                     content = content.child(hierarchy_row(
                         cx,
                         Selection {
@@ -24757,8 +25514,25 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                         },
                         format!("{}/{}", library.name, cell.name),
                         1,
-                        is_selected(SelectionKind::Cell, cell.id),
+                        cell_selected,
                     ));
+                    if cell_selected {
+                        let armed = manager_delete_confirm.is_some_and(|target| {
+                            *target
+                                == ManagerDeleteTarget::Cell(
+                                    library.name.clone(),
+                                    cell.name.clone(),
+                                )
+                        });
+                        content = content.child(manager_cell_controls(
+                            cx,
+                            &library.name,
+                            &cell.name,
+                            manager_name,
+                            manager_dest_library,
+                            armed,
+                        ));
+                    }
                     for view in cell.views.values() {
                         let view_selected = is_selected(SelectionKind::View, view.id);
                         content = content.child(hierarchy_row(
@@ -28049,6 +28823,383 @@ fn link_current_controls(
         )
 }
 
+/// `tech:` label text for one library: `tech: <name>` while the
+/// assigned technology is in the current store listing,
+/// `tech: <name> (missing)` once it no longer is (deleted
+/// externally -- the assignment is kept, never auto-detached), and
+/// `tech: none` with no assignment.
+fn library_technology_label(
+    library: &str,
+    registry: &LibraryTechnologies,
+    technologies: &[String],
+) -> String {
+    match registry.get(library) {
+        Some(name) if technologies.iter().any(|listed| listed == name) => {
+            format!("tech: {name}")
+        }
+        Some(name) => format!("tech: {name} (missing)"),
+        None => "tech: none".to_string(),
+    }
+}
+
+/// Per-library technology attach toggle under a selected library
+/// row: the `tech:` label plus a button that attaches the
+/// currently shown stored technology to this library (or detaches
+/// it when that same technology is already assigned), through
+/// [`Workbench::toggle_library_technology`]. A shown technology
+/// since deleted from the store is still recordable and renders
+/// `(missing)`.
+fn library_technology_controls(
+    cx: &mut Context<Workbench>,
+    library: &str,
+    registry: &LibraryTechnologies,
+    technologies: &[String],
+    technology_selected: Option<&str>,
+) -> impl IntoElement {
+    let assigned = registry.get(library).map(str::to_string);
+    let attached = technology_selected.is_some() && assigned.as_deref() == technology_selected;
+    let toggle_library = library.to_string();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .pl(gpui_kit::px(space.xs + space.lg))
+        .pr(gpui_kit::px(space.xs))
+        .child(
+            Label::new(library_technology_label(library, registry, technologies))
+                .id(format!("hierarchy-library-tech-{library}"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Button::new("hierarchy-manager-library-tech-toggle")
+                .label(if attached {
+                    "Detach tech"
+                } else {
+                    "Attach tech"
+                })
+                .compact()
+                .tooltip("Attach the shown stored technology to this library, or detach it")
+                .accessibility_label(format!(
+                    "{} shown technology {} library {library}",
+                    if attached { "Detach" } else { "Attach" },
+                    if attached { "from" } else { "to" }
+                ))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let _ = this.toggle_library_technology(&toggle_library);
+                        cx.notify();
+                    },
+                )),
+        )
+}
+
+/// Current trimmed text of a manager-control input (empty when the
+/// input has not been created yet).
+fn manager_input_value(state: Option<Entity<InputState>>, cx: &Context<Workbench>) -> String {
+    state
+        .map(|state| state.read(cx).value().trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Inline cascade-confirmation row under a manager target whose
+/// unconfirmed delete was refused: names the target and offers
+/// Delete anyway / Cancel (the `pending_merge` precedent, no
+/// modal). Rendered only while that delete is armed.
+fn manager_delete_confirm_controls(
+    cx: &mut Context<Workbench>,
+    target_path: &str,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .child(
+            Label::new(format!("delete '{target_path}' and everything under it?"))
+                .id("hierarchy-manager-delete-confirm-label")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.warning)),
+        )
+        .child(
+            Button::new("hierarchy-manager-delete-confirm")
+                .label("Delete anyway")
+                .compact()
+                .tooltip("Delete with cascade, contents included")
+                .accessibility_label(format!("Delete {target_path} with cascade"))
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.manager_confirm_delete();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-delete-cancel")
+                .label("Cancel")
+                .compact()
+                .tooltip("Keep the library/cell")
+                .accessibility_label("Cancel delete")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.manager_cancel_delete();
+                        cx.notify();
+                    },
+                )),
+        )
+}
+
+/// Hierarchy manager controls under a selected library row: the
+/// shared name entry plus New cell / Copy / Rename / Delete for
+/// the library (New cell creates the named empty cell in it).
+/// Every button commits through `TransactionalProjectService` at
+/// click time (see [`Workbench::manager_copy_library`] and
+/// siblings); the typed name is read fresh from the entry.
+fn manager_library_controls(
+    cx: &mut Context<Workbench>,
+    library: &str,
+    name_input: Option<&Entity<InputState>>,
+    delete_armed: bool,
+) -> impl IntoElement {
+    let new_cell_library = library.to_string();
+    let copy_library = library.to_string();
+    let rename_library = library.to_string();
+    let delete_library = library.to_string();
+    let name_state_for_new = name_input.cloned();
+    let name_state_for_copy = name_input.cloned();
+    let name_state_for_rename = name_input.cloned();
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .pl(gpui_kit::px(space.xs + space.lg))
+        .pr(gpui_kit::px(space.xs));
+    if let Some(state) = name_input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("hierarchy-manager-name-input")
+                    .aria_label("manager new name"),
+            ),
+        );
+    }
+    let buttons = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .child(
+            Button::new("hierarchy-manager-new-cell")
+                .label("New cell")
+                .compact()
+                .tooltip(format!("Create a new cell in library '{library}'"))
+                .accessibility_label(format!("New cell in library {library}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_new.clone(), cx);
+                        this.manager_new_cell(&new_cell_library, &name);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-copy-library")
+                .label("Copy")
+                .compact()
+                .tooltip(format!("Copy library '{library}' to the typed name"))
+                .accessibility_label(format!("Copy library {library}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_copy.clone(), cx);
+                        this.manager_copy_library(&copy_library, &name);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-rename-library")
+                .label("Rename")
+                .compact()
+                .tooltip(format!("Rename library '{library}' to the typed name"))
+                .accessibility_label(format!("Rename library {library}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_rename.clone(), cx);
+                        this.manager_rename_library(&rename_library, &name);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-delete-library")
+                .label("Delete")
+                .compact()
+                .tooltip(format!("Delete library '{library}'"))
+                .accessibility_label(format!("Delete library {library}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.manager_delete_library(&delete_library, false);
+                        cx.notify();
+                    },
+                )),
+        );
+    let mut controls = controls.child(buttons);
+    if delete_armed {
+        controls = controls.child(manager_delete_confirm_controls(cx, library));
+    }
+    controls
+}
+
+/// Hierarchy manager controls under a selected cell row: the
+/// shared name entry, the destination-library entry for Copy
+/// (blank: this cell's library), and Copy / Rename / Delete for
+/// the cell. Every button commits through
+/// `TransactionalProjectService` at click time (see
+/// [`Workbench::manager_copy_cell`] and siblings).
+fn manager_cell_controls(
+    cx: &mut Context<Workbench>,
+    library: &str,
+    cell: &str,
+    name_input: Option<&Entity<InputState>>,
+    dest_library_input: Option<&Entity<InputState>>,
+    delete_armed: bool,
+) -> impl IntoElement {
+    let copy_source_library = library.to_string();
+    let copy_source_cell = cell.to_string();
+    let rename_library = library.to_string();
+    let rename_cell = cell.to_string();
+    let delete_library = library.to_string();
+    let delete_cell = cell.to_string();
+    let name_state_for_copy = name_input.cloned();
+    let dest_state_for_copy = dest_library_input.cloned();
+    let name_state_for_rename = name_input.cloned();
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .pl(gpui_kit::px(space.xs + 2.0 * space.lg))
+        .pr(gpui_kit::px(space.xs));
+    if let Some(state) = name_input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("hierarchy-manager-name-input")
+                    .aria_label("manager new name"),
+            ),
+        );
+    }
+    if let Some(state) = dest_library_input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("hierarchy-manager-dest-library-input")
+                    .aria_label("destination library (blank: same library)"),
+            ),
+        );
+    }
+    let buttons = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .child(
+            Button::new("hierarchy-manager-copy-cell")
+                .label("Copy")
+                .compact()
+                .tooltip(format!(
+                    "Copy cell '{library}/{cell}' to the typed name/library"
+                ))
+                .accessibility_label(format!("Copy cell {library}/{cell}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_copy.clone(), cx);
+                        let dest = manager_input_value(dest_state_for_copy.clone(), cx);
+                        let dest_library = if dest.is_empty() {
+                            &copy_source_library
+                        } else {
+                            &dest
+                        };
+                        this.manager_copy_cell(
+                            &copy_source_library,
+                            &copy_source_cell,
+                            dest_library,
+                            &name,
+                        );
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-rename-cell")
+                .label("Rename")
+                .compact()
+                .tooltip(format!("Rename cell '{library}/{cell}' to the typed name"))
+                .accessibility_label(format!("Rename cell {library}/{cell}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_rename.clone(), cx);
+                        this.manager_rename_cell(&rename_library, &rename_cell, &name);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-delete-cell")
+                .label("Delete")
+                .compact()
+                .tooltip(format!("Delete cell '{library}/{cell}'"))
+                .accessibility_label(format!("Delete cell {library}/{cell}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.manager_delete_cell(&delete_library, &delete_cell, false);
+                        cx.notify();
+                    },
+                )),
+        );
+    let mut controls = controls.child(buttons);
+    if delete_armed {
+        controls = controls.child(manager_delete_confirm_controls(
+            cx,
+            &format!("{library}/{cell}"),
+        ));
+    }
+    controls
+}
+
 /// One stored design file row; clicking opens it on the matching canvas.
 fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl IntoElement {
     let name_owned = name.to_string();
@@ -30340,6 +31491,11 @@ fn dock_content(
                         stored: &workbench.stored,
                         view_links: &workbench.view_links,
                         view_link_error: workbench.view_link_error.as_deref(),
+                        library_technologies: &workbench.library_technologies,
+                        manager_name: workbench.manager_name_input.as_ref(),
+                        manager_dest_library: workbench.manager_dest_library_input.as_ref(),
+                        manager_delete_confirm: workbench.manager_delete_confirm.as_ref(),
+                        technology_selected: workbench.technology_selected.as_deref(),
                         current_design: current_design.as_ref(),
                         project_path: workbench.project_path.as_ref(),
                         layout_create_name: workbench.layout_create_name.as_ref(),
@@ -31006,9 +32162,10 @@ fn layout_tree(
                           _: &ClickEvent,
                           _: &mut Window,
                           cx: &mut Context<Workbench>| {
-                        if let Some(canvas) = this.layout.as_mut() {
-                            canvas.active_layer = Some(key);
-                        }
+                        // Picking a layer moves the session mirror
+                        // with the canvas and persists the pair
+                        // (`lswActiveLayer`) for the next open.
+                        this.set_lsw_active_layer(Some(key));
                         cx.notify();
                     },
                 ))
@@ -70307,6 +71464,456 @@ END LIBRARY
             workbench.view_link_error
         );
         assert!(!icstudio_project::ViewLinks::file_path(root.path()).exists());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_rename_library_rekeys_links_and_follows_selection(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        // The taller window: the manager controls under the
+        // selected library row sit below the stored-designs section
+        // (see `open_tall_workbench`).
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-library-analog", cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-manager-rename-library").visible());
+            assert!(window.find("hierarchy-manager-new-cell").visible());
+
+            type_into(window, cx, "hierarchy-manager-name-input", "analog2");
+            window.click("hierarchy-manager-rename-library", cx);
+            window.render_frame(cx);
+
+            // The tree shows the new name and the selection followed.
+            let renamed = window.find("hierarchy-library-analog2-label");
+            assert!(renamed.visible());
+            assert_eq!(renamed.value(), Some("analog2"));
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            let selected = content.read(cx).selection.clone();
+            assert_eq!(selected.map(|s| s.path), Some("analog2".to_string()));
+        })
+        .unwrap();
+
+        // View links were rekeyed on disk by the manager commit.
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert_eq!(
+            loaded
+                .get("analog2", "inverter", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        assert!(loaded.get("analog", "inverter", "schematic").is_none());
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("reopen snapshot");
+        assert!(snapshot.libraries.contains_key("analog2"));
+        assert!(!snapshot.libraries.contains_key("analog"));
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_delete_library_requires_cascade_confirmation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-library-analog", cx);
+            window.render_frame(cx);
+
+            // Unconfirmed delete of a non-empty library: the named
+            // refusal, the inline confirm row, and nothing deleted.
+            window.click("hierarchy-manager-delete-library", cx);
+            window.render_frame(cx);
+            {
+                let state = content.read(cx);
+                assert_eq!(
+                    state.view_link_error.as_deref(),
+                    Some("cannot delete library 'analog': 2 cells (use cascade)"),
+                    "delete click state: confirm={:?}",
+                    state.manager_delete_confirm
+                );
+                assert!(state.manager_delete_confirm.is_some());
+            }
+            let error = window
+                .find("hierarchy-view-links-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("cannot delete library 'analog': 2 cells (use cascade)"),
+                "{error}"
+            );
+            let confirm = window.find("hierarchy-manager-delete-confirm-label");
+            assert!(confirm.visible());
+            assert_eq!(
+                confirm.value(),
+                Some("delete 'analog' and everything under it?")
+            );
+            assert!(window.find("hierarchy-library-analog-label").visible());
+            assert!(
+                icstudio_project::ProjectStore::open_snapshot(root.path())
+                    .expect("snapshot after refusal")
+                    .libraries
+                    .contains_key("analog")
+            );
+
+            // Confirming cascade deletes the library and its links.
+            window.click("hierarchy-manager-delete-confirm", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("hierarchy-library-analog-label").is_none());
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            assert!(content.read(cx).selection.is_none());
+        })
+        .unwrap();
+
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("snapshot");
+        assert!(!snapshot.libraries.contains_key("analog"));
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn hierarchy_manager_stale_revision_shows_conflict_and_writes_nothing() {
+        let root = view_link_root();
+        write_view_link(root.path());
+        let project_file = root.path().join(".icstudio/project.icst");
+        let mut registry = icstudio_project::LibraryTechnologies::new();
+        registry
+            .set("analog", "tech1")
+            .expect("seed library technology");
+        icstudio_project::LibraryTechnologies::save(root.path(), &registry)
+            .expect("save library technology");
+
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+
+        // Mutate the project externally between open and commit:
+        // a fresh transactional writer adds a library (revision +1).
+        let current = icstudio_project::ProjectStore::open_snapshot(root.path())
+            .expect("snapshot before external commit");
+        let mut external = icstudio_command::TransactionalProjectService::open(root.path())
+            .expect("open external service");
+        let commands: Vec<Box<dyn icstudio_command::ProjectCommand>> =
+            vec![Box::new(icstudio_command::AddLibrary {
+                name: "otherlib".to_string(),
+            })];
+        external
+            .commit(
+                current.revision,
+                "external-writer",
+                "test",
+                &commands,
+                icstudio_command::CommitFailpoint::None,
+            )
+            .expect("external commit");
+        drop(external);
+
+        let project_after_external =
+            std::fs::read(&project_file).expect("project bytes after external commit");
+        let links_after_external =
+            std::fs::read(icstudio_project::ViewLinks::file_path(root.path()))
+                .expect("view-link bytes after external commit");
+        let technology_after_external = std::fs::read(
+            icstudio_project::LibraryTechnologies::file_path(root.path()),
+        )
+        .expect("library-technology bytes after external commit");
+
+        workbench.manager_rename_library("analog", "analog2");
+
+        // The conflict diff (cached vs fresh) is shown, naming the
+        // external addition, and nothing was written by the rename.
+        let error = workbench
+            .view_link_error
+            .as_deref()
+            .expect("conflict error recorded");
+        assert!(error.contains("library + otherlib"), "{error}");
+        assert_eq!(
+            workbench.last_error.as_deref(),
+            workbench.view_link_error.as_deref()
+        );
+        assert_eq!(
+            std::fs::read(&project_file).expect("project bytes after refused rename"),
+            project_after_external
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::ViewLinks::file_path(root.path()))
+                .expect("view-link bytes after refused rename"),
+            links_after_external
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::LibraryTechnologies::file_path(
+                root.path()
+            ))
+            .expect("library-technology bytes after refused rename"),
+            technology_after_external
+        );
+        // The display snapshot is untouched (still the revision the
+        // user opened; refreshed only at reopen).
+        assert_eq!(
+            workbench.snapshot.as_ref().expect("snapshot").revision,
+            current.revision
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_copy_cell_across_libraries_via_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-cell-analog/inverter", cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-manager-copy-cell").visible());
+
+            type_into(window, cx, "hierarchy-manager-name-input", "inv_copy");
+            type_into(
+                window,
+                cx,
+                "hierarchy-manager-dest-library-input",
+                "digital",
+            );
+            window.click("hierarchy-manager-copy-cell", cx);
+            window.render_frame(cx);
+
+            let copied = window.find("hierarchy-cell-digital/inv_copy-label");
+            assert!(copied.visible());
+            assert_eq!(copied.value(), Some("digital / inv_copy"));
+            // The selection stays on the source cell.
+            let selected = content.read(cx).selection.clone();
+            assert_eq!(
+                selected.map(|s| s.path),
+                Some("analog/inverter".to_string())
+            );
+        })
+        .unwrap();
+
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("snapshot");
+        let copied = snapshot
+            .libraries
+            .get("digital")
+            .expect("digital library")
+            .cells
+            .get("inv_copy")
+            .expect("copied cell");
+        assert!(copied.views.contains_key("schematic"));
+        assert!(copied.views.contains_key("symbol"));
+    }
+
+    #[test]
+    fn hierarchy_manager_new_cell_adds_and_selects_it() {
+        let root = view_link_root();
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+        let analog_id = workbench
+            .snapshot
+            .as_ref()
+            .expect("snapshot")
+            .libraries
+            .get("analog")
+            .expect("analog library")
+            .id;
+        workbench.selection = Some(Selection {
+            kind: SelectionKind::Library,
+            name: "analog".to_string(),
+            path: "analog".to_string(),
+            id: analog_id,
+        });
+
+        workbench.manager_new_cell("analog", "amp2");
+
+        assert_eq!(workbench.view_link_error, None);
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("snapshot");
+        assert!(
+            snapshot
+                .libraries
+                .get("analog")
+                .expect("analog library")
+                .cells
+                .contains_key("amp2")
+        );
+        assert_eq!(
+            workbench.selection.as_ref().map(|s| s.path.as_str()),
+            Some("analog/amp2")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_library_technology_toggle_round_trips_via_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        let library = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &library)
+            .expect("store fixture technology");
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-library-analog", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-library-tech-analog").value(),
+                Some("tech: none")
+            );
+
+            // Show tech1 (the shown selection the toggle attaches),
+            // then attach it to analog.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            window.click("hierarchy-manager-library-tech-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-library-tech-analog").value(),
+                Some("tech: tech1")
+            );
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+
+            // Toggle again: detach.
+            window.click("hierarchy-manager-library-tech-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-library-tech-analog").value(),
+                Some("tech: none")
+            );
+        })
+        .unwrap();
+
+        // The registry file on disk agrees after the round-trip.
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get("analog"), None);
+    }
+
+    #[test]
+    fn library_technology_toggle_records_deleted_since_shown_and_labels_missing() {
+        let root = view_link_root();
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+
+        // A technology shown and then deleted from the store since:
+        // the remembered selection still records (GUI stance), and
+        // the label renders it `(missing)`.
+        workbench.technology_selected = Some("ghost".to_string());
+        let confirmation = workbench
+            .toggle_library_technology("analog")
+            .expect("attach deleted-since-shown technology");
+        assert_eq!(
+            confirmation,
+            "attached technology 'ghost' to library 'analog'"
+        );
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get("analog"), Some("ghost"));
+        assert_eq!(
+            library_technology_label("analog", &registry, &["tech1".to_string()]),
+            "tech: ghost (missing)"
+        );
+        assert_eq!(
+            library_technology_label("analog", &registry, &["ghost".to_string()]),
+            "tech: ghost"
+        );
+        assert_eq!(
+            library_technology_label("analog", &icstudio_project::LibraryTechnologies::new(), &[]),
+            "tech: none"
+        );
+
+        let confirmation = workbench
+            .toggle_library_technology("analog")
+            .expect("detach ghost technology");
+        assert_eq!(
+            confirmation,
+            "detached technology 'ghost' from library 'analog'"
+        );
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get("analog"), None);
+
+        // No technology shown: the named error, nothing written.
+        workbench.technology_selected = None;
+        let error = workbench
+            .toggle_library_technology("analog")
+            .expect_err("toggle without a shown technology");
+        assert_eq!(
+            error,
+            "no technology is selected to attach to library 'analog'"
+        );
+        assert_eq!(
+            workbench.view_link_error.as_deref(),
+            Some("no technology is selected to attach to library 'analog'")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn lsw_active_layer_persists_and_restores_across_reopen(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_lef_lsw_layout();
+        let workbench = Workbench::open_layout(root.path(), "leflsw").expect("open layout");
+        // The taller window: the LSW layer rows sit below the
+        // stored-designs section in the Hierarchy panel's layout
+        // tree, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("layout-layer-68-20", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-active-layer").value(),
+                Some("active layer: 68/20")
+            );
+        })
+        .unwrap();
+
+        // The pair was written to the workspace session file in the
+        // exact `{layer, datatype}` number shape.
+        let text = std::fs::read_to_string(crate::workspace::workspace_path(root.path()))
+            .expect("workspace file after LSW pick");
+        assert!(
+            text.contains("\"lswActiveLayer\": {\"layer\": 68, \"datatype\": 20}"),
+            "{text}"
+        );
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(
+            saved.lsw_active_layer,
+            Some(StoredLswActiveLayer {
+                layer: 68,
+                datatype: 20
+            })
+        );
+
+        // A fresh workbench restores the pair into its canvas.
+        let reopened = Workbench::open_layout(root.path(), "leflsw").expect("reopen layout");
+        assert_eq!(reopened.lsw_active_layer, Some((68, 20)));
+        assert_eq!(
+            reopened
+                .layout
+                .as_ref()
+                .expect("layout canvas")
+                .active_layer,
+            Some((68, 20))
+        );
     }
 
     #[gpui_kit::test]

@@ -18,7 +18,7 @@ use icstudio_platform::json::{self, JsonValue};
 /// Schema version of the workspace file.
 ///
 /// Additive optional session fields (`displayResourcesPath`,
-/// `routerOptions`, `attachedTechnology`) do not bump this version:
+/// `routerOptions`, `attachedTechnology`, `lswActiveLayer`) do not bump this version:
 /// an absent or null field loads as `None`, and older readers ignore
 /// an unknown key, so the version only changes for a breaking shape
 /// change. The same applies
@@ -610,6 +610,57 @@ impl StoredRouterOptions {
     }
 }
 
+/// The LSW active (picked) layer/datatype pair remembered for the
+/// next open, as plain integers.
+///
+/// Session state only, like [`StoredRouterOptions`]: GUI viewer state
+/// held in the workspace session file only. It never enters the
+/// authoritative project model. The workbench restores the pair into
+/// its layout canvas on session load (and when a layout is next
+/// installed). CLI/MCP session readers read this exact
+/// `lswActiveLayer: {layer, datatype}` shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredLswActiveLayer {
+    /// Active layer number (a GDS layer, `0..=65535`).
+    pub layer: u64,
+    /// Active datatype number (`0..=65535`).
+    pub datatype: u64,
+}
+
+impl StoredLswActiveLayer {
+    /// Parses one `lswActiveLayer` object; a non-object value, or a
+    /// missing, mistyped, negative, or out-of-range `layer`/
+    /// `datatype`, is a parse error naming the field. This mirrors
+    /// the `routerOptions` discipline (a present-but-wrong-typed
+    /// field is a named parse error, never a silent fallback); only
+    /// an absent or null `lswActiveLayer` is the
+    /// backward-compatible `None` case.
+    fn from_json(value: &JsonValue) -> Result<StoredLswActiveLayer, WorkspaceError> {
+        if !matches!(value, JsonValue::Object(_)) {
+            return Err(error("lswActiveLayer is not an object"));
+        }
+        let layer = lsw_active_layer_u64(value, "layer")?;
+        let datatype = lsw_active_layer_u64(value, "datatype")?;
+        Ok(StoredLswActiveLayer { layer, datatype })
+    }
+}
+
+/// One layer/datatype field of an `lswActiveLayer` object.
+fn lsw_active_layer_u64(value: &JsonValue, key: &str) -> Result<u64, WorkspaceError> {
+    let field = value
+        .get(key)
+        .ok_or_else(|| error(format!("lswActiveLayer is missing {key}")))?;
+    field
+        .as_i64()
+        .and_then(|number| u64::try_from(number).ok())
+        .filter(|number| *number <= u64::from(u16::MAX))
+        .ok_or_else(|| {
+            error(format!(
+                "lswActiveLayer.{key} is not a non-negative integer in 0..=65535"
+            ))
+        })
+}
+
 /// One non-negative integer field of a `routerOptions` object.
 fn router_option_u64(value: &JsonValue, key: &str) -> Result<u64, WorkspaceError> {
     let field = value
@@ -753,6 +804,15 @@ pub struct WorkspaceFile {
     /// instead of failing the session load. Per-run visibility is
     /// not persisted: restored runs start visible.
     pub waveform_family_runs: Vec<String>,
+    /// LSW active layer/datatype pair remembered for the next open.
+    ///
+    /// Session state only, like `router_options`: written whenever
+    /// the LSW active pair changes in the workbench and restored at
+    /// session load. `None` (the field is absent or null in older
+    /// files, or no pair was ever picked) means the next open starts
+    /// with no active layer. CLI/MCP session readers read this exact
+    /// key/shape (`{"layer": <number>, "datatype": <number>}`).
+    pub lsw_active_layer: Option<StoredLswActiveLayer>,
 }
 
 impl Default for WorkspaceFile {
@@ -765,6 +825,7 @@ impl Default for WorkspaceFile {
             attached_technology: None,
             waveform_expressions: Vec::new(),
             waveform_family_runs: Vec::new(),
+            lsw_active_layer: None,
         }
     }
 }
@@ -836,6 +897,14 @@ impl WorkspaceFile {
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(out, "  \"waveformFamilyRuns\": [{waveform_family_runs}],");
+        let lsw_active_layer = match &self.lsw_active_layer {
+            Some(pair) => format!(
+                "{{\"layer\": {}, \"datatype\": {}}}",
+                pair.layer, pair.datatype
+            ),
+            None => "null".to_string(),
+        };
+        let _ = writeln!(out, "  \"lswActiveLayer\": {lsw_active_layer},");
         if self.saved.is_empty() {
             out.push_str("  \"saved\": {}\n");
         } else {
@@ -954,6 +1023,15 @@ impl WorkspaceFile {
                 return Err(error("waveformFamilyRuns is not an array"));
             }
         };
+        // Absent or null predates the LSW-active-layer session field
+        // (an additive field, so `SCHEMA_VERSION` is unchanged) and
+        // loads as "no active layer remembered"; a present
+        // non-object, or a malformed field, is a named parse error
+        // exactly like `routerOptions` above.
+        let lsw_active_layer = match value.get("lswActiveLayer") {
+            None | Some(JsonValue::Null) => None,
+            Some(other) => Some(StoredLswActiveLayer::from_json(other)?),
+        };
         Ok(WorkspaceFile {
             current,
             saved,
@@ -962,6 +1040,7 @@ impl WorkspaceFile {
             attached_technology,
             waveform_expressions,
             waveform_family_runs,
+            lsw_active_layer,
         })
     }
 }
@@ -1301,6 +1380,64 @@ mod tests {
     }
 
     #[test]
+    fn lsw_active_layer_absent_null_round_trip_and_malformed_are_rejected() {
+        // Files written before the LSW-active-layer session field
+        // existed carry no key at all; they load with no remembered
+        // pair, exactly like the absent `routerOptions` case. The
+        // key is still always emitted (null when unset), and no
+        // schemaVersion bump separates the shapes.
+        let default_text = WorkspaceFile::default().to_json();
+        assert!(
+            default_text.contains("\"lswActiveLayer\": null"),
+            "{default_text}"
+        );
+        let older = default_text.replace("  \"lswActiveLayer\": null,\n", "");
+        assert!(!older.contains("lswActiveLayer"), "{older}");
+        let parsed = WorkspaceFile::parse(&older).expect("older file parses");
+        assert_eq!(parsed.lsw_active_layer, None);
+
+        // A set pair round-trips in the exact
+        // `{layer, datatype}` number shape CLI/MCP readers consume.
+        let pair = StoredLswActiveLayer {
+            layer: 68,
+            datatype: 20,
+        };
+        let file = WorkspaceFile {
+            lsw_active_layer: Some(pair),
+            ..WorkspaceFile::default()
+        };
+        let text = file.to_json();
+        assert!(
+            text.contains("\"lswActiveLayer\": {\"layer\": 68, \"datatype\": 20}"),
+            "{text}"
+        );
+        assert_eq!(
+            WorkspaceFile::parse(&text)
+                .expect("round-trip")
+                .lsw_active_layer,
+            Some(pair)
+        );
+
+        // Malformed values follow the `routerOptions` discipline: a
+        // named parse error naming `lswActiveLayer`, never a
+        // silent fallback.
+        for malformed in [
+            text.replace(
+                "\"lswActiveLayer\": {\"layer\": 68, \"datatype\": 20}",
+                "\"lswActiveLayer\": 7",
+            ),
+            text.replace("\"layer\": 68", "\"layer\": \"68\""),
+            text.replace("\"layer\": 68", "\"layer\": -1"),
+            text.replace("\"layer\": 68, ", ""),
+            text.replace("\"datatype\": 20", "\"datatype\": 65536"),
+            text.replace("\"datatype\": 20", "\"datatype\": -2"),
+        ] {
+            let error = WorkspaceFile::parse(&malformed).unwrap_err();
+            assert!(error.0.contains("lswActiveLayer"), "{error} in {malformed}");
+        }
+    }
+
+    #[test]
     fn waveform_session_lists_absent_null_round_trip_and_malformed_are_rejected() {
         // Files written before the waveform session fields existed
         // carry no keys at all; they load as empty lists, exactly
@@ -1440,6 +1577,10 @@ mod tests {
                 expression: "a+b".to_string(),
             }],
             waveform_family_runs: vec!["run-a".to_string()],
+            lsw_active_layer: Some(StoredLswActiveLayer {
+                layer: 68,
+                datatype: 20,
+            }),
         };
         file.remember("review", Activity::Waveform.preset());
         save(&root, &file).expect("save");
