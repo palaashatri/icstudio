@@ -152,11 +152,28 @@
 //! [`LefLibrary::to_technology`] builds a local [`Technology`] view. The
 //! `icstudio-pdk` crate owns the canonical PDK `Technology` type, but it
 //! depends on this crate, so this crate cannot import it without a cycle;
-//! the local type mirrors its layer-purpose/GDS shape. Routing layers get
+//! the local type mirrors its layer-purpose/GDS shape, including the
+//! optional routing-attribute fields (`preferred_direction`,
+//! `width_um`, `spacing_um`, `pitch_um`) now present on both
+//! [`TechnologyLayer`] and `icstudio_pdk::Layer`. Routing layers get
 //! purpose `"drawing"` and cut layers `"cut"`; `MASTERSLICE` layers are
 //! excluded. Included layers are numbered in LEF file order: the first
 //! included layer gets `gds_layer = 1`, the next `2`, and so on, with
-//! `gds_datatype` equal to the zero-based position in that order.
+//! `gds_datatype` equal to the zero-based position in that order. Each
+//! included layer's routing attributes are copied from the parsed LEF
+//! layer exactly as retained by the parser — `DIRECTION` as written
+//! (including `ANY` or other tokens; only the router-direction helpers
+//! below map `HORIZONTAL`/`VERTICAL` and drop the rest), `WIDTH` and
+//! `SPACING` micrometres, and the first `PITCH` value in micrometres —
+//! with `None` wherever the source declared no such statement. This is
+//! preservation only: the canonical `icstudio-pdk` side gains the same
+//! fields (populated from this view by its `from_lef_technology`
+//! bridge), but nothing consumes them yet — the router still refines its
+//! stack by reading this [`LefLibrary`] directly through
+//! `preferred_directions_for_stack`/`widths_for_stack`/
+//! `clearances_for_stack` (via `TechnologyStore`-opened LEF), not through
+//! a canonical PDK `Technology`. Consuming the canonical fields in the
+//! router is a later slice.
 //!
 //! An attached technology can also refine an existing router stack without
 //! replacing it: [`LefLibrary::preferred_directions_for_stack`],
@@ -397,7 +414,18 @@ pub struct LefLibrary {
 }
 
 /// One layer of the local [`Technology`] view produced from a [`LefLibrary`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The optional routing attributes mirror the canonical
+/// `icstudio_pdk::Layer` fields of the same names and types: each is
+/// copied from the parsed LEF layer by [`LefLibrary::to_technology`], with
+/// `None` meaning the corresponding LEF statement was absent. Distances
+/// are micrometres as written in the LEF source (the LEF parser's units),
+/// not scaled to DBU; `pitch_um` is the first `PITCH` value only (extra
+/// `PITCH` tokens are skipped by the parser, as documented at the module
+/// level). `preferred_direction` is the `DIRECTION` token as written
+/// (for example `HORIZONTAL`, `ANY`, or any other token the source used),
+/// preserved verbatim rather than mapped to a router direction.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TechnologyLayer {
     pub name: String,
     /// `"drawing"` for routing layers, `"cut"` for cut layers.
@@ -405,7 +433,21 @@ pub struct TechnologyLayer {
     pub gds_layer: u16,
     pub gds_datatype: u16,
     pub layer_type: LefLayerType,
+    /// LEF `DIRECTION` value as written; `None` when absent.
+    pub preferred_direction: Option<String>,
+    /// LEF `WIDTH` minimum in micrometres; `None` when absent.
+    pub width_um: Option<f64>,
+    /// LEF `SPACING` minimum in micrometres; `None` when absent.
+    pub spacing_um: Option<f64>,
+    /// First LEF `PITCH` value in micrometres; `None` when absent.
+    pub pitch_um: Option<f64>,
 }
+
+// Manual `Eq` for the same reason as on the canonical `Layer`: the
+// micrometre fields are `f64`, and the LEF parser only admits finite
+// values, so equality over parsed layers is reflexive. Dropping `Eq`
+// would break `Eq` derives on containers embedding this view.
+impl Eq for TechnologyLayer {}
 
 /// Local technology view of a [`LefLibrary`]; see the module documentation
 /// for why this is not `icstudio_pdk::Technology`.
@@ -1389,7 +1431,11 @@ impl LefLibrary {
 
     /// Build the local [`Technology`] view: routing/cut layers only, in LEF
     /// file order, `gds_layer` starting at 1 and `gds_datatype` equal to the
-    /// zero-based position among included layers. A non-positive
+    /// zero-based position among included layers. Each included layer also
+    /// carries its parsed LEF routing attributes (`preferred_direction` as
+    /// written, `width_um`/`spacing_um`/`pitch_um` in micrometres), with
+    /// `None` where the source declared no such statement; MASTERSLICE
+    /// layers are excluded with their attributes, as before. A non-positive
     /// `dbu_per_micron` is reported as [`DEFAULT_DBU_PER_MICRON`].
     pub fn to_technology(&self, name: impl Into<String>) -> Technology {
         let dbu_per_micron = if self.dbu_per_micron > 0 {
@@ -1411,6 +1457,12 @@ impl LefLibrary {
                 gds_layer: u16::try_from(index + 1).unwrap_or(u16::MAX),
                 gds_datatype: u16::try_from(index).unwrap_or(u16::MAX),
                 layer_type: layer.layer_type,
+                // Preserve the routing attributes the LEF parser retained,
+                // verbatim; absent statements stay `None` (never invented).
+                preferred_direction: layer.direction.clone(),
+                width_um: layer.width,
+                spacing_um: layer.spacing,
+                pitch_um: layer.pitch,
             });
         }
         Technology {
@@ -1441,8 +1493,8 @@ impl LefLibrary {
     /// The included LEF layer numbered `(gds_layer, gds_datatype)` under the
     /// [`Self::to_technology`] convention, or `None` when no included layer
     /// has exactly that pair. Layers are iterated directly (identical
-    /// MASTERSLICE skip) rather than routed through [`Technology`], which
-    /// drops direction and width.
+    /// MASTERSLICE skip) rather than routed through the [`Technology`]
+    /// view, which is a lossy numbering projection of the same layers.
     fn included_layer_for_gds_pair(&self, pair: (u16, u16)) -> Option<&LefLayer> {
         let mut index = 0usize;
         for layer in &self.layers {
@@ -3542,6 +3594,41 @@ END DESIGN
         assert_eq!(via1.purpose, "cut");
         assert_eq!(via1.gds_layer, 3);
         assert_eq!(via1.gds_datatype, 2);
+    }
+
+    #[test]
+    fn lef_to_technology_preserves_routing_attributes_and_none_where_absent() {
+        // LEF_SAMPLE metal1/metal2 declare DIRECTION, WIDTH, SPACING and
+        // PITCH; the CUT layer via1 declares only WIDTH/SPACING.
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        let technology = lef.to_technology("demo");
+
+        let metal1 = technology.layer("metal1").unwrap();
+        assert_eq!(metal1.preferred_direction.as_deref(), Some("HORIZONTAL"));
+        assert_eq!(metal1.width_um, Some(0.20));
+        assert_eq!(metal1.spacing_um, Some(0.20));
+        assert_eq!(metal1.pitch_um, Some(0.40));
+
+        let metal2 = technology.layer("metal2").unwrap();
+        assert_eq!(metal2.preferred_direction.as_deref(), Some("VERTICAL"));
+        assert_eq!(metal2.width_um, Some(0.20));
+        assert_eq!(metal2.spacing_um, Some(0.20));
+        assert_eq!(metal2.pitch_um, Some(0.40));
+
+        let via1 = technology.layer("via1").unwrap();
+        assert_eq!(via1.preferred_direction, None);
+        assert_eq!(via1.width_um, Some(0.20));
+        assert_eq!(via1.spacing_um, Some(0.20));
+        assert_eq!(via1.pitch_um, None);
+
+        // A layer declaring none of the four statements keeps `None`
+        // everywhere: absent statements are never invented.
+        let bare = parse_lef("LAYER bare\n  TYPE ROUTING ;\nEND bare\n").unwrap();
+        let bare_layer = bare.to_technology("demo").layer("bare").unwrap().clone();
+        assert_eq!(bare_layer.preferred_direction, None);
+        assert_eq!(bare_layer.width_um, None);
+        assert_eq!(bare_layer.spacing_um, None);
+        assert_eq!(bare_layer.pitch_um, None);
     }
 
     const LEF_DRC_SAMPLE: &str = r#"LAYER OVERLAP

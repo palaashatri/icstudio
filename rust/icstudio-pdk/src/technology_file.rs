@@ -58,9 +58,13 @@
 //! the mapped layers (purpose `drawing`/`pin`/… and the GDS pair become the
 //! [`Layer`]). Unmapped layers are returned in
 //! [`TechnologyConversion::dropped_layers`], sorted by `(name, purpose)`, so
-//! the drop is reported rather than silent. Width/spacing rules have no
-//! representation in the version-1 [`Technology`] schema; they remain in the
-//! [`TechnologyInfo`] and are not carried into the converted technology.
+//! the drop is reported rather than silent. Width/spacing rules remain in
+//! the [`TechnologyInfo`] and are not carried into the converted
+//! technology: this conversion does not populate the canonical
+//! [`Layer`] LEF routing-attribute fields (`width_um`/`spacing_um` are
+//! micrometre LEF values, whereas these rules are database units, and
+//! cross-layer spacings have no per-layer representation). Those fields
+//! are populated only from LEF via [`Technology::from_lef_technology`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -220,8 +224,9 @@ impl TechnologyInfo {
     ///
     /// Only layers with a GDS mapping become [`Layer`]s. Unmapped layers are
     /// reported in [`TechnologyConversion::dropped_layers`], sorted by
-    /// `(name, purpose)`. Width/spacing rules are not represented in the
-    /// version-1 technology schema and stay in this `TechnologyInfo`.
+    /// `(name, purpose)`. Width/spacing rules stay in this
+    /// `TechnologyInfo`; they do not populate the converted layers'
+    /// LEF routing-attribute fields (see the module documentation).
     pub fn to_technology(
         &self,
         name: impl Into<String>,
