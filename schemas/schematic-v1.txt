@@ -1,8 +1,10 @@
-ICStudio schematic format, version 1
-====================================
+ICStudio schematic format, versions 1, 2, and 3
+===============================================
 
 Scope: one durable schematic cell: name, revision, ordered ports, parameters,
-and named instances of primitive devices or subcircuits.
+typed parameter definitions (v3), graphical records (v2: positions, wires,
+labels, orientations, port directions), and named instances of primitive
+devices or subcircuits.
 Non-scope: layout, symbol geometry, connectivity sidecars, and netlist text
 (the netlister produces SPICE separately).
 
@@ -16,13 +18,41 @@ LF.
 
 Grammar
 -------
-ICSTUDIO_SCHEMATIC<TAB>1
+ICSTUDIO_SCHEMATIC<TAB>1|2|3
 schematic<TAB>NAME<TAB>REVISION
 port<TAB>NAME
 param<TAB>KEY<TAB>VALUE
 instance<TAB>NAME<TAB>MASTER<TAB>TERM1,TERM2,...<TAB>MODEL_OR_VALUE<TAB>K1=V1;K2=V2
+paramdef<TAB>NAME<TAB>TYPE<TAB>MIN<TAB>MAX<TAB>VISIBILITY[<TAB>VALUES...]   (v3 only)
+pos<TAB>INSTANCE<TAB>X<TAB>Y                                                (v2+ only)
+wire<TAB>FROM_INSTANCE<TAB>FROM_PIN<TAB>TO_INSTANCE<TAB>TO_PIN[<TAB>X,Y;X,Y,...]  (v2+ only)
+label<TAB>NET<TAB>X<TAB>Y                                                   (v2+ only)
+orient<TAB>INSTANCE<TAB>TOKEN                                              (v2+ only)
+portdir<TAB>PORT<TAB>TOKEN                                                 (v2+ only)
 
-- The header must be the first line, with exactly 2 fields and version `1`.
+- The header must be the first line, with exactly 2 fields and version
+  `1`, `2`, or `3`. The writer emits version 3 if and only if the
+  schematic carries at least one parameter definition, version 2 if and
+  only if it carries graphical data (positions, wires, labels,
+  non-default orientations, or non-default port directions), and
+  version 1 otherwise, so a definition-free/graphical-free schematic
+  serializes byte-for-byte as version 1. The reader accepts all three
+  versions (including a version-2 file with no graphical records) and
+  rejects any other version.
+- Graphical records (`pos`, `wire`, `label`, `orient`, `portdir`) in a
+  version-1 file are rejected; `paramdef` records in a version-1 or
+  version-2 file are rejected. Graphical records may appear in any
+  order after the `schematic` record and are applied once every
+  instance is known; `paramdef` records are collected and applied
+  after every record has been read, so they may appear anywhere after
+  the `schematic` record. The optional trailing `wire` field carries
+  editable via points as `x,y` pairs joined by `;` and is emitted only
+  when the wire carries via points. An `orient` record is emitted only
+  for a non-default orientation and a `portdir` record only for a
+  non-default port direction (bidirectional is the absence of a record).
+- `paramdef` TYPE is `token|integer|number|enum`, VISIBILITY is
+  `visible|hidden`, and `-` spells an absent MIN/MAX bound; trailing
+  fields are the allowed values for `enum` definitions.
 - `schematic` is required exactly once and must precede port/param/instance
   records; REVISION is a decimal u64.
 - Ports are stored in file order.
@@ -46,12 +76,17 @@ positionally to its ports.
 Ordering
 --------
 Canonical writer order: header, schematic record, ports in stored order,
-parameters by name, instances by name, each instance's parameters by name.
+parameters by name, instances by name, each instance's parameters by name,
+`paramdef` records in stored order (v3), then graphical records in
+`pos`, `wire`, `label`, `orient`, `portdir` order (v2+).
 
 Invariants
 ----------
 - One header, one schematic record, unique port names, unique parameter names,
-  unique instance names.
+  unique instance names, unique parameter-definition names.
+- Every parameter definition names a declared schematic parameter; enum
+  definitions carry a non-empty duplicate-free value list, and MIN/MAX
+  bounds appear only on `integer`/`number` definitions.
 - Primitive instances carry a non-empty model or value; subcircuit instances
   carry none.
 - Instance map keys equal instance names.
@@ -63,7 +98,13 @@ Documented errors
 - `schematic text is empty or missing the ICSTUDIO_SCHEMATIC header`
 - `schematic record is missing`
 - `line {n}: duplicate or misplaced header`
-- `line {n}: unsupported schematic format; expected 'ICSTUDIO_SCHEMATIC\t1'`
+- `line {n}: unsupported schematic format; expected 'ICSTUDIO_SCHEMATIC\t1', 'ICSTUDIO_SCHEMATIC\t2', or 'ICSTUDIO_SCHEMATIC\t3'`
+- `line {n}: record '{record}' requires schematic format version 2`
+- `line {n}: record 'paramdef' requires schematic format version 3`
+- `line {n}: record 'paramdef' has {count} fields, expected at least 6`
+- `line {n}: invalid paramdef visibility '{value}': expected 'visible' or 'hidden'`
+- `line {n}: duplicate parameter definition '{key}'`
+- `unknown parameter type '{value}' (expected token, integer, number, or enum)`
 - `line {n}: raw CR is not allowed; the format uses LF line endings`
 - `line {n}: blank line`
 - `line {n}: duplicate schematic record`
@@ -103,3 +144,6 @@ Opening verifies that the file's schematic name equals the requested name.
 
 History: v1, 2026-12-08 - new contract documented from
 rust/icstudio-schematic/src/codec.rs, ir.rs, and store.rs.
+History: v2/v3, 2026-12-12 - graphical records (v2, previously
+undocumented here) and parameter definitions (v3) documented from
+rust/icstudio-schematic/src/codec.rs and ir.rs.

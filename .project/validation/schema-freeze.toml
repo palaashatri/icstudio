@@ -55,7 +55,7 @@ status = "frozen"
 
 [[schema]]
 file = "schematic-v1.txt"
-fnv1a64 = "848f50a2bfc6b4ac"
+fnv1a64 = "41c0d50ea9d63656"
 status = "frozen"
 
 [[schema]]
