@@ -9,7 +9,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use icstudio_command::{
-    AddCell, AddLibrary, AddView, CommandError, ProjectCommand, TransactionalProjectService,
+    AddCell, AddLibrary, AddView, CommandError, ManagerOperation, ProjectCommand,
+    TransactionalProjectService,
 };
 use icstudio_platform::{
     DependencyLicences, ProgrammeEvidence, check_dependency_licences, generate_sbom,
@@ -19,14 +20,14 @@ use icstudio_platform::{
 };
 use icstudio_project::{
     EXPERIMENT_SETUP_KINDS, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore,
-    LinkKind, ObjectId, Revision, StoredExperiment, ViewLink, ViewLinks, experiment_canonical_json,
-    experiment_history_corners_descriptor, experiment_history_input_hash,
-    experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
-    experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
-    experiment_integer_value, experiment_number_value, experiment_optional_bool,
-    experiment_ordered_json, experiment_required, experiment_spec_array, experiment_spec_integer,
-    experiment_spec_number, experiment_spec_string, experiment_string_value,
-    experiment_validate_spec,
+    LibraryTechnologies, LinkKind, ObjectId, Revision, StoredExperiment, ViewLink, ViewLinks,
+    experiment_canonical_json, experiment_history_corners_descriptor,
+    experiment_history_input_hash, experiment_history_montecarlo_descriptor,
+    experiment_history_optimize_descriptor, experiment_history_sensitivity_descriptor,
+    experiment_history_yield_descriptor, experiment_integer_value, experiment_number_value,
+    experiment_optional_bool, experiment_ordered_json, experiment_required, experiment_spec_array,
+    experiment_spec_integer, experiment_spec_number, experiment_spec_string,
+    experiment_string_value, experiment_validate_spec,
 };
 
 pub mod tapeout;
@@ -104,7 +105,16 @@ Commands:\n\
 \x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME\n\
 \x20 project unlink-view --path PATH --library LIB --cell CELL --view VIEW\n\
-\x20 project links --path PATH\n";
+\x20 project links --path PATH\n\
+\x20 project copy-library --path PATH --name SRC --new-name DST --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project rename-library --path PATH --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project delete-library --path PATH --name LIB [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project copy-cell --path PATH --library LIB --name CELL --new-name CELL2 [--new-library LIB2] --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project rename-cell --path PATH --library LIB --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project delete-cell --path PATH --library LIB --name CELL [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]\n\
+\x20 project attach-library-technology --path PATH --library LIB --name TECH\n\
+\x20 project detach-library-technology --path PATH --library LIB\n\
+\x20 project library-technology --path PATH [--library LIB]\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -185,6 +195,12 @@ impl From<icstudio_schematic::SymbolError> for CliError {
 
 impl From<icstudio_project::ViewLinksError> for CliError {
     fn from(error: icstudio_project::ViewLinksError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_project::LibraryTechnologiesError> for CliError {
+    fn from(error: icstudio_project::LibraryTechnologiesError) -> Self {
         CliError::Failure(error.to_string())
     }
 }
@@ -379,6 +395,184 @@ fn project_command(
                 }),
             )
         }
+        "copy-library" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project copy-library requires --name"))?;
+            let new_name = take_option(args, "--new-name")?
+                .ok_or_else(|| usage("project copy-library requires --new-name"))?;
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::CopyLibrary {
+                    source: name,
+                    new_name,
+                },
+            )
+        }
+        "rename-library" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project rename-library requires --name"))?;
+            let new_name = take_option(args, "--new-name")?
+                .ok_or_else(|| usage("project rename-library requires --new-name"))?;
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::RenameLibrary {
+                    old_name: name,
+                    new_name,
+                },
+            )
+        }
+        "delete-library" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project delete-library requires --name"))?;
+            let cascade = take_flag(args, "--cascade");
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::DeleteLibrary { name, cascade },
+            )
+        }
+        "copy-cell" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project copy-cell requires --library"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project copy-cell requires --name"))?;
+            let new_name = take_option(args, "--new-name")?
+                .ok_or_else(|| usage("project copy-cell requires --new-name"))?;
+            // The destination library defaults to the source library
+            // when --new-library is absent.
+            let dest_library =
+                take_option(args, "--new-library")?.unwrap_or_else(|| library.clone());
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::CopyCell {
+                    source_library: library,
+                    source_cell: name,
+                    dest_library,
+                    dest_cell: new_name,
+                },
+            )
+        }
+        "rename-cell" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project rename-cell requires --library"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project rename-cell requires --name"))?;
+            let new_name = take_option(args, "--new-name")?
+                .ok_or_else(|| usage("project rename-cell requires --new-name"))?;
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::RenameCell {
+                    library,
+                    old_name: name,
+                    new_name,
+                },
+            )
+        }
+        "delete-cell" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project delete-cell requires --library"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project delete-cell requires --name"))?;
+            let cascade = take_flag(args, "--cascade");
+            commit_manager_mutation(
+                &path,
+                args,
+                out,
+                &ManagerOperation::DeleteCell {
+                    library,
+                    cell_name: name,
+                    cascade,
+                },
+            )
+        }
+        "attach-library-technology" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project attach-library-technology requires --library"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project attach-library-technology requires --name"))?;
+            require_empty(args)?;
+            // Both the library (in the authoritative snapshot) and the
+            // technology (in the technology store) are validated BEFORE
+            // any registry access or write: an unknown library is the
+            // named `library '<name>' does not exist` error and an
+            // unknown technology is the store's named
+            // `unknown technology '<name>'` error (the same wording
+            // `technology attach` uses); on either failure the registry
+            // file (or its absence) is untouched.
+            require_known_library(&path, &library)?;
+            if !icstudio_project::TechnologyStore::list(&path)?.contains(&name) {
+                return Err(CliError::Failure(format!("unknown technology '{name}'")));
+            }
+            let mut registry = LibraryTechnologies::load(&path)?;
+            registry.set(&library, &name)?;
+            LibraryTechnologies::save(&path, &registry)?;
+            writeln!(
+                out,
+                "{{\"library\":{},\"technology\":{}}}",
+                json_string(&library),
+                json_string(&name)
+            )?;
+            Ok(())
+        }
+        "detach-library-technology" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project detach-library-technology requires --library"))?;
+            require_empty(args)?;
+            // An unknown library is the same named error as
+            // `attach-library-technology`, before anything is removed.
+            // Detaching a known library with no assignment is an
+            // idempotent success: the registry is only rewritten when
+            // an entry was actually cleared, so an absent or already
+            // detached registry file is left byte-identical.
+            require_known_library(&path, &library)?;
+            let mut registry = LibraryTechnologies::load(&path)?;
+            if registry.clear(&library)?.is_some() {
+                LibraryTechnologies::save(&path, &registry)?;
+            }
+            writeln!(
+                out,
+                "{{\"library\":{},\"technology\":null}}",
+                json_string(&library)
+            )?;
+            Ok(())
+        }
+        "library-technology" => {
+            let library = take_option(args, "--library")?;
+            require_empty(args)?;
+            // Read-only: with --library, one entry in the
+            // `technology attached`-mirroring shape (see
+            // `library_technology_entry_json`); without it, every
+            // registry entry (see
+            // `bounded_library_technologies_json`). No library-exists
+            // validation here, mirroring `technology attached`, which
+            // reports a missing attachment rather than failing: a
+            // library with no assignment (known or not) shows
+            // `technology: null, exists: false`.
+            let registry = LibraryTechnologies::load(&path)?;
+            let available = icstudio_project::TechnologyStore::list(&path)?;
+            match library {
+                Some(library) => writeln!(
+                    out,
+                    "{}",
+                    library_technology_entry_json(&library, registry.get(&library), &available)
+                )?,
+                None => writeln!(
+                    out,
+                    "{}",
+                    bounded_library_technologies_json(&registry, &available)
+                )?,
+            }
+            Ok(())
+        }
         "link-view" => {
             let library = take_option(args, "--library")?
                 .ok_or_else(|| usage("project link-view requires --library"))?;
@@ -472,6 +666,79 @@ fn bounded_view_links_json(links: &ViewLinks) -> String {
     format!("[{}]", entries.join(","))
 }
 
+/// The named `library '<name>' does not exist; available: ...` failure
+/// for the per-library technology attach/detach commands, when
+/// `library` is not a library of the authoritative project snapshot
+/// at `project`. The wording prefix is the project model's own
+/// unknown-library error; the available list mirrors the bounded
+/// naming `layout attach-technology` gives for an unknown layout.
+/// Callers validate before any registry write, so a failure leaves
+/// `library-technology.json` (or its absence) untouched.
+fn require_known_library(project: &Path, library: &str) -> Result<(), CliError> {
+    let snapshot = icstudio_project::ProjectStore::open_snapshot(project)?;
+    if !snapshot.libraries.contains_key(library) {
+        let available: Vec<String> = snapshot.libraries.keys().cloned().collect();
+        return Err(CliError::Failure(format!(
+            "library '{library}' does not exist; available: {}",
+            bounded_names(&available)
+        )));
+    }
+    Ok(())
+}
+
+/// Compact JSON for one library-technology assignment:
+/// `{"library":L,"technology":T,"exists":bool}`, mirroring the
+/// uniform `{"attached":...,"exists":bool}` shape `technology
+/// attached` prints. `technology` is `null` (and `exists` `false`)
+/// when the library has no assignment; `exists` is whether the
+/// assigned technology is currently stored, so an assignment whose
+/// technology was removed from the store reports its name with
+/// `exists: false`.
+fn library_technology_entry_json(
+    library: &str,
+    technology: Option<&str>,
+    available: &[String],
+) -> String {
+    let exists = technology.is_some_and(|name| available.iter().any(|candidate| candidate == name));
+    let technology = match technology {
+        Some(name) => json_string(name),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"library\":{},\"technology\":{},\"exists\":{}}}",
+        json_string(library),
+        technology,
+        exists
+    )
+}
+
+/// Bounded JSON listing every stored library-technology assignment
+/// for `project library-technology` without `--library`:
+/// `{"libraries":[{"library":L,"technology":T,"exists":bool},...]}`
+/// sorted by library (the registry's `BTreeMap` order), at most
+/// [`MAX_SUMMARY_ENTRIES`] entries, following the wrapped-array
+/// shape of the other list commands (`technology list` prints
+/// `{"technologies":[...]}`). Entries are the registry's raw
+/// stored assignments, including any naming a library the snapshot
+/// no longer contains (snapshot-authoritative resolution ignores
+/// such stale entries elsewhere; this command shows the registry
+/// record itself). Each entry uses the single-entry shape of
+/// [`library_technology_entry_json`].
+fn bounded_library_technologies_json(
+    registry: &LibraryTechnologies,
+    available: &[String],
+) -> String {
+    let entries = registry
+        .entries()
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|(library, technology)| {
+            library_technology_entry_json(library, Some(technology), available)
+        })
+        .collect::<Vec<_>>();
+    format!("{{\"libraries\":[{}]}}", entries.join(","))
+}
+
 /// Verifies that the artifact `name` exists (and decodes) in the store for
 /// `kind`, naming the missing artifact and listing what exists.
 fn verify_link_target(path: &Path, kind: LinkKind, name: &str) -> Result<(), CliError> {
@@ -520,6 +787,37 @@ fn commit_mutation(
         &[command],
         icstudio_command::CommitFailpoint::None,
     )?;
+    writeln!(out, "{}", service.snapshot().summary_json())?;
+    Ok(())
+}
+
+/// The manager-operation sibling of [`commit_mutation`]: the same
+/// revision-checked surface (`--expected-revision` required,
+/// `--request-id` defaulting to `cli-<pid>-<expected revision>` and
+/// `--actor` to `cli`, the `summary_json` output shape) over
+/// [`TransactionalProjectService::commit_manager_operation`], so a
+/// revision conflict surfaces with exactly the same wording and
+/// diff as the other project mutations and nothing is written. The
+/// manager path additionally keeps the view-links and
+/// library-technology registries in step with the snapshot.
+fn commit_manager_mutation(
+    path: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+    operation: &ManagerOperation,
+) -> Result<(), CliError> {
+    let expected_revision = required_revision(args)?;
+    let request_id = take_option(args, "--request-id")?.unwrap_or_else(|| {
+        format!(
+            "cli-{}-{}",
+            std::process::id(),
+            expected_revision.to_unsigned_string()
+        )
+    });
+    let actor = take_option(args, "--actor")?.unwrap_or_else(|| "cli".to_string());
+    require_empty(args)?;
+    let mut service = TransactionalProjectService::open(path)?;
+    service.commit_manager_operation(expected_revision, &request_id, &actor, operation)?;
     writeln!(out, "{}", service.snapshot().summary_json())?;
     Ok(())
 }
@@ -11578,6 +11876,15 @@ mod tests {
             "project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME",
             "project unlink-view --path PATH --library LIB --cell CELL --view VIEW",
             "project links --path PATH",
+            "project copy-library --path PATH --name SRC --new-name DST --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project rename-library --path PATH --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project delete-library --path PATH --name LIB [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project copy-cell --path PATH --library LIB --name CELL --new-name CELL2 [--new-library LIB2] --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project rename-cell --path PATH --library LIB --name OLD --new-name NEW --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project delete-cell --path PATH --library LIB --name CELL [--cascade] --expected-revision N [--request-id ID] [--actor ACTOR]",
+            "project attach-library-technology --path PATH --library LIB --name TECH",
+            "project detach-library-technology --path PATH --library LIB",
+            "project library-technology --path PATH [--library LIB]",
             "lef inspect --input FILE",
             "lef emit --input FILE --output FILE",
             "lef technology --input FILE [--name NAME]",
