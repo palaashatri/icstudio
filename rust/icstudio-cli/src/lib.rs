@@ -95,7 +95,7 @@ Commands:\n\
 \x20 technology attached --path PATH\n\
 \x20 technology attach --path PATH --name NAME\n\
 \x20 technology detach --path PATH\n\
-\x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
+\x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
 \x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
@@ -9369,7 +9369,62 @@ fn write_workspace_session_file(path: &Path, text: &str) -> Result<(), CliError>
 /// Maximum violation entries in one bounded DRC summary (as in the MCP tool).
 const MAX_DRC_VIOLATIONS: usize = 32;
 
-/// `drc run --path PATH --layout NAME --rules FILE [--persist]`.
+/// `drc run --path PATH --layout NAME (--rules FILE |
+/// --rules-from-attached) [--persist]`.
+///
+/// Exactly one rules source is required: `--rules FILE` reads an
+/// explicit deck file (the only source before this flag existed),
+/// while `--rules-from-attached` is an
+/// explicit opt-in that generates a partial base deck from the
+/// workspace-attached technology's LEF. Both together are a usage
+/// error naming both options; neither is the legacy usage error
+/// `drc run requires --rules`, byte-identical to before. The flag is
+/// never implicit on attachment: an attached technology alone changes
+/// nothing here, and an explicit `--rules` deck is used verbatim even
+/// when a technology is attached.
+///
+/// # Generated deck (`--rules-from-attached`)
+///
+/// With the flag, the stored layout is loaded first (existing order),
+/// then the attached library is loaded once through
+/// [`attached_route_library`] -- the same [`attached_technology_name`]
+/// and [`icstudio_project::TechnologyStore::open`] resolution routing
+/// uses, so a missing/blank attachment is the named [`CliError::Failure`]
+/// `--rules-from-attached requires an attached technology` (Failure,
+/// following the existing store-error conversion in this command:
+/// attached-but-deleted surfaces the store's `unknown technology
+/// '<name>'` verbatim as a Failure) and malformed workspace sessions
+/// keep that helper's named errors. [`icstudio_project::layout_dbu_per_micron`]
+/// then derives the layout's exact integer DBU-per-micron (a
+/// non-integer derivation is a named Failure) and
+/// [`icstudio_project::LefLibrary::drc_deck_text`] generates the deck
+/// (zero-surviving-rule and other generator errors are named
+/// Failures carrying the generator message). Every failure above
+/// happens before any `.icstudio/drc` creation and persists nothing.
+///
+/// The generated deck is partial by construction and is never
+/// complete signoff (see the `lefdef` module documentation, which is
+/// authoritative): only `ROUTING` layers emit rules, `min_width` from
+/// LEF `WIDTH` and same-layer `min_spacing` from LEF `SPACING`, with
+/// LEF `WIDTH`/`SPACING` treated as minima for these generated base
+/// rules only (`<layer>.WIDTH` / `<layer>.SPACE`). There are no
+/// enclosure rules, no cross-layer spacing, no spacing tables or
+/// conditional/contextual spacing, and CUT layers are counted in the
+/// numbering but emit nothing. Layer numbers reuse the LEF included
+/// order (`(i + 1, i)`, MASTERSLICE excluded), so they denote the LEF
+/// layer only under DEF-import provenance (the layout's numbering
+/// came from this LEF) or an asserted LEF-order numbering; a
+/// coincidental foreign-layout pair such as `(1, 0)` can match a LEF
+/// layer it does not denote. Do not apply a generated deck to a layout
+/// whose layer numbering has another origin without asserting that
+/// correspondence first.
+///
+/// The generated text then flows through the existing
+/// compile/run/persist/run-id path untouched: it is compiled by the
+/// same deck grammar, evaluated by the same engine, and `--persist`
+/// hashes the generated deck text exactly as an explicit deck (so a
+/// generated run and an explicit run over the identical deck text
+/// share a deterministic run id).
 fn drc_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(usage("drc requires a subcommand"));
@@ -9382,15 +9437,41 @@ fn drc_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
         "run" => {
             let layout_name =
                 take_option(args, "--layout")?.ok_or_else(|| usage("drc run requires --layout"))?;
-            let rules =
-                take_option(args, "--rules")?.ok_or_else(|| usage("drc run requires --rules"))?;
+            let rules = take_option(args, "--rules")?;
+            let rules_from_attached = take_flag(args, "--rules-from-attached");
+            if rules.is_some() && rules_from_attached {
+                return Err(usage(
+                    "drc run requires exactly one of --rules or --rules-from-attached",
+                ));
+            }
+            if rules.is_none() && !rules_from_attached {
+                return Err(usage("drc run requires --rules"));
+            }
             let persist = take_flag(args, "--persist");
             require_empty(args)?;
             let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
-            let deck_text = read_input_text(root, &path, &rules, "rules")?;
-            let deck = icstudio_drc::RuleDeck::compile(&deck_text).map_err(|error| {
-                CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
-            })?;
+            let deck_text = match &rules {
+                Some(rules) => read_input_text(root, &path, rules, "rules")?,
+                None => {
+                    let library = match attached_route_library(&path)? {
+                        Some(library) => library,
+                        None => {
+                            return Err(CliError::Failure(
+                                "--rules-from-attached requires an attached technology".to_string(),
+                            ));
+                        }
+                    };
+                    let dbu_per_micron = icstudio_project::layout_dbu_per_micron(&layout)?;
+                    library.drc_deck_text(dbu_per_micron)?
+                }
+            };
+            let deck =
+                icstudio_drc::RuleDeck::compile(&deck_text).map_err(|error| match &rules {
+                    Some(rules) => {
+                        CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
+                    }
+                    None => CliError::Failure(format!("invalid generated rules: {}", error.0)),
+                })?;
             let report = icstudio_drc::run(&layout, &deck)?;
             let mut body = drc_summary_json(&report);
             if persist {
@@ -11204,7 +11285,7 @@ mod tests {
             "results stats --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]",
             "results import --path PATH --input FILE [--format vcd|fst]",
-            "drc run --path PATH --layout NAME --rules FILE [--persist]",
+            "drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
             "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
             "schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
@@ -27282,6 +27363,436 @@ $enddefinitions $end
         assert!(err.contains("unknown layout 'missing'"), "{err}");
         assert!(err.contains("alpha"), "{err}");
         assert!(!root.join(".icstudio/drc").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// LEF fixture for `--rules-from-attached`: `metal1` ROUTING with
+    /// WIDTH/SPACING, CUT `via1` (counted in the numbering, emits
+    /// nothing), and `metal2` ROUTING with WIDTH only. Included-order
+    /// numbering therefore gives `metal1` `(1, 0)` and `metal2` `(3, 2)`,
+    /// and the generated deck has exactly three rules.
+    const DRC_ATTACHED_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+  SPACING 0.10 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.10 ;
+END metal2
+END LIBRARY
+"#;
+
+    /// Layout for the generated-deck tests at `dbu_in_meters`: on
+    /// `(1, 0)` two rects with a 50-DBU gap below the 100-DBU
+    /// `metal1.SPACE` rule and both extents at least the 200-DBU width
+    /// rule (the engine's `min_width` is the smaller extent, so the
+    /// width rule is clean); on `(3, 2)` one 50-DBU-wide rect below the
+    /// 100-DBU `metal2.WIDTH` rule.
+    fn drc_attached_demo_layout(dbu_in_meters: f64) -> icstudio_project::Layout {
+        signoff_layout(
+            "drc_attached_demo",
+            dbu_in_meters,
+            vec![
+                signoff_shape(1, 0, 0, 0, 200, 200),
+                signoff_shape(1, 0, 250, 0, 450, 200),
+                signoff_shape(3, 2, 0, 250, 50, 350),
+            ],
+        )
+    }
+
+    #[test]
+    fn drc_run_from_attached_technology_generates_partial_base_deck_and_persists() {
+        let root = new_commands_project("drcattached");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &drc_attached_demo_layout(1e-9))
+            .expect("save layout");
+        store_def_import_technology(&root, "tech1", DRC_ATTACHED_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("layout").and_then(|value| value.as_str()),
+            Some("drc_attached_demo")
+        );
+        assert_eq!(
+            parsed.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed.get("checkedShapes").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed
+                .get("violationCount")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let by_rule = parsed.get("byRule").expect("byRule");
+        assert_eq!(
+            by_rule.get("metal1.SPACE").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            by_rule.get("metal2.WIDTH").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert!(by_rule.get("metal1.WIDTH").is_none(), "{out}");
+        let violations = parsed
+            .get("violations")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        let rule_kinds: Vec<(&str, &str)> = violations
+            .iter()
+            .map(|violation| {
+                (
+                    violation
+                        .get("rule")
+                        .and_then(|value| value.as_str())
+                        .unwrap(),
+                    violation
+                        .get("kind")
+                        .and_then(|value| value.as_str())
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rule_kinds,
+            vec![
+                ("metal1.SPACE", "min_spacing"),
+                ("metal2.WIDTH", "min_width"),
+            ],
+            "{out}"
+        );
+        assert!(parsed.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/drc").exists());
+
+        // `--persist` flows through the existing deterministic run-id
+        // path, hashing the generated deck text: a repeat run reuses
+        // the same id (and the same summary body).
+        let arguments = [
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+            "--persist",
+        ];
+        let (status, persisted_out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let run = summary(&persisted_out)
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        assert!(run.starts_with("drc_attached_demo-drc-"), "{run}");
+        assert_eq!(run.len(), "drc_attached_demo-drc-".len() + 8, "{run}");
+        let report_path = root.join(".icstudio/drc").join(&run).join("report.json");
+        let full = summary(&std::fs::read_to_string(&report_path).expect("persisted report"));
+        assert_eq!(
+            full.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            full.get("violations")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            2
+        );
+        let (status, again_out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, persisted_out);
+        assert_eq!(
+            summary(&again_out)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+
+        // The generated text hashes exactly like an explicit deck: the
+        // identical deck text supplied via `--rules` produces the
+        // byte-identical summary and the same persisted run id.
+        let deck = write_text_file(
+            &root,
+            "generated.deck",
+            "ICSTUDIO_DRC\t1\nlayer\tmetal1\t1\t0\nrule\tmetal1.WIDTH\tmin_width\tmetal1\t200\nrule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\nlayer\tmetal2\t3\t2\nrule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n",
+        );
+        let (status, explicit_out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules",
+            &deck,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit_out, out);
+        let (status, explicit_persisted_out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules",
+            &deck,
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&explicit_persisted_out)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drc_run_rules_from_attached_rejects_both_missing_and_deleted_attachment() {
+        let root = new_commands_project("drcattachederr");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &drc_attached_demo_layout(1e-9))
+            .expect("save layout");
+        let deck = write_text_file(
+            &root,
+            "ok.deck",
+            "ICSTUDIO_DRC\t1\nlayer\tmetal1\t1\t0\nrule\tmetal1.WIDTH\tmin_width\tmetal1\t200\n",
+        );
+        let assert_nothing_persisted = |err: &str| {
+            assert!(
+                !root.join(".icstudio/drc").exists(),
+                "drc run persisted on failure: {err}"
+            );
+        };
+
+        // Neither source: the legacy usage error, byte-identical first
+        // line, followed by the (updated) usage text.
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: drc run requires --rules\n\n"),
+            "{err}"
+        );
+        assert!(
+            err.contains("drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]"),
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // Both sources: a usage error naming both options.
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules",
+            &deck,
+            "--rules-from-attached",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        let first_line = err.lines().next().unwrap_or_default();
+        assert!(first_line.contains("--rules"), "{err}");
+        assert!(first_line.contains("--rules-from-attached"), "{err}");
+        assert_nothing_persisted(&err);
+
+        // The flag with no attachment at all (no workspace file): the
+        // named Failure, and `--persist` creates nothing.
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(
+            err.trim(),
+            "icstudio: --rules-from-attached requires an attached technology",
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // Attached, then the stored technology is deleted: the store's
+        // verbatim `unknown technology 'tech1'` surfaces as a Failure.
+        store_def_import_technology(&root, "tech1", DRC_ATTACHED_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+        let stored = icstudio_project::TechnologyStore::path(&root, "tech1")
+            .expect("stored technology path");
+        std::fs::remove_file(&stored).expect("delete stored technology");
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(err.trim(), "icstudio: unknown technology 'tech1'", "{err}");
+        assert_nothing_persisted(&err);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drc_run_rules_from_attached_names_dbu_and_generator_failures() {
+        let root = new_commands_project("drcattachedfail");
+        let path = root.to_string_lossy().to_string();
+        // 3e-9 m/DBU is not an exact integer number of DBU per micron.
+        icstudio_project::LayoutStore::save(&root, &drc_attached_demo_layout(3e-9))
+            .expect("save layout");
+        store_def_import_technology(&root, "tech1", DRC_ATTACHED_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("dbu_per_micron"), "{err}");
+        assert!(err.contains("exact positive integer"), "{err}");
+        assert!(!root.join(".icstudio/drc").exists(), "{err}");
+
+        // A valid layout against an attached LEF whose ROUTING layers
+        // carry no WIDTH/SPACING: the generator's zero-rules error.
+        icstudio_project::LayoutStore::save(&root, &drc_attached_demo_layout(1e-9))
+            .expect("save layout");
+        store_def_import_technology(
+            &root,
+            "norules",
+            "LAYER metal1\n  TYPE ROUTING ;\n  PITCH 0.50 ;\nEND metal1\n",
+        );
+        write_attached_workspace(&root, r#"{"attachedTechnology":"norules"}"#);
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("no rules"), "{err}");
+        assert!(!root.join(".icstudio/drc").exists(), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drc_run_explicit_rules_ignores_attached_technology() {
+        // The existing golden fixture (same shapes/deck/counts as
+        // `drc_run_summarizes_violations_and_persists_the_full_report`,
+        // which is left unmodified): attaching a technology changes
+        // nothing for an explicit `--rules` deck -- byte-identical
+        // stdout before and after attachment.
+        let root = new_commands_project("drcexplicitattached");
+        let path = root.to_string_lossy().to_string();
+        let layout = signoff_layout(
+            "drc_demo",
+            1e-9,
+            vec![
+                signoff_shape(1, 0, 0, 0, 5, 100),
+                signoff_shape(1, 0, 100, 0, 110, 100),
+                signoff_shape(1, 0, 115, 0, 125, 100),
+                signoff_shape(2, 0, 0, 200, 100, 300),
+                signoff_shape(3, 0, 5, 210, 90, 290),
+            ],
+        );
+        icstudio_project::LayoutStore::save(&root, &layout).expect("save layout");
+        let deck = write_text_file(
+            &root,
+            "drc.deck",
+            "ICSTUDIO_DRC\t1\n\
+             layer\tM1\t1\t0\nlayer\tM2\t2\t0\nlayer\tM3\t3\t0\n\
+             rule\tM1.WIDTH\tmin_width\tM1\t10\n\
+             rule\tM1.SPACE\tmin_spacing\tM1\tM1\t20\n\
+             rule\tM2.ENCLOSE\tenclosure\tM2\tM3\t10\n",
+        );
+        let arguments = [
+            "drc", "run", "--path", &path, "--layout", "drc_demo", "--rules", &deck,
+        ];
+        let (status, before, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+
+        store_def_import_technology(&root, "tech1", DRC_ATTACHED_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+        let (status, after, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(after, before);
+
+        let parsed = summary(&after);
+        assert_eq!(
+            parsed.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed
+                .get("violationCount")
+                .and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let by_rule = parsed.get("byRule").expect("byRule");
+        for rule in ["M1.WIDTH", "M1.SPACE", "M2.ENCLOSE"] {
+            assert_eq!(
+                by_rule.get(rule).and_then(|value| value.as_i64()),
+                Some(1),
+                "{rule} in {after}"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
