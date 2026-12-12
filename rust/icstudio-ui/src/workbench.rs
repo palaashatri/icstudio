@@ -7823,31 +7823,69 @@ pub struct Workbench {
     /// Project/workspace-session record only: attaching records the
     /// shown technology's name here and persists it through the
     /// existing workspace save flow; it is NOT a per-library or
-    /// per-cell attachment (that remains #29). Its consumers are
+    /// per-cell attachment (that remains #29). It is the FALLBACK rung
+    /// of the effective-attachment resolution (per-layout sidecar for
+    /// the open layout first, then this record, then none; see
+    /// [`Workbench::attached_lef_library`]). Its consumers are
     /// precisely bounded to three GUI paths: DEF layout import with a
     /// blank LEF field, which opens this stored technology in place
     /// of a typed LEF path (see [`Workbench::import_layout`]; `oasis|gds`
-    /// import ignores it), and the GUI "Route net" / "Route all nets"
-    /// actions, which open it at route time through
+    /// import ignores it -- this path stays workspace-only, because
+    /// the layout being imported is not yet stored or open, so no
+    /// open-layout sidecar applies to it), the GUI routing actions
+    /// and the signoff from-attached path, which resolve the EFFECTIVE
+    /// name (sidecar over this record) at action time through
     /// [`Workbench::attached_lef_library`] and apply only its
-    /// preferred-direction and CUT-derived via-size overrides for
-    /// stack pairs that map by exact `(gds_layer, gds_datatype)` under
-    /// the LEF included-order numbering (see
-    /// [`Workbench::route_selected_net`]: no attachment routes
-    /// byte-identically to before, and an attached-but-deleted
-    /// technology is a named error that routes nothing rather than a
-    /// silent fallback), and the LSW row labels, which read the cached
+    /// preferred-direction and CUT-derived via-size overrides (routing)
+    /// or generated DECK rules (signoff) for stack pairs that map by
+    /// exact `(gds_layer, gds_datatype)` under the LEF included-order
+    /// numbering (see [`Workbench::route_selected_net`]: no effective
+    /// attachment routes byte-identically to before, and a broken
+    /// effective attachment -- corrupt sidecar, or a deleted
+    /// technology named by either rung -- is a named error that
+    /// routes/runs nothing rather than a silent fallback to the other
+    /// rung), and the LSW row labels, which read the cached
     /// exact-pair LEF names in `attached_lef_layer_names` (names only,
-    /// refreshed at attach/restore -- never opened per render). No DRC
-    /// or simulation/engine consumer reads this record, and display
-    /// resources still own colours and purpose suffixes where they map
-    /// a pair. Seeded on workspace restore; cleared only by attaching
-    /// toggling the same shown technology off (see
-    /// [`Workbench::attach_technology`]) or by attaching a different
-    /// shown technology in its place -- a name that later disappears
-    /// from the store list renders as `(missing)` and is kept (no
-    /// auto-detach).
+    /// refreshed at attach toggles, restore, and layout open -- never
+    /// opened per render). No other DRC or simulation/engine consumer
+    /// reads this record, and display resources still own colours and
+    /// purpose suffixes where they map a pair. Seeded on workspace
+    /// restore; cleared only by attaching toggling the same shown
+    /// technology off (see [`Workbench::attach_technology`]) or by
+    /// attaching a different shown technology in its place -- a name
+    /// that later disappears from the store list renders as
+    /// `(missing)` and is kept (no auto-detach). When a per-layout
+    /// sidecar is present for the open layout, toggling this record
+    /// does not change the effective routing/signoff/LSW technology
+    /// until the sidecar is detached (see
+    /// [`Workbench::attach_technology_to_open_layout`]).
     technology_attached: Option<String>,
+    /// Stored-technology NAME in the technology sidecar of the
+    /// currently open layout (`LayoutStore::technology` for the open
+    /// layout session), cached at the same refresh points as
+    /// `attached_lef_layer_names`: layout open/install, workspace and
+    /// per-layout attach toggles, and session restore. This is the
+    /// TOP rung of the effective-attachment resolution in
+    /// [`Workbench::attached_lef_library`] (sidecar over the workspace
+    /// record [`Workbench::technology_attached`]): when present it
+    /// wins for routing, the signoff from-attached deck, and the LSW
+    /// names, and a sidecar that is corrupt or names a deleted
+    /// technology is a named error at those actions with NO fallback
+    /// to the workspace record. Cached here only for the
+    /// `technology-layout-attached-label` indicator (with `(missing)`
+    /// semantics against the store listing, mirroring the workspace
+    /// indicator); the routing/signoff resolver re-reads the sidecar
+    /// fresh per action, and the per-layout attach action re-reads it
+    /// fresh to decide its toggle, so an external sidecar change
+    /// while a layout is open is acted on at the next route/signoff
+    /// action or attach click even though this cached indicator (and
+    /// the LSW names) stay stale until the next refresh point. A
+    /// corrupt sidecar caches as `None` here (no indicator); the
+    /// named error surfaces at the next routing/signoff action. `None`
+    /// also when no editable layout is open. Written only by
+    /// [`Workbench::attach_technology_to_open_layout`] (which never
+    /// bumps the layout revision) -- never by the workspace toggle.
+    technology_attached_to_open_layout: Option<String>,
     /// Cached LEF layer names of the attached technology, keyed by the
     /// exact `(gds_layer, gds_datatype)` pair under the included-order
     /// convention (MASTERSLICE excluded, CUT counted; see
@@ -7856,22 +7894,31 @@ pub struct Workbench {
     /// Names only: values are bare LEF layer names, consumed solely as
     /// the middle LSW label tier (display-resources name, else this
     /// LEF name, else synthesized; see
-    /// [`layer_display_name_with_lef`]). Refreshed only at attach-toggle
-    /// and session-restore points
+    /// [`layer_display_name_with_lef`]). Refreshed only at
+    /// attach-toggle points (workspace and per-layout), layout
+    /// open/install, and session-restore points
     /// ([`Workbench::refresh_attached_lef_layer_names`]), never per
-    /// render. Staleness bound: a technology deleted externally after
-    /// a successful refresh leaves these names in place until the next
-    /// attach toggle or restore (a failed refresh there empties the
-    /// map); routing is unaffected because it re-opens the attached
-    /// library per action and errors by name. The label is cosmetic,
-    /// so that bound is documented rather than revalidated per frame.
+    /// render, and always from the EFFECTIVE attachment (open
+    /// layout's sidecar over the workspace record). Staleness bound:
+    /// a technology deleted, or a sidecar changed, externally after
+    /// a successful refresh leaves these names in place until the
+    /// next attach toggle, layout open, or restore (a failed refresh
+    /// there empties the map); routing is unaffected because it
+    /// re-resolves and re-opens the effective library per action and
+    /// errors by name. The label is cosmetic, so that bound is
+    /// documented rather than revalidated per frame.
     attached_lef_layer_names: BTreeMap<(u16, u16), String>,
-    /// Last successful attach/detach confirmation (`attached
-    /// technology '<name>'` / `detached technology '<name>'`),
-    /// rendered in the `technology-attach-confirmation` label;
-    /// cleared by the next stored-technology failure or by an
+    /// Last successful attach/detach confirmation, rendered in the
+    /// `technology-attach-confirmation` label; cleared by the next
+    /// stored-technology failure or by an
     /// import/show/export/update success, like the other four
-    /// confirmations.
+    /// confirmations. The workspace toggle records `attached
+    /// technology '<name>'` / `detached technology '<name>'`; the
+    /// per-open-layout action records `attached technology '<name>'
+    /// to layout '<layout>'` / `detached technology '<name>' from
+    /// layout '<layout>'` in this same slot (the two wordings are the
+    /// only distinction -- one latest-outcome label for the attach
+    /// row, like the shared `technology_error` below it).
     technology_attach_confirmation: Option<String>,
     /// Last successful saved-experiment show confirmation, rendered in
     /// the `experiment-show-confirmation` label; cleared by the next
@@ -8430,6 +8477,7 @@ impl Workbench {
             technology_selected_library: None,
             technology_selected_revision: None,
             technology_attached: None,
+            technology_attached_to_open_layout: None,
             attached_lef_layer_names: BTreeMap::new(),
             technology_attach_confirmation: None,
             experiment_show_confirmation: None,
@@ -8912,6 +8960,15 @@ impl Workbench {
                 form: None,
             }),
         });
+        // Refresh the cached per-layout attachment and the LSW LEF
+        // names from the EFFECTIVE technology for the layout just
+        // opened (its sidecar over the workspace record), so a layout
+        // opened with a sidecar shows that technology's LSW names
+        // without any workspace attachment. This is a layout-open
+        // refresh point alongside the attach-toggle and restore
+        // points (see `attached_lef_layer_names` for the staleness
+        // bound an external sidecar change is subject to).
+        self.refresh_attached_lef_layer_names();
         // Installing a layout clears stale errors, but a display-resources
         // restore failure (missing/corrupt remembered file) stays surfaced.
         self.last_error = self.display_error.clone();
@@ -11877,42 +11934,114 @@ impl Workbench {
         Ok(options)
     }
 
-    /// The LEF library of the canvas-attached technology, opened at
-    /// route time: `Ok(None)` when nothing is attached (the legacy
-    /// routing behaviour, byte-identical), `Ok(Some(library))` when
-    /// the session attachment
-    /// ([`Workbench::technology_attached`]) names a stored technology
-    /// that opens successfully, and a named `Err` when an attachment
-    /// is present but cannot be opened.
+    /// `(root, name)` of the editable layout currently open, from
+    /// its session -- the identity the per-layout technology sidecar
+    /// is keyed by. `None` when no layout canvas is open or the open
+    /// canvas is not an editable (store-backed) session; the
+    /// resolver then has no sidecar rung and falls back to the
+    /// workspace record alone.
+    fn open_layout_identity(&self) -> Option<(PathBuf, String)> {
+        self.layout
+            .as_ref()?
+            .session
+            .as_ref()
+            .map(|session| (session.root.clone(), session.name.clone()))
+    }
+
+    /// Root the effective attached technology is opened from: the
+    /// open layout session's root when a layout is open (the sidecar
+    /// and the stored technologies live under that same project root
+    /// on every normal open path), else the project root.
+    fn attached_technology_root(&self) -> Option<PathBuf> {
+        self.open_layout_identity()
+            .map(|(root, _)| root)
+            .or_else(|| self.project_root.clone())
+    }
+
+    /// The EFFECTIVE attached technology name for the currently open
+    /// layout, by precedence: the open layout's per-layout sidecar
+    /// ([`LayoutStore::technology`] for the open layout session)
+    /// first, then the canvas workspace attachment
+    /// ([`Workbench::technology_attached`]), then `None`.
     ///
-    /// The attachment source is the canvas session state, NOT a
-    /// re-read of the workspace file, so an attach/detach toggle in
+    /// Resolution is strictly first-hit with NO fallback past a
+    /// broken sidecar: a corrupt sidecar (non-UTF-8, or content that
+    /// is not a valid technology name) is a named `Err` carrying the
+    /// store's own wording verbatim after the routing-context prefix
+    /// `attached technology for layout '<layout>' cannot be opened
+    /// for routing: …` -- the workspace attachment is never consulted
+    /// on that path (the signoff caller rewrites the `for routing`
+    /// context to `for signoff`, as before). Only a missing or
+    /// whitespace-only sidecar reads as `None` from the store and
+    /// falls through to the workspace record; a blank workspace name
+    /// likewise counts as no attachment. With no editable layout
+    /// open there is no sidecar rung, so this is the workspace record
+    /// alone (the restore-time case); the routing and signoff actions
+    /// themselves already require an open layout before calling.
+    ///
+    /// This resolves the NAME only: whether the named technology
+    /// still opens is [`Workbench::attached_lef_library`]'s named
+    /// error, likewise with no fallback to the other rung.
+    fn effective_attached_technology_name(&self) -> Result<Option<String>, String> {
+        if let Some((session_root, layout_name)) = self.open_layout_identity() {
+            match LayoutStore::technology(&session_root, &layout_name) {
+                Ok(Some(name)) => return Ok(Some(name)),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "attached technology for layout '{layout_name}' cannot be \
+                         opened for routing: {error}"
+                    ));
+                }
+            }
+        }
+        Ok(self
+            .technology_attached
+            .clone()
+            .filter(|name| !name.trim().is_empty()))
+    }
+
+    /// The LEF library of the EFFECTIVE attached technology (see
+    /// [`Workbench::effective_attached_technology_name`]: the open
+    /// layout's sidecar over the canvas workspace attachment), opened
+    /// at route time: `Ok(None)` when neither rung attaches anything
+    /// (the legacy routing behaviour, byte-identical),
+    /// `Ok(Some(library))` when the effective name names a stored
+    /// technology that opens successfully, and a named `Err` when an
+    /// effective attachment is present but cannot be opened.
+    ///
+    /// The workspace rung is the canvas session state, NOT a re-read
+    /// of the workspace file, so a workspace attach/detach toggle in
     /// this session takes effect immediately at the next route click
     /// (the DEF-import fallback precedent in
-    /// [`Workbench::import_layout`]). The named technology is opened
+    /// [`Workbench::import_layout`]); the sidecar rung, by contrast,
+    /// IS read fresh from disk on every call, so an external sidecar
+    /// change while a layout is open takes effect at the next
+    /// routing/signoff action even though the cached LSW names stay
+    /// stale until a refresh point. The named technology is opened
     /// fresh with [`TechnologyStore::open`] under the project root on
     /// every call; callers load it once per route action, before any
-    /// net is routed. A blank attached name counts as no attachment,
-    /// mirroring the import fallback.
+    /// net is routed, and the signoff from-attached path loads it
+    /// once per run (rewriting the `for routing` error context to
+    /// `for signoff`).
     ///
-    /// An attached-but-deleted (or otherwise unopenable) technology
-    /// is the named error
+    /// A corrupt sidecar is the named error from
+    /// [`Workbench::effective_attached_technology_name`] (store
+    /// wording verbatim, routing prefix). An effective-but-deleted
+    /// (or otherwise unopenable) technology -- named by sidecar OR
+    /// by the workspace record -- is the named error
     /// `attached technology '<name>' cannot be opened for routing: …`
     /// carrying the store's own named reason (for a deleted
     /// technology, `unknown technology '<name>'`). Callers must
-    /// surface that error and route nothing: an attachment that no
-    /// longer opens never silently falls back to legacy routing.
-    /// With no project root open while a name is attached, the same
-    /// prefix names that precondition instead.
+    /// surface that error and route/run nothing: a broken effective
+    /// attachment never silently falls back to the other rung or to
+    /// legacy behaviour. With no project root open while a name is
+    /// effective, the same prefix names that precondition instead.
     fn attached_lef_library(&self) -> Result<Option<LefLibrary>, String> {
-        let Some(name) = self
-            .technology_attached
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-        else {
+        let Some(name) = self.effective_attached_technology_name()? else {
             return Ok(None);
         };
-        let Some(root) = self.project_root.clone() else {
+        let Some(root) = self.attached_technology_root() else {
             return Err(format!(
                 "attached technology '{name}' cannot be opened for routing: \
                  no project root is open"
@@ -11926,21 +12055,31 @@ impl Workbench {
     }
 
     /// Refreshes the cached attached-LEF LSW names
-    /// (`attached_lef_layer_names`) from the currently attached
-    /// technology, opened once through
+    /// (`attached_lef_layer_names`) and the cached open-layout
+    /// sidecar name (`technology_attached_to_open_layout`) from the
+    /// EFFECTIVE attachment, the names opened once through
     /// [`Workbench::attached_lef_library`].
     ///
-    /// Called only at attach-toggle and session-restore points --
-    /// never per render, so rendering opens no store. Any failure to
-    /// open (no attachment, no project root, or an externally deleted
-    /// technology) empties the map: routing still re-opens the library
-    /// per action and names that error, but these cosmetic labels fall
-    /// back to synthesized names until a later successful refresh. A
-    /// technology deleted externally *after* a successful refresh
-    /// leaves the cached names stale until the next attach toggle or
-    /// restore; see the field documentation on
-    /// `attached_lef_layer_names`.
+    /// Called only at attach-toggle points (workspace and
+    /// per-layout), layout open/install, and session-restore points
+    /// -- never per render, so rendering opens no store. Any failure
+    /// to resolve/open (no effective attachment, no project root, a
+    /// corrupt sidecar, or an externally deleted technology) empties
+    /// the name map (and a corrupt/unreadable sidecar caches no
+    /// layout-attached indicator name): routing/signoff still
+    /// re-resolve per action and name that error, but these cosmetic
+    /// labels fall back to synthesized names until a later successful
+    /// refresh. A technology deleted, or a sidecar changed,
+    /// externally *after* a successful refresh leaves the cached
+    /// names stale until the next toggle, layout open, or restore;
+    /// see the field documentation on `attached_lef_layer_names`.
     fn refresh_attached_lef_layer_names(&mut self) {
+        self.technology_attached_to_open_layout = match self.open_layout_identity() {
+            Some((session_root, layout_name)) => {
+                LayoutStore::technology(&session_root, &layout_name).unwrap_or_default()
+            }
+            None => None,
+        };
         self.attached_lef_layer_names = match self.attached_lef_library() {
             Ok(Some(library)) => lef_layer_names_exact_pairs(&library),
             _ => BTreeMap::new(),
@@ -11995,9 +12134,10 @@ impl Workbench {
     ///
     /// # Attached-technology LEF overrides
     ///
-    /// When a technology is attached in this session
-    /// (`technology_attached`), its LEF library is loaded once via
-    /// [`Workbench::attached_lef_library`] before the router runs and
+    /// When an effective technology is attached (the open layout's
+    /// sidecar over the session workspace attachment; see
+    /// [`Workbench::attached_lef_library`]), its LEF library is
+    /// loaded once via that resolver before the router runs and
     /// consumed through [`route_options_for_stack_with_lef`]: a
     /// `Some` preferred direction replaces [`routing_stack`]'s
     /// alternation at that stack index (including `stack[0]`) and a
@@ -12005,11 +12145,12 @@ impl Workbench {
     /// `spacing` stays the typed clearance). Stack
     /// membership/order/cap/active-first and the typed
     /// [`RouteNetOptions`] resolution are unchanged. With no
-    /// attachment the library is `None` and routing is byte-identical
-    /// to the legacy behaviour. An attached technology that no longer
-    /// opens is a named error recorded in `last_error` (the inspector
+    /// effective attachment the library is `None` and routing is
+    /// byte-identical to the legacy behaviour. A broken effective
+    /// attachment (corrupt sidecar, or a technology that no longer
+    /// opens) is a named error recorded in `last_error` (the inspector
     /// slot): nothing is routed and the layout revision is unchanged
-    /// — deleted-but-attached never falls back silently.
+    /// — it never falls back to the other rung silently.
     ///
     /// Every segment is committed by one
     /// [`LayoutOperation::AddShapes`] through
@@ -12094,11 +12235,12 @@ impl Workbench {
             // here (nothing is committed). A one-layer stack yields the
             // legacy options exactly (see `route_options_for_stack_with`).
             let stack = routing_stack(layout, (layer, datatype))?;
-            // Attached-technology LEF overrides, loaded once at route
-            // time (session state, not a workspace-file re-read) and
-            // before the router runs: no attachment keeps the legacy
-            // options byte-identically, while an attached technology
-            // that no longer opens is the named error above and routes
+            // Effective attached-technology LEF overrides (open
+            // layout's sidecar over the session workspace attachment,
+            // re-resolved fresh at route time), loaded once and
+            // before the router runs: no effective attachment keeps
+            // the legacy options byte-identically, while a broken
+            // effective attachment is the named error above and routes
             // nothing (see `attached_lef_library`).
             let attached_library = self.attached_lef_library()?;
             let options = route_options_for_stack_with_lef(
@@ -12194,20 +12336,22 @@ impl Workbench {
     ///
     /// # Attached-technology LEF overrides (whole-action pre-flight)
     ///
-    /// The attached technology's LEF library is loaded ONCE per
-    /// action, through [`Workbench::attached_lef_library`], before
-    /// the one `route_nets` batch call routes any net, and consumed
-    /// through [`route_options_for_stack_with_lef`] exactly as in
-    /// single-net routing (direction overrides replace the alternation
-    /// per stack index including `stack[0]`; via-size overrides
-    /// replace the synthesized size while `spacing` stays the typed
-    /// clearance; stack derivation and typed [`RouteNetOptions`]
-    /// resolution are unchanged). With no attachment the batch is
-    /// byte-identical to before. An attached technology that no
-    /// longer opens is a whole-action pre-flight named error: recorded
-    /// in `last_error`, no net is routed (no partial batch is routed
-    /// and then failed), nothing is committed and the layout revision
-    /// is unchanged.
+    /// The EFFECTIVE attached technology's LEF library (open layout's
+    /// sidecar over the session workspace attachment) is loaded ONCE
+    /// per action, through [`Workbench::attached_lef_library`],
+    /// before the one `route_nets` batch call routes any net, and
+    /// consumed through [`route_options_for_stack_with_lef`] exactly
+    /// as in single-net routing (direction overrides replace the
+    /// alternation per stack index including `stack[0]`; via-size
+    /// overrides replace the synthesized size while `spacing` stays
+    /// the typed clearance; stack derivation and typed
+    /// [`RouteNetOptions`] resolution are unchanged). With no
+    /// effective attachment the batch is byte-identical to before. A
+    /// broken effective attachment (corrupt sidecar, or a technology
+    /// that no longer opens) is a whole-action pre-flight named
+    /// error: recorded in `last_error`, no net is routed (no partial
+    /// batch is routed and then failed), nothing is committed and the
+    /// layout revision is unchanged.
     ///
     /// # Commit and reporting
     ///
@@ -13274,10 +13418,12 @@ impl Workbench {
     ///
     /// - **DRC**: the open layout only. Rules are exactly one of the
     ///   deck FILE path in the rules field (CLI `--rules FILE`) or the
-    ///   from-attached toggle (`--rules-from-attached`): the attached
-    ///   technology's [`LefLibrary::drc_deck_text`] over
+    ///   from-attached toggle (`--rules-from-attached`): the EFFECTIVE
+    ///   attached technology's [`LefLibrary::drc_deck_text`] over
     ///   [`icstudio_project::layout_dbu_per_micron`] of the open layout,
-    ///   loaded through [`Workbench::attached_lef_library`]. The
+    ///   loaded through [`Workbench::attached_lef_library`] (open
+    ///   layout's sidecar over the workspace attachment, re-resolved
+    ///   fresh per run). The
     ///   generated deck is a PARTIAL base deck only -- ROUTING layers
     ///   emit `min_width`/`min_spacing` from LEF `WIDTH`/`SPACING`
     ///   treated as minima, CUT layers are counted in the numbering but
@@ -13307,9 +13453,12 @@ impl Workbench {
     /// byte-identically, and persists nothing: exactly-one-of
     /// violations (both sources, or neither for DRC; a set from-attached
     /// flag under LVS/PEX hand-set state is the same named bound),
-    /// no-attachment / attached-but-deleted for the generated deck
-    /// (the deleted case carries the store's `unknown technology
-    /// '<name>'`), an unreadable deck file (`cannot read rules
+    /// no-effective-attachment / broken-effective-attachment for the
+    /// generated deck (a corrupt sidecar carries the layout store's
+    /// wording verbatim under the `for signoff` prefix; a deleted
+    /// effective technology, named by either rung, carries the store's
+    /// `unknown technology '<name>'` -- neither falls back to the other
+    /// rung), an unreadable deck file (`cannot read rules
     /// '<path>': ...`, as CLI), a deck that fails to compile (`invalid
     /// rules '<path>': ...` for a file, `invalid generated rules: ...`
     /// for the generated deck, as CLI), and any engine/conversion
@@ -19092,10 +19241,11 @@ impl Workbench {
     /// externally stays attached and renders `(missing)` (see
     /// [`Workbench::attached_technology_label`]) rather than being
     /// dropped or failing the open. The cached LSW names are refreshed
-    /// here (once per restore): a surviving technology repopulates
-    /// them, a deleted one leaves them empty until a later successful
-    /// attach -- the documented staleness bound on
-    /// `attached_lef_layer_names`.
+    /// here (once per restore, from the EFFECTIVE attachment -- a
+    /// per-layout sidecar when a layout is already open): a surviving
+    /// technology repopulates them, a deleted one leaves them empty
+    /// until a later successful attach -- the documented staleness
+    /// bound on `attached_lef_layer_names`.
     fn restore_attached_technology(&mut self, remembered: Option<String>) {
         self.technology_attached = remembered.filter(|name| !name.trim().is_empty());
         self.refresh_attached_lef_layer_names();
@@ -21120,27 +21270,38 @@ impl Workbench {
     /// existing workspace save flow) and shows it in the
     /// `technology-attached-label` indicator. It is a
     /// project/workspace-session record only -- explicitly NOT a
-    /// per-library/per-cell attachment (that remains #29), it never
-    /// enters the authoritative project model, and no
-    /// DRC/LVS/SPICE/PEX/simulation engine consumes it. Its consumers
-    /// are precisely bounded to three GUI paths: DEF layout import
-    /// with a blank LEF field, which opens this stored technology in
-    /// place of a typed LEF path (see [`Workbench::import_layout`];
-    /// `oasis|gds` import ignores it), the GUI routing actions,
-    /// which open it at route time for preferred-direction and
-    /// CUT via-size overrides only (see
+    /// per-library/per-cell attachment (that remains #29; the
+    /// per-open-layout sidecar is the separate
+    /// [`Workbench::attach_technology_to_open_layout`] action), it
+    /// never enters the authoritative project model, and no
+    /// simulation engine consumes it. It is the fallback rung of the
+    /// effective attachment. Its consumers are precisely bounded to
+    /// three GUI paths: DEF layout import with a blank LEF field,
+    /// which opens this stored technology in place of a typed LEF
+    /// path (see [`Workbench::import_layout`]; `oasis|gds` import
+    /// ignores it, and this path never consults a layout sidecar),
+    /// the GUI routing actions and the signoff from-attached path,
+    /// which open the EFFECTIVE technology at action time (the open
+    /// layout's sidecar when present, else this record) for
+    /// preferred-direction/CUT via-size overrides and the generated
+    /// DRC deck respectively (see
     /// [`Workbench::route_selected_net`]), and the LSW row labels,
-    /// which use LEF names cached at this toggle (and at restore) as
-    /// the middle tier below display-resources names -- names only,
-    /// exact-pair, no colour or purpose effect (see
-    /// `attached_lef_layer_names`).
+    /// which use the EFFECTIVE technology's LEF names cached at this
+    /// toggle, at layout open, and at restore as the middle tier
+    /// below display-resources names -- names only, exact-pair, no
+    /// colour or purpose effect (see `attached_lef_layer_names`).
+    /// While the open layout has a sidecar, toggling this record
+    /// therefore does not change the effective routing/signoff/LSW
+    /// technology (the toggle still records and persists here, and
+    /// the LSW refresh at this toggle re-reads the effective sidecar).
     /// The recorded name is the selection
     /// [`Workbench::show_technology`] remembered (as export/update
     /// trust their selection), so attaching a technology deleted
     /// externally since it was shown still records the now-missing
     /// name and the indicator renders it `(missing)`; the cached-name
     /// refresh at this toggle then simply leaves the LSW map empty
-    /// (and a detach empties it) without failing the toggle.
+    /// (and a detach empties it, unless a per-layout sidecar is the
+    /// effective attachment) without failing the toggle.
     ///
     /// Toggle: with no technology shown this is the named error
     /// `no technology is selected to attach` (the Attach button stays
@@ -21208,21 +21369,171 @@ impl Workbench {
         }
     }
 
+    /// Attaches the currently shown (selected) stored technology to
+    /// the currently OPEN layout, or detaches it from that layout
+    /// when that same technology is already the layout's sidecar
+    /// attachment (toggle) -- the per-open-layout counterpart of
+    /// [`Workbench::attach_technology`], beside it in the
+    /// stored-technology controls (`technology-layout-attach-button`).
+    ///
+    /// Attachment bound, precisely: this writes (or removes) the open
+    /// layout's technology sidecar
+    /// ([`LayoutStore::set_technology`] for the open layout session,
+    /// exact bytes, atomic) -- the TOP rung of the effective
+    /// resolution in [`Workbench::attached_lef_library`], so while a
+    /// sidecar is present it wins for the GUI routing actions, the
+    /// signoff from-attached deck, and the LSW names, and a broken
+    /// sidecar (corrupt content, or a name whose technology was
+    /// deleted) is a named error at those actions with NO fallback to
+    /// the workspace attachment. It never touches the workspace
+    /// record ([`Workbench::technology_attached`] and its persisted
+    /// `attachedTechnology` are unchanged, and the workspace toggle's
+    /// semantics are untouched), it never enters the authoritative
+    /// project model beyond the sidecar file itself, and DEF layout
+    /// import with a blank LEF field does NOT consult it (that path
+    /// stays workspace-only; see [`Workbench::import_layout`]). The
+    /// recorded name is the selection [`Workbench::show_technology`]
+    /// remembered, with the workspace toggle's `(missing)` stance:
+    /// a technology deleted externally since it was shown is still
+    /// recorded in the sidecar, the indicator renders it `(missing)`,
+    /// and routing/signoff then name the `unknown technology` error.
+    /// Attaching/detaching does not bump the layout revision (the
+    /// store's sidecar write never touches stream or revision).
+    ///
+    /// Toggle and errors (the button stays enabled like the other
+    /// stored-technology buttons, so a click surfaces the named error
+    /// in the shared `technology-error` slot rather than doing
+    /// nothing silently): with no editable layout open this is the
+    /// named error `no layout is open to attach a technology to`;
+    /// with a layout open but no technology shown it is `no
+    /// technology is selected to attach to a layout` (show the
+    /// sidecar's technology first to detach it, exactly as the
+    /// workspace toggle requires showing the attached technology);
+    /// a corrupt existing sidecar is the layout store's named error
+    /// verbatim under an attach-context prefix, and nothing is
+    /// written. When the shown name equals the sidecar's current
+    /// name (read fresh from disk for this decision, so an external
+    /// sidecar change while open is honoured) the sidecar is removed
+    /// (`detached technology '<name>' from layout '<layout>'`);
+    /// otherwise the shown name is written over any previous sidecar
+    /// (`attached technology '<name>' to layout '<layout>'`).
+    ///
+    /// On success the confirmation is recorded in
+    /// `technology_attach_confirmation` (the same latest-outcome slot
+    /// as the workspace toggle; the wording distinguishes the rung),
+    /// the shared `technology_error` and the
+    /// import/show/export/update confirmations are cleared, the
+    /// cached indicators and LSW names are refreshed immediately
+    /// through [`Workbench::refresh_attached_lef_layer_names`] (so
+    /// detaching falls straight back to the workspace attachment for
+    /// the LSW, and routing/signoff re-resolve per action), and the
+    /// confirmation is returned. Nothing is persisted through the
+    /// workspace save flow: the sidecar file IS the record. On
+    /// failure the message is recorded in `technology_error`, all
+    /// five confirmations are cleared, and neither the sidecar nor
+    /// the cached names change.
+    pub fn attach_technology_to_open_layout(&mut self) -> Result<String, String> {
+        match self.attach_technology_to_open_layout_inner() {
+            Ok(confirmation) => {
+                self.technology_error = None;
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Toggle of [`Workbench::attach_technology_to_open_layout`]
+    /// over the shown selection and the open layout's fresh sidecar:
+    /// same shown name detaches, any other shown name (including with
+    /// no sidecar) attaches it over whatever the sidecar held.
+    fn attach_technology_to_open_layout_inner(&mut self) -> Result<String, String> {
+        let Some((root, layout_name)) = self.open_layout_identity() else {
+            return Err("no layout is open to attach a technology to".to_string());
+        };
+        let selected = self
+            .technology_selected
+            .clone()
+            .ok_or_else(|| "no technology is selected to attach to a layout".to_string())?;
+        // Decide the toggle from a FRESH sidecar read, not the cached
+        // indicator name, so an external sidecar change while the
+        // layout is open is honoured; a corrupt sidecar is that
+        // store error verbatim and writes nothing.
+        let current = LayoutStore::technology(&root, &layout_name).map_err(|error| {
+            format!("cannot attach technology to layout '{layout_name}': {error}")
+        })?;
+        if current.as_deref() == Some(selected.as_str()) {
+            LayoutStore::set_technology(&root, &layout_name, None).map_err(|error| {
+                format!("cannot attach technology to layout '{layout_name}': {error}")
+            })?;
+            self.refresh_attached_lef_layer_names();
+            Ok(format!(
+                "detached technology '{selected}' from layout '{layout_name}'"
+            ))
+        } else {
+            LayoutStore::set_technology(&root, &layout_name, Some(&selected)).map_err(|error| {
+                format!("cannot attach technology to layout '{layout_name}': {error}")
+            })?;
+            self.refresh_attached_lef_layer_names();
+            Ok(format!(
+                "attached technology '{selected}' to layout '{layout_name}'"
+            ))
+        }
+    }
+
     /// Name of the stored technology attached for this workspace
     /// session, when one is attached (see
     /// [`Workbench::attach_technology`]). Session state only: the
     /// name is restored from the workspace file and persisted back
-    /// through the workspace save flow. DEF layout import with a
-    /// blank LEF field falls back to this name (see
-    /// [`Workbench::import_layout`]), the GUI routing actions open
-    /// it at route time for LEF preferred-direction / via-size
-    /// overrides (see [`Workbench::route_selected_net`]), and the
-    /// LSW labels use its cached exact-pair LEF names at attach/
-    /// restore (see `attached_lef_layer_names`); no
-    /// DRC/engine consumer reads it, and colours stay with display
+    /// through the workspace save flow. This is the FALLBACK rung of
+    /// the effective attachment (see
+    /// [`Workbench::effective_attached_technology_name`]): DEF layout
+    /// import with a blank LEF field falls back to this name (see
+    /// [`Workbench::import_layout`]), while the GUI routing actions,
+    /// the signoff from-attached path, and the LSW labels use the
+    /// EFFECTIVE name (the open layout's sidecar when present, else
+    /// this record; see [`Workbench::attached_lef_library`] and
+    /// `attached_lef_layer_names`); colours stay with display
     /// resources / the token cycle.
     pub fn attached_technology(&self) -> Option<&str> {
         self.technology_attached.as_deref()
+    }
+
+    /// Cached name in the open layout's technology sidecar, when one
+    /// is recorded there (see
+    /// [`Workbench::attach_technology_to_open_layout`]). `None` when
+    /// no editable layout is open, when the open layout has no
+    /// sidecar, or when its sidecar is corrupt (the named error then
+    /// surfaces at the next routing/signoff action). Refreshed at
+    /// layout open, attach toggles, and restore -- an external
+    /// sidecar change while open is reflected here only at the next
+    /// such refresh point, though routing/signoff re-read it fresh.
+    pub fn attached_technology_to_open_layout(&self) -> Option<&str> {
+        self.technology_attached_to_open_layout.as_deref()
+    }
+
+    /// Indicator text for the open layout's sidecar technology:
+    /// `layout attached: <name>` while the name is in the current
+    /// store listing, or `layout attached: <name> (missing)` when it
+    /// no longer is (deleted externally). Kept either way, mirroring
+    /// [`Workbench::attached_technology_label`]; `None` when the open
+    /// layout has no (readable) sidecar attachment.
+    pub fn layout_attached_technology_label(&self) -> Option<String> {
+        self.technology_attached_to_open_layout
+            .as_deref()
+            .map(|name| technology_layout_attached_label_text(name, &self.stored.technologies))
     }
 
     /// Indicator text for the attached technology: `attached: <name>`
@@ -21301,6 +21612,18 @@ impl Workbench {
     /// flow inside that method.
     fn apply_technology_attach(&mut self, cx: &mut Context<Self>) {
         let _ = self.attach_technology();
+        cx.notify();
+    }
+
+    /// Applies an "Attach to layout" button click to
+    /// [`Workbench::attach_technology_to_open_layout`]: the outcome
+    /// (per-layout toggle confirmation or its named error) lands in
+    /// `technology-attach-confirmation` / `technology_error`. The
+    /// button stays enabled with no layout open (like Attach above),
+    /// so the click surfaces that named error instead of doing
+    /// nothing silently.
+    fn apply_technology_layout_attach(&mut self, cx: &mut Context<Self>) {
+        let _ = self.attach_technology_to_open_layout();
         cx.notify();
     }
 
@@ -24181,11 +24504,13 @@ struct LefFileControls<'a> {
 /// Borrowed state the stored-technology import/show/update/export/
 /// attach controls render (see [`Workbench::import_technology`],
 /// [`Workbench::show_technology`], [`Workbench::update_technology`],
-/// [`Workbench::export_technology`], and
-/// [`Workbench::attach_technology`]). Storage plus the
-/// workspace-session attachment record: nothing here attaches a
-/// stored technology to a library or cell or feeds it to an engine
-/// (see [`Workbench::attach_technology`] for the precise bound).
+/// [`Workbench::export_technology`],
+/// [`Workbench::attach_technology`], and
+/// [`Workbench::attach_technology_to_open_layout`]). Storage plus the
+/// workspace-session attachment record and the open layout's cached
+/// sidecar attachment: the workspace record is the fallback rung of
+/// the effective attachment and the sidecar its top rung (see
+/// [`Workbench::attach_technology`] for the precise bounds).
 struct StoredTechnologyControls<'a> {
     /// Stored technology names, sorted (`TechnologyStore::list` via
     /// [`Workbench::refresh_stored`]); the render bounds how many become
@@ -24211,8 +24536,14 @@ struct StoredTechnologyControls<'a> {
     /// name left the store listing) in the
     /// `technology-attached-label` indicator beside Attach.
     attached: Option<&'a str>,
-    /// Last attach/detach confirmation, shown in
-    /// `technology-attach-confirmation`.
+    /// Cached sidecar technology name of the currently open layout,
+    /// shown as `layout attached: <name>` (or with `(missing)`) in
+    /// the `technology-layout-attached-label` indicator beside
+    /// "Attach to layout". Cached at refresh points only (never read
+    /// per render); `None` with no layout open or no sidecar.
+    layout_attached: Option<&'a str>,
+    /// Last attach/detach confirmation (workspace or per-layout
+    /// wording), shown in `technology-attach-confirmation`.
     attach_confirmation: Option<&'a str>,
     /// Last failure of any of the five operations, shown as
     /// `error: <message>` in the shared `technology-error` label.
@@ -25222,6 +25553,25 @@ fn technology_attached_label_text(name: &str, technologies: &[String]) -> String
     }
 }
 
+/// Indicator text for the open layout's sidecar technology `name`
+/// against the current store listing: `layout attached: <name>`, or
+/// `layout attached: <name> (missing)` when the name is no longer
+/// listed (deleted externally). The sidecar attachment is kept
+/// either way -- no auto-detach -- so a missing name stays visible
+/// as missing (and routing/signoff name its `unknown technology`
+/// error) until the layout is detached or re-attached. The
+/// `layout ` prefix distinguishes this top-rung indicator from the
+/// workspace record's `attached: <name>` beside it in the same row.
+/// Shared by the controls render and
+/// [`Workbench::layout_attached_technology_label`].
+fn technology_layout_attached_label_text(name: &str, technologies: &[String]) -> String {
+    if technologies.iter().any(|listed| listed == name) {
+        format!("layout attached: {name}")
+    } else {
+        format!("layout attached: {name} (missing)")
+    }
+}
+
 /// Maximum stored-technology buttons rendered in the stored-technology
 /// list. The store list itself is unbounded and sorted
 /// ([`TechnologyStore::list`]); only the rendering is bounded, and a
@@ -25232,25 +25582,31 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// Stored-technology import/show/update/export/attach controls under
 /// the "LEF file" controls (see [`Workbench::import_technology`],
 /// [`Workbench::show_technology`], [`Workbench::update_technology`],
-/// [`Workbench::export_technology`], and
-/// [`Workbench::attach_technology`] for the semantics). Storage plus
-/// the workspace-session attachment record: importing is create-only,
-/// updating is revision-checked against the revision captured by
-/// Show (with the store's no-journal `.lef`-then-`.rev` crash
-/// window), and the stored bytes are canonical. Attachment is bound
-/// precisely to a workspace-session record: Attach records the shown
-/// technology's name in the workspace file (`attachedTechnology`),
-/// and that record's consumers are precisely bounded to DEF layout
-/// import with a blank LEF field, which opens the attached stored
-/// technology in place of a typed LEF path (see
-/// [`Workbench::import_layout`]), the GUI routing actions, which
-/// apply its preferred-direction / CUT via-size overrides at route
-/// time (see [`Workbench::route_selected_net`]), and the LSW row
-/// labels, which use the exact-pair LEF names cached at attach/restore
-/// as the middle tier under display-resources names (names only; see
-/// `attached_lef_layer_names`). It is NOT a per-library/per-cell
-/// attachment (that remains #29), it never enters the project model,
-/// and no DRC/engine consumer reads it; canvas colours are unchanged.
+/// [`Workbench::export_technology`],
+/// [`Workbench::attach_technology`], and
+/// [`Workbench::attach_technology_to_open_layout`] for the
+/// semantics). Storage plus the two attachment records: importing is
+/// create-only, updating is revision-checked against the revision
+/// captured by Show (with the store's no-journal `.lef`-then-`.rev`
+/// crash window), and the stored bytes are canonical. Attachment is
+/// resolved EFFECTIVELY (per-layout sidecar over workspace record):
+/// Attach records the shown technology's name in the workspace file
+/// (`attachedTechnology`, the fallback rung), "Attach to layout"
+/// records it in the open layout's sidecar (the top rung), and the
+/// consumers are precisely bounded to DEF layout import with a
+/// blank LEF field (workspace record only, which opens the attached
+/// stored technology in place of a typed LEF path; see
+/// [`Workbench::import_layout`]), the GUI routing actions and the
+/// signoff from-attached path (effective attachment, applying its
+/// preferred-direction / CUT via-size overrides at route time and
+/// its generated DRC deck at signoff; see
+/// [`Workbench::route_selected_net`]), and the LSW row labels, which
+/// use the effective technology's exact-pair LEF names cached at
+/// attach toggles, layout open, and restore as the middle tier under
+/// display-resources names (names only; see
+/// `attached_lef_layer_names`). Neither record is a per-library/
+/// per-cell attachment (that remains #29) or enters the project
+/// model beyond the sidecar file; canvas colours are unchanged.
 ///
 /// Element ids: name input `technology-name-input`, Import button
 /// `technology-import-button` (imports the LEF library named in the
@@ -25266,28 +25622,37 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// button `technology-attach-button` beside Show (attaches the
 /// technology most recently shown, remembered by Show, as a
 /// workspace-session record; clicking it again while that same
-/// technology is attached detaches it; the row renders only when
-/// the store is non-empty or a technology is attached, so an empty
-/// store with nothing attached renders no attach row -- the
-/// programmatic surface still names the no-selection error),
-/// attached indicator
+/// technology is attached detaches it), "Attach to layout" button
+/// `technology-layout-attach-button` beside it in the same row
+/// (attaches the shown technology to the currently open layout's
+/// sidecar; clicking it again while that same technology is the
+/// layout's sidecar attachment detaches it from the layout; stays
+/// enabled with no layout open, surfacing the named no-layout error;
+/// the row renders only when the store is non-empty or a technology
+/// is attached at either rung, so an empty store with nothing
+/// attached renders no attach row -- the programmatic surfaces still
+/// name their errors), attached indicators
 /// `technology-attached-label` (`attached: <name>`, or
-/// `attached: <name> (missing)` when the attached name is no longer
-/// in the store listing -- kept, never auto-detached), attach
-/// confirmation `technology-attach-confirmation` (`attached
-/// technology '<name>'` / `detached technology '<name>'`); export
-/// path `technology-export-path-input`, Export button
-/// `technology-export-button` (exports the technology most recently
-/// shown, remembered by Show), export confirmation
+/// `attached: <name> (missing)` when the workspace name is no longer
+/// in the store listing -- kept, never auto-detached) and
+/// `technology-layout-attached-label` (`layout attached: <name>`, or
+/// with `(missing)`, for the open layout's cached sidecar name),
+/// attach confirmation `technology-attach-confirmation` (`attached
+/// technology '<name>'` / `detached technology '<name>'` for the
+/// workspace toggle, `... to/from layout '<layout>'` for the
+/// per-layout action); export path `technology-export-path-input`,
+/// Export button `technology-export-button` (exports the technology
+/// most recently shown, remembered by Show), export confirmation
 /// `technology-export-confirmation`; and the one shared failure label
-/// `technology-error` (`error: <message>`) for all five operations.
+/// `technology-error` (`error: <message>`) for all six operations.
 /// Paths are typed only (no native dialog) and resolve against the
 /// project root when relative. With no project open the list is empty
 /// (no placeholder row) and the buttons stay enabled like the LEF file
 /// buttons above, so a click surfaces the named error
 /// (`no project root is open` / `no technology is selected to export` /
 /// `no technology is selected to update` /
-/// `no technology is selected to attach`) in `technology-error`
+/// `no technology is selected to attach` /
+/// `no layout is open to attach a technology to`) in `technology-error`
 /// instead of doing nothing silently.
 ///
 /// List bound: at most the first [`MAX_STORED_TECHNOLOGIES_SHOWN`]
@@ -25303,9 +25668,10 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// Update joins this row rather than adding one because it is, like
 /// Import, a store-writing operation reading that shared field), the
 /// conditional wrapping list row, one attach row beside Show
-/// (Attach + the conditional attached indicator; rendered only
-/// when the store is non-empty or something is attached, so the
-/// common empty-store panel gains no row), and one export row
+/// (Attach + Attach to layout in the same row + the conditional
+/// attached indicators; rendered only when the store is non-empty or
+/// something is attached at either rung, so the common empty-store
+/// panel gains no row), and one export row
 /// (path + Export). Only the one-line confirmation/error labels,
 /// the attached indicator, and that conditional attach row are
 /// conditional.
@@ -25322,6 +25688,7 @@ fn stored_technology_controls(
         export_confirmation,
         update_confirmation,
         attached,
+        layout_attached,
         attach_confirmation,
         error,
     } = controls_state;
@@ -25461,19 +25828,24 @@ fn stored_technology_controls(
 
     // Attach row beside Show: Attach toggles the workspace-session
     // attachment of the technology most recently shown (see
-    // `Workbench::attach_technology` for the precise bound), and the
-    // attached indicator sits beside it when a technology is
-    // attached. The row renders only when the store is non-empty or
-    // a technology is attached (so an externally deleted attachment
+    // `Workbench::attach_technology` for the precise bound), and
+    // "Attach to layout" toggles the same shown technology in the
+    // open layout's sidecar (see
+    // `Workbench::attach_technology_to_open_layout`), in the SAME row
+    // so the panel gains no row; the attached indicators sit beside
+    // them when a technology is attached at either rung. The row
+    // renders only when the store is non-empty or a technology is
+    // attached at either rung (so an externally deleted attachment
     // still shows its `(missing)` indicator with an empty store):
     // with neither, there is nothing to show or attach, and an
     // always-rendered row here would push the Hierarchy panel's
     // fold-sensitive rows below the visible fold (the programmatic
-    // `attach_technology` surface still returns the named
-    // no-selection error in that state). With a technology stored,
-    // a click with nothing shown surfaces that named error below
-    // instead of doing nothing silently.
-    if !technologies.is_empty() || attached.is_some() {
+    // surfaces still return their named errors in that state). With
+    // a technology stored, a click with nothing shown (or, for the
+    // layout button, no layout open) surfaces that named error below
+    // instead of doing nothing silently -- both buttons stay enabled
+    // in those states, like Export/Update.
+    if !technologies.is_empty() || attached.is_some() || layout_attached.is_some() {
         let mut attach_row = div()
             .flex()
             .flex_row()
@@ -25486,9 +25858,9 @@ fn stored_technology_controls(
                 .tooltip(
                     "Attach the shown stored technology to this workspace \
                      session (click again while it is attached to detach); \
-                     workspace-session record only -- used only as the LEF \
-                     fallback for DEF layout import with a blank LEF field; \
-                     no library, cell, or engine uses it",
+                     the fallback attachment -- used for DEF layout import \
+                     with a blank LEF field, and for routing/signoff/LSW \
+                     when the open layout has no technology sidecar",
                 )
                 .accessibility_label("Attach shown stored technology")
                 .on_click(cx.listener(
@@ -25501,10 +25873,40 @@ fn stored_technology_controls(
                     },
                 )),
         );
+        attach_row = attach_row.child(
+            Button::new("technology-layout-attach-button")
+                .label("Attach to layout")
+                .compact()
+                .tooltip(
+                    "Attach the shown stored technology to the currently \
+                     open layout (click again while it is that layout's \
+                     attached technology to detach it from the layout); \
+                     the per-layout sidecar wins over the workspace \
+                     attachment for routing, signoff, and LSW names",
+                )
+                .accessibility_label("Attach shown stored technology to open layout")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_technology_layout_attach(cx);
+                        cx.notify();
+                    },
+                )),
+        );
         if let Some(name) = attached {
             attach_row = attach_row.child(
                 Label::new(technology_attached_label_text(name, technologies))
                     .id("technology-attached-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+        }
+        if let Some(name) = layout_attached {
+            attach_row = attach_row.child(
+                Label::new(technology_layout_attached_label_text(name, technologies))
+                    .id("technology-layout-attached-label")
                     .text_size(gpui_kit::px(type_.caption))
                     .text_color(ink(palette.muted)),
             );
@@ -29551,6 +29953,9 @@ fn dock_content(
                                 .technology_update_confirmation
                                 .as_deref(),
                             attached: workbench.technology_attached.as_deref(),
+                            layout_attached: workbench
+                                .technology_attached_to_open_layout
+                                .as_deref(),
                             attach_confirmation: workbench
                                 .technology_attach_confirmation
                                 .as_deref(),
@@ -56834,6 +57239,63 @@ END LIBRARY
         assert_eq!(saved.attached_technology, None);
     }
 
+    /// The per-layout "Attach to layout" button beside Attach, with
+    /// NO layout open: the stored-technology buttons stay enabled
+    /// (the panel precedent), so the click surfaces the named error
+    /// in the shared `technology-error` slot -- not a disabled-button
+    /// silent no-op -- and writes no sidecar or confirmation.
+    #[gpui_kit::test]
+    fn hierarchy_layout_attach_button_without_open_layout_is_named_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let library = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &library)
+            .expect("store fixture technology");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // The taller window, as in the workspace Attach test above:
+        // the attach row sits below the stored-designs list and the
+        // create/file controls in the Hierarchy panel.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-layout-attach-button").is_some());
+            assert_ne!(
+                window.find("technology-layout-attach-button").disabled(),
+                Some(true),
+                "the button stays enabled, like Attach/Export/Update"
+            );
+            assert!(
+                window
+                    .try_find("technology-layout-attached-label")
+                    .is_none()
+            );
+            assert!(window.try_find("technology-error").is_none());
+
+            // Show a technology first, so the ONLY missing
+            // precondition at the click is the open layout.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            window.click("technology-layout-attach-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: no layout is open to attach a technology to");
+            assert!(window.try_find("technology-attach-confirmation").is_none());
+            assert!(
+                window
+                    .try_find("technology-layout-attached-label")
+                    .is_none()
+            );
+            assert!(window.try_find("technology-attached-label").is_none());
+        })
+        .unwrap();
+    }
+
     /// Seeds one saved experiment through the shared store (the same
     /// `ExperimentStore::save_new` the CLI/MCP save paths use).
     fn save_saved_experiment(root: &Path, name: &str, kind: &str, spec_text: &str) {
@@ -66566,6 +67028,53 @@ END LIBRARY
     /// the largest CUT-rect extent (0.10 um) at 1000 DBU/um.
     const ROUTE_LEF_VIA_SIZE_DBU: i64 = 100;
 
+    /// Second-technology LEF fixture for the per-layout sidecar
+    /// precedence tests: identical layer NUMBERING and directions to
+    /// [`ROUTE_LEF_OVERRIDES`] (so both map onto the same stack
+    /// pairs), but differently NAMED layers (`mb1`/`vb1`/`mb2`, so
+    /// the LSW name maps also differ) and a smaller CUT rect
+    /// (0.05 um largest extent, so the CUT-derived via size is
+    /// [`ROUTE_LEF_VIA_SIZE_B_DBU`] instead of 100).
+    const ROUTE_LEF_OVERRIDES_B: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER mb1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+END mb1
+LAYER vb1
+  TYPE CUT ;
+END vb1
+LAYER mb2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+END mb2
+VIA VIA12
+  LAYER mb1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER vb1 ;
+  RECT -0.025 -0.02 0.025 0.02 ;
+  LAYER mb2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+    /// The CUT-derived via size of [`ROUTE_LEF_OVERRIDES_B`] in DBU.
+    const ROUTE_LEF_VIA_SIZE_B_DBU: i64 = 50;
+
+    /// The exact-pair names [`ROUTE_LEF_OVERRIDES_B`] attaches under.
+    fn expected_route_lef_names_b() -> BTreeMap<(u16, u16), String> {
+        [
+            ((1, 0), "mb1".to_string()),
+            ((2, 1), "vb1".to_string()),
+            ((3, 2), "mb2".to_string()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     /// Writes [`ROUTE_LEF_OVERRIDES`] as `design.lef` under the
     /// project root and stores/shows/attaches it as `tech1` (the
     /// DEF-fallback attach helper's route).
@@ -66984,6 +67493,306 @@ END LIBRARY
             via_rectangles > 0,
             "the batch route hops layers: {routed:?}"
         );
+    }
+
+    /// Per-layout sidecar precedence through the Route button: the
+    /// open layout's sidecar technology (CUT via 100 DBU) beats a
+    /// DIFFERENT workspace-session attachment (CUT via 50 DBU), so
+    /// the committed via rectangles carry the sidecar's size.
+    #[gpui_kit::test]
+    fn route_net_sidecar_attachment_beats_workspace_through_button(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_walled_on((1, 0), (3, 2)))
+            .expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        // Two stored technologies differing only in CUT size (and
+        // layer names): the workspace record names techB, the open
+        // layout's sidecar names techA.
+        let library_a = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse sidecar LEF fixture");
+        TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
+        let library_b = parse_lef(ROUTE_LEF_OVERRIDES_B).expect("parse workspace LEF fixture");
+        TechnologyStore::save_new(root.path(), "techB", &library_b).expect("store techB");
+        workbench.technology_attached = Some("techB".to_string());
+        LayoutStore::set_technology(root.path(), "route", Some("techA"))
+            .expect("write sidecar attachment");
+
+        // The taller window: the Route-net click needs the headroom
+        // (see `route_net_attached_but_deleted_is_a_named_error_...`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2"),
+                "routing commits exactly one revision"
+            );
+        })
+        .unwrap();
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[4..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                // The sidecar's 100-DBU CUT size wins geometrically
+                // over the workspace attachment's 50-DBU size.
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_ne!(
+                    rect.max_x - rect.min_x,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+    }
+
+    /// Sidecar-only routing refinement: with NO workspace attachment,
+    /// the open layout's sidecar technology alone supplies the LEF
+    /// overrides (diagonal fixture, CUT via size spot-check).
+    #[test]
+    fn route_net_with_sidecar_only_attachment_uses_sidecar_lef() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        LayoutStore::set_technology(root.path(), "route", Some("tech1"))
+            .expect("write sidecar attachment");
+        let library = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        assert_eq!(
+            workbench.attached_technology(),
+            None,
+            "no workspace attachment in this test"
+        );
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            Some("tech1")
+        );
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_selected_net()
+            .expect("route with sidecar-only LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+    }
+
+    /// A corrupt open-layout sidecar is a named route error carrying
+    /// the layout store's wording verbatim under the routing prefix:
+    /// nothing is routed, the revision is unchanged, and a valid
+    /// workspace attachment is NOT consulted as a fallback.
+    #[test]
+    fn route_net_with_corrupt_sidecar_is_named_error_without_fallback() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let library = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        let sidecar = LayoutStore::technology_path(root.path(), "route").expect("sidecar path");
+        std::fs::write(&sidecar, b"bad name!").expect("write corrupt sidecar");
+        let store_wording = LayoutStore::technology(root.path(), "route")
+            .unwrap_err()
+            .to_string();
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        // A valid workspace attachment that WOULD route, were the
+        // corrupt sidecar to fall back to it.
+        workbench.technology_attached = Some("tech1".to_string());
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(error.contains("for routing"), "{error}");
+        assert!(
+            error.contains(&store_wording),
+            "store wording verbatim in {error} (store: {store_wording})"
+        );
+        assert!(error.contains("is not a valid technology name"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "corrupt sidecar routes nothing");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            1,
+            "only the far obstacle; no fallback route was committed"
+        );
+    }
+
+    /// A sidecar naming a deleted technology is the named
+    /// `unknown technology` route error: nothing is routed, the
+    /// revision is unchanged, and a valid workspace attachment is NOT
+    /// consulted as a fallback.
+    #[test]
+    fn route_net_with_deleted_sidecar_ref_is_named_error_without_fallback() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let library = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        LayoutStore::set_technology(root.path(), "route", Some("ghosttech"))
+            .expect("write sidecar naming a deleted technology");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.technology_attached = Some("tech1".to_string());
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(
+            error.contains("attached technology 'ghosttech' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unknown technology 'ghosttech'"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "deleted sidecar ref routes nothing");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1);
+        assert_eq!(
+            LayoutStore::technology(root.path(), "route").unwrap(),
+            Some("ghosttech".to_string()),
+            "the broken sidecar itself is left in place"
+        );
+    }
+
+    /// Per-layout attach action round-trip: attaching the shown
+    /// technology writes the open layout's sidecar (read back through
+    /// `LayoutStore::technology`, revision unchanged, workspace
+    /// record untouched) and takes over the LSW names; attaching
+    /// again while the same technology is shown detaches (sidecar
+    /// removed), and both the LSW names and the routing library fall
+    /// back to the workspace attachment.
+    #[test]
+    fn per_layout_attach_action_round_trips_and_falls_back_to_workspace() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let library_a = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse techA LEF fixture");
+        TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
+        let library_b = parse_lef(ROUTE_LEF_OVERRIDES_B).expect("parse techB LEF fixture");
+        TechnologyStore::save_new(root.path(), "techB", &library_b).expect("store techB");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.refresh_stored();
+
+        // Workspace-attach techB through the existing toggle, then
+        // show techA (workspace record stays techB).
+        workbench.show_technology("techB").expect("show techB");
+        let workspace_confirmation = workbench
+            .attach_technology()
+            .expect("attach techB to workspace");
+        assert_eq!(workspace_confirmation, "attached technology 'techB'");
+        assert_eq!(workbench.attached_technology(), Some("techB"));
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names_b(),
+            "LSW names start from the workspace attachment"
+        );
+        workbench.show_technology("techA").expect("show techA");
+
+        // Attach the shown techA to the open layout.
+        let confirmation = workbench
+            .attach_technology_to_open_layout()
+            .expect("attach shown techA to open layout");
+        assert_eq!(
+            confirmation,
+            "attached technology 'techA' to layout 'route'"
+        );
+        assert_eq!(
+            workbench.technology_attach_confirmation.as_deref(),
+            Some("attached technology 'techA' to layout 'route'")
+        );
+        assert!(workbench.technology_error.is_none());
+        assert_eq!(
+            LayoutStore::technology(root.path(), "route").unwrap(),
+            Some("techA".to_string()),
+            "sidecar file was written"
+        );
+        assert_eq!(
+            LayoutStore::revision(root.path(), "route").unwrap(),
+            1,
+            "per-layout attach does not bump the layout revision"
+        );
+        assert_eq!(
+            workbench.attached_technology(),
+            Some("techB"),
+            "workspace untouched"
+        );
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            Some("techA")
+        );
+        assert_eq!(
+            workbench.layout_attached_technology_label().as_deref(),
+            Some("layout attached: techA")
+        );
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names(),
+            "LSW names immediately follow the sidecar"
+        );
+
+        // Attach again with techA still shown: detach from layout.
+        let confirmation = workbench
+            .attach_technology_to_open_layout()
+            .expect("detach techA from open layout");
+        assert_eq!(
+            confirmation,
+            "detached technology 'techA' from layout 'route'"
+        );
+        assert_eq!(LayoutStore::technology(root.path(), "route").unwrap(), None);
+        assert_eq!(LayoutStore::revision(root.path(), "route").unwrap(), 1);
+        assert_eq!(workbench.attached_technology_to_open_layout(), None);
+        assert_eq!(workbench.layout_attached_technology_label(), None);
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names_b(),
+            "LSW names fall back to the workspace attachment"
+        );
+        // Routing resolution falls back too: the effective library is
+        // techB's again (50-DBU CUT size).
+        let library = workbench
+            .attached_lef_library()
+            .expect("effective library resolves")
+            .expect("workspace fallback library present");
+        assert_eq!(
+            library.via_sizes_for_stack(&[(1, 0), (3, 2)]),
+            vec![Some(ROUTE_LEF_VIA_SIZE_B_DBU)]
+        );
+        assert_eq!(workbench.attached_technology(), Some("techB"));
     }
 
     #[gpui_kit::test]
@@ -71650,6 +72459,55 @@ END LIBRARY
         .unwrap();
     }
 
+    /// Layout-open LSW refresh from the sidecar: a layout whose
+    /// sidecar names a stored technology shows that technology's LEF
+    /// names in the LSW rows on open, with NO workspace attachment.
+    #[gpui_kit::test]
+    fn attached_lef_names_refresh_on_layout_open_from_sidecar(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_lef_lsw_layout();
+        let library = parse_lef(ROUTE_LEF_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        LayoutStore::set_technology(root.path(), "leflsw", Some("tech1"))
+            .expect("write sidecar attachment");
+        let mut workbench = Workbench::open_layout(root.path(), "leflsw").expect("open layout");
+        assert_eq!(
+            workbench.attached_technology(),
+            None,
+            "no workspace attachment in this test"
+        );
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            Some("tech1")
+        );
+        workbench.refresh_stored();
+        assert_eq!(
+            workbench.layout_attached_technology_label().as_deref(),
+            Some("layout attached: tech1")
+        );
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names(),
+            "layout open refreshed the LSW names from the sidecar"
+        );
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("metal1")
+            );
+            assert_eq!(window.find("layout-layer-2-1-label").value(), Some("via1"));
+            assert_eq!(
+                window.find("layout-layer-3-2-label").value(),
+                Some("metal2")
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn display_resources_name_wins_over_attached_lef_for_mapped_pair(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -73599,6 +74457,102 @@ END LIBRARY
             let error = signoff_error(window);
             assert!(error.contains("unknown technology 'ghosttech'"), "{error}");
             assert!(error.contains("signoff"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-signoff-readout")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept)
+            );
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    /// Signoff from-attached uses the EFFECTIVE technology: the open
+    /// layout's sidecar technology (the analytic 2-violation /
+    /// 3-rule deck) wins over a different workspace attachment the
+    /// same layout would otherwise generate a clean 0-violation deck
+    /// from. A corrupt sidecar then names the store's wording under
+    /// the `for signoff` prefix (never `for routing`, never a
+    /// fallback to the workspace deck) and keeps the readout.
+    #[gpui_kit::test]
+    fn signoff_drc_from_attached_uses_open_layout_sidecar(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout(
+                "attchip",
+                1e-9,
+                vec![
+                    rectangle(1, 0, 0, 0, 200, 200),
+                    rectangle(1, 0, 250, 0, 450, 200),
+                    rectangle(3, 2, 0, 250, 50, 350),
+                ],
+            ),
+        )
+        .expect("save layout");
+        // techA: the analytic fixture deck (2 violations, 3 rules).
+        let library_a = parse_lef(SIGNOFF_ATTACHED_LEF).expect("parse techA LEF");
+        TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
+        // techB (workspace rung): same shape, minima so small the
+        // same layout checks clean -- a 0-violation readout would
+        // prove the workspace record was consulted instead.
+        const SIGNOFF_ATTACHED_LEF_B: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.01 ;
+  SPACING 0.01 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.01 ;
+  SPACING 0.01 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.01 ;
+END metal2
+END LIBRARY
+"#;
+        let library_b = parse_lef(SIGNOFF_ATTACHED_LEF_B).expect("parse techB LEF");
+        TechnologyStore::save_new(root.path(), "techB", &library_b).expect("store techB");
+        LayoutStore::set_technology(root.path(), "attchip", Some("techA"))
+            .expect("write sidecar attachment");
+        let mut workbench = Workbench::open_layout(root.path(), "attchip").expect("open layout");
+        workbench.technology_attached = Some("techB".to_string());
+
+        let (window, _content) = signoff_window(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("2 violation"), "sidecar deck: {readout}");
+            assert!(readout.contains("3 rule"), "{readout}");
+            assert!(readout.contains("3 shape"), "{readout}");
+            let kept = readout.clone();
+
+            // Corrupt the sidecar: the signoff-context named error,
+            // readout kept, no fallback to the workspace deck.
+            let sidecar =
+                LayoutStore::technology_path(root.path(), "attchip").expect("sidecar path");
+            std::fs::write(&sidecar, b"bad name!").expect("write corrupt sidecar");
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("for signoff"), "{error}");
+            assert!(!error.contains("for routing"), "{error}");
+            assert!(error.contains("is not a valid technology name"), "{error}");
             assert_eq!(
                 window
                     .find("inspector-signoff-readout")
