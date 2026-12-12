@@ -58,11 +58,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1665,7 +1665,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -1916,6 +1916,42 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// the PSS/HB/DC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no Tran member.
+/// Alternatively, the single flag `--ac-freq HZ` (mutually exclusive
+/// with either PSS pair, the HB pair, the DC quad, and the Tran
+/// pair, decided after the driven, autonomous, HB, DC, and Tran
+/// stages; see [`optional_pss`]) selects a single-frequency AC
+/// measure: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Ac`] built as
+/// `start_frequency == stop_frequency == HZ` with `points == 1` --
+/// the single-point sweep [`icstudio_spice::ac_node_magnitude`]
+/// accepts -- and the measured value is the node voltage
+/// MAGNITUDE at `HZ`, `|V(NODE)|` at that one frequency, through
+/// that helper: the documented invented AC measure definition
+/// (magnitude at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another
+/// analysis), so the circuit is measured by its small-signal
+/// magnitude response at `HZ` instead of its operating point, and
+/// the flag folds into the persisted run identity (manifest
+/// analysis `ac`). At parse time the value must be finite and
+/// strictly positive hertz -- the store validator's AC bounds,
+/// mirroring the core AC frequency validation (`ac_frequencies`
+/// requires a finite frequency with `0 < start <= stop`; there is
+/// no frequency cap in the core, so none is imposed here) --
+/// before any run; the core rejections behind them surface
+/// through this arm's usual per-evaluation failure routing
+/// verbatim, exactly as an AC extraction failure does (an unknown
+/// measure node -- no `<node>|mag|` signal -- or a non-finite
+/// magnitude names itself there). The helper's single-point bound
+/// is met by construction: a multi-point magnitude trace would be
+/// a named error there, never a silently chosen endpoint. A
+/// requested temperature needs no AC-specific threading: the
+/// operating point the AC linearization solves at honours it
+/// exactly as every other analysis does. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing `,"acFreq":FREQ` appended LAST (in
+/// the PSS/HB/DC/Tran positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no AC member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -2512,8 +2548,8 @@ fn append_supply_to_history_descriptor(
     }
 }
 
-/// The PSS/HB/DC/Tran measure mode of an `experiment` arm: either the
-/// driven pair (`--pss-period S --pss-time-step S`, the supplied
+/// The PSS/HB/DC/Tran/AC measure mode of an `experiment` arm: either
+/// the driven pair (`--pss-period S --pss-time-step S`, the supplied
 /// stimulus period and fixed integration step), the autonomous pair
 /// (`--pss-auto-period S --pss-auto-time-step S`, the initial period
 /// guess, the integration step that derives the fixed step count,
@@ -2522,15 +2558,19 @@ fn append_supply_to_history_descriptor(
 /// retained harmonic count), the DC-sweep quad
 /// (`--dc-source NAME --dc-start V --dc-stop V --dc-step V`, the
 /// independent source to sweep and its start/stop/step voltages),
-/// or the transient pair (`--tran-stop S --tran-step S`, the stop
-/// time and fixed step). The Tran fields carry the core
-/// [`icstudio_spice::Analysis::Tran`] field names (`stop_time` /
-/// `time_step`), per the core analysis this variant maps to.
-/// The pairs/quad are mutually exclusive (see [`optional_pss`]);
+/// the transient pair (`--tran-stop S --tran-step S`, the stop
+/// time and fixed step), or the single-frequency AC flag
+/// (`--ac-freq HZ`, the requested frequency in hertz). The Tran
+/// fields carry the core [`icstudio_spice::Analysis::Tran`] field
+/// names (`stop_time` / `time_step`), per the core analysis this
+/// variant maps to; the AC field is the single requested frequency
+/// the core [`icstudio_spice::Analysis::Ac`] sweep is built from
+/// (`start_frequency == stop_frequency == freq`, one point).
+/// The pairs/quad/flag are mutually exclusive (see [`optional_pss`]);
 /// absent all is the legacy operating point.
 ///
 /// The enum keeps its historical `ExperimentPssMeasure` name even
-/// though it now also carries the DC and Tran measure modes:
+/// though it now also carries the DC, Tran, and AC measure modes:
 /// renaming it would churn every arm's wiring for no behavioral
 /// gain, and its variants are documented here. The DC variant's
 /// owned source name means the enum is `Clone` but no longer
@@ -2561,24 +2601,29 @@ enum ExperimentPssMeasure {
         stop_time: f64,
         time_step: f64,
     },
+    Ac {
+        freq: f64,
+    },
 }
 
-/// The PSS/HB/DC/Tran measure mode of an `experiment` arm
+/// The PSS/HB/DC/Tran/AC measure mode of an `experiment` arm
 /// (`command` names it, e.g. `experiment corners`): the paired
 /// driven `--pss-period S --pss-time-step S`, the paired autonomous
 /// `--pss-auto-period S --pss-auto-time-step S`, the paired
 /// harmonic-balance `--hb-period S --hb-harmonics N`, the DC-sweep
 /// quad `--dc-source NAME --dc-start V --dc-stop V --dc-step V`,
-/// the transient pair `--tran-stop S --tran-step S`, or `None` when
-/// no pair/quad is present (the legacy operating-point measure on
-/// every arm). The enum keeps its historical
-/// `ExperimentPssMeasure` name (see the enum's own docs).
+/// the transient pair `--tran-stop S --tran-step S`, the
+/// single-frequency `--ac-freq HZ`, or `None` when no pair/quad/flag
+/// is present (the legacy operating-point measure on every arm). The
+/// enum keeps its historical `ExperimentPssMeasure` name (see the
+/// enum's own docs).
 ///
 /// Error precedence matches the store validator
 /// (`experiment_validate_optional_pss_pair`, then
 /// `experiment_validate_optional_pss_auto_pair`, then
 /// `experiment_validate_optional_hb_pair`, then the DC quad
-/// validator, then the Tran validator in icstudio-project; the
+/// validator, then the Tran validator, then the AC validator in
+/// icstudio-project; the
 /// saved-spec synthesis and the MCP/GUI handlers mirror it) --
 /// recorded deviation #32, now aligned on the direct arms:
 ///
@@ -2733,6 +2778,46 @@ enum ExperimentPssMeasure {
 ///     Tran bound, with no separate step-versus-stop rule (a step
 ///     larger than the stop stays valid whenever the ratio still
 ///     rounds to at least one step, the core's single-step case).
+/// 12. Mutual exclusion, prior measure modes versus AC: the
+///     `--ac-freq` flag present (peeked, not yet consumed) together
+///     with a valid driven pair is the named usage error
+///     `{command} --pss-period/--ac-freq are mutually exclusive;
+///     --pss-period/--pss-time-step and --ac-freq must not be given
+///     together`, together with a valid autonomous pair the
+///     autonomous analog (`{command}
+///     --pss-auto-period/--ac-freq are mutually exclusive;
+///     --pss-auto-period/--pss-auto-time-step and --ac-freq must not
+///     be given together`), together with a valid HB pair the HB
+///     analog (`{command} --hb-period/--ac-freq are mutually
+///     exclusive; --hb-period/--hb-harmonics and --ac-freq must not
+///     be given together`), together with a valid DC quad the DC
+///     analog (`{command} --dc-source/--ac-freq are mutually
+///     exclusive; --dc-source/--dc-start/--dc-stop/--dc-step and
+///     --ac-freq must not be given together`), and together with a
+///     valid Tran pair the Tran analog (`{command}
+///     --tran-stop/--ac-freq are mutually exclusive;
+///     --tran-stop/--tran-step and --ac-freq must not be given
+///     together`) -- the driven wording checked first, then the
+///     autonomous, then the HB, then the DC, then the Tran,
+///     mirroring the store validator. Any prior-mode presence
+///     reaching this step has already survived steps 1-11, so this
+///     exclusion wins over the AC value and its missing value, and
+///     loses to every prior pairing/value/steps/grouping/step-count
+///     error above (a driven-invalid invocation beats it exactly as
+///     it beats the step-2 exclusion).
+/// 13. AC value, consumed through the shared
+///     [`required_positive_number`] helper (finite, strictly
+///     positive hertz): `--ac-freq` is the only AC flag, so there is
+///     no pairing step. Those are the only numeric bounds -- the
+///     store validator's AC bounds, mirroring the core AC frequency
+///     validation (`Circuit::ac_at` and `ac_frequencies` in
+///     icstudio-spice require a finite frequency with
+///     `0 < start <= stop`; there is no frequency cap in the core,
+///     so none is imposed here -- a single-frequency measure run
+///     built as `start == stop == acFreq` with one point satisfies
+///     the core's ordering bound by construction, and
+///     [`icstudio_spice::ac_node_magnitude`]'s single-point gate
+///     accepts exactly that run).
 ///
 /// A flag present without a value (at the end of argv, or followed
 /// by another option) is reported by `take_option` when its flag
@@ -2755,8 +2840,11 @@ enum ExperimentPssMeasure {
 /// stop-then-step order: the step-9 mutual exclusion and the
 /// step-10 pairing (both peeked) beat every Tran missing value, a
 /// stop missing value beats the step value checks, and a step
-/// missing value loses to a stop value error. Every rejection is
-/// reported before any schematic load or simulation.
+/// missing value loses to a stop value error. The AC flag is
+/// consumed only in step 13: the step-12 mutual exclusion (peeked)
+/// beats an AC missing value, and an AC missing value alone is
+/// reported by `take_option` there. Every rejection is reported
+/// before any schematic load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
 /// usage error wins when several flags are wrong at once): the pairs
@@ -2772,9 +2860,10 @@ enum ExperimentPssMeasure {
 /// parse, so a bad pack name still loses to a bad PSS pair here --
 /// the GUI/MCP surfaces and the canonical saved-spec/store order
 /// (temperature, model package, supply, device-package pair, driven
-/// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, then
-/// `persist`) differ.
-/// This parse now matches the canonical PSS/HB/DC/Tran internal order;
+/// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, AC
+/// flag, then `persist`) differ.
+/// This parse now matches the canonical PSS/HB/DC/Tran/AC internal
+/// order;
 /// moving pack resolution is deliberately not attempted here, and
 /// measure parsing stays where it is in every arm.
 fn optional_pss(
@@ -3100,7 +3189,65 @@ fn optional_pss(
             })
         }
     };
-    Ok(driven.or(autonomous).or(hb).or(dc).or(tran))
+    // Step 12: mutual exclusion, prior measure modes versus AC, by
+    // flag presence (peeked, not yet consumed). Any driven,
+    // autonomous, HB, DC, or Tran presence still standing here is
+    // valid (steps 1-11 returned on every unpaired, invalid,
+    // bad-ratio, partially-present, or out-of-range invocation, and
+    // the earlier exclusions already fired on their mixes), so this
+    // wins over the AC value and its missing value. The driven
+    // wording is checked first, then the autonomous, then the HB,
+    // then the DC, then the Tran, mirroring the store validator.
+    let ac_present = args.iter().any(|arg| arg == "--ac-freq");
+    if ac_present {
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--ac-freq are mutually exclusive; \
+                 --pss-period/--pss-time-step and --ac-freq \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--ac-freq are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and --ac-freq \
+                 must not be given together"
+            )));
+        }
+        if hb.is_some() {
+            return Err(usage(format!(
+                "{command} --hb-period/--ac-freq are mutually exclusive; \
+                 --hb-period/--hb-harmonics and --ac-freq \
+                 must not be given together"
+            )));
+        }
+        if dc.is_some() {
+            return Err(usage(format!(
+                "{command} --dc-source/--ac-freq are mutually exclusive; \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and --ac-freq \
+                 must not be given together"
+            )));
+        }
+        if tran.is_some() {
+            return Err(usage(format!(
+                "{command} --tran-stop/--ac-freq are mutually exclusive; \
+                 --tran-stop/--tran-step and --ac-freq \
+                 must not be given together"
+            )));
+        }
+    }
+    // Step 13: the AC value, through `required_positive_number`
+    // (finite, strictly positive hertz -- the store validator's AC
+    // bounds, mirroring the core AC frequency validation; there is
+    // no frequency cap in the core, so none is imposed here). A
+    // missing value is reported by `take_option` here.
+    let ac = if ac_present {
+        let freq = required_positive_number(args, "--ac-freq")?;
+        Some(ExperimentPssMeasure::Ac { freq })
+    } else {
+        None
+    };
+    Ok(driven.or(autonomous).or(hb).or(dc).or(tran).or(ac))
 }
 
 /// The number of points the core DC sweep
@@ -3172,12 +3319,18 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
 /// is present ([`Analysis::Tran`](icstudio_spice::Analysis::Tran),
 /// supplied stop time and time step verbatim -- no per-evaluation
 /// source resolution, so [`bound_experiment_dc_analysis`] passes it
+/// through unchanged), a single-frequency AC run when `--ac-freq`
+/// is present ([`Analysis::Ac`](icstudio_spice::Analysis::Ac) built
+/// as `start_frequency == stop_frequency == freq` with
+/// `points == 1` -- the single-point sweep
+/// [`icstudio_spice::ac_node_magnitude`] accepts, no per-evaluation
+/// source resolution, so [`bound_experiment_dc_analysis`] passes it
 /// through unchanged), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
-/// is `pss-auto`, an HB run's is `hb`, a DC run's is `dc`, and a
-/// Tran run's is `tran`, and
+/// is `pss-auto`, an HB run's is `hb`, a DC run's is `dc`, a
+/// Tran run's is `tran`, and an AC run's is `ac`, and
 /// each run id folds its pair's/quad's line. The experiment arms
 /// pass `adaptive=false` explicitly at every netlist entry point,
 /// so this Tran analysis always runs its fixed-step transient:
@@ -3202,7 +3355,14 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
 /// Tran takes the supplied stop time/time step verbatim (core
 /// transient rejections -- a non-positive step/stop, a step count
 /// out of range -- apply unchanged behind the parse-time mirrors
-/// in [`optional_pss`] and surface the same way).
+/// in [`optional_pss`] and surface the same way); AC takes the
+/// supplied frequency as the single-point sweep above (core AC
+/// rejections -- a non-finite or non-positive frequency -- apply
+/// unchanged behind the parse-time mirror in [`optional_pss`] and
+/// surface the same way, and the operating point the AC
+/// linearization solves at honours a requested temperature exactly
+/// as every other analysis does, so no temperature threading is
+/// needed here).
 fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_spice::Analysis {
     match pss {
         Some(ExperimentPssMeasure::Driven { period, time_step }) => {
@@ -3237,6 +3397,11 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
             time_step,
             stop_time,
         },
+        Some(ExperimentPssMeasure::Ac { freq }) => icstudio_spice::Analysis::Ac {
+            start_frequency: freq,
+            stop_frequency: freq,
+            points: 1,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -3257,14 +3422,21 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
 /// swept value), the one node the DC summary does not carry as an
 /// output trace; under Tran, the endpoint (the final sample at the
 /// stop time, last-sample) node voltage through
-/// [`icstudio_spice::tran_endpoint_node_voltage`].
+/// [`icstudio_spice::tran_endpoint_node_voltage`]; under AC, the
+/// node voltage magnitude at the single requested frequency
+/// through [`icstudio_spice::ac_node_magnitude`] -- the documented
+/// invented AC measure definition (magnitude at frequency, never
+/// an interpolation between swept points and never a fallback to
+/// another analysis; the helper's single-point bound accepts
+/// exactly the one-point sweep [`experiment_measure_analysis`]
+/// builds, and a multi-point trace is a named error there).
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
 /// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS/HB/DC/Tran change the measured value,
-/// never the failure shape.
+/// sensitivity failure), so PSS/HB/DC/Tran/AC change the measured
+/// value, never the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
     measure_mode: Option<ExperimentPssMeasure>,
@@ -3282,6 +3454,10 @@ fn experiment_measure_voltage(
         }
         Some(ExperimentPssMeasure::Tran { .. }) => {
             return icstudio_spice::tran_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        Some(ExperimentPssMeasure::Ac { .. }) => {
+            return icstudio_spice::ac_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         Some(_) => {
@@ -3314,7 +3490,7 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the PSS/HB/DC/Tran extension to an experiment history descriptor:
+/// Appends the PSS/HB/DC/Tran/AC extension to an experiment history descriptor:
 /// byte-for-byte the incoming descriptor when no measure pair was
 /// given, so existing history hashes keep their continuity. When the
 /// driven pair was present the descriptor gains
@@ -3341,11 +3517,14 @@ fn experiment_measure_voltage(
 /// present it gains `,"tranStop":STOP,"tranStep":STEP` appended
 /// LAST in the same position (both seconds at their shared
 /// [`json_number`] spellings -- keyed on pair presence, after the
-/// DC quad's position). The
+/// DC quad's position). When `--ac-freq` was present it gains
+/// `,"acFreq":FREQ` appended LAST in the same position (the hertz
+/// value at its shared [`json_number`] spelling -- keyed on flag
+/// presence, after the Tran pair's position). The
 /// structural `devicePackage` selection is validation-only and never
-/// appears in a descriptor, so a measure pair/quad is the last
-/// member whenever present; the printed output gains no PSS/HB/DC/Tran
-/// member.
+/// appears in a descriptor, so a measure pair/quad/flag is the last
+/// member whenever present; the printed output gains no
+/// PSS/HB/DC/Tran/AC member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
     pss: Option<ExperimentPssMeasure>,
@@ -3395,6 +3574,7 @@ fn append_pss_to_history_descriptor(
             json_number(stop_time),
             json_number(time_step)
         ),
+        ExperimentPssMeasure::Ac { freq } => format!("{base},\"acFreq\":{}}}", json_number(freq)),
     }
 }
 
@@ -3532,7 +3712,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -3744,6 +3924,42 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// the PSS/HB/DC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no Tran member.
+/// Alternatively, the single flag `--ac-freq HZ` (mutually exclusive
+/// with either PSS pair, the HB pair, the DC quad, and the Tran
+/// pair, decided after the driven, autonomous, HB, DC, and Tran
+/// stages; see [`optional_pss`]) selects a single-frequency AC
+/// measure: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Ac`] built as
+/// `start_frequency == stop_frequency == HZ` with `points == 1` --
+/// the single-point sweep [`icstudio_spice::ac_node_magnitude`]
+/// accepts -- and the measured value is the node voltage
+/// MAGNITUDE at `HZ`, `|V(NODE)|` at that one frequency, through
+/// that helper: the documented invented AC measure definition
+/// (magnitude at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another
+/// analysis), so the circuit is measured by its small-signal
+/// magnitude response at `HZ` instead of its operating point, and
+/// the flag folds into the persisted run identity (manifest
+/// analysis `ac`). At parse time the value must be finite and
+/// strictly positive hertz -- the store validator's AC bounds,
+/// mirroring the core AC frequency validation (`ac_frequencies`
+/// requires a finite frequency with `0 < start <= stop`; there is
+/// no frequency cap in the core, so none is imposed here) --
+/// before any run; the core rejections behind them surface
+/// through this arm's usual per-evaluation failure routing
+/// verbatim, exactly as an AC extraction failure does (an unknown
+/// measure node -- no `<node>|mag|` signal -- or a non-finite
+/// magnitude names itself there). The helper's single-point bound
+/// is met by construction: a multi-point magnitude trace would be
+/// a named error there, never a silently chosen endpoint. A
+/// requested temperature needs no AC-specific threading: the
+/// operating point the AC linearization solves at honours it
+/// exactly as every other analysis does. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing `,"acFreq":FREQ` appended LAST (in
+/// the PSS/HB/DC/Tran positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no AC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -4314,7 +4530,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -4534,6 +4750,42 @@ fn experiment_montecarlo_json(
 /// the PSS/HB/DC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no Tran member.
+/// Alternatively, the single flag `--ac-freq HZ` (mutually exclusive
+/// with either PSS pair, the HB pair, the DC quad, and the Tran
+/// pair, decided after the driven, autonomous, HB, DC, and Tran
+/// stages; see [`optional_pss`]) selects a single-frequency AC
+/// measure: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Ac`] built as
+/// `start_frequency == stop_frequency == HZ` with `points == 1` --
+/// the single-point sweep [`icstudio_spice::ac_node_magnitude`]
+/// accepts -- and the measured value is the node voltage
+/// MAGNITUDE at `HZ`, `|V(NODE)|` at that one frequency, through
+/// that helper: the documented invented AC measure definition
+/// (magnitude at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another
+/// analysis), so the circuit is measured by its small-signal
+/// magnitude response at `HZ` instead of its operating point, and
+/// the flag folds into the persisted run identity (manifest
+/// analysis `ac`). At parse time the value must be finite and
+/// strictly positive hertz -- the store validator's AC bounds,
+/// mirroring the core AC frequency validation (`ac_frequencies`
+/// requires a finite frequency with `0 < start <= stop`; there is
+/// no frequency cap in the core, so none is imposed here) --
+/// before any run; the core rejections behind them surface
+/// through this arm's usual per-evaluation failure routing
+/// verbatim, exactly as an AC extraction failure does (an unknown
+/// measure node -- no `<node>|mag|` signal -- or a non-finite
+/// magnitude names itself there). The helper's single-point bound
+/// is met by construction: a multi-point magnitude trace would be
+/// a named error there, never a silently chosen endpoint. A
+/// requested temperature needs no AC-specific threading: the
+/// operating point the AC linearization solves at honours it
+/// exactly as every other analysis does. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing `,"acFreq":FREQ` appended LAST (in
+/// the PSS/HB/DC/Tran positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no AC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -5093,7 +5345,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -5316,6 +5568,42 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// the PSS/HB/DC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no Tran member.
+/// Alternatively, the single flag `--ac-freq HZ` (mutually exclusive
+/// with either PSS pair, the HB pair, the DC quad, and the Tran
+/// pair, decided after the driven, autonomous, HB, DC, and Tran
+/// stages; see [`optional_pss`]) selects a single-frequency AC
+/// measure: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Ac`] built as
+/// `start_frequency == stop_frequency == HZ` with `points == 1` --
+/// the single-point sweep [`icstudio_spice::ac_node_magnitude`]
+/// accepts -- and the measured value is the node voltage
+/// MAGNITUDE at `HZ`, `|V(NODE)|` at that one frequency, through
+/// that helper: the documented invented AC measure definition
+/// (magnitude at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another
+/// analysis), so the circuit is measured by its small-signal
+/// magnitude response at `HZ` instead of its operating point, and
+/// the flag folds into the persisted run identity (manifest
+/// analysis `ac`). At parse time the value must be finite and
+/// strictly positive hertz -- the store validator's AC bounds,
+/// mirroring the core AC frequency validation (`ac_frequencies`
+/// requires a finite frequency with `0 < start <= stop`; there is
+/// no frequency cap in the core, so none is imposed here) --
+/// before any run; the core rejections behind them surface
+/// through this arm's usual per-evaluation failure routing
+/// verbatim, exactly as an AC extraction failure does (an unknown
+/// measure node -- no `<node>|mag|` signal -- or a non-finite
+/// magnitude names itself there). The helper's single-point bound
+/// is met by construction: a multi-point magnitude trace would be
+/// a named error there, never a silently chosen endpoint. A
+/// requested temperature needs no AC-specific threading: the
+/// operating point the AC linearization solves at honours it
+/// exactly as every other analysis does. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing `,"acFreq":FREQ` appended LAST (in
+/// the PSS/HB/DC/Tran positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no AC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -5972,7 +6260,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -6199,6 +6487,42 @@ fn experiment_optimize_json(
 /// the PSS/HB/DC positions; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no Tran member.
+/// Alternatively, the single flag `--ac-freq HZ` (mutually exclusive
+/// with either PSS pair, the HB pair, the DC quad, and the Tran
+/// pair, decided after the driven, autonomous, HB, DC, and Tran
+/// stages; see [`optional_pss`]) selects a single-frequency AC
+/// measure: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Ac`] built as
+/// `start_frequency == stop_frequency == HZ` with `points == 1` --
+/// the single-point sweep [`icstudio_spice::ac_node_magnitude`]
+/// accepts -- and the measured value is the node voltage
+/// MAGNITUDE at `HZ`, `|V(NODE)|` at that one frequency, through
+/// that helper: the documented invented AC measure definition
+/// (magnitude at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another
+/// analysis), so the circuit is measured by its small-signal
+/// magnitude response at `HZ` instead of its operating point, and
+/// the flag folds into the persisted run identity (manifest
+/// analysis `ac`). At parse time the value must be finite and
+/// strictly positive hertz -- the store validator's AC bounds,
+/// mirroring the core AC frequency validation (`ac_frequencies`
+/// requires a finite frequency with `0 < start <= stop`; there is
+/// no frequency cap in the core, so none is imposed here) --
+/// before any run; the core rejections behind them surface
+/// through this arm's usual per-evaluation failure routing
+/// verbatim, exactly as an AC extraction failure does (an unknown
+/// measure node -- no `<node>|mag|` signal -- or a non-finite
+/// magnitude names itself there). The helper's single-point bound
+/// is met by construction: a multi-point magnitude trace would be
+/// a named error there, never a silently chosen endpoint. A
+/// requested temperature needs no AC-specific threading: the
+/// operating point the AC linearization solves at honours it
+/// exactly as every other analysis does. Absent is exactly the
+/// legacy operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing `,"acFreq":FREQ` appended LAST (in
+/// the PSS/HB/DC/Tran positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no AC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -6952,7 +7276,7 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// the store validator (temperature, then `modelPackage`, then the
 /// supply pair, then the device-package pair, then the PSS pair, then
 /// the autonomous PSS pair, then the HB pair, then the DC quad,
-/// then the Tran pair, then `persist`); absent
+/// then the Tran pair, then the AC flag, then `persist`); absent
 /// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
@@ -7032,6 +7356,21 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// step count neither rounding to 0 nor exceeding the core's
 /// 10000000 steps -- are refused by name with the validator's
 /// wording before any flag is synthesized from them.
+/// A spec of any kind with the single
+/// `"acFreq"` likewise synthesizes `--ac-freq` with the exact
+/// stored text immediately after the Tran synthesis position and
+/// before `--persist` (see [`experiment_setup_ac_arg`] and
+/// [`experiment_setup_pss_args`]), so a saved run measures the AC
+/// magnitude at that frequency and hashes exactly as the direct
+/// arm at the same frequency does; any `acFreq` key together with
+/// either PSS pair, the HB pair, the DC quad, or the Tran pair is
+/// refused by name at synthesis with the validator's
+/// mutual-exclusion wording (the driven wording first, then the
+/// autonomous analog, then the HB analog, then the DC analog, then
+/// the Tran analog), and the frequency's value -- finite and
+/// positive, the only numeric bounds (there is no frequency cap in
+/// the core) -- is refused by name with the validator's wording
+/// before any flag is synthesized from it.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -7501,7 +7840,35 @@ fn experiment_setup_tran_arg(spec: &JsonValue) -> Result<Option<(String, String)
     }
 }
 
-/// All stored PSS/HB/DC/Tran measure selections of a saved experiment spec,
+/// The stored single-frequency AC measure selection of a saved
+/// experiment spec, when present: the stored `acFreq` number text
+/// verbatim (so a saved run measures and hashes exactly as the
+/// direct `--ac-freq` arm at the same frequency does). Absent is
+/// `None` (no flag synthesized). A wrong-typed/non-finite value is
+/// [`experiment_number_value`]'s `'acFreq' must be a finite number`,
+/// and a non-positive one `'acFreq' must be positive, found
+/// '<text>'` -- the validator's own wording (those are the only
+/// numeric bounds: they mirror the core AC frequency validation,
+/// and there is no frequency cap in the core). The store validator
+/// applies the same named refusals at save and at open on every
+/// kind, so this is the same refusal if a spec ever reaches
+/// synthesis unvalidated; the CLI never drops the key.
+fn experiment_setup_ac_arg(spec: &JsonValue) -> Result<Option<String>, String> {
+    let Some(freq) = spec.get("acFreq") else {
+        return Ok(None);
+    };
+    let text = experiment_number_value(freq, "acFreq")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is the core AC frequency bound
+    // (the validator's wording).
+    let frequency = text.parse::<f64>().unwrap_or(f64::NAN);
+    if !frequency.is_finite() || frequency <= 0.0 {
+        return Err(format!("'acFreq' must be positive, found '{text}'"));
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// All stored PSS/HB/DC/Tran/AC measure selections of a saved experiment spec,
 /// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
@@ -7520,20 +7887,27 @@ fn experiment_setup_tran_arg(spec: &JsonValue) -> Result<Option<(String, String)
 /// with any prior pair/quad is refused by name with the validator's
 /// Tran mutual-exclusion wording (the driven wording first, then
 /// the autonomous analog, then the HB analog, then the DC analog),
-/// then the Tran pair is synthesized (pairing and values). Absent
-/// every pair/quad is `(None, None, None, None, None)` (no flags,
-/// the legacy operating-point measure). The store validator applies
+/// then the Tran pair is synthesized (pairing and values), then any
+/// `acFreq` key together with any prior pair/quad is refused by name
+/// with the validator's AC mutual-exclusion wording (the driven
+/// wording first, then the autonomous analog, then the HB analog,
+/// then the DC analog, then the Tran analog), then the AC frequency
+/// is synthesized (value). Absent every pair/quad/flag is
+/// `(None, None, None, None, None, None)` (no flags, the legacy
+/// operating-point measure). The store validator applies
 /// the same named refusals at save and at open on every kind, so
 /// this is the same refusal if a spec ever reaches synthesis
 /// unvalidated.
-/// The driven, autonomous, HB, DC, and Tran stored selections of a
-/// saved spec, in synthesis order (see [`experiment_setup_pss_args`]).
+/// The driven, autonomous, HB, DC, Tran, and AC stored selections
+/// of a saved spec, in synthesis order (see
+/// [`experiment_setup_pss_args`]).
 type ExperimentSetupMeasurePair = (
     Option<(String, String)>,
     Option<(String, String)>,
     Option<(String, String)>,
     Option<(String, String, String, String)>,
     Option<(String, String)>,
+    Option<String>,
 );
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
@@ -7614,7 +7988,37 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         }
     }
     let tran = experiment_setup_tran_arg(spec)?;
-    Ok((driven, autonomous, hb, dc, tran))
+    if spec.get("acFreq").is_some() {
+        if driven.is_some() {
+            return Err("'pssPeriod'/'acFreq' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and acFreq must not be \
+                 given together"
+                .to_string());
+        }
+        if autonomous.is_some() {
+            return Err("'pssAutoPeriod'/'acFreq' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and acFreq must not be \
+                 given together"
+                .to_string());
+        }
+        if hb.is_some() {
+            return Err("'hbPeriod'/'acFreq' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and acFreq must not be given together"
+                .to_string());
+        }
+        if dc.is_some() {
+            return Err("'dcSource'/'acFreq' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and acFreq must not be given together"
+                .to_string());
+        }
+        if tran.is_some() {
+            return Err("'tranStop'/'acFreq' are mutually exclusive; \
+                 tranStop/tranStep and acFreq must not be given together"
+                .to_string());
+        }
+    }
+    let ac = experiment_setup_ac_arg(spec)?;
+    Ok((driven, autonomous, hb, dc, tran, ac))
 }
 
 fn experiment_setup_argv(
@@ -7704,13 +8108,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
-            // Tran, mutually exclusive): the flags of the present
-            // pair/quad are synthesized (exact stored texts; the
-            // canonical harmonics integer for HB) only when the spec
-            // carries the pair/quad, after the preceding synthesis
-            // positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC,
+            // Tran, or AC, mutually exclusive): the flags of the
+            // present pair/quad/flag are synthesized (exact stored
+            // texts; the canonical harmonics integer for HB) only
+            // when the spec carries the pair/quad/flag, after the
+            // preceding synthesis positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7733,6 +8137,9 @@ fn experiment_setup_argv(
             if let Some((tran_stop, tran_step)) = pss_tran {
                 experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
                 experiment_push_arg(&mut argv, "--tran-step", tran_step);
+            }
+            if let Some(ac_freq) = pss_ac {
+                experiment_push_arg(&mut argv, "--ac-freq", ac_freq);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -7776,13 +8183,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
-            // Tran, mutually exclusive): the flags of the present
-            // pair/quad are synthesized (exact stored texts; the
-            // canonical harmonics integer for HB) only when the spec
-            // carries the pair/quad, after the preceding synthesis
-            // positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC,
+            // Tran, or AC, mutually exclusive): the flags of the
+            // present pair/quad/flag are synthesized (exact stored
+            // texts; the canonical harmonics integer for HB) only
+            // when the spec carries the pair/quad/flag, after the
+            // preceding synthesis positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7805,6 +8212,9 @@ fn experiment_setup_argv(
             if let Some((tran_stop, tran_step)) = pss_tran {
                 experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
                 experiment_push_arg(&mut argv, "--tran-step", tran_step);
+            }
+            if let Some(ac_freq) = pss_ac {
+                experiment_push_arg(&mut argv, "--ac-freq", ac_freq);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -7896,13 +8306,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
-            // Tran, mutually exclusive): the flags of the present
-            // pair/quad are synthesized (exact stored texts; the
-            // canonical harmonics integer for HB) only when the spec
-            // carries the pair/quad, after the preceding synthesis
-            // positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC,
+            // Tran, or AC, mutually exclusive): the flags of the
+            // present pair/quad/flag are synthesized (exact stored
+            // texts; the canonical harmonics integer for HB) only
+            // when the spec carries the pair/quad/flag, after the
+            // preceding synthesis positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7925,6 +8335,9 @@ fn experiment_setup_argv(
             if let Some((tran_stop, tran_step)) = pss_tran {
                 experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
                 experiment_push_arg(&mut argv, "--tran-step", tran_step);
+            }
+            if let Some(ac_freq) = pss_ac {
+                experiment_push_arg(&mut argv, "--ac-freq", ac_freq);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -7972,13 +8385,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
-            // Tran, mutually exclusive): the flags of the present
-            // pair/quad are synthesized (exact stored texts; the
-            // canonical harmonics integer for HB) only when the spec
-            // carries the pair/quad, after the preceding synthesis
-            // positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC,
+            // Tran, or AC, mutually exclusive): the flags of the
+            // present pair/quad/flag are synthesized (exact stored
+            // texts; the canonical harmonics integer for HB) only
+            // when the spec carries the pair/quad/flag, after the
+            // preceding synthesis positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -8001,6 +8414,9 @@ fn experiment_setup_argv(
             if let Some((tran_stop, tran_step)) = pss_tran {
                 experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
                 experiment_push_arg(&mut argv, "--tran-step", tran_step);
+            }
+            if let Some(ac_freq) = pss_ac {
+                experiment_push_arg(&mut argv, "--ac-freq", ac_freq);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -9476,9 +9892,10 @@ fn resolve_supply_source(
 /// spice's own named unknown-source refusal surfaces unchanged in
 /// the arm's measure error surface. Any other analysis is returned
 /// cloned unchanged, byte-identical -- so the absent-quad (OP),
-/// PSS/HB, and Tran evaluations thread exactly the analysis they
-/// threaded before (a Tran analysis needs no source resolution:
-/// it carries no source name), and a DC evaluation threads this
+/// PSS/HB, Tran, and AC evaluations thread exactly the analysis
+/// they threaded before (a Tran or AC analysis needs no source
+/// resolution: neither carries a source name), and a DC evaluation
+/// threads this
 /// bound analysis identically into its measure run and any
 /// persisted re-run. The
 /// descriptor and the stored `dcSource` keep the caller's name
@@ -16913,11 +17330,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -18361,6 +18778,58 @@ mod tests {
                 Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
                     .unwrap()
                     .with_parameter("waveform", "pulse:0,1,1m,10u,10u,20,40")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// Like [`tran_experiment_project`], but with the resistor as a
+    /// declared schematic parameter (`rval` = 1k, C fixed 1uF) and a
+    /// unit-phasor AC source (DC value 0, `ac` parameter 1), so the
+    /// experiment arms can sweep/vary/optimize/perturb it under an
+    /// AC measure. The topology mirrors the tran fixture, so the
+    /// closed-form magnitude below applies.
+    fn ac_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-ac-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "ac-experiment-demo",
+            icstudio_project::ObjectId::new(0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0001),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rcac")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("ac", "1")
                     .unwrap(),
             )
             .unwrap()
@@ -21307,6 +21776,18 @@ mod tests {
         )
     }
 
+    /// The expected AC-extended history descriptor for a descriptor
+    /// and the frequency text, built the documented way (append
+    /// last, after the Tran pair's position) rather than through the
+    /// production helper.
+    fn extended_ac_descriptor(descriptor: &str, freq: &str) -> String {
+        format!(
+            "{},\"acFreq\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            freq
+        )
+    }
+
     /// Continuous-time Tran endpoint of the RC step fixture
     /// ([`tran_experiment_project`]) at the tests' stop time
     /// (3 ms): the pulse source is 0 until a 1 ms delay, ramps
@@ -21339,6 +21820,56 @@ mod tests {
     /// sit far below it.
     fn tran_rc_endpoint_band() -> f64 {
         1.0e-2
+    }
+
+    /// The single AC frequency of the analytic AC tests: the RC
+    /// lowpass cutoff at the nominal rval = 1k into 1 uF,
+    /// `fc = 1 / (2 pi * 1k * 1u)`.
+    fn ac_rc_freq() -> f64 {
+        1.0 / (2.0 * std::f64::consts::PI * 1000.0 * 1e-6)
+    }
+
+    /// Closed-form magnitude at [`ac_rc_freq`] of the unit-phasor RC
+    /// lowpass fixture ([`ac_experiment_project`]) with series
+    /// resistance `r_ohms` into 1 uF: `|H| = 1 / sqrt(1 + (f/fc)^2)`
+    /// with `fc = 1 / (2 pi * r * C)`, i.e.
+    /// `1 / sqrt(1 + (2 pi f r C)^2)`. At r = 1k the frequency is
+    /// the cutoff, so `|H| = 1 / sqrt(2)`; the operating-point
+    /// value of the same circuit is 0 (the source's 0 V DC value)
+    /// at every R.
+    fn ac_rc_magnitude_analytic(r_ohms: f64) -> f64 {
+        let omega_rc = 2.0 * std::f64::consts::PI * ac_rc_freq() * r_ohms * 1e-6;
+        1.0 / (1.0 + omega_rc * omega_rc).sqrt()
+    }
+
+    /// d|H|/dR of [`ac_rc_magnitude_analytic`] at `r_ohms`:
+    /// with x = omega * R * C, `|H| = (1 + x^2)^(-1/2)` gives
+    /// `d|H|/dR = -x * omega * C / (1 + x^2)^(3/2)` -- negative:
+    /// the magnitude falls as R (and hence x) grows past any fixed
+    /// frequency.
+    fn ac_rc_magnitude_gradient_analytic(r_ohms: f64) -> f64 {
+        let omega = 2.0 * std::f64::consts::PI * ac_rc_freq();
+        let x = omega * r_ohms * 1e-6;
+        -x * omega * 1e-6 / (1.0 + x * x).powf(1.5)
+    }
+
+    /// Analytic-error band for AC magnitudes of
+    /// [`ac_rc_magnitude_analytic`] at the arms' Moderate accuracy,
+    /// derived from the AC solve tolerance: the magnitude is the
+    /// closed form of this linear circuit's phasor solution, so
+    /// there is no discretization error to budget (unlike the Tran
+    /// BE band above); the remaining errors are the `GMIN = 1e-12`
+    /// shunt (~`GMIN` against the ~1e-3 S nodal admittances here,
+    /// ~1e-9 relative), the Moderate Newton stopping rule
+    /// (`reltol = 1e-6`, `vntol = 1e-9` on a ~1 V scale -- but the
+    /// operating point here is identically zero and the complex AC
+    /// solve itself is a direct LU), and the JSON number rendering
+    /// of the printed measure. The asserted `1e-5` band keeps an
+    /// order of magnitude of margin over that combined bound
+    /// while staying far tighter than any operating-point confusion
+    /// (the OP value here is 0).
+    fn ac_rc_magnitude_band() -> f64 {
+        1.0e-5
     }
 
     /// Asserts an experiment arm's printed output gained no package
@@ -30584,6 +31115,136 @@ mod tests {
     }
 
     #[test]
+    fn experiment_corners_ac_measures_magnitude_not_operating_point_and_persists() {
+        let root = ac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let freq_text = format!("{}", ac_rc_freq());
+        let ac_flags = ["--ac-freq", freq_text.as_str()];
+        let band = ac_rc_magnitude_band();
+
+        // OP measures the RC circuit at the source's 0 V DC value,
+        // so every corner measures 0. An AC run measures the node
+        // voltage magnitude at the requested frequency (the 1k
+        // cutoff), which differs from the OP value at every R.
+        let base = experiment_corners_args(&path, "rcac", "rval", "1k,2k,3k", "out");
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        for value in corners_values(&op_out) {
+            assert!(value.abs() < 1e-9, "OP corner {value}, expected 0");
+        }
+        let mut ac_args = base.clone();
+        ac_args.extend(ac_flags.iter().copied());
+        let (status, ac_out, err) = run_capture(&ac_args);
+        assert_eq!(status, 0, "{err}");
+        let ac_parsed = summary(&ac_out);
+        assert_eq!(
+            ac_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{ac_out}"
+        );
+        for key in ["acFreq", "ac_freq", "acFrequency"] {
+            assert!(
+                ac_parsed.get(key).is_none(),
+                "corners output gained '{key}': {ac_out}"
+            );
+        }
+        let ac_values = corners_values(&ac_out);
+        for (actual, r_ohms) in ac_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = ac_rc_magnitude_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= band,
+                "rval={r_ohms}: AC magnitude {actual} vs analytic {expected} (band {band})"
+            );
+            assert!(
+                actual.abs() > 0.1,
+                "AC magnitude {actual} must differ from the OP value 0"
+            );
+        }
+
+        // Persisted AC corners store `ac` runs with distinct ids.
+        let mut persist_args = ac_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), ac_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rcac-ac-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted ac manifest");
+        assert_eq!(stored.manifest().analysis, "ac");
+
+        // An unknown measure node under AC fails per-corner exactly
+        // as under OP/PSS/HB/DC/Tran: structured errors naming the
+        // AC traces.
+        let mut missing_args =
+            experiment_corners_args(&path, "rcac", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(ac_flags.iter().copied());
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+            assert!(error.contains("AC sweep traces"), "{error}");
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; every AC
+        // run (plain, persisted, all-failed) appends the frequency
+        // last.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rcac", "rval", &values, "out");
+        let ac_desc = extended_ac_descriptor(&legacy, &freq_text);
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Ac { freq: ac_rc_freq() }),
+            ),
+            ac_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rcac", "rval", &values, "missing-node");
+        let missing_ac_desc = extended_ac_descriptor(&missing_legacy, &freq_text);
+        assert_history_hashes(&root, &[legacy, ac_desc.clone(), ac_desc, missing_ac_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_montecarlo_and_yield_dc_measure_endpoints() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -30951,6 +31612,174 @@ mod tests {
     }
 
     #[test]
+    fn experiment_montecarlo_and_yield_ac_measure_magnitudes() {
+        let root = ac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let freq_text = format!("{}", ac_rc_freq());
+        let ac_flags = ["--ac-freq", freq_text.as_str()];
+        let band = ac_rc_magnitude_band();
+
+        // Montecarlo: AC samples measure the analytic magnitude at
+        // each draw instead of the OP value 0.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rcac",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, op_out, err) = run_capture(&mc_base);
+        assert_eq!(status, 0, "{err}");
+        for sample in summary(&op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+        {
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("OP value");
+            assert!(value.abs() < 1e-9, "OP sample {value}, expected 0");
+        }
+        let mut ac_args = mc_base.clone();
+        ac_args.extend(ac_flags.iter().copied());
+        let (status, ac_out, err) = run_capture(&ac_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&ac_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{ac_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("AC samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("AC value");
+            let expected = ac_rc_magnitude_analytic(drawn);
+            assert!(
+                (value - expected).abs() <= band,
+                "drawn rval {drawn}: AC {value} vs analytic {expected} (band {band})"
+            );
+            assert!(
+                value.abs() > 0.1,
+                "AC sample {value} must differ from the OP value 0"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "rcac",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_ac_desc = extended_ac_descriptor(&mc_legacy, &freq_text);
+
+        // Yield: spec 0.30:0.72 contains every analytic AC magnitude
+        // for rval in [1000, 3000] (magnitudes in [0.316, 0.707], so
+        // at least 0.016 clear of either bound -- beyond the AC
+        // band), while every OP endpoint is 0 and fails -- so AC
+        // passes every sample where OP passes none. The yield shift
+        // is honest: it is the measure change, not a spec change.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let magnitude = ac_rc_magnitude_analytic(draw["rval"]);
+            assert!(
+                magnitude > 0.31 && magnitude < 0.71,
+                "analytic AC magnitude {magnitude} at rval {} is within the AC \
+                 band of a spec bound",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "rcac",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.3:0.72",
+        );
+        let (status, op_out, err) = run_capture(&yield_base);
+        assert_eq!(status, 0, "{err}");
+        let op_parsed = summary(&op_out);
+        assert_eq!(
+            op_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+        let mut yield_ac_args = yield_base.clone();
+        yield_ac_args.extend(ac_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_ac_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "rcac",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            0.3,
+            0.72,
+        );
+        let yield_ac_desc = extended_ac_descriptor(&yield_legacy, &freq_text);
+        assert_history_hashes(&root, &[mc_legacy, mc_ac_desc, yield_legacy, yield_ac_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_optimize_and_sensitivity_dc_use_the_endpoint_landscape() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -31248,6 +32077,154 @@ mod tests {
         );
         let opt_tran_desc = extended_tran_descriptor(&opt_legacy, "0.003", "0.000005");
         assert_history_hashes(&root, &[opt_tran_desc, sens_tran_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_ac_use_the_magnitude_landscape() {
+        let root = ac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let freq_text = format!("{}", ac_rc_freq());
+        let ac_flags = ["--ac-freq", freq_text.as_str()];
+        let band = ac_rc_magnitude_band();
+
+        // Optimize (honest assertion per the PSS/HB/DC/Tran
+        // precedent): target the analytic magnitude at rval = 2000
+        // (at the test frequency that resistance puts the cutoff a
+        // factor of two below the requested frequency, so the
+        // target magnitude is the fc-match value there), capped at
+        // 25 iterations. The claim is that the AC objective is
+        // finite, improves on its initial value, and moves rval
+        // from the 1000 start toward the 2000 target -- not full
+        // convergence.
+        let target_value = ac_rc_magnitude_analytic(2000.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(ac_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "rcac",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite AC objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        assert!(
+            best > 1000.0,
+            "best rval {best} must move from the 1000 start toward the 2000 target: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective < initial_objective,
+            "objective {objective} must improve on the initial {initial_objective}: {out}"
+        );
+        // The initial point (rval = 1000) objective is the squared
+        // magnitude-target gap; its square root matches the analytic
+        // gap within twice the AC band (the measured initial point
+        // carries the band, the target is analytic).
+        let analytic_initial_gap = (ac_rc_magnitude_analytic(1000.0) - target_value).abs();
+        assert!(
+            (initial_objective.sqrt() - analytic_initial_gap).abs() < 2.0 * band,
+            "initial objective {initial_objective} vs analytic gap {analytic_initial_gap}: {out}"
+        );
+
+        // Sensitivity: AC gradient of the magnitude at rval = 1000.
+        // Step scale 1000 gives h ~= 1 ohm; the analytic gradient
+        // (closed-form d|H|/dR) is negative -- the magnitude falls
+        // as rval grows -- where the OP gradient is 0 on this
+        // fixture. The AC solve is a direct linear solve (no
+        // discretization error), so the asserted 10% band sits far
+        // above the central-difference truncation at delta = 1 ohm
+        // and the GMIN/Newton residue in the band derivation.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(ac_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "rcac", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("AC nominal");
+        let expected_nominal = ac_rc_magnitude_analytic(1000.0);
+        assert!(
+            (nominal - expected_nominal).abs() <= band,
+            "AC nominal {nominal} vs analytic {expected_nominal} (band {band}): {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("AC sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("AC gradient");
+        let expected_gradient = ac_rc_magnitude_gradient_analytic(1000.0);
+        assert!(
+            gradient.is_finite() && gradient < 0.0,
+            "gradient {gradient} vs analytic {expected_gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.10 * expected_gradient.abs(),
+            "AC gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("AC relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.10 * expected_value.abs(),
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let sens_legacy =
+            experiment_history_sensitivity_descriptor("rcac", "out", &nominal_parameters, 1000.0);
+        let sens_ac_desc = extended_ac_descriptor(&sens_legacy, &freq_text);
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "rcac",
+            "out",
+            target_value,
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_ac_desc = extended_ac_descriptor(&opt_legacy, &freq_text);
+        assert_history_hashes(&root, &[opt_ac_desc, sens_ac_desc]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -31843,6 +32820,253 @@ mod tests {
     }
 
     #[test]
+    fn experiment_ac_precedence_and_rejections_before_any_run() {
+        let root = ac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rcac", "rval", "1k,2k", "out");
+        let freq_text = format!("{}", ac_rc_freq());
+        let driven_mutual = "experiment corners \
+                             --pss-period/--ac-freq are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--ac-freq are mutually exclusive";
+        let hb_mutual = "experiment corners \
+                         --hb-period/--ac-freq are mutually exclusive";
+        let dc_mutual = "experiment corners \
+                         --dc-source/--ac-freq are mutually exclusive";
+        let tran_mutual = "experiment corners \
+                           --tran-stop/--ac-freq are mutually exclusive";
+
+        // The direct-arm order: driven pairing/values, driven/auto
+        // mutual, auto pairing/values/steps, PSS/HB mutual, HB
+        // pairing/period/harmonics, DC mutual/grouping/values, Tran
+        // mutual/pairing/values/step count, AC mutual (peeked), AC
+        // value. Each row pins the winning error and, where it
+        // distinguishes the order, the losing error that must not
+        // appear.
+        for (label, extra, needle, forbidden) in [
+            (
+                "(a) ac + driven PSS, both valid: driven/ac mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                driven_mutual,
+                "requires a number",
+            ),
+            (
+                "(b) ac + autonomous PSS, both valid: auto/ac mutual exclusion",
+                vec![
+                    "--pss-auto-period",
+                    "1e-3",
+                    "--pss-auto-time-step",
+                    "5e-6",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                auto_mutual,
+                "requires a number",
+            ),
+            (
+                "(c) ac + HB, both valid: HB/ac mutual exclusion",
+                vec![
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                hb_mutual,
+                "requires a number",
+            ),
+            (
+                "(d) ac + DC quad, both valid: DC/ac mutual exclusion",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                dc_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) ac + Tran pair, both valid: Tran/ac mutual exclusion",
+                vec![
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                tran_mutual,
+                "requires a number",
+            ),
+            (
+                "(f) driven-invalid beats the ac mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "0",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) hb-invalid beats the ac mutual exclusion",
+                vec![
+                    "--hb-period",
+                    "0",
+                    "--hb-harmonics",
+                    "5",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                "--hb-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) dc-invalid beats the ac mutual exclusion",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "0",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                "--dc-step must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) tran-invalid (step count) beats the ac mutual exclusion",
+                vec![
+                    "--tran-stop",
+                    "0.001",
+                    "--tran-step",
+                    "0.003",
+                    "--ac-freq",
+                    freq_text.as_str(),
+                ],
+                "--tran-stop/--tran-step transient step count is out of range",
+                "mutually exclusive",
+            ),
+            (
+                "(g) ac freq zero: value error",
+                vec!["--ac-freq", "0"],
+                "--ac-freq must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) ac freq negative: value error",
+                vec!["--ac-freq", "-1"],
+                "--ac-freq must be finite and positive (seconds), found '-1'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) ac freq unparseable: value error",
+                vec!["--ac-freq", "abc"],
+                "--ac-freq requires a number, found 'abc'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) ac freq non-finite: value error",
+                vec!["--ac-freq", "inf"],
+                "--ac-freq requires a finite number, found 'inf'",
+                "mutually exclusive",
+            ),
+            (
+                "(h) ac freq missing its value",
+                vec!["--ac-freq"],
+                "--ac-freq requires a value",
+                "mutually exclusive",
+            ),
+            (
+                "(h) driven/ac mutual beats an ac missing value (peeked)",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--ac-freq",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        }
+
+        // Spot-check another arm through the shared parser: AC with
+        // a driven pair on montecarlo names that arm.
+        let mut mc_args = experiment_montecarlo_args(
+            &path,
+            "rcac",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        mc_args.extend([
+            "--pss-period",
+            "1e-3",
+            "--pss-time-step",
+            "5e-6",
+            "--ac-freq",
+            &freq_text,
+        ]);
+        let (status, out, err) = run_capture(&mc_args);
+        assert_eq!(status, 1, "montecarlo spot-check");
+        assert!(out.is_empty(), "montecarlo spot-check: {out}");
+        assert!(
+            err.contains("experiment montecarlo --pss-period/--ac-freq are mutually exclusive"),
+            "montecarlo spot-check: {err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+
+        // A valid lone `--ac-freq` is accepted and runs.
+        let mut valid_args = experiment_corners_args(&path, "rcac", "rval", "1k", "out");
+        valid_args.extend(["--ac-freq", freq_text.as_str()]);
+        let (status, valid_out, err) = run_capture(&valid_args);
+        assert_eq!(status, 0, "{err}");
+        let valid_parsed = summary(&valid_out);
+        assert_eq!(
+            valid_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{valid_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn saved_corners_setup_with_dc_runs_like_direct() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -32337,6 +33561,230 @@ mod tests {
                 "corners-tran-count-zero.json",
                 r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":3}"#,
                 "tranStop",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+                assert!(
+                    !experiment_setup_stored_file(&root, setup).exists(),
+                    "{setup} stored despite the refusal"
+                );
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_ac_runs_like_direct() {
+        let root = ac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let freq_text = format!("{}", ac_rc_freq());
+        // The exact stored frequency text is preserved by the
+        // canonical store and synthesized verbatim, so the saved run
+        // is the direct AC arm's twin (parsed values identical,
+        // hence byte-identical output including the descriptor
+        // hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-ac-spec.json",
+            &format!(
+                r#"{{"schematic":"rcac","param":"rval","values":["1k","2k"],"measure":"out","acFreq":{freq_text},"persist":true}}"#
+            ),
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-ac-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-ac-setup"))
+                .expect("stored setup text");
+        assert!(
+            stored_text.contains(&format!("\"acFreq\":{freq_text}")),
+            "stored text lost acFreq: {stored_text}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-ac-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rcac", "rval", "1k,2k", "out");
+        direct_args.extend(["--ac-freq", freq_text.as_str(), "--persist"]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rcac-ac-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted ac manifest");
+        assert_eq!(stored.manifest().analysis, "ac");
+
+        // A direct OP run hashes the legacy descriptor; both AC
+        // runs hash the AC-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rcac", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rcac", "rval", &values, "out");
+        let ac_desc = extended_ac_descriptor(&legacy, &freq_text);
+        assert_history_hashes(&root, &[ac_desc.clone(), ac_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on specs
+        // that never reach the store validator: a valid `acFreq`
+        // synthesizes `--ac-freq` (exact stored text) after the Tran
+        // synthesis position and before `--persist`, on every kind;
+        // any PSS/HB/DC/Tran pair with `acFreq`, and out-of-bounds
+        // values, are refused by name with the validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-ac-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        for (kind, text) in [
+            (
+                "corners",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":159.15,"persist":true}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"rcac","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"acFreq":159.15,"persist":true}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"rcac","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"acFreq":159.15,"spec":{"low":0,"high":1},"persist":true}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"rcac","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"acFreq":159.15,"persist":true}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"rcac","measure":"out","parameters":["rval"],"acFreq":159.15,"persist":true}"#,
+            ),
+        ] {
+            let argv = experiment_setup_argv(&root, "corners-ac-setup", &argv_spec(kind, text))
+                .unwrap_or_else(|error| panic!("{kind} AC spec synthesizes: {error:?}"));
+            let ac_index = argv
+                .iter()
+                .position(|arg| arg == "--ac-freq")
+                .unwrap_or_else(|| panic!("{kind} synthesized --ac-freq: {argv:?}"));
+            assert_eq!(argv[ac_index + 1], "159.15", "{kind}: {argv:?}");
+            let persist_index = argv
+                .iter()
+                .position(|arg| arg == "--persist")
+                .unwrap_or_else(|| panic!("{kind} synthesized --persist: {argv:?}"));
+            assert!(ac_index < persist_index, "{kind}: {argv:?}");
+        }
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        for (label, text, needle) in [
+            (
+                "driven PSS + AC",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"acFreq":159.15}"#,
+                "'pssPeriod'/'acFreq' are mutually exclusive; pssPeriod/pssTimeStep and acFreq must not be given together",
+            ),
+            (
+                "autonomous PSS + AC",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,"acFreq":159.15}"#,
+                "'pssAutoPeriod'/'acFreq' are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and acFreq must not be given together",
+            ),
+            (
+                "HB + AC",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":5,"acFreq":159.15}"#,
+                "'hbPeriod'/'acFreq' are mutually exclusive; hbPeriod/hbHarmonics and acFreq must not be given together",
+            ),
+            (
+                "DC + AC",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1,"acFreq":159.15}"#,
+                "'dcSource'/'acFreq' are mutually exclusive; dcSource/dcStart/dcStop/dcStep and acFreq must not be given together",
+            ),
+            (
+                "Tran + AC",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","tranStop":0.003,"tranStep":0.000005,"acFreq":159.15}"#,
+                "'tranStop'/'acFreq' are mutually exclusive; tranStop/tranStep and acFreq must not be given together",
+            ),
+            (
+                "acFreq wrong-typed",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":"159.15"}"#,
+                "'acFreq' must be a finite number",
+            ),
+            (
+                "acFreq zero",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":0}"#,
+                "'acFreq' must be positive, found '0'",
+            ),
+            (
+                "acFreq negative",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":-1}"#,
+                "'acFreq' must be positive, found '-1'",
+            ),
+        ] {
+            let message = failure_text(
+                experiment_setup_argv(&root, "corners-ac-setup", &argv_spec("corners", text))
+                    .unwrap_err(),
+            );
+            assert!(message.contains(needle), "{label}: {message}");
+        }
+
+        // At the CLI surface the same bad specs are never silently
+        // dropped: either the store validator refuses the save
+        // (naming the key, storing nothing) or -- if the save
+        // somehow succeeds -- `experiment run` refuses at synthesis
+        // (naming the key) and prints nothing.
+        for (setup, file, text, needle) in [
+            (
+                "corners-ac-zero",
+                "corners-ac-zero.json",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":0}"#,
+                "acFreq",
+            ),
+            (
+                "corners-ac-with-driven",
+                "corners-ac-with-driven.json",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"acFreq":159.15}"#,
+                "mutually exclusive",
+            ),
+            (
+                "corners-ac-wrong-type",
+                "corners-ac-wrong-type.json",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":"159.15"}"#,
+                "acFreq",
             ),
         ] {
             let bad_spec = experiment_setup_spec_file(&root, file, text);
