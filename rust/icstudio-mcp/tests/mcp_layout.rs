@@ -2763,6 +2763,314 @@ fn layout_route_malformed_layer_is_invalid_param_and_never_writes() {
 }
 
 #[test]
+fn layout_route_session_lsw_active_layer_selects_stack_zero() {
+    // Session pair 1/0 over `route_layer_layout` (pads on 10/0,
+    // obstacle on 1/0): like explicit `layer:"1"`, the obstacle is
+    // on `stack[0]`, so committed route shapes carry layer 1 and
+    // both terminals. An extra key inside the session object is
+    // ignored (extraction-only). Absent/null `lswActiveLayer` is
+    // the legacy derivation: straight across on layer 10.
+    let selected_cases: Vec<(u64, &str)> = vec![
+        (400, "{\"lswActiveLayer\":{\"layer\":1,\"datatype\":0}}"),
+        (
+            401,
+            "{\"lswActiveLayer\":{\"layer\":1,\"datatype\":0,\"label\":\"metal1\"}}",
+        ),
+    ];
+    for (id, session) in &selected_cases {
+        let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+        write_workspace_session(&root, session);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                *id,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "{session}: {reported:?}"
+        );
+        assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+        let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+        assert_eq!(revision, 2, "{session}: routing commits one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(
+            routed
+                .iter()
+                .any(|shape| (shape.layer, shape.datatype) == (1, 0)),
+            "{session}: session layer 1 shapes committed: {routed:?}"
+        );
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        for shape in routed {
+            assert_eq!(shape.datatype, 0, "{session}: {shape:?}");
+            if let Geometry::Path { points: pts, width } = &shape.geometry {
+                assert_eq!(*width, 20, "{session}: default width");
+                points.extend(pts.iter().copied());
+            }
+        }
+        assert!(
+            points.contains(&(50, 50)) && points.contains(&(450, 50)),
+            "{session}: both terminals routed: {points:?} in {routed:?}"
+        );
+    }
+    // Absent key and explicit null: legacy byte-identical routing
+    // (straight across on the first terminal's layer 10).
+    for (id, session) in [(402_u64, "{}"), (403, "{\"lswActiveLayer\":null}")] {
+        let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+        write_workspace_session(&root, session);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                id,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "{session}: {reported:?}"
+        );
+        let (on_disk, _) = LayoutStore::open(&root, "route").unwrap();
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        for shape in routed {
+            assert_eq!(
+                (shape.layer, shape.datatype),
+                (10, 0),
+                "{session}: legacy first-terminal layer: {shape:?}"
+            );
+        }
+        assert_eq!(
+            route_path_segments(routed),
+            vec![(vec![(50, 50), (450, 50)], 20)],
+            "{session}: straight across on layer 10, exactly as without a session file"
+        );
+    }
+}
+
+#[test]
+fn layout_route_explicit_layer_beats_session_and_ignores_malformed_session() {
+    // Explicit `layer` present: the session rung is never consulted.
+    // (id, session file, arguments, selected layer 1?)
+    let cases: Vec<(u64, &str, &str, bool)> = vec![
+        // Explicit 10 beats a valid session pair 1/0: straight on 10.
+        (
+            410,
+            "{\"lswActiveLayer\":{\"layer\":1,\"datatype\":0}}",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"10\"}",
+            false,
+        ),
+        // Malformed session (a string) ignored under explicit `1`.
+        (
+            411,
+            "{\"lswActiveLayer\":\"bogus\"}",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1\"}",
+            true,
+        ),
+        // Malformed session (out of u16 range) ignored under `1/0`.
+        (
+            412,
+            "{\"lswActiveLayer\":{\"layer\":70000,\"datatype\":0}}",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\"}",
+            true,
+        ),
+    ];
+    for (id, session, arguments, selected) in &cases {
+        let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+        write_workspace_session(&root, session);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(&server, &[tool_call(*id, "layout.route", arguments)]);
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "{session} + {arguments}: {reported:?}"
+        );
+        assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+        let (on_disk, _) = LayoutStore::open(&root, "route").unwrap();
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        if *selected {
+            assert!(
+                routed
+                    .iter()
+                    .any(|shape| (shape.layer, shape.datatype) == (1, 0)),
+                "{session} + {arguments}: explicit layer 1 shapes: {routed:?}"
+            );
+        } else {
+            assert_eq!(
+                route_path_segments(routed),
+                vec![(vec![(50, 50), (450, 50)], 20)],
+                "{session} + {arguments}: explicit layer 10 straight across"
+            );
+        }
+    }
+}
+
+#[test]
+fn layout_route_session_pair_absent_is_named_error_and_never_writes() {
+    let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // Whole pair absent, and layer present with another datatype:
+    // the session pair must exist exactly, like an explicit pair.
+    for (id, session, pair) in [
+        (
+            420_u64,
+            "{\"lswActiveLayer\":{\"layer\":99,\"datatype\":0}}",
+            "99/0",
+        ),
+        (
+            421,
+            "{\"lswActiveLayer\":{\"layer\":1,\"datatype\":99}}",
+            "1/99",
+        ),
+    ] {
+        write_workspace_session(&root, session);
+        let responses = serve(
+            &server,
+            &[tool_call(
+                id,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32001,
+            "{session}: {responses:?}"
+        );
+        assert!(
+            error_message(&responses[0]).contains(&format!(
+                "layout route: layer {pair} is absent from layout 'route'"
+            )),
+            "{session}: {}",
+            error_message(&responses[0])
+        );
+        assert!(
+            error_message(&responses[0]).contains("(selected by workspace session lswActiveLayer)"),
+            "{session}: session provenance: {}",
+            error_message(&responses[0])
+        );
+        assert!(
+            error_message(&responses[0]).contains("no routing stack including it can be built"),
+            "{session}: {}",
+            error_message(&responses[0])
+        );
+        assert!(
+            error_message(&responses[0]).contains("present: 1/0, 10/0"),
+            "{session}: {}",
+            error_message(&responses[0])
+        );
+    }
+    // Nothing was routed or written by any absent session pair.
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "no revision change on absent session pairs");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
+#[test]
+fn layout_route_malformed_session_is_named_error_and_never_writes() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "{\"lswActiveLayer\":\"1/0\"}",
+            "lswActiveLayer is not an object",
+        ),
+        ("{\"lswActiveLayer\":7}", "lswActiveLayer is not an object"),
+        (
+            "{\"lswActiveLayer\":{\"datatype\":0}}",
+            "lswActiveLayer is missing layer",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":1}}",
+            "lswActiveLayer is missing datatype",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":\"1\",\"datatype\":0}}",
+            "lswActiveLayer.layer is not a non-negative integer",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":-1,\"datatype\":0}}",
+            "lswActiveLayer.layer is not a non-negative integer",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":1.5,\"datatype\":0}}",
+            "lswActiveLayer.layer is not a non-negative integer",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":70000,\"datatype\":0}}",
+            "lswActiveLayer.layer exceeds the u16 range: 70000",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":1,\"datatype\":70000}}",
+            "lswActiveLayer.datatype exceeds the u16 range: 70000",
+        ),
+        (
+            "{\"lswActiveLayer\":{\"layer\":99999999999999999999,\"datatype\":0}}",
+            "lswActiveLayer.layer exceeds the u16 range: 99999999999999999999",
+        ),
+        ("{ broken", "invalid workspace JSON"),
+    ];
+    for (contents, expected) in cases {
+        let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+        write_workspace_session(&root, contents);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                430,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32001,
+            "{contents}: {responses:?}"
+        );
+        assert!(
+            error_message(&responses[0]).contains(expected),
+            "{contents}: expected '{expected}' in: {}",
+            error_message(&responses[0])
+        );
+        assert!(
+            error_message(&responses[0]).contains("workspace.json"),
+            "{contents}: the error names the workspace file: {}",
+            error_message(&responses[0])
+        );
+        let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+        assert_eq!(revision, 1, "{contents}: nothing routed or written");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "{contents}");
+    }
+    // Atomic precedence unchanged: a malformed `routerOptions`
+    // still fails first, ahead of a malformed session rung.
+    let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+    write_workspace_session(&root, "{\"routerOptions\":7,\"lswActiveLayer\":\"bogus\"}");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            431,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("routerOptions is not an object"),
+        "routerOptions validation takes precedence: {}",
+        error_message(&responses[0])
+    );
+    let (_, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed or written");
+}
+
+#[test]
 fn layout_route_tool_listing_carries_the_patch_annotations_and_defaults() {
     let root = layout_route_project(&route_single_layout(), &route_single_schematic());
     let server = McpServer::new(root.clone(), Some(root.clone()));
@@ -2876,6 +3184,10 @@ fn layout_route_tool_listing_carries_the_patch_annotations_and_defaults() {
     assert!(
         route_description.contains("layer argument") && route_description.contains("stack[0]"),
         "tool description names the layer selection: {route_description}"
+    );
+    assert!(
+        route_description.contains("lswActiveLayer"),
+        "tool description names the session stack rung: {route_description}"
     );
 }
 

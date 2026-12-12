@@ -13,8 +13,9 @@
 //! layout's top cell as exactly one revision, mirroring the CLI
 //! `layout route` semantics (including its stack derivation: the
 //! optional `layer` argument selects `stack[0]` under the GUI rules,
-//! and the documented divergence from the GUI remains only when it
-//! is absent; when an effective technology is present (per-layout
+//! else the workspace session's `lswActiveLayer` pair does when
+//! present, and the documented divergence from the GUI remains only
+//! when both are absent; when an effective technology is present (per-layout
 //! sidecar, else the per-library registry assignment for a library
 //! the layout is linked from, else the workspace-session
 //! attachment), its LEF preferred
@@ -152,11 +153,18 @@ const ROUTE_MAX_FAILED_ENTRIES: usize = 64;
 /// against the layout when the stack is built (the smallest datatype
 /// present for the layer — the pair that layer contributes under the
 /// GUI dedupe rule). An explicit pair selects that exact
-/// `(layer, datatype)` pair, mirroring a GUI LSW row pick.
+/// `(layer, datatype)` pair, mirroring a GUI LSW row pick. A
+/// workspace-session pair (`lswActiveLayer` in
+/// `<active>/.icstudio/workspace.json`, see
+/// [`workspace_lsw_active_layer`]) likewise selects that exact pair,
+/// but only when no explicit `layer` argument is given, and an
+/// absent session pair is reported with its session provenance
+/// rather than as an explicit selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutRouteLayerSelection {
     Layer(u16),
     Pair(u16, u16),
+    SessionPair(u16, u16),
 }
 
 /// Parses one `layer` value (`N` or `N/D`, non-negative integers):
@@ -816,6 +824,108 @@ fn workspace_router_options(project: &Path) -> Result<Option<LayoutRouteOptions>
     }
 }
 
+/// One `u16` field (`layer` or `datatype`) of a workspace
+/// `lswActiveLayer` object, mirroring
+/// [`workspace_router_option_u64`]'s wordings (path-prefixed, as
+/// there): a missing key is `lswActiveLayer is missing <key>`; a
+/// present value that is not a non-negative integer (wrong type,
+/// float, negative) is `lswActiveLayer.<key> is not a non-negative
+/// integer`; a non-negative integer above the `u16` range echoes the
+/// value (`lswActiveLayer.<key> exceeds the u16 range: <value>`),
+/// including an integer too large for `i64`, whose raw source text
+/// is echoed (the platform reader keeps the exact number text).
+fn workspace_lsw_active_layer_u16(
+    value: &JsonValue,
+    key: &str,
+    path: &Path,
+) -> Result<u16, String> {
+    let field = value
+        .get(key)
+        .ok_or_else(|| format!("{}: lswActiveLayer is missing {key}", path.display()))?;
+    let JsonValue::Number(raw) = field else {
+        return Err(format!(
+            "{}: lswActiveLayer.{key} is not a non-negative integer",
+            path.display()
+        ));
+    };
+    match field.as_i64() {
+        Some(number) if number >= 0 => u16::try_from(number).map_err(|_| {
+            format!(
+                "{}: lswActiveLayer.{key} exceeds the u16 range: {number}",
+                path.display()
+            )
+        }),
+        // An integer with no `i64` representation is above the range
+        // too and echoes that text; a float/exponent source is not an
+        // integer at all, and a negative integer (in range or not) is
+        // the shared not-a-non-negative-integer case.
+        None if !raw.starts_with('-') && raw.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Err(format!(
+                "{}: lswActiveLayer.{key} exceeds the u16 range: {raw}",
+                path.display()
+            ))
+        }
+        _ => Err(format!(
+            "{}: lswActiveLayer.{key} is not a non-negative integer",
+            path.display()
+        )),
+    }
+}
+
+/// The LSW-active layer pair recorded in the workspace session file
+/// `<project>/.icstudio/workspace.json` (`lswActiveLayer:
+/// {"layer":<u16>,"datatype":<u16>}`), or `None` when no file exists
+/// or the file carries no `lswActiveLayer` (absent or null).
+///
+/// Extraction-only, mirroring [`workspace_router_options`] and
+/// `technology.attached`: only the `lswActiveLayer` key is read
+/// (`schemaVersion`, the dock layout and the other session fields
+/// are not validated here), and extra keys inside the
+/// `lswActiveLayer` object are ignored (the `routerOptions`
+/// precedent: only the named fields are extracted). A file that
+/// exists but cannot be read (other than not-found), is not valid
+/// JSON, or is not a JSON object is a named error with the same
+/// wordings as [`workspace_router_options`]
+/// (`cannot read '<path>': ...`, `<path>: invalid workspace JSON:
+/// ...`, `<path>: workspace is not an object`); a present-but-malformed
+/// `lswActiveLayer` (non-object, a missing `layer`/`datatype`, or a
+/// field that is not a non-negative integer in the `u16` range) is
+/// the named error from [`workspace_lsw_active_layer_u16`] (a
+/// non-object value is `lswActiveLayer is not an object`). The
+/// caller reports every error here as `-32001` and routes nothing,
+/// and only consults this session rung when no explicit `layer`
+/// argument was given.
+fn workspace_lsw_active_layer(project: &Path) -> Result<Option<LayoutRouteLayerSelection>, String> {
+    let path = project.join(".icstudio").join("workspace.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("cannot read '{}': {error}", path.display()));
+        }
+    };
+    let value = parse(&text)
+        .map_err(|error| format!("{}: invalid workspace JSON: {error}", path.display()))?;
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err(format!("{}: workspace is not an object", path.display()));
+    }
+    match value.get("lswActiveLayer") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(other) => {
+            if !matches!(other, JsonValue::Object(_)) {
+                return Err(format!(
+                    "{}: lswActiveLayer is not an object",
+                    path.display()
+                ));
+            }
+            Ok(Some(LayoutRouteLayerSelection::SessionPair(
+                workspace_lsw_active_layer_u16(other, "layer", &path)?,
+                workspace_lsw_active_layer_u16(other, "datatype", &path)?,
+            )))
+        }
+    }
+}
+
 /// Resolves the five `layout.route` options per field:
 /// explicit MCP argument, else the workspace session `routerOptions`
 /// (when present and valid), else the built-in CLI/GUI defaults
@@ -1044,13 +1154,18 @@ fn layout_route_layer_option(
 ///   to the smallest datatype present for it, or an exact
 ///   `layer/datatype` pair) becomes `stack[0]`, the remainder
 ///   following the GUI rules over every distinct pair present in the
-///   layout ([`layout_route_stack`]); absent `layer`, `stack[0]` is
-///   the `(layer, datatype)` pair of the first terminal shape (in
-///   attempted-net order, then `ShapeKey` order), which is the
-///   documented divergence from the GUI LSW choice and remains only
-///   in that case. A selected layer number (or, for an explicit
-///   pair, that exact pair) absent from the layout is a named
-///   `-32001` error and nothing is routed or written. The
+///   layout ([`layout_route_stack`]); absent `layer`, a
+///   workspace-session `lswActiveLayer` pair (resolved by the caller
+///   into `selected_layer` as a session selection, see
+///   [`workspace_lsw_active_layer`]) becomes `stack[0]` as an exact
+///   pair; absent both, `stack[0]` is the `(layer, datatype)` pair
+///   of the first terminal shape (in attempted-net order, then
+///   `ShapeKey` order), which is the documented divergence from the
+///   GUI LSW choice and remains only in that case. A selected layer
+///   number (or, for an explicit or session pair, that exact pair)
+///   absent from the layout is a named `-32001` error (with session
+///   provenance for a session pair) and nothing is routed or
+///   written. The
 ///   stack-to-options conversion mirrors the CLI/GUI conversion
 ///   ([`layout_route_router_options`]). When the caller loaded an
 ///   attached technology's library (see
@@ -1170,7 +1285,8 @@ fn execute_layout_route(
     }
 
     // Stack derivation (see the method docs): `layer` when given
-    // supplies the selected-first pair; otherwise the first terminal
+    // supplies the selected-first pair, else a caller-resolved
+    // workspace-session pair does; otherwise the first terminal
     // shape of the first attempted net supplies the fallback pair.
     let first_shape = &flat[enumeration.attempted[0].shape_indices[0]];
     let fallback_active = (first_shape.layer, first_shape.datatype);
@@ -1815,15 +1931,25 @@ fn route_snap_point(point: (i64, i64), step: i64) -> (i64, i64) {
 /// mirroring the GUI `routing_stack` absent-active-layer shape with
 /// the CLI wording (`layout.route` reports it as `-32001`):
 /// `selected` is the selected layer number, or the
-/// `layer/datatype` pair for an explicit `layer` selection.
+/// `layer/datatype` pair for an explicit `layer` selection. A
+/// workspace-session selection (`session` set) keeps that wording
+/// byte-for-byte and appends its provenance — `(selected by
+/// workspace session lswActiveLayer)` after the layout name — so a session pair absent
+/// from the layout is named as a session pair, not an explicit one.
 fn layout_route_absent_layer_message(
     layout: &Layout,
     present: &BTreeSet<(u16, u16)>,
     selected: &str,
+    session: bool,
 ) -> String {
+    let provenance = if session {
+        " (selected by workspace session lswActiveLayer)"
+    } else {
+        ""
+    };
     if present.is_empty() {
         return format!(
-            "layout route: layer {selected} is absent from layout '{}' \
+            "layout route: layer {selected} is absent from layout '{}'{provenance} \
              (the layout has no shapes, so no routing stack can be built); \
              add a shape on the selected layer first",
             layout.name
@@ -1835,7 +1961,7 @@ fn layout_route_absent_layer_message(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "layout route: layer {selected} is absent from layout '{}'; \
+        "layout route: layer {selected} is absent from layout '{}'{provenance}; \
          no routing stack including it can be built (present: {list}); \
          pick a layer present in the layout",
         layout.name
@@ -1859,8 +1985,11 @@ fn layout_route_absent_layer_message(
 /// present for that layer (the first present pair with the layer
 /// number, in sorted order); an explicit selected pair must be
 /// present exactly — a layer number present only with other
-/// datatypes does not satisfy it. An absent selection is the named
-/// error from [`layout_route_absent_layer_message`].
+/// datatypes does not satisfy it. A workspace-session pair
+/// ([`LayoutRouteLayerSelection::SessionPair`]) is an exact pair
+/// like an explicit pair, except that an absent session pair is the
+/// named error from [`layout_route_absent_layer_message`] with its
+/// session provenance. An absent selection is that named error.
 fn layout_route_stack(
     layout: &Layout,
     selected: Option<LayoutRouteLayerSelection>,
@@ -1880,6 +2009,18 @@ fn layout_route_stack(
                     layout,
                     &present,
                     &format!("{layer}/{datatype}"),
+                    false,
+                ));
+            }
+            (layer, datatype)
+        }
+        Some(LayoutRouteLayerSelection::SessionPair(layer, datatype)) => {
+            if !present.contains(&(layer, datatype)) {
+                return Err(layout_route_absent_layer_message(
+                    layout,
+                    &present,
+                    &format!("{layer}/{datatype}"),
+                    true,
                 ));
             }
             (layer, datatype)
@@ -1892,6 +2033,7 @@ fn layout_route_stack(
                         layout,
                         &present,
                         &layer.to_string(),
+                        false,
                     ));
                 }
             }
@@ -2729,7 +2871,21 @@ impl McpServer {
     /// atomically even when every option is explicit (explicit
     /// arguments override stored values, not their validation),
     /// mirroring the CLI `layout route` resolution. After that
-    /// resolution, the effective technology for this layout (its
+    /// resolution (its atomic precedence unchanged), and only when
+    /// no explicit `layer` argument was given, the workspace
+    /// session's `lswActiveLayer` pair is extracted for the
+    /// `stack[0]` session rung (see [`workspace_lsw_active_layer`]):
+    /// an explicit `layer` wins and the session key is then never
+    /// consulted, so even a malformed `lswActiveLayer` is ignored;
+    /// a missing file or an absent/null `lswActiveLayer` selects
+    /// nothing (the legacy first-terminal derivation); a
+    /// present-but-malformed `lswActiveLayer` is a named `-32001`
+    /// with the workspace extraction wordings and nothing is routed.
+    /// That skip covers only this rung: the `routerOptions` atomic
+    /// validation earlier still runs first, so a malformed session
+    /// file (invalid JSON, a non-object top level, or a malformed
+    /// `routerOptions`) still fails exactly as before this rung
+    /// existed. After that, the effective technology for this layout (its
     /// per-layout sidecar via [`LayoutStore::technology`], else the
     /// workspace session's `attachedTechnology` through the shared
     /// `technology.attached` extraction, else none) refines the
@@ -2759,9 +2915,12 @@ impl McpServer {
     /// a bare number resolves to the smallest datatype present for
     /// that layer, an explicit pair must be present exactly — and a
     /// malformed or non-string value is `-32602` naming `layer`;
-    /// absent `layer`, the first terminal shape's pair is `stack[0]`
-    /// as before. An absent selected layer or pair is a named
-    /// `-32001` execution failure and commits nothing.
+    /// absent `layer`, the workspace-session `lswActiveLayer` pair
+    /// (when present) is `stack[0]` as an exact pair, and absent
+    /// both the first terminal shape's pair is `stack[0]` as before.
+    /// An absent selected layer or pair is a named `-32001`
+    /// execution failure and commits nothing (with session
+    /// provenance for a session pair).
     /// All argument validation happens before the active-project check,
     /// so an invalid call reports `-32602` even with no active project
     /// configured; a valid call without one reports `-32003`. Unknown
@@ -2869,6 +3028,20 @@ impl McpServer {
                 Ok(options) => options,
                 Err(message) => return error_response(id, -32001, &message),
             };
+        // Session stack rung, after option resolution and before any
+        // stack derivation: explicit `layer` > workspace-session
+        // `lswActiveLayer` > first-terminal legacy. An explicit
+        // `layer` wins outright and the session key is never
+        // consulted (even a malformed `lswActiveLayer` is ignored);
+        // absent/null/missing selects nothing; a present-but-malformed
+        // session pair is a named `-32001` here and routes nothing.
+        let layer = match layer {
+            Some(explicit) => Some(explicit),
+            None => match workspace_lsw_active_layer(active) {
+                Ok(session) => session,
+                Err(message) => return error_response(id, -32001, &message),
+            },
+        };
         // Effective-technology refinement (per-layout sidecar >
         // per-library registry > workspace attachment), loaded once
         // per call after option resolution succeeds (see
