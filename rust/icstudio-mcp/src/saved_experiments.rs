@@ -27,9 +27,10 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
-    reject_unknown_fields, required_string, tool_result,
+    EXPERIMENT_HB_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_MUTUAL_EXCLUSION, json_string,
+    optional_string, optional_usize, reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
 
@@ -472,6 +473,13 @@ impl McpServer {
     /// PSS pair, refused by name at store open or at synthesis), so a
     /// saved harmonic-balance run measures the endpoint voltage,
     /// persists, and records history exactly like the direct HB call.
+    /// A spec's `dcSource`/`dcStart`/`dcStop`/`dcStep` quad likewise
+    /// passes through in its exact stored source text after the HB
+    /// pair when present (absent stays absent; mutually exclusive
+    /// with either PSS pair and with the HB pair, refused by name at
+    /// store open or at synthesis), so a saved DC-sweep run measures
+    /// the endpoint (final sweep sample) voltage, persists, and
+    /// records history exactly like the direct DC call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -728,15 +736,17 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The PSS/HB fragment for a stored spec: when the driven pair is
+/// The PSS/HB/DC fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
 /// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
 /// stored source text>` after the driven pair's position; when the
 /// mutually exclusive HB pair is present,
 /// `,"hbPeriod":<exact stored source text>,"hbHarmonics":<exact stored
-/// source text>` after the autonomous pair's position (no two pairs
-/// can ever be present together -- see below). Absent pairs stay
+/// source text>` after the autonomous pair's position; when the
+/// mutually exclusive DC quad is present, its fragment lands after
+/// the HB pair's position (no two modes can ever be present
+/// together -- see below). Absent modes stay
 /// absent; every kind's synthesis passes the fragment through.
 /// The ordering mirrors the validator exactly: the driven pair's
 /// presence pairing (exactly one present in a pair -- a present
@@ -759,7 +769,18 @@ fn experiment_optional_device_package(
 /// it first, as a corrupt file). The autonomous pair's derived step
 /// count is not re-derived here: the synthesized arguments flow
 /// through the dispatched handler, which owns that validation
-/// exactly like a direct call.
+/// exactly like a direct call. Finally the DC quad: any DC key with
+/// any driven key (driven wording first), autonomous key, or HB key
+/// is the DC mutual-exclusion failure naming both pairs
+/// ([`EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION`] and analogs), before the
+/// DC quad's own pairing; the quad is all-or-none (the first present
+/// key requires the first missing key); then `dcSource` as a
+/// non-empty string, `dcStart`/`dcStop` finite signed numbers,
+/// `dcStep` finite and positive with `dcStop >= dcStart` and at most
+/// the core's 10000 sweep points (the validator's wordings and
+/// accumulation-and-clamp count), synthesizing
+/// `,"dcSource":"<name>","dcStart":<exact text>,"dcStop":<exact
+/// text>,"dcStep":<exact text>` after the HB pair's position.
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -914,6 +935,108 @@ fn experiment_optional_pss(
             ",\"hbPeriod\":{period_text},\"hbHarmonics\":{harmonics_text}"
         ));
     }
+    // The DC-quad mutual exclusions, mirroring the validator (which
+    // checks the DC quad immediately after the HB pair): any DC key
+    // together with any driven key (driven wording first), then any
+    // autonomous key, then any HB key is refused naming both pairs,
+    // before the DC quad's own pairing or values.
+    let dc_keys = [
+        ("dcSource", spec.get("dcSource")),
+        ("dcStart", spec.get("dcStart")),
+        ("dcStop", spec.get("dcStop")),
+        ("dcStep", spec.get("dcStep")),
+    ];
+    let dc_present = dc_keys.iter().any(|(_, value)| value.is_some());
+    if dc_present {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_HB_DC_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+    }
+    if dc_present {
+        // The all-or-none grouping: the first present key requires
+        // the first missing key, before any DC value.
+        if dc_keys.iter().any(|(_, value)| value.is_none()) {
+            let present = dc_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a DC key is present");
+            let missing = dc_keys
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a DC key is missing");
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'{present}' requires '{missing}'; dcSource, dcStart, dcStop and dcStep \
+                 must be given together"
+            )));
+        }
+        let (source, start, stop, step) = (
+            spec.get("dcSource").expect("all DC keys present"),
+            spec.get("dcStart").expect("all DC keys present"),
+            spec.get("dcStop").expect("all DC keys present"),
+            spec.get("dcStep").expect("all DC keys present"),
+        );
+        let name = experiment_string_value(source, "dcSource")?;
+        if name.is_empty() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'dcSource' must be a non-empty string".to_string(),
+            ));
+        }
+        let start_text = experiment_number_value(start, "dcStart")?;
+        let stop_text = experiment_number_value(stop, "dcStop")?;
+        let step_text = experiment_number_value(step, "dcStep")?;
+        let parsed = |text: &str| text.parse::<f64>().unwrap_or(f64::NAN);
+        let (start_value, stop_value, step_value) =
+            (parsed(start_text), parsed(stop_text), parsed(step_text));
+        if !step_value.is_finite() || step_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'dcStep' must be positive, found '{step_text}'"
+            )));
+        }
+        if !start_value.is_finite() || !stop_value.is_finite() || stop_value < start_value {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+                 'dcStep', found dcStart '{start_text}' and dcStop '{stop_text}'"
+            )));
+        }
+        // The core sweep's accumulation-and-clamp count, stopping at
+        // the core's 10000-point safety limit.
+        let mut points = 0usize;
+        let mut value = start_value;
+        loop {
+            points += 1;
+            if points > 10_000 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, \
+                     found dcStart '{start_text}', dcStop '{stop_text}', dcStep '{step_text}'"
+                )));
+            }
+            if value >= stop_value {
+                break;
+            }
+            value += step_value;
+            if value > stop_value {
+                value = stop_value;
+            }
+        }
+        fragment.push_str(&format!(
+            ",\"dcSource\":{},\"dcStart\":{start_text},\"dcStop\":{stop_text},\"dcStep\":{step_text}",
+            json_string(name)
+        ));
+    }
     Ok(if fragment.is_empty() {
         None
     } else {
@@ -973,7 +1096,15 @@ fn experiment_optional_pss(
 /// non-positive `hbPeriod` or a non-integer/out-of-range
 /// `hbHarmonics`, is an invalid-spec synthesis failure (in practice
 /// the store's open-time validation reports it first, as a corrupt
-/// stored file).
+/// stored file). Every kind's DC quad (`dcSource`/`dcStart`/`dcStop`/
+/// `dcStep`) likewise passes through in its exact stored source text
+/// when present (absent stays absent, after the HB pair and before
+/// `persist`); any key missing, a PSS/HB key present with any DC
+/// key, a wrong-typed/empty `dcSource`, a wrong-typed/non-finite
+/// endpoint, a non-positive `dcStep`, `dcStop < dcStart`, or more
+/// than the core's 10000 sweep points is an invalid-spec synthesis
+/// failure (in practice the store's open-time validation reports it
+/// first, as a corrupt stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {

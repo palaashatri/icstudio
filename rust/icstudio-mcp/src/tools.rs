@@ -31,8 +31,8 @@ use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SimulationSummary, SolverKind, Sparams, VerilogAModule,
-    device_model_package, device_package, hb_endpoint_node_voltage, load_circuit, mosfet_model,
-    parse_spice_value, parse_verilog_a, pss_endpoint_node_voltage,
+    dc_endpoint_node_voltage, device_model_package, device_package, hb_endpoint_node_voltage,
+    load_circuit, mosfet_model, parse_spice_value, parse_verilog_a, pss_endpoint_node_voltage,
     run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
 };
@@ -1619,16 +1619,24 @@ impl McpServer {
     /// both pairs, either PSS pair together with any HB key is
     /// `-32602` mutually exclusive naming the PSS and HB pairs, and
     /// the HB pair's `hbHarmonics` must be an integer in 1..=10
-    /// (`-32602` naming `hbHarmonics`).
+    /// (`-32602` naming `hbHarmonics`), any PSS/HB key together with
+    /// any DC key is `-32602` mutually exclusive naming both pairs
+    /// (driven wording first), the DC quad is all-or-none naming the
+    /// first present and first missing key, `dcStart`/`dcStop` are
+    /// finite signed numbers, and `dcStep` is finite and positive
+    /// with `dcStop >= dcStart` and at most 10000 sweep points.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] or, for HB,
-    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// [`pss_endpoint_node_voltage`], for HB
+    /// [`hb_endpoint_node_voltage`], or for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs), every run is the legacy operating
+    /// Absent (all three pairs and the DC quad), every run is the
+    /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
@@ -1816,14 +1824,15 @@ impl McpServer {
         // derived step count too; see `optional_experiment_pss`).
         // Absent keeps the legacy operating-point measure
         // byte-identically; present, every measure/persist evaluation
-        // runs the selected PSS and the measure is the endpoint
-        // (tau = T) node voltage (see
+        // runs the selected periodic/DC analysis and the measure is
+        // the endpoint (tau = T, or the final DC sweep sample) node
+        // voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
         let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss);
+        let analysis = experiment_analysis(pss.clone());
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -1997,6 +2006,11 @@ impl McpServer {
                     corner.supply_source.as_ref().map(|source| {
                         resolve_bound_supply_source(top_circuit.instances().keys(), source)
                     });
+                // A DC quad's caller-named source resolves to the
+                // flattened bound element name per evaluation (see
+                // `bound_experiment_analysis`); any other analysis is
+                // unchanged.
+                let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -2049,7 +2063,12 @@ impl McpServer {
                             Some(&devices),
                         )
                         .map_err(|error| error.message().to_string())?;
-                    experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)
+                    experiment_measure_voltage(
+                        &run_summary,
+                        &measure,
+                        &schematic_name,
+                        pss.as_ref(),
+                    )
                 })();
                 match measured {
                     Ok(voltage) if persist => {
@@ -2145,7 +2164,7 @@ impl McpServer {
                 ),
                 supply.as_ref(),
             ),
-            pss,
+            pss.as_ref(),
         );
         record_experiment_history(
             active,
@@ -2213,16 +2232,24 @@ impl McpServer {
     /// both pairs, either PSS pair together with any HB key is
     /// `-32602` mutually exclusive naming the PSS and HB pairs, and
     /// the HB pair's `hbHarmonics` must be an integer in 1..=10
-    /// (`-32602` naming `hbHarmonics`).
+    /// (`-32602` naming `hbHarmonics`), any PSS/HB key together with
+    /// any DC key is `-32602` mutually exclusive naming both pairs
+    /// (driven wording first), the DC quad is all-or-none naming the
+    /// first present and first missing key, `dcStart`/`dcStop` are
+    /// finite signed numbers, and `dcStep` is finite and positive
+    /// with `dcStop >= dcStart` and at most 10000 sweep points.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] or, for HB,
-    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// [`pss_endpoint_node_voltage`], for HB
+    /// [`hb_endpoint_node_voltage`], or for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs), every run is the legacy operating
+    /// Absent (all three pairs and the DC quad), every run is the
+    /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
@@ -2416,14 +2443,15 @@ impl McpServer {
         // derived step count too; see `optional_experiment_pss`).
         // Absent keeps the legacy operating-point measure
         // byte-identically; present, every measure/persist evaluation
-        // runs the selected PSS and the measure is the endpoint
-        // (tau = T) node voltage (see
+        // runs the selected periodic/DC analysis and the measure is
+        // the endpoint (tau = T, or the final DC sweep sample) node
+        // voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
         let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss);
+        let analysis = experiment_analysis(pss.clone());
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -2516,7 +2544,7 @@ impl McpServer {
                 ),
                 supply.as_ref(),
             ),
-            pss,
+            pss.as_ref(),
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -2580,6 +2608,11 @@ impl McpServer {
                 let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
                     resolve_bound_supply_source(top_circuit.instances().keys(), source)
                 });
+                // A DC quad's caller-named source resolves to the
+                // flattened bound element name per evaluation (see
+                // `bound_experiment_analysis`); any other analysis is
+                // unchanged.
+                let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -2621,7 +2654,12 @@ impl McpServer {
                             Some(&devices),
                         )
                         .map_err(|error| error.message().to_string())?;
-                    experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)
+                    experiment_measure_voltage(
+                        &run_summary,
+                        &measure,
+                        &schematic_name,
+                        pss.as_ref(),
+                    )
                 })();
                 match measured {
                     Ok(voltage) if persist => {
@@ -2788,16 +2826,24 @@ impl McpServer {
     /// both pairs, either PSS pair together with any HB key is
     /// `-32602` mutually exclusive naming the PSS and HB pairs, and
     /// the HB pair's `hbHarmonics` must be an integer in 1..=10
-    /// (`-32602` naming `hbHarmonics`).
+    /// (`-32602` naming `hbHarmonics`), any PSS/HB key together with
+    /// any DC key is `-32602` mutually exclusive naming both pairs
+    /// (driven wording first), the DC quad is all-or-none naming the
+    /// first present and first missing key, `dcStart`/`dcStop` are
+    /// finite signed numbers, and `dcStep` is finite and positive
+    /// with `dcStop >= dcStart` and at most 10000 sweep points.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] or, for HB,
-    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// [`pss_endpoint_node_voltage`], for HB
+    /// [`hb_endpoint_node_voltage`], or for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs), every run is the legacy operating
+    /// Absent (all three pairs and the DC quad), every run is the
+    /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
@@ -3023,14 +3069,15 @@ impl McpServer {
         // derived step count too; see `optional_experiment_pss`).
         // Absent keeps the legacy operating-point measure
         // byte-identically; present, every measure/persist evaluation
-        // runs the selected PSS and the measure is the endpoint
-        // (tau = T) node voltage (see
+        // runs the selected periodic/DC analysis and the measure is
+        // the endpoint (tau = T, or the final DC sweep sample) node
+        // voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
         let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss);
+        let analysis = experiment_analysis(pss.clone());
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -3125,7 +3172,7 @@ impl McpServer {
                 ),
                 supply.as_ref(),
             ),
-            pss,
+            pss.as_ref(),
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -3189,6 +3236,11 @@ impl McpServer {
                 let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
                     resolve_bound_supply_source(top_circuit.instances().keys(), source)
                 });
+                // A DC quad's caller-named source resolves to the
+                // flattened bound element name per evaluation (see
+                // `bound_experiment_analysis`); any other analysis is
+                // unchanged.
+                let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -3230,7 +3282,12 @@ impl McpServer {
                             Some(&devices),
                         )
                         .map_err(|error| error.message().to_string())?;
-                    experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)
+                    experiment_measure_voltage(
+                        &run_summary,
+                        &measure,
+                        &schematic_name,
+                        pss.as_ref(),
+                    )
                 })();
                 match measured {
                     Ok(voltage) if persist => {
@@ -3383,16 +3440,24 @@ impl McpServer {
     /// both pairs, either PSS pair together with any HB key is
     /// `-32602` mutually exclusive naming the PSS and HB pairs, and
     /// the HB pair's `hbHarmonics` must be an integer in 1..=10
-    /// (`-32602` naming `hbHarmonics`).
+    /// (`-32602` naming `hbHarmonics`), any PSS/HB key together with
+    /// any DC key is `-32602` mutually exclusive naming both pairs
+    /// (driven wording first), the DC quad is all-or-none naming the
+    /// first present and first missing key, `dcStart`/`dcStop` are
+    /// finite signed numbers, and `dcStep` is finite and positive
+    /// with `dcStop >= dcStart` and at most 10000 sweep points.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] or, for HB,
-    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// [`pss_endpoint_node_voltage`], for HB
+    /// [`hb_endpoint_node_voltage`], or for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs), every run is the legacy operating
+    /// Absent (all three pairs and the DC quad), every run is the
+    /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
@@ -3625,14 +3690,15 @@ impl McpServer {
         // derived step count too; see `optional_experiment_pss`).
         // Absent keeps the legacy operating-point measure
         // byte-identically; present, every measure/persist evaluation
-        // runs the selected PSS and the measure is the endpoint
-        // (tau = T) node voltage (see
+        // runs the selected periodic/DC analysis and the measure is
+        // the endpoint (tau = T, or the final DC sweep sample) node
+        // voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
         let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss);
+        let analysis = experiment_analysis(pss.clone());
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -3734,7 +3800,7 @@ impl McpServer {
                 ),
                 supply.as_ref(),
             ),
-            pss,
+            pss.as_ref(),
         );
         let declared: Vec<String> = stored.parameters().keys().cloned().collect();
         for name in actual_bounds.keys() {
@@ -3828,6 +3894,11 @@ impl McpServer {
             let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
                 resolve_bound_supply_source(top_circuit.instances().keys(), source)
             });
+            // A DC quad's caller-named source resolves to the
+            // flattened bound element name per evaluation (see
+            // `bound_experiment_analysis`); any other analysis is
+            // unchanged.
+            let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -3863,7 +3934,8 @@ impl McpServer {
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-            let voltage = experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)?;
+            let voltage =
+                experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss.as_ref())?;
             let error = voltage - target;
             // Only the post-minimization re-run passes `persist_run=true`;
             // minimization evaluations return no run id here. A persisted
@@ -4024,16 +4096,24 @@ impl McpServer {
     /// both pairs, either PSS pair together with any HB key is
     /// `-32602` mutually exclusive naming the PSS and HB pairs, and
     /// the HB pair's `hbHarmonics` must be an integer in 1..=10
-    /// (`-32602` naming `hbHarmonics`).
+    /// (`-32602` naming `hbHarmonics`), any PSS/HB key together with
+    /// any DC key is `-32602` mutually exclusive naming both pairs
+    /// (driven wording first), the DC quad is all-or-none naming the
+    /// first present and first missing key, `dcStart`/`dcStop` are
+    /// finite signed numbers, and `dcStep` is finite and positive
+    /// with `dcStop >= dcStart` and at most 10000 sweep points.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
     /// unchanged, and the measure is the endpoint (tau = T; the solved
     /// period for autonomous PSS) node voltage via
-    /// [`pss_endpoint_node_voltage`] or, for HB,
-    /// [`hb_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
+    /// [`pss_endpoint_node_voltage`], for HB
+    /// [`hb_endpoint_node_voltage`], or for DC
+    /// [`dc_endpoint_node_voltage`] (the final sweep sample)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs), every run is the legacy operating
+    /// Absent (all three pairs and the DC quad), every run is the
+    /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
     /// selection, validated exactly like `simulate`'s (see
@@ -4235,14 +4315,15 @@ impl McpServer {
         // derived step count too; see `optional_experiment_pss`).
         // Absent keeps the legacy operating-point measure
         // byte-identically; present, every measure/persist evaluation
-        // runs the selected PSS and the measure is the endpoint
-        // (tau = T) node voltage (see
+        // runs the selected periodic/DC analysis and the measure is
+        // the endpoint (tau = T, or the final DC sweep sample) node
+        // voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
         let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss);
+        let analysis = experiment_analysis(pss.clone());
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -4443,6 +4524,11 @@ impl McpServer {
             let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
                 resolve_bound_supply_source(top_circuit.instances().keys(), source)
             });
+            // A DC quad's caller-named source resolves to the
+            // flattened bound element name per evaluation (see
+            // `bound_experiment_analysis`); any other analysis is
+            // unchanged.
+            let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -4478,7 +4564,8 @@ impl McpServer {
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-            let voltage = experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss)?;
+            let voltage =
+                experiment_measure_voltage(&run_summary, &measure, &schematic_name, pss.as_ref())?;
             // Only the post-gradient nominal re-run passes
             // `persist_run=true`; the nominal probe and the perturbed
             // evaluations return no run id here. A persisted run that
@@ -4649,7 +4736,7 @@ impl McpServer {
                         ),
                         supply.as_ref(),
                     ),
-                    pss,
+                    pss.as_ref(),
                 )),
             },
         );
@@ -6493,6 +6580,32 @@ pub(crate) const EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod
     mutually exclusive; pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
     given together";
 
+/// The driven-PSS/DC-quad both-pairs refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's DC-quad check
+/// (`experiment_validate_optional_dc_quad` in `icstudio-project`):
+/// the driven pair and the DC quad are mutually exclusive, naming
+/// both pairs (driven wording first).
+pub(crate) const EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'dcSource' are \
+    mutually exclusive; pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not be \
+    given together";
+
+/// The autonomous-PSS/DC-quad both-pairs refusal, verbatim from the
+/// project validator's DC-quad check (the autonomous analog of
+/// [`EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION`]): the autonomous pair and
+/// the DC quad are mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'dcSource' are \
+    mutually exclusive; pssAutoPeriod/pssAutoTimeStep and dcSource/dcStart/dcStop/dcStep must \
+    not be given together";
+
+/// The HB/DC-quad both-pairs refusal, verbatim from the project
+/// validator's DC-quad check (the HB analog of
+/// [`EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION`]): the HB pair and the DC
+/// quad are mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_HB_DC_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'dcSource' are \
+    mutually exclusive; hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be \
+    given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -6535,12 +6648,14 @@ fn pss_autonomous_steps_per_period(
 /// optional arguments: the driven PSS pair (`pssPeriod`/`pssTimeStep`,
 /// a given stimulus period on a fixed step grid), the autonomous PSS
 /// pair (`pssAutoPeriod`/`pssAutoTimeStep`, an initial period guess
-/// plus a step divisor whose count is derived once at validation), or
-/// the harmonic-balance pair (`hbPeriod`/`hbHarmonics`, a stimulus
-/// period plus a retained harmonic count). All three are mutually
+/// plus a step divisor whose count is derived once at validation), the
+/// harmonic-balance pair (`hbPeriod`/`hbHarmonics`, a stimulus
+/// period plus a retained harmonic count), or the DC-sweep quad
+/// (`dcSource`/`dcStart`/`dcStop`/`dcStep`, a named independent source
+/// swept from `dcStart` to `dcStop`). All four are mutually
 /// exclusive by construction ([`optional_experiment_pss`] refuses any
-/// two pairs together), so one enum value carries whichever is present.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// two together), so one enum value carries whichever is present.
+#[derive(Debug, Clone, PartialEq)]
 enum ExperimentPss {
     /// Driven PSS: `period`/`time_step` in seconds.
     Driven {
@@ -6566,6 +6681,22 @@ enum ExperimentPss {
         period: f64,
         /// Retained harmonics, 1..=[`MAX_HB_HARMONICS`].
         harmonics: usize,
+    },
+    /// DC sweep: the named independent source swept from `start` to
+    /// `stop` in `step` increments (volts; `step` positive,
+    /// `stop >= start`, at most the core's sweep-point limit). The
+    /// source is the caller's schematic instance name; it is resolved
+    /// to the flattened bound element name per evaluation (see
+    /// `bound_experiment_analysis`).
+    Dc {
+        /// Independent source instance name (`dcSource`).
+        source: String,
+        /// First swept value (`dcStart`).
+        start: f64,
+        /// Last swept value (`dcStop`).
+        stop: f64,
+        /// Sweep increment (`dcStep`), finite and positive.
+        step: f64,
     },
 }
 
@@ -6598,7 +6729,19 @@ enum ExperimentPss {
 /// `-32602` naming the field, mirroring `simulate`'s PSS/HB
 /// validation), and the autonomous pair additionally derives its
 /// step count through [`pss_autonomous_steps_per_period`] (the same
-/// helper the `simulate` `pss-auto` arm uses). Callers validate this
+/// helper the `simulate` `pss-auto` arm uses). Finally the DC-sweep
+/// quad: any DC key with any driven key (driven wording first),
+/// autonomous key, or HB key is refused naming both pairs
+/// ([`EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION`] and analogs), before the
+/// DC quad's own pairing; the quad is all-or-none (the first present
+/// key requires the first missing key, in `dcSource`/`dcStart`/
+/// `dcStop`/`dcStep` order); then `dcSource` as a non-empty string
+/// (the [`optional_supply`] precedent), `dcStart`/`dcStop` as finite
+/// signed numbers ([`required_finite_number`], no positivity), and
+/// `dcStep` finite and positive, with `dcStop >= dcStart` and the
+/// accumulation-and-clamp point count at most the core's 10000-point
+/// safety limit ([`dc_sweep_point_count_exceeds`]), mirroring the
+/// project validator's DC-quad check exactly. Callers validate this
 /// before the active-project check, exactly like `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
     let driven = match (object.get("pssPeriod"), object.get("pssTimeStep")) {
@@ -6704,13 +6847,125 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         }
         (Some(_), Some(_)) => Some(()),
     };
-    match hb {
+    let hb_values = match hb {
         Some(()) => {
             let period = required_positive_finite_number(object, "hbPeriod")?;
             let harmonics = required_hb_harmonics_for(object, "hbHarmonics")?;
-            Ok(Some(ExperimentPss::Hb { period, harmonics }))
+            Some(ExperimentPss::Hb { period, harmonics })
         }
-        None => Ok(autonomous_values.or(driven_values)),
+        None => None,
+    };
+    // The DC-quad mutual exclusions, mirroring the project validator's
+    // DC-quad check (which runs immediately after the HB-pair check):
+    // any DC key together with any key of a pair validated above is
+    // refused naming both pairs, driven wording first, before the DC
+    // quad's own pairing or values. A present pair that was invalid
+    // already refused above (its pairing/values stage), so presence
+    // here is exactly the validated-value presence.
+    let dc_keys = [
+        ("dcSource", object.get("dcSource")),
+        ("dcStart", object.get("dcStart")),
+        ("dcStop", object.get("dcStop")),
+        ("dcStep", object.get("dcStep")),
+    ];
+    let dc_present = dc_keys.iter().any(|(_, value)| value.is_some());
+    if dc_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION.to_string());
+    }
+    if dc_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION.to_string());
+    }
+    if dc_present && hb_values.is_some() {
+        return Err(EXPERIMENT_HB_DC_MUTUAL_EXCLUSION.to_string());
+    }
+    if !dc_present {
+        return Ok(hb_values.or(autonomous_values).or(driven_values));
+    }
+    // The all-or-none grouping, mirroring the project validator: the
+    // first present key requires the first missing key (in
+    // dcSource/dcStart/dcStop/dcStep order), before any DC value.
+    if dc_keys.iter().any(|(_, value)| value.is_none()) {
+        let present = dc_keys
+            .iter()
+            .find(|(_, value)| value.is_some())
+            .map(|(name, _)| *name)
+            .expect("a DC key is present");
+        let missing = dc_keys
+            .iter()
+            .find(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .expect("a DC key is missing");
+        return Err(format!(
+            "'{present}' requires '{missing}'; dcSource, dcStart, dcStop and dcStep must be \
+             given together"
+        ));
+    }
+    // All four present: `dcSource` as a non-empty string (the
+    // `optional_supply` precedent: wrong-typed, then empty), then the
+    // signed finite endpoints, then the finite positive step, then
+    // the progression and point-count bounds (the project validator's
+    // DC-quad value order).
+    let dc_source_value = object.get("dcSource").expect("all DC keys present");
+    let source = dc_source_value
+        .as_str()
+        .filter(|source| !source.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            if dc_source_value.as_str().is_some() {
+                "'dcSource' must be a non-empty string".to_string()
+            } else {
+                "'dcSource' must be a string".to_string()
+            }
+        })?;
+    let start = required_finite_number(object, "dcStart")?;
+    let stop = required_finite_number(object, "dcStop")?;
+    let step = required_finite_number(object, "dcStep")?;
+    if step <= 0.0 {
+        return Err(format!("'dcStep' must be positive, found '{step}'"));
+    }
+    if stop < start {
+        return Err(format!(
+            "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+             'dcStep', found dcStart '{start}' and dcStop '{stop}'"
+        ));
+    }
+    if dc_sweep_point_count_exceeds(start, stop, step) {
+        return Err(format!(
+            "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, \
+             found dcStart '{start}', dcStop '{stop}', dcStep '{step}'"
+        ));
+    }
+    Ok(Some(ExperimentPss::Dc {
+        source,
+        start,
+        stop,
+        step,
+    }))
+}
+
+/// Whether the DC sweep from `start` to `stop` in positive `step`
+/// increments exceeds the core sweep's 10000-point safety limit,
+/// counted with the core's own accumulation-and-clamp loop
+/// (`Circuit::dc_sweep_with_accuracy` in `icstudio-spice`) so the
+/// count matches the core exactly, stopping at the limit. Mirrors
+/// the project validator's DC-quad point-count bound; callers have
+/// already validated all three values finite with `step > 0` and
+/// `stop >= start`.
+fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
+    let mut points = 0usize;
+    let mut value = start;
+    loop {
+        points += 1;
+        if points > 10_000 {
+            return true;
+        }
+        if value >= stop {
+            return false;
+        }
+        value += step;
+        if value > stop {
+            value = stop;
+        }
     }
 }
 
@@ -6719,9 +6974,14 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
 /// else driven PSS over one stimulus `period` on the fixed `time_step`
 /// grid, autonomous PSS from the initial period guess on its fixed
 /// derived step count (the solved period comes from the engine; the
-/// endpoint is at tau = T for the solved period), or harmonic balance
+/// endpoint is at tau = T for the solved period), harmonic balance
 /// over one stimulus `period` truncated to `harmonics` harmonics (the
-/// endpoint is at tau = T of the reconstruction grid).
+/// endpoint is at tau = T of the reconstruction grid), or a DC sweep
+/// of `source` from `start` to `stop` in `step` increments (the
+/// endpoint is the trace value at the final sweep sample). The DC
+/// `source` here is the caller's schematic instance name; each
+/// evaluation resolves it to the flattened bound element name with
+/// [`bound_experiment_analysis`] before running.
 /// Temperature/supply/verilog-A/package composition is unchanged by
 /// the switch (the same wrapper call arguments thread through either
 /// way).
@@ -6737,7 +6997,46 @@ fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
             steps_per_period,
         },
         Some(ExperimentPss::Hb { period, harmonics }) => Analysis::Hb { period, harmonics },
+        Some(ExperimentPss::Dc {
+            source,
+            start,
+            stop,
+            step,
+        }) => Analysis::Dc {
+            source,
+            start,
+            stop,
+            step,
+        },
         None => Analysis::Op,
+    }
+}
+
+/// Resolves a DC-sweep analysis's caller-named source to the bound
+/// element name the spice DC sweep matches on, against one flattened
+/// evaluation's instance names (the [`resolve_bound_supply_source`]
+/// precedent for the supply override: an exact name wins, else the
+/// unique `V_<source>`/`_<source>`/`/<source>` match). Any other
+/// analysis is returned cloned unchanged, byte-identical. Unresolved
+/// names pass through verbatim so spice's named unknown-source
+/// refusal surfaces as-is in the arm's measure error surface.
+fn bound_experiment_analysis<'a>(
+    analysis: &Analysis,
+    instance_names: impl Iterator<Item = &'a String>,
+) -> Analysis {
+    match analysis {
+        Analysis::Dc {
+            source,
+            start,
+            stop,
+            step,
+        } => Analysis::Dc {
+            source: resolve_bound_supply_source(instance_names, source),
+            start: *start,
+            stop: *stop,
+            step: *step,
+        },
+        other => other.clone(),
     }
 }
 
@@ -6751,11 +7050,15 @@ fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
 /// `,"hbPeriod":<number>,"hbHarmonics":<int>` last, after the auto
 /// pair's position, with the period in the shared
 /// [`experiment_history_number`] spelling and the harmonics as a plain
-/// integer. Callers apply this after
-/// [`with_optional_supply_descriptor`], so the pair lands last, after
-/// `supplySource`/`supplyVolts` when present (the three pairs are
-/// mutually exclusive, so no caller ever appends two).
-fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) -> String {
+/// integer; the DC quad appends
+/// `,"dcSource":"<escaped>","dcStart":<number>,"dcStop":<number>,"dcStep":<number>`
+/// last, after the HB pair's position, with the source escaped by
+/// [`json_string`] (the supply-descriptor precedent) and the numbers
+/// in the shared history spelling. Callers apply this after
+/// [`with_optional_supply_descriptor`], so the mode lands last, after
+/// `supplySource`/`supplyVolts` when present (the three pairs and the
+/// quad are mutually exclusive, so no caller ever appends two).
+fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>) -> String {
     match pss {
         Some(ExperimentPss::Driven { period, time_step }) => {
             let mut extended = descriptor;
@@ -6763,8 +7066,8 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) 
             extended.pop();
             extended.push_str(&format!(
                 ",\"pssPeriod\":{},\"pssTimeStep\":{}}}",
-                experiment_history_number(period),
-                experiment_history_number(time_step)
+                experiment_history_number(*period),
+                experiment_history_number(*time_step)
             ));
             extended
         }
@@ -6776,8 +7079,8 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) 
             extended.pop();
             extended.push_str(&format!(
                 ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
-                experiment_history_number(period),
-                experiment_history_number(time_step)
+                experiment_history_number(*period),
+                experiment_history_number(*time_step)
             ));
             extended
         }
@@ -6787,7 +7090,25 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) 
             extended.pop();
             extended.push_str(&format!(
                 ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}}}",
-                experiment_history_number(period)
+                experiment_history_number(*period)
+            ));
+            extended
+        }
+        Some(ExperimentPss::Dc {
+            source,
+            start,
+            stop,
+            step,
+        }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}}}",
+                json_string(source),
+                experiment_history_number(*start),
+                experiment_history_number(*stop),
+                experiment_history_number(*step)
             ));
             extended
         }
@@ -6801,18 +7122,24 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) 
 /// wording -- `available` lists the summary's node voltages), else the
 /// endpoint voltage at tau = T via [`pss_endpoint_node_voltage`] for
 /// either PSS pair (for the autonomous pair T is the solved period the
-/// summary's PSS block carries) or [`hb_endpoint_node_voltage`] for
-/// the HB pair (T is the period of the HB reconstruction grid). Each
-/// helper's named runtime errors surface verbatim, so each arm's
-/// existing per-slot/objective/whole-call failure routing carries them
+/// summary's PSS block carries), [`hb_endpoint_node_voltage`] for the
+/// HB pair (T is the period of the HB reconstruction grid), or
+/// [`dc_endpoint_node_voltage`] for the DC quad (the trace value at
+/// the final DC sweep sample). Each helper's named runtime errors
+/// surface verbatim, so each arm's existing
+/// per-slot/objective/whole-call failure routing carries them
 /// unchanged.
 fn experiment_measure_voltage(
     run_summary: &SimulationSummary,
     measure: &str,
     schematic_name: &str,
-    pss: Option<ExperimentPss>,
+    pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Dc { .. }) => {
+            return dc_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Hb { .. }) => {
             return hb_endpoint_node_voltage(run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -7058,6 +7385,24 @@ fn required_positive_finite_number(object: &JsonValue, key: &str) -> Result<f64,
             None => Err(format!(
                 "invalid '{key}': must be a finite number (seconds)"
             )),
+        },
+        None => Err(format!("missing JSON number field '{key}'")),
+    }
+}
+
+/// Reads a required finite number member of any sign (the
+/// `dcStart`/`dcStop` sweep endpoints), naming `key` on every refusal:
+/// missing, wrong-typed (including `null`), or non-finite (such as
+/// `1e999`). Unlike [`required_positive_finite_number`] there is no
+/// positivity bound -- zero and negatives are valid -- so the refusal
+/// is `-32602` before the active-project check, like the neighbouring
+/// argument validations.
+fn required_finite_number(object: &JsonValue, key: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() => Ok(number),
+            Some(number) => Err(format!("invalid '{key}' {number}: must be finite")),
+            None => Err(format!("invalid '{key}': must be a finite number")),
         },
         None => Err(format!("missing JSON number field '{key}'")),
     }
