@@ -1271,7 +1271,10 @@ fn route_options_for_stack_with_lef(
 /// ([`TechnologyStore::root`]), holding `icstudio_pdk::PdkCodec`
 /// text. Mirrors the CLI constant of the same name in
 /// `icstudio-cli`'s `effective_route_technology` (the spec for this
-/// rung); no GUI surface writes this file (read-only rung).
+/// rung). Written by [`Workbench::canonicalize_technology`] (the GUI
+/// Canonicalize button) and the CLI/MCP canonicalize writers; the
+/// stored `.lef` still wins whenever it is present (see
+/// [`Workbench::attached_route_technology`]).
 const CANONICAL_TECHNOLOGY_EXTENSION: &str = "ictech";
 
 /// The effective attached technology of one GUI routing action:
@@ -1290,6 +1293,125 @@ const CANONICAL_TECHNOLOGY_EXTENSION: &str = "ictech";
 enum RouteAttachedTechnology {
     Lef(LefLibrary),
     Canonical(icstudio_pdk::Technology),
+}
+
+/// Sequence making each canonical-write temporary sibling unique, as
+/// in the technology store's own staging (`temporary_sibling` in
+/// `icstudio-project`'s `tech_store`) and the CLI/MCP canonical
+/// writers: pid plus this counter keeps concurrent writers of the
+/// same destination from sharing a temp.
+static CANONICAL_TECHNOLOGY_TEMPORARY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Writes `text` as the canonical sibling at `destination`
+/// (`<name>.ictech`), atomically in the technology-store idiom: the
+/// text is staged in a uniquely named temporary sibling (written,
+/// flushed, and synced, mirroring the store's `write_synced`), then
+/// renamed over the destination. The store's `replace_atomic`
+/// helper lives in `icstudio-project`'s private `store` module and
+/// is not exported, so — exactly as the CLI
+/// (`write_canonical_technology_file` in `icstudio-cli`) and MCP
+/// (`write_canonical_technology_file` in `icstudio-mcp`'s
+/// `technology` module) writers do — the rename, with its Windows
+/// remove-then-rename fallback (only under `force`), is mirrored
+/// locally here rather than imported; the staging discipline is
+/// the same. An existing destination — valid or corrupt — is
+/// refused by name (`canonical technology '<name>' already
+/// exists`) unless `force`, checked both before staging and again
+/// at publish time (the store's `publish_pair` re-check), and a
+/// refused or failed write removes its temporary and leaves the
+/// destination byte-identical. The GUI Canonicalize button always
+/// passes `force: false` (see
+/// [`Workbench::canonicalize_technology`]: the GUI has no force
+/// affordance, so CLI/MCP `--force` is the overwrite path); the
+/// parameter is kept so this mirror stays comparable with the
+/// CLI/MCP writers.
+fn write_canonical_technology_file(
+    destination: &Path,
+    text: &str,
+    force: bool,
+    name: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let refusal = format!("canonical technology '{name}' already exists");
+    if !force && destination.exists() {
+        return Err(refusal);
+    }
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return Err(format!(
+            "cannot create canonical technology directory '{}': {error}",
+            parent.display()
+        ));
+    }
+    let sequence =
+        CANONICAL_TECHNOLOGY_TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("technology");
+    let temporary = destination.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        sequence
+    ));
+    let staged = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&temporary).map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        file.write_all(text.as_bytes()).map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        file.flush().map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        file.sync_all().map_err(|error| {
+            format!(
+                "cannot write canonical technology '{}': {error}",
+                destination.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    // Re-check at publish time, as the store's `publish_pair` does.
+    if !force && destination.exists() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(refusal);
+    }
+    let replaced = match std::fs::rename(&temporary, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if force => {
+            // Windows `rename` does not replace an existing
+            // destination: the store's `replace_atomic` fallback.
+            let _ = std::fs::remove_file(destination);
+            std::fs::rename(&temporary, destination).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = replaced {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!(
+            "cannot replace canonical technology '{}': {error}",
+            destination.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Map one canonical preferred-direction token to a router
@@ -10830,7 +10952,7 @@ pub struct Workbench {
     /// stored-technology failure or by an import/show/export success.
     technology_update_confirmation: Option<String>,
     /// Last stored-technology failure (import, show, export, update,
-    /// or attach), rendered as `error: <message>` in the shared
+    /// attach, or canonicalize), rendered as `error: <message>` in the shared
     /// `technology-error` label; cleared by the next stored-technology
     /// success. This one shared error is deliberate (the separate
     /// confirmations stay distinct): the controls are one compact
@@ -10958,7 +11080,7 @@ pub struct Workbench {
     /// Last successful attach/detach confirmation, rendered in the
     /// `technology-attach-confirmation` label; cleared by the next
     /// stored-technology failure or by an
-    /// import/show/export/update success, like the other four
+    /// import/show/export/update success, like the other five
     /// confirmations. The workspace toggle records `attached
     /// technology '<name>'` / `detached technology '<name>'`; the
     /// per-open-layout action records `attached technology '<name>'
@@ -10967,6 +11089,14 @@ pub struct Workbench {
     /// only distinction -- one latest-outcome label for the attach
     /// row, like the shared `technology_error` below it).
     technology_attach_confirmation: Option<String>,
+    /// Last successful canonicalize confirmation, rendered in the
+    /// `technology-canonicalize-confirmation` label; cleared by the
+    /// next stored-technology failure or by an
+    /// import/show/export/update/attach success, like the other five
+    /// confirmations. Records `canonicalized technology '<name>' to
+    /// '<path>': <n> layers` for the EFFECTIVE attached technology
+    /// (see [`Workbench::canonicalize_technology`]).
+    technology_canonicalize_confirmation: Option<String>,
     /// Last successful saved-experiment show confirmation, rendered in
     /// the `experiment-show-confirmation` label; cleared by the next
     /// saved-experiment failure or by a delete/save success.
@@ -11555,6 +11685,7 @@ impl Workbench {
             technology_attached_to_open_layout: None,
             attached_lef_layer_names: BTreeMap::new(),
             technology_attach_confirmation: None,
+            technology_canonicalize_confirmation: None,
             experiment_show_confirmation: None,
             experiment_delete_confirmation: None,
             experiment_save_confirmation: None,
@@ -16363,8 +16494,11 @@ impl Workbench {
     ///   rung or to legacy routing.
     ///
     /// `Ok(None)` when no rung attaches anything (legacy routing).
-    /// This is a read-only rung: no .ictech writer exists in the
-    /// GUI (or CLI), and attach flows are unchanged. Only the two
+    /// This loader is read-only; the sibling is written by
+    /// [`Workbench::canonicalize_technology`] (the GUI Canonicalize
+    /// button), CLI `technology canonicalize`, and MCP
+    /// `technology.canonicalize`, and attach flows are unchanged.
+    /// Only the two
     /// route actions consume this loader; the LSW-name refresh and
     /// the signoff from-attached path keep using the LEF-only
     /// [`Workbench::attached_lef_library`].
@@ -16526,8 +16660,10 @@ impl Workbench {
     /// at the same slot, via sizes stay synthesized (`None` — the
     /// canonical type carries no CUT geometry) and `pitch_um` is
     /// unread; a corrupt `.ictech` is the same named `last_error`
-    /// shape with nothing routed. This rung is read-only — no GUI
-    /// writer for `.ictech>` exists. Stack
+    /// shape with nothing routed. This loader rung is read-only
+    /// (the sibling is written by the GUI Canonicalize button and
+    /// CLI/MCP canonicalize; see
+    /// [`Workbench::canonicalize_technology`]). Stack
     /// membership/order/cap/active-first and the typed
     /// [`RouteNetOptions`] resolution are unchanged. With no
     /// effective attachment the library is `None`, no DBU is derived,
@@ -28783,6 +28919,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.refresh_stored();
                 Ok(confirmation)
             }
@@ -28792,6 +28929,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -28857,6 +28995,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
@@ -28865,6 +29004,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -28943,6 +29083,7 @@ impl Workbench {
                 self.technology_export_confirmation = Some(confirmation.clone());
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
@@ -28951,6 +29092,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -29054,6 +29196,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = Some(confirmation.clone());
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.refresh_stored();
                 Ok(confirmation)
             }
@@ -29063,6 +29206,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -29184,6 +29328,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_attach_confirmation = Some(confirmation.clone());
                 self.persist_workspace();
                 Ok(confirmation)
@@ -29194,6 +29339,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -29291,6 +29437,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_attach_confirmation = Some(confirmation.clone());
                 Ok(confirmation)
             }
@@ -29300,6 +29447,7 @@ impl Workbench {
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
                 self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -29342,6 +29490,130 @@ impl Workbench {
                 "attached technology '{selected}' to layout '{layout_name}'"
             ))
         }
+    }
+
+    /// Writes the canonical `<name>.ictech` sibling for the EFFECTIVE
+    /// attached technology (see
+    /// [`Workbench::effective_attached_technology_name`]: the open
+    /// layout's sidecar, then its per-cell assignment, then its
+    /// per-library assignment, then the workspace record — the same
+    /// rungs, in the same order, that
+    /// [`Workbench::attached_route_technology`] consults for routing,
+    /// so this canonicalizes exactly the name the route loader would
+    /// consult; no second resolution is invented here), mirroring
+    /// CLI `technology canonicalize` and MCP
+    /// `technology.canonicalize` exactly: the stored LEF is opened
+    /// through [`TechnologyStore::open`], converted through
+    /// [`LefLibrary::to_technology`] and
+    /// [`icstudio_pdk::Technology::from_lef_technology`], serialized
+    /// fully with [`icstudio_pdk::PdkCodec::serialize`] before
+    /// anything touches disk, and written to the sibling derived
+    /// exactly as the route loader derives it (the store's
+    /// [`TechnologyStore::path`] with the extension swapped to
+    /// [`CANONICAL_TECHNOLOGY_EXTENSION`]) through the atomic
+    /// temp-write-sync-rename of [`write_canonical_technology_file`]
+    /// (mirrored locally, as in CLI/MCP, because the store's
+    /// `replace_atomic` is not exported from `icstudio-project`).
+    ///
+    /// Errors are named in the shared `technology-error` slot and
+    /// write nothing: no effective attachment is the named
+    /// `no attached technology to canonicalize`; a resolver failure
+    /// (corrupt sidecar, ambiguous rung) is that error verbatim with
+    /// its routing context reworded to canonicalize (the same
+    /// rewording the signoff from-attached path applies); an unknown
+    /// or corrupt stored LEF is the store's own error verbatim
+    /// (`unknown technology '<name>'`, `invalid lef library: ...`);
+    /// conversion/serialization failures are the PDK wording
+    /// verbatim, before anything is written.
+    ///
+    /// Overwrite bound (recorded): an existing sibling — valid or
+    /// corrupt — is refused by name
+    /// (`canonical technology '<name>' already exists`) and left
+    /// byte-identical. The GUI button always refuses: there is no
+    /// force affordance in the GUI (the only inline confirmation in
+    /// the workbench is the Hierarchy manager's bespoke
+    /// cascade-delete confirm, not a generic overwrite confirm, so
+    /// no modal machinery is invented here); overwriting a sibling
+    /// is the CLI `technology canonicalize --force` / MCP
+    /// `technology.canonicalize` with `force: true` path.
+    ///
+    /// Routing interplay, honestly (the CLI/MCP wording): writing
+    /// the sibling makes the canonical rung AVAILABLE only — a
+    /// stored `<name>.lef` still wins whenever it is present, this
+    /// action never deletes or moves the LEF, and the sibling is
+    /// consulted by routing only once the `.lef` is later removed
+    /// or renamed. Pitch is preserved in the `.ictech` text by the
+    /// codec; the route loader still ignores it.
+    ///
+    /// On success the confirmation (`canonicalized technology
+    /// '<name>' to '<path>': <n> layers`, mirroring the CLI JSON
+    /// summary's `name`/`path`/`layers` fields, `layers` the
+    /// canonical count with MASTERSLICE layers excluded by the
+    /// conversion) is recorded in
+    /// `technology_canonicalize_confirmation` — rendered in the
+    /// `technology-canonicalize-confirmation` label — the shared
+    /// `technology_error` and the import/show/export/update/attach
+    /// confirmations are cleared, and it is returned. On failure
+    /// the message is recorded in `technology_error`, all six
+    /// confirmations are cleared, and nothing is written.
+    pub fn canonicalize_technology(&mut self) -> Result<String, String> {
+        match self.canonicalize_technology_inner() {
+            Ok(confirmation) => {
+                self.technology_error = None;
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
+                self.technology_canonicalize_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Effective-name resolution, conversion, full serialization,
+    /// and the atomic sibling write of
+    /// [`Workbench::canonicalize_technology`], in CLI/MCP order.
+    fn canonicalize_technology_inner(&self) -> Result<String, String> {
+        let name = self
+            .effective_attached_technology_name()
+            .map_err(|error| error.replace("for routing", "for canonicalize"))?
+            .ok_or_else(|| "no attached technology to canonicalize".to_string())?;
+        let root = self
+            .attached_technology_root()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        // Open the stored LEF first: an unknown name or a stored file
+        // that no longer parses is the store's named error verbatim
+        // and nothing is written. Convert and serialize fully before
+        // touching the sibling, as CLI/MCP do.
+        let library = TechnologyStore::open(&root, &name).map_err(|error| error.to_string())?;
+        let canonical =
+            icstudio_pdk::Technology::from_lef_technology(&library.to_technology(name.clone()))
+                .map_err(|error| error.to_string())?;
+        let text =
+            icstudio_pdk::PdkCodec::serialize(&canonical).map_err(|error| error.to_string())?;
+        // Derive the sibling exactly as the route loader does.
+        let lef_path = TechnologyStore::path(&root, &name).map_err(|error| error.to_string())?;
+        let canonical_path = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        // The GUI has no force affordance: an existing sibling is
+        // refused by name (CLI/MCP `--force` overwrites it; see
+        // `canonicalize_technology`).
+        write_canonical_technology_file(&canonical_path, &text, false, &name)?;
+        Ok(format!(
+            "canonicalized technology '{name}' to '{}': {} layers",
+            canonical_path.display(),
+            canonical.layers().len()
+        ))
     }
 
     /// Name of the stored technology attached for this workspace
@@ -29475,6 +29747,18 @@ impl Workbench {
     /// nothing silently.
     fn apply_technology_layout_attach(&mut self, cx: &mut Context<Self>) {
         let _ = self.attach_technology_to_open_layout();
+        cx.notify();
+    }
+
+    /// Applies a Canonicalize button click to
+    /// [`Workbench::canonicalize_technology`]: the outcome
+    /// (canonicalize confirmation or its named error) lands in
+    /// `technology-canonicalize-confirmation` / `technology_error`.
+    /// The button stays enabled with nothing attached (like Attach
+    /// above), so the click surfaces that named error instead of
+    /// doing nothing silently.
+    fn apply_technology_canonicalize(&mut self, cx: &mut Context<Self>) {
+        let _ = self.canonicalize_technology();
         cx.notify();
     }
 
@@ -32673,8 +32957,9 @@ struct LefFileControls<'a> {
 /// attach controls render (see [`Workbench::import_technology`],
 /// [`Workbench::show_technology`], [`Workbench::update_technology`],
 /// [`Workbench::export_technology`],
-/// [`Workbench::attach_technology`], and
-/// [`Workbench::attach_technology_to_open_layout`]). Storage plus the
+/// [`Workbench::attach_technology`],
+/// [`Workbench::attach_technology_to_open_layout`], and
+/// [`Workbench::canonicalize_technology`]). Storage plus the
 /// workspace-session attachment record and the open layout's cached
 /// sidecar attachment: the workspace record is the fallback rung of
 /// the effective attachment and the sidecar its top rung (see
@@ -32713,8 +32998,13 @@ struct StoredTechnologyControls<'a> {
     /// Last attach/detach confirmation (workspace or per-layout
     /// wording), shown in `technology-attach-confirmation`.
     attach_confirmation: Option<&'a str>,
-    /// Last failure of any of the five operations, shown as
-    /// `error: <message>` in the shared `technology-error` label.
+    /// Last canonicalize confirmation, shown in
+    /// `technology-canonicalize-confirmation` (see
+    /// [`Workbench::canonicalize_technology`]).
+    canonicalize_confirmation: Option<&'a str>,
+    /// Last failure of any of the stored-technology operations,
+    /// shown as `error: <message>` in the shared `technology-error`
+    /// label.
     error: Option<&'a str>,
 }
 
@@ -33809,11 +34099,17 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// attach confirmation `technology-attach-confirmation` (`attached
 /// technology '<name>'` / `detached technology '<name>'` for the
 /// workspace toggle, `... to/from layout '<layout>'` for the
-/// per-layout action); export path `technology-export-path-input`,
-/// Export button `technology-export-button` (exports the technology
-/// most recently shown, remembered by Show), export confirmation
+/// per-layout action); Canonicalize button
+/// `technology-canonicalize-button` on its own micro-row below the
+/// attach row (writes the canonical `.ictech` sibling for the
+/// EFFECTIVE attached technology; see
+/// [`Workbench::canonicalize_technology`]), canonicalize confirmation
+/// `technology-canonicalize-confirmation`; export path
+/// `technology-export-path-input`, Export button
+/// `technology-export-button` (exports the technology most recently
+/// shown, remembered by Show), export confirmation
 /// `technology-export-confirmation`; and the one shared failure label
-/// `technology-error` (`error: <message>`) for all six operations.
+/// `technology-error` (`error: <message>`) for all seven operations.
 /// Paths are typed only (no native dialog) and resolve against the
 /// project root when relative. With no project open the list is empty
 /// (no placeholder row) and the buttons stay enabled like the LEF file
@@ -33821,7 +34117,8 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// (`no project root is open` / `no technology is selected to export` /
 /// `no technology is selected to update` /
 /// `no technology is selected to attach` /
-/// `no layout is open to attach a technology to`) in `technology-error`
+/// `no layout is open to attach a technology to` /
+/// `no attached technology to canonicalize`) in `technology-error`
 /// instead of doing nothing silently.
 ///
 /// List bound: at most the first [`MAX_STORED_TECHNOLOGIES_SHOWN`]
@@ -33840,7 +34137,9 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// (Attach + Attach to layout in the same row + the conditional
 /// attached indicators; rendered only when the store is non-empty or
 /// something is attached at either rung, so the common empty-store
-/// panel gains no row), and one export row
+/// panel gains no row), the conditional Canonicalize micro-row
+/// below it (same render condition; see
+/// `technology_canonicalize_row`), and one export row
 /// (path + Export). Only the one-line confirmation/error labels,
 /// the attached indicator, and that conditional attach row are
 /// conditional.
@@ -33859,6 +34158,7 @@ fn stored_technology_controls(
         attached,
         layout_attached,
         attach_confirmation,
+        canonicalize_confirmation,
         error,
     } = controls_state;
     let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
@@ -34083,6 +34383,17 @@ fn stored_technology_controls(
         }
         controls = controls.child(attach_row);
     }
+    // Canonicalize micro-row (see `technology_canonicalize_row` for
+    // the placement rationale): a dedicated row below the attach
+    // row, under the same render condition, so the empty-store
+    // panel gains no row.
+    if !technologies.is_empty()
+        || attached.is_some()
+        || layout_attached.is_some()
+        || canonicalize_confirmation.is_some()
+    {
+        controls = controls.child(technology_canonicalize_row(canonicalize_confirmation, cx));
+    }
     if let Some(confirmation) = attach_confirmation {
         controls = controls.child(
             Label::new(confirmation.to_string())
@@ -34148,6 +34459,76 @@ fn stored_technology_controls(
         );
     }
     controls
+}
+
+/// Canonicalize button row of the stored-technology controls: the
+/// single-button micro-row below the attach row, plus its
+/// confirmation label when one is current.
+///
+/// Placement rationale (measured at the 288 px inspector,
+/// `metrics.inspector_width`): the attach row above already carries
+/// Attach + Attach to layout beside up to two attached indicators
+/// inside the dock's inner width, leaving no room for a third
+/// labelled button in that row; the Canonicalize button therefore
+/// gets a dedicated micro-row below it — the HB-toggle precedent
+/// (a chip that did not fit its sibling row got its own micro-row)
+/// — and renders only under the attach row's condition (see
+/// `stored_technology_controls`), so the empty-store panel gains
+/// no row. Construction lives in its own `#[inline(never)]` helper
+/// outside `inspector`, per the frame-size discipline: new render
+/// code here does not grow the inspector (or stored-technology
+/// controls) frame, verified by the chop test at the default stack.
+///
+/// The button canonicalizes the EFFECTIVE attached technology (see
+/// [`Workbench::canonicalize_technology`]); it stays enabled like
+/// the other stored-technology buttons, so a click with nothing
+/// attached surfaces `no attached technology to canonicalize` in
+/// the shared `technology-error` label, and a click with an
+/// existing sibling surfaces the named refusal (the GUI has no
+/// force affordance; CLI/MCP `--force` overwrites the sibling).
+#[inline(never)]
+fn technology_canonicalize_row(
+    canonicalize_confirmation: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let mut column = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    column = column.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                Button::new("technology-canonicalize-button")
+                    .label("Canonicalize")
+                    .compact()
+                    .tooltip(
+                        "Write the canonical <name>.ictech sibling for the \
+                         currently attached technology (the stored .lef \
+                         still wins for routing; refuses if the sibling \
+                         already exists — CLI/MCP --force overwrites it)",
+                    )
+                    .accessibility_label("Canonicalize attached technology")
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.apply_technology_canonicalize(cx);
+                            cx.notify();
+                        },
+                    )),
+            ),
+    );
+    if let Some(confirmation) = canonicalize_confirmation {
+        column = column.child(
+            Label::new(confirmation.to_string())
+                .id("technology-canonicalize-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    column
 }
 
 /// Maximum saved-experiment rows rendered in the saved-experiment
@@ -39904,6 +40285,9 @@ fn dock_content(
                                 .as_deref(),
                             attach_confirmation: workbench
                                 .technology_attach_confirmation
+                                .as_deref(),
+                            canonicalize_confirmation: workbench
+                                .technology_canonicalize_confirmation
                                 .as_deref(),
                             error: workbench.technology_error.as_deref(),
                         },
@@ -78335,6 +78719,186 @@ END LIBRARY
     }
 
     #[gpui_kit::test]
+    fn hierarchy_stored_technology_canonicalize_writes_sibling_and_refuses_overwrite(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Directions/widths/spacing/pitch fixture mirroring the CLI
+        // `technology canonicalize` equivalence fixture (plus a
+        // MASTERSLICE layer the conversion excludes).
+        const CANONICALIZE_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.20 ;
+  SPACING 0.10 ;
+  PITCH 0.40 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION horizontal ;
+  WIDTH 0.30 ;
+  SPACING 0.05 ;
+  PITCH 0.35 ;
+END metal2
+END LIBRARY
+"#;
+        std::fs::write(root.path().join("design.lef"), CANONICALIZE_LEF)
+            .expect("write fixture LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls sit below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        let lef_path =
+            icstudio_project::TechnologyStore::path(root.path(), "canontech").expect("tech path");
+        let sibling = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        assert!(!sibling.exists(), "no sibling before canonicalize");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Empty store: no Canonicalize micro-row (the attach-row
+            // condition) and no confirmation.
+            assert!(window.try_find("technology-canonicalize-button").is_none());
+            assert!(
+                window
+                    .try_find("technology-canonicalize-confirmation")
+                    .is_none()
+            );
+
+            type_into(window, cx, "lef-input-path-input", "design.lef");
+            type_into(window, cx, "technology-name-input", "canontech");
+            window.click("technology-import-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+
+            // The micro-row renders beside the attach row once a
+            // technology is stored; a click with nothing attached is
+            // the named refusal and writes nothing.
+            assert!(window.try_find("technology-canonicalize-button").is_some());
+            window.click("technology-canonicalize-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: no attached technology to canonicalize");
+            assert!(!sibling.exists(), "refusal wrote no sibling");
+            assert!(
+                window
+                    .try_find("technology-canonicalize-confirmation")
+                    .is_none()
+            );
+
+            // Attach the shown technology, then Canonicalize writes
+            // the effective technology's sibling.
+            window.click("technology-show-canontech", cx);
+            window.render_frame(cx);
+            window.click("technology-attach-button", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .find("technology-attached-label")
+                    .value()
+                    .expect("attached label")
+                    .to_string(),
+                "attached: canontech"
+            );
+            window.click("technology-canonicalize-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            // Latest outcome only: the attach confirmation is cleared.
+            assert!(window.try_find("technology-attach-confirmation").is_none());
+            let confirmation = window
+                .find("technology-canonicalize-confirmation")
+                .value()
+                .expect("technology-canonicalize confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!(
+                    "canonicalized technology 'canontech' to '{}': 3 layers",
+                    sibling.display()
+                )
+            );
+            let written = std::fs::read(&sibling).expect("read sibling after canonicalize");
+
+            // Second click without a force path (the GUI has none):
+            // named refusal, sibling byte-identical.
+            window.click("technology-canonicalize-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(
+                error,
+                "error: canonical technology 'canontech' already exists"
+            );
+            assert!(
+                window
+                    .try_find("technology-canonicalize-confirmation")
+                    .is_none()
+            );
+            assert_eq!(
+                std::fs::read(&sibling).expect("reread sibling after refusal"),
+                written
+            );
+        })
+        .unwrap();
+
+        // On disk: the sibling parses via PdkCodec to exactly the
+        // canonical conversion of the stored LEF, routing attributes
+        // included (OVERLAP excluded: 3 layers), and the stored LEF
+        // is untouched.
+        let lef_before = std::fs::read(&lef_path).expect("read stored LEF");
+        let text = std::fs::read_to_string(&sibling).expect("read sibling");
+        let decoded = icstudio_pdk::PdkCodec::deserialize(&text).expect("decode sibling");
+        let stored =
+            icstudio_project::TechnologyStore::open(root.path(), "canontech").expect("open stored");
+        let expected =
+            icstudio_pdk::Technology::from_lef_technology(&stored.to_technology("canontech"))
+                .expect("bridge expected");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.name(), "canontech");
+        let layer = |name: &str| {
+            decoded
+                .layers()
+                .values()
+                .find(|layer| layer.name == name)
+                .unwrap_or_else(|| panic!("layer {name}"))
+                .clone()
+        };
+        let metal1 = layer("metal1");
+        assert_eq!(metal1.preferred_direction.as_deref(), Some("VERTICAL"));
+        assert_eq!(metal1.width_um, Some(0.20));
+        assert_eq!(metal1.spacing_um, Some(0.10));
+        assert_eq!(metal1.pitch_um, Some(0.40));
+        let metal2 = layer("metal2");
+        assert_eq!(metal2.preferred_direction.as_deref(), Some("horizontal"));
+        assert_eq!(metal2.width_um, Some(0.30));
+        assert_eq!(metal2.spacing_um, Some(0.05));
+        assert_eq!(std::fs::read(&lef_path).unwrap(), lef_before);
+    }
+
+    #[gpui_kit::test]
     fn hierarchy_stored_technology_malformed_import_stores_nothing(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let root = TempRoot::new();
@@ -84358,6 +84922,88 @@ END LIBRARY
         let reopened = Workbench::new(None, Some(root.path().to_path_buf()));
         assert!(reopened.technology_attached.is_none());
         assert_eq!(reopened.attached_technology_label(), None);
+    }
+
+    #[test]
+    fn stored_technology_canonicalize_without_attachment_writes_nothing() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+        let sibling = icstudio_project::TechnologyStore::path(root.path(), "tech1")
+            .expect("stored technology path")
+            .with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        // Stored but not attached (import does not attach, and no
+        // layout sidecar/cell/library rung names it): named refusal
+        // in the shared error slot, and no sibling is written.
+        let error = workbench.canonicalize_technology().unwrap_err();
+        assert_eq!(error, "no attached technology to canonicalize");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("no attached technology to canonicalize")
+        );
+        assert!(workbench.technology_canonicalize_confirmation.is_none());
+        assert!(!sibling.exists(), "refusal wrote no sibling");
+    }
+
+    #[test]
+    fn stored_technology_canonicalize_source_errors_and_corrupt_sibling_write_nothing() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+        workbench.show_technology("tech1").expect("show technology");
+        workbench.attach_technology().expect("attach technology");
+        let lef_path =
+            icstudio_project::TechnologyStore::path(root.path(), "tech1").expect("tech path");
+        let sibling = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        assert!(!sibling.exists(), "no sibling before canonicalize");
+        let stored_bytes = std::fs::read(&lef_path).expect("read stored LEF");
+
+        // Unknown source: the attached technology deleted externally
+        // surfaces the store's named error verbatim.
+        std::fs::remove_file(&lef_path).expect("delete stored technology externally");
+        let expected = icstudio_project::TechnologyStore::open(root.path(), "tech1")
+            .unwrap_err()
+            .to_string();
+        let error = workbench.canonicalize_technology().unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(error, "unknown technology 'tech1'");
+        assert_eq!(workbench.technology_error.as_deref(), Some(error.as_str()));
+        assert!(workbench.technology_canonicalize_confirmation.is_none());
+        assert!(!sibling.exists(), "unknown source wrote no sibling");
+
+        // Corrupt source: garbage in the stored LEF surfaces the
+        // store's parse error verbatim, still writing nothing.
+        std::fs::write(&lef_path, "LAYER metal1\n  TYPE ROUTING ;\n").expect("corrupt stored LEF");
+        let expected = icstudio_project::TechnologyStore::open(root.path(), "tech1")
+            .unwrap_err()
+            .to_string();
+        let error = workbench.canonicalize_technology().unwrap_err();
+        assert_eq!(error, expected);
+        assert!(error.starts_with("invalid lef library"), "{error}");
+        assert!(!sibling.exists(), "corrupt source wrote no sibling");
+
+        // Restore the stored LEF: canonicalize succeeds, then a
+        // corrupt existing sibling refuses and stays byte-identical
+        // (the GUI has no force path).
+        std::fs::write(&lef_path, &stored_bytes).expect("restore stored LEF");
+        workbench
+            .canonicalize_technology()
+            .expect("canonicalize technology");
+        assert!(sibling.exists(), "canonicalize wrote the sibling");
+        std::fs::write(&sibling, "garbage\n").expect("corrupt sibling");
+        let error = workbench.canonicalize_technology().unwrap_err();
+        assert_eq!(error, "canonical technology 'tech1' already exists");
+        assert_eq!(
+            std::fs::read_to_string(&sibling).expect("reread corrupt sibling"),
+            "garbage\n"
+        );
+        assert!(workbench.technology_canonicalize_confirmation.is_none());
     }
 
     #[test]
