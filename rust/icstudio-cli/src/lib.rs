@@ -57,11 +57,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1628,7 +1628,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -1782,6 +1782,30 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// usual per-evaluation failure routing verbatim, and the descriptor
 /// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
 /// members appended LAST in the driven pair's position.
+/// Alternatively, the paired `--hb-period S --hb-harmonics N`
+/// (mutually exclusive with either PSS pair, decided after the
+/// driven and autonomous pairs; see [`optional_pss`]) selects
+/// harmonic balance: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Hb`] with the supplied period and
+/// harmonic count, and the measured value is the endpoint (tau = T
+/// of the HB reconstruction grid, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::hb_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its harmonic-balance endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `hb`). The harmonics are bounded to
+/// `1..=10` at parse time; the core HB rejections behind that bound
+/// -- the `(2H + 1) * n <= 900` block cap, the sine-only
+/// single-tone source scope (every sine source at the HB
+/// fundamental, no pulse/PWL/AC-phasor sources), the tail guard,
+/// and the Newton budgets -- surface through this arm's usual
+/// per-evaluation failure routing verbatim, exactly as an HB
+/// extraction failure does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the descriptor
+/// gains trailing `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
+/// members appended LAST (in the PSS pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no HB member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -2067,7 +2091,7 @@ fn experiment_corners_command(
                     Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
-                experiment_measure_voltage(&run_summary, pss.is_some(), &measure, &schematic_name)
+                experiment_measure_voltage(&run_summary, pss, &measure, &schematic_name)
             })();
             match measured {
                 Ok(voltage) if persist => {
@@ -2373,13 +2397,15 @@ fn append_supply_to_history_descriptor(
     }
 }
 
-/// The PSS measure mode of an `experiment` arm: either the driven
+/// The PSS/HB measure mode of an `experiment` arm: either the driven
 /// pair (`--pss-period S --pss-time-step S`, the supplied stimulus
-/// period and fixed integration step) or the autonomous pair
+/// period and fixed integration step), the autonomous pair
 /// (`--pss-auto-period S --pss-auto-time-step S`, the initial period
 /// guess, the integration step that derives the fixed step count,
-/// and that derived count). The two pairs are mutually exclusive
-/// (see [`optional_pss`]); absent both is the legacy operating point.
+/// and that derived count), or the harmonic-balance pair
+/// (`--hb-period S --hb-harmonics N`, the stimulus period and the
+/// retained harmonic count). The pairs are mutually exclusive
+/// (see [`optional_pss`]); absent all is the legacy operating point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ExperimentPssMeasure {
     Driven {
@@ -2391,18 +2417,24 @@ enum ExperimentPssMeasure {
         time_step: f64,
         steps_per_period: u32,
     },
+    Hb {
+        period: f64,
+        harmonics: usize,
+    },
 }
 
-/// The PSS measure mode of an `experiment` arm (`command` names it,
-/// e.g. `experiment corners`): the paired driven
+/// The PSS/HB measure mode of an `experiment` arm (`command` names
+/// it, e.g. `experiment corners`): the paired driven
 /// `--pss-period S --pss-time-step S`, the paired autonomous
-/// `--pss-auto-period S --pss-auto-time-step S`, or `None` when
-/// neither pair is present (the legacy operating-point measure on
-/// every arm).
+/// `--pss-auto-period S --pss-auto-time-step S`, the paired
+/// harmonic-balance `--hb-period S --hb-harmonics N`, or `None` when
+/// no pair is present (the legacy operating-point measure on every
+/// arm).
 ///
 /// Error precedence matches the store validator
 /// (`experiment_validate_optional_pss_pair`, then
-/// `experiment_validate_optional_pss_auto_pair` in icstudio-project;
+/// `experiment_validate_optional_pss_auto_pair`, then
+/// `experiment_validate_optional_hb_pair` in icstudio-project;
 /// the saved-spec synthesis and the MCP/GUI handlers mirror it) --
 /// recorded deviation #32, now aligned on the direct arms:
 ///
@@ -2435,15 +2467,44 @@ enum ExperimentPssMeasure {
 ///    autonomous positivity: the store validator has no steps
 ///    concept (it validates the saved pair's values only), but the
 ///    direct flags must derive the count, as `simulate` does.
+/// 4. Mutual exclusion, PSS versus HB: any `--hb-period` or
+///    `--hb-harmonics` flag present (peeked, not yet consumed)
+///    together with a valid driven pair is the named usage error
+///    `{command} --pss-period/--hb-period are mutually exclusive;
+///    --pss-period/--pss-time-step and --hb-period/--hb-harmonics
+///    must not be given together`, and together with a valid
+///    autonomous pair the autonomous analog
+///    (`{command} --pss-auto-period/--hb-period are mutually
+///    exclusive; ...`). Any PSS presence reaching this step has
+///    already survived steps 1-3, so this exclusion wins over the
+///    HB pair's pairing, values, and missing values, and loses to
+///    every PSS pairing/value/steps error above (a driven-invalid
+///    invocation beats it exactly as it beats the step-2 exclusion).
+/// 5. HB pair: pairing first, by flag presence peeked without
+///    consuming either flag -- exactly one HB flag present is the
+///    named pairing error echoing the missing partner
+///    (`{command} --hb-period requires --hb-harmonics; ...`, or the
+///    mirrored form), before either HB value (or missing value) is
+///    inspected. A present pair is then consumed in order: the
+///    period through the shared [`required_positive_number`] helper
+///    (finite, strictly positive seconds -- the `simulate
+///    --analysis hb` discipline), then the harmonics through the
+///    shared [`required_harmonics`] helper (an integer in
+///    `1..=10`), never a second copy of either rule.
 ///
 /// A flag present without a value (at the end of argv, or followed
 /// by another option) is reported by `take_option` when its flag
 /// is consumed: the driven flags are consumed in step 1, so a
-/// driven missing value beats the mutual exclusion, while the
+/// driven missing value beats the mutual exclusions, while the
 /// autonomous flags are consumed in step 3, so an autonomous
-/// missing value loses to the mutual exclusion when a valid
-/// driven pair is present. Every rejection is reported before any
-/// schematic load or simulation.
+/// missing value loses to the step-2 mutual exclusion when a valid
+/// driven pair is present. The HB flags are consumed only in step
+/// 5, in period-then-harmonics order: the step-4 mutual exclusion
+/// and the step-5 pairing (both peeked) beat every HB missing
+/// value, a period missing value beats the harmonics value checks,
+/// and a harmonics missing value loses to a period value error.
+/// Every rejection is reported before any schematic load or
+/// simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
 /// usage error wins when several flags are wrong at once): the pairs
@@ -2459,10 +2520,10 @@ enum ExperimentPssMeasure {
 /// parse, so a bad pack name still loses to a bad PSS pair here --
 /// the GUI/MCP surfaces and the canonical saved-spec/store order
 /// (temperature, model package, supply, device-package pair, driven
-/// PSS pair, autonomous PSS pair, then `persist`) differ. This
-/// parse now matches the canonical PSS internal order; moving pack
-/// resolution is deliberately not attempted here, and PSS parsing
-/// stays where it is in every arm.
+/// PSS pair, autonomous PSS pair, HB pair, then `persist`) differ.
+/// This parse now matches the canonical PSS/HB internal order;
+/// moving pack resolution is deliberately not attempted here, and
+/// measure parsing stays where it is in every arm.
 fn optional_pss(
     args: &mut Vec<String>,
     command: &str,
@@ -2557,7 +2618,57 @@ fn optional_pss(
             })
         }
     };
-    Ok(driven.or(autonomous))
+    // Step 4: mutual exclusion, PSS versus HB, by flag presence
+    // (peeked, not yet consumed). Any PSS pair still standing here
+    // is valid (steps 1-3 returned on every unpaired, invalid, or
+    // bad-ratio PSS invocation, and the step-2 exclusion already
+    // fired on driven+autonomous mixes), so this wins over the HB
+    // pair's pairing, values, and missing values. The driven
+    // wording is checked first, mirroring the store validator.
+    let hb_period_present = args.iter().any(|arg| arg == "--hb-period");
+    let hb_harmonics_present = args.iter().any(|arg| arg == "--hb-harmonics");
+    if hb_period_present || hb_harmonics_present {
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--hb-period are mutually exclusive; \
+                 --pss-period/--pss-time-step and --hb-period/--hb-harmonics \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--hb-period are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and --hb-period/--hb-harmonics \
+                 must not be given together"
+            )));
+        }
+    }
+    // Step 5: the HB pair -- pairing by peeked presence, then the
+    // period through `required_positive_number`, then the harmonics
+    // through `required_harmonics` (the shared `simulate --analysis
+    // hb` helpers). Missing-value errors from `take_option` fire
+    // here, period first.
+    let hb = match (hb_period_present, hb_harmonics_present) {
+        (false, false) => None,
+        (true, false) => {
+            return Err(usage(format!(
+                "{command} --hb-period requires --hb-harmonics; \
+                 --hb-period and --hb-harmonics must be given together"
+            )));
+        }
+        (false, true) => {
+            return Err(usage(format!(
+                "{command} --hb-harmonics requires --hb-period; \
+                 --hb-period and --hb-harmonics must be given together"
+            )));
+        }
+        (true, true) => {
+            let period = required_positive_number(args, "--hb-period")?;
+            let harmonics = required_harmonics(args, "--hb-harmonics")?;
+            Some(ExperimentPssMeasure::Hb { period, harmonics })
+        }
+    };
+    Ok(driven.or(autonomous).or(hb))
 }
 
 /// The spice analysis every measure (and `--persist` re-run) of an
@@ -2567,18 +2678,25 @@ fn optional_pss(
 /// PSS when the `--pss-auto-period`/`--pss-auto-time-step` pair is
 /// present ([`Analysis::PssAutonomous`](icstudio_spice::Analysis::PssAutonomous),
 /// initial period guess plus the shared helper's derived step
-/// count), else the legacy operating point. Threaded identically
-/// into the first measure run and any persisted re-run, so a
-/// persisted driven run's manifest analysis is `pss` and a persisted
-/// autonomous run's is `pss-auto`, and each run id folds its pair's
-/// line.
+/// count), harmonic balance when the
+/// `--hb-period`/`--hb-harmonics` pair is present
+/// ([`Analysis::Hb`](icstudio_spice::Analysis::Hb), supplied period
+/// and retained harmonic count verbatim), else the legacy operating
+/// point. Threaded identically into the first measure run and any
+/// persisted re-run, so a persisted driven run's manifest analysis
+/// is `pss`, a persisted autonomous run's is `pss-auto`, and an HB
+/// run's is `hb`, and each run id folds its pair's line.
 ///
 /// Scope bound: driven PSS takes the caller's supplied stimulus
 /// period/step verbatim; autonomous PSS solves for the period from
 /// the initial guess (the spice layer's phase condition and budgets
 /// apply unchanged, and its core rejections -- a periodic source,
 /// a flat or singular shooting system, budget exhaustion -- surface
-/// through each arm's usual failure routing verbatim).
+/// through each arm's usual failure routing verbatim); HB takes the
+/// supplied period/harmonics verbatim (the spice layer's sine-only
+/// single-tone rejections, its harmonic-count and
+/// `(2H + 1) * n <= 900` block-cap validations, tail guard, and
+/// Newton budgets apply unchanged and surface the same way).
 fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_spice::Analysis {
     match pss {
         Some(ExperimentPssMeasure::Driven { period, time_step }) => {
@@ -2592,6 +2710,9 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
             initial_period,
             steps_per_period,
         },
+        Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
+            icstudio_spice::Analysis::Hb { period, harmonics }
+        }
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -2599,26 +2720,35 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
 /// The measured voltage of one experiment-arm run summary: under the
 /// operating point, the node voltage exactly as the legacy arms read it
 /// (finite check and the unknown-node error naming the available
-/// operating-point nodes included); under PSS (driven or autonomous,
-/// both carried by `pss_measure`), the endpoint (tau = T,
-/// last-sample; the solved period for autonomous runs) node voltage
-/// through [`icstudio_spice::pss_endpoint_node_voltage`], whose named
-/// failures (no PSS sweep traces, an absent/empty trace, a
-/// non-finite endpoint) propagate as this measure's error string.
-/// Callers route that error exactly as they routed the
-/// operating-point extraction failure before (per-corner,
+/// operating-point nodes included); under PSS (driven or autonomous),
+/// the endpoint (tau = T, last-sample; the solved period for
+/// autonomous runs) node voltage through
+/// [`icstudio_spice::pss_endpoint_node_voltage`]; under HB, the
+/// endpoint (tau = T of the reconstruction grid, last-sample) node
+/// voltage through [`icstudio_spice::hb_endpoint_node_voltage`].
+/// Each helper's named failures (no sweep traces of that analysis,
+/// an absent/empty trace, a non-finite endpoint) propagate as this
+/// measure's error string. Callers route that error exactly as they
+/// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS changes the measured value, never
+/// sensitivity failure), so PSS/HB change the measured value, never
 /// the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
-    pss_measure: bool,
+    measure_mode: Option<ExperimentPssMeasure>,
     measure: &str,
     schematic_name: &str,
 ) -> Result<f64, String> {
-    if pss_measure {
-        return icstudio_spice::pss_endpoint_node_voltage(run_summary, measure)
-            .map_err(|error| error.message().to_string());
+    match measure_mode {
+        Some(ExperimentPssMeasure::Hb { .. }) => {
+            return icstudio_spice::hb_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        Some(_) => {
+            return icstudio_spice::pss_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        None => {}
     }
     match run_summary
         .node_voltages()
@@ -2644,10 +2774,10 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the PSS extension to an experiment history descriptor:
-/// byte-for-byte the incoming descriptor when no PSS pair was given,
-/// so existing history hashes keep their continuity. When the driven
-/// pair was present the descriptor gains
+/// Appends the PSS/HB extension to an experiment history descriptor:
+/// byte-for-byte the incoming descriptor when no measure pair was
+/// given, so existing history hashes keep their continuity. When the
+/// driven pair was present the descriptor gains
 /// `,"pssPeriod":PERIOD,"pssTimeStep":TIME_STEP` (the shared
 /// [`json_number`] spellings), appended LAST -- after the supply
 /// pair when present, and after `"modelPackage"` /
@@ -2657,38 +2787,42 @@ fn experiment_measure_voltage(
 /// `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP` appended
 /// LAST in the driven pair's position (the derived step count is not
 /// recorded: the descriptor depends on the parsed period/step
-/// values, exactly as the driven pair's do). The structural
-/// `devicePackage` selection is validation-only and never appears in
-/// a descriptor, so a PSS pair is the last member whenever present;
-/// the printed output gains no PSS member.
+/// values, exactly as the driven pair's do). When the HB pair was
+/// present it gains `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
+/// appended LAST in the same position (the period at its shared
+/// [`json_number`] spelling, the harmonics as a plain integer). The
+/// structural `devicePackage` selection is validation-only and never
+/// appears in a descriptor, so a measure pair is the last member
+/// whenever present; the printed output gains no PSS/HB member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
     pss: Option<ExperimentPssMeasure>,
 ) -> String {
-    let (period, time_step, autonomous) = match pss {
-        None => return descriptor,
-        Some(ExperimentPssMeasure::Driven { period, time_step }) => (period, time_step, false),
-        Some(ExperimentPssMeasure::Autonomous {
-            initial_period,
-            time_step,
-            ..
-        }) => (initial_period, time_step, true),
+    let Some(measure) = pss else {
+        return descriptor;
     };
     let base = descriptor
         .strip_suffix('}')
         .expect("experiment history descriptor is a JSON object");
-    if autonomous {
-        format!(
-            "{base},\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
-            json_number(period),
-            json_number(time_step)
-        )
-    } else {
-        format!(
+    match measure {
+        ExperimentPssMeasure::Driven { period, time_step } => format!(
             "{base},\"pssPeriod\":{},\"pssTimeStep\":{}}}",
             json_number(period),
             json_number(time_step)
-        )
+        ),
+        ExperimentPssMeasure::Autonomous {
+            initial_period,
+            time_step,
+            ..
+        } => format!(
+            "{base},\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
+            json_number(initial_period),
+            json_number(time_step)
+        ),
+        ExperimentPssMeasure::Hb { period, harmonics } => format!(
+            "{base},\"hbPeriod\":{},\"hbHarmonics\":{harmonics}}}",
+            json_number(period)
+        ),
     }
 }
 
@@ -2826,7 +2960,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -2941,6 +3075,30 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// usual per-evaluation failure routing verbatim, and the descriptor
 /// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
 /// members appended LAST in the driven pair's position.
+/// Alternatively, the paired `--hb-period S --hb-harmonics N`
+/// (mutually exclusive with either PSS pair, decided after the
+/// driven and autonomous pairs; see [`optional_pss`]) selects
+/// harmonic balance: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Hb`] with the supplied period and
+/// harmonic count, and the measured value is the endpoint (tau = T
+/// of the HB reconstruction grid, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::hb_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its harmonic-balance endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `hb`). The harmonics are bounded to
+/// `1..=10` at parse time; the core HB rejections behind that bound
+/// -- the `(2H + 1) * n <= 900` block cap, the sine-only
+/// single-tone source scope (every sine source at the HB
+/// fundamental, no pulse/PWL/AC-phasor sources), the tail guard,
+/// and the Newton budgets -- surface through this arm's usual
+/// per-evaluation failure routing verbatim, exactly as an HB
+/// extraction failure does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the descriptor
+/// gains trailing `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
+/// members appended LAST (in the PSS pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no HB member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -3245,7 +3403,7 @@ fn experiment_montecarlo_command(
                 .map_err(|error| error.message().to_string())?;
                 experiment_measure_voltage(
                     &run_summary,
-                    pss.is_some(),
+                    pss,
                     &measure,
                     &schematic_name,
                 )
@@ -3506,7 +3664,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -3629,6 +3787,30 @@ fn experiment_montecarlo_json(
 /// usual per-evaluation failure routing verbatim, and the descriptor
 /// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
 /// members appended LAST in the driven pair's position.
+/// Alternatively, the paired `--hb-period S --hb-harmonics N`
+/// (mutually exclusive with either PSS pair, decided after the
+/// driven and autonomous pairs; see [`optional_pss`]) selects
+/// harmonic balance: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Hb`] with the supplied period and
+/// harmonic count, and the measured value is the endpoint (tau = T
+/// of the HB reconstruction grid, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::hb_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its harmonic-balance endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `hb`). The harmonics are bounded to
+/// `1..=10` at parse time; the core HB rejections behind that bound
+/// -- the `(2H + 1) * n <= 900` block cap, the sine-only
+/// single-tone source scope (every sine source at the HB
+/// fundamental, no pulse/PWL/AC-phasor sources), the tail guard,
+/// and the Newton budgets -- surface through this arm's usual
+/// per-evaluation failure routing verbatim, exactly as an HB
+/// extraction failure does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the descriptor
+/// gains trailing `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
+/// members appended LAST (in the PSS pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no HB member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -3940,7 +4122,7 @@ fn experiment_yield_command(
                 .map_err(|error| error.message().to_string())?;
                 experiment_measure_voltage(
                     &run_summary,
-                    pss.is_some(),
+                    pss,
                     &measure,
                     &schematic_name,
                 )
@@ -4183,7 +4365,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -4309,6 +4491,30 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// usual per-evaluation failure routing verbatim, and the descriptor
 /// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
 /// members appended LAST in the driven pair's position.
+/// Alternatively, the paired `--hb-period S --hb-harmonics N`
+/// (mutually exclusive with either PSS pair, decided after the
+/// driven and autonomous pairs; see [`optional_pss`]) selects
+/// harmonic balance: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Hb`] with the supplied period and
+/// harmonic count, and the measured value is the endpoint (tau = T
+/// of the HB reconstruction grid, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::hb_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its harmonic-balance endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `hb`). The harmonics are bounded to
+/// `1..=10` at parse time; the core HB rejections behind that bound
+/// -- the `(2H + 1) * n <= 900` block cap, the sine-only
+/// single-tone source scope (every sine source at the HB
+/// fundamental, no pulse/PWL/AC-phasor sources), the tail guard,
+/// and the Newton budgets -- surface through this arm's usual
+/// per-evaluation failure routing verbatim, exactly as an HB
+/// extraction failure does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the descriptor
+/// gains trailing `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
+/// members appended LAST (in the PSS pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no HB member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -4686,8 +4892,7 @@ fn experiment_optimize_command(
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-        let voltage =
-            experiment_measure_voltage(&run_summary, pss.is_some(), &measure, &schematic_name)?;
+        let voltage = experiment_measure_voltage(&run_summary, pss, &measure, &schematic_name)?;
         let error = voltage - target;
         // Only the post-minimization re-run passes `persist_run=true`;
         // minimization evaluations return no run id here. A persisted
@@ -4959,7 +5164,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -5089,6 +5294,30 @@ fn experiment_optimize_json(
 /// usual per-evaluation failure routing verbatim, and the descriptor
 /// gains trailing `,"pssAutoPeriod":PERIOD,"pssAutoTimeStep":TIME_STEP`
 /// members appended LAST in the driven pair's position.
+/// Alternatively, the paired `--hb-period S --hb-harmonics N`
+/// (mutually exclusive with either PSS pair, decided after the
+/// driven and autonomous pairs; see [`optional_pss`]) selects
+/// harmonic balance: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Hb`] with the supplied period and
+/// harmonic count, and the measured value is the endpoint (tau = T
+/// of the HB reconstruction grid, last-sample) voltage of
+/// `--measure NODE` through
+/// [`icstudio_spice::hb_endpoint_node_voltage`] -- so a sine-driven
+/// circuit measures its harmonic-balance endpoint instead of its
+/// DC operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `hb`). The harmonics are bounded to
+/// `1..=10` at parse time; the core HB rejections behind that bound
+/// -- the `(2H + 1) * n <= 900` block cap, the sine-only
+/// single-tone source scope (every sine source at the HB
+/// fundamental, no pulse/PWL/AC-phasor sources), the tail guard,
+/// and the Newton budgets -- surface through this arm's usual
+/// per-evaluation failure routing verbatim, exactly as an HB
+/// extraction failure does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the descriptor
+/// gains trailing `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
+/// members appended LAST (in the PSS pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no HB member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -5426,8 +5655,7 @@ fn experiment_sensitivity_command(
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-        let voltage =
-            experiment_measure_voltage(&run_summary, pss.is_some(), &measure, &schematic_name)?;
+        let voltage = experiment_measure_voltage(&run_summary, pss, &measure, &schematic_name)?;
         // Only the post-gradient nominal re-run passes
         // `persist_run=true`; the nominal and perturbed evaluations
         // return no run id here. A persisted run that produced no
@@ -5835,7 +6063,7 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// arm accepts identically to absent), in the same field ordering as
 /// the store validator (temperature, then `modelPackage`, then the
 /// supply pair, then the device-package pair, then the PSS pair, then
-/// the autonomous PSS pair, then `persist`); absent
+/// the autonomous PSS pair, then the HB pair, then `persist`); absent
 /// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
@@ -5870,6 +6098,18 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// same pair does; the two pairs together are refused by name at
 /// synthesis with the validator's mutual-exclusion wording, and an
 /// unpaired autonomous key is refused by name at synthesis too.
+/// A spec of any kind with the paired
+/// `"hbPeriod"`/`"hbHarmonics"` likewise synthesizes both
+/// `--hb-period` (the exact stored period text) and `--hb-harmonics`
+/// (the canonical integer text) immediately after the autonomous-PSS
+/// synthesis position and before `--persist` (see
+/// [`experiment_setup_hb_arg`] and [`experiment_setup_pss_args`]),
+/// so a saved run measures the HB endpoint and hashes exactly as
+/// the direct arm at the same pair does; either HB key together
+/// with either PSS pair is refused by name at synthesis with the
+/// validator's mutual-exclusion wording (the driven wording first,
+/// then the autonomous analog), and an unpaired HB key is refused
+/// by name at synthesis too.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -6111,23 +6351,90 @@ fn experiment_setup_pss_auto_arg(spec: &JsonValue) -> Result<Option<(String, Str
     }
 }
 
-/// Both stored PSS measure selections of a saved experiment spec,
-/// with their mutual exclusion, in the store validator's ordering:
+/// The stored paired harmonic-balance measure selection of a saved
+/// experiment spec, when present: the stored `hbPeriod` number text
+/// verbatim (so a saved run measures and hashes exactly as the
+/// direct `--hb-period`/`--hb-harmonics` arm at the same pair does)
+/// and the stored `hbHarmonics` integer in its canonical spelling
+/// (the parsed value, exactly as the direct arm at the same count
+/// does). Both absent is `None` (no flags synthesized). Exactly one
+/// present is refused by name before either value is inspected,
+/// mirroring the saved-spec validator's pairing wording
+/// (`'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics
+/// must be given together`, or the mirrored form); a
+/// wrong-typed/non-finite period is [`experiment_number_value`]'s
+/// `'hbPeriod' must be a finite number`, a non-positive one
+/// `'hbPeriod' must be positive, found '<text>'` -- the validator's
+/// own wording -- and the harmonics go through
+/// [`experiment_integer_value`] (`'hbHarmonics' must be an unsigned
+/// 64-bit integer`) with an integral out-of-range value refused as
+/// `'hbHarmonics' must be between 1 and 10, found '<text>'`. The
+/// store validator applies the same named refusals at save and at
+/// open on every kind, so this is the same refusal if a spec ever
+/// reaches synthesis unvalidated; the CLI never drops either key.
+fn experiment_setup_hb_arg(spec: &JsonValue) -> Result<Option<(String, String)>, String> {
+    match (spec.get("hbPeriod"), spec.get("hbHarmonics")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(period), Some(harmonics)) => {
+            let text = experiment_number_value(period, "hbPeriod")?;
+            let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err(format!("'hbPeriod' must be positive, found '{text}'"));
+            }
+            let harmonics_value = experiment_integer_value(harmonics, "hbHarmonics")?;
+            if !(1..=10).contains(&harmonics_value) {
+                // `experiment_integer_value` already proved the value
+                // is a JSON number, so its stored text is available
+                // for the named range refusal (the validator's own
+                // wording).
+                let found = match harmonics {
+                    JsonValue::Number(raw) => raw.as_str(),
+                    _ => return Err("'hbHarmonics' must be an unsigned 64-bit integer".to_string()),
+                };
+                return Err(format!(
+                    "'hbHarmonics' must be between 1 and 10, found '{found}'"
+                ));
+            }
+            Ok(Some((text.to_string(), harmonics_value.to_string())))
+        }
+    }
+}
+
+/// All stored PSS/HB measure selections of a saved experiment spec,
+/// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
 /// name with the validator's mutual-exclusion wording
 /// (`'pssPeriod'/'pssAutoPeriod' are mutually exclusive;
 /// pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not
-/// be given together`), then the autonomous pair is synthesized.
-/// Absent both pairs is `(None, None)` (no flags, the legacy
-/// operating-point measure). The store validator applies the same
-/// named refusals at save and at open on every kind, so this is the
-/// same refusal if a spec ever reaches synthesis unvalidated.
-/// The driven and autonomous stored PSS selections of a saved spec,
+/// be given together`), then the autonomous pair is synthesized,
+/// then any HB key together with either PSS pair is refused by name
+/// with the validator's PSS/HB mutual-exclusion wording (the driven
+/// wording checked first, then the autonomous analog), then the HB
+/// pair is synthesized. Absent every pair is `(None, None, None)`
+/// (no flags, the legacy operating-point measure). The store
+/// validator applies the same named refusals at save and at open on
+/// every kind, so this is the same refusal if a spec ever reaches
+/// synthesis unvalidated.
+/// The driven, autonomous, and HB stored selections of a saved spec,
 /// in synthesis order (see [`experiment_setup_pss_args`]).
-type ExperimentSetupPssPair = (Option<(String, String)>, Option<(String, String)>);
+type ExperimentSetupMeasurePair = (
+    Option<(String, String)>,
+    Option<(String, String)>,
+    Option<(String, String)>,
+);
 
-fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupPssPair, String> {
+fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
     let driven = experiment_setup_pss_arg(spec)?;
     if driven.is_some()
         && (spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some())
@@ -6138,7 +6445,22 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupPssPair,
             .to_string());
     }
     let autonomous = experiment_setup_pss_auto_arg(spec)?;
-    Ok((driven, autonomous))
+    if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+        if driven.is_some() {
+            return Err("'pssPeriod'/'hbPeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+                 given together"
+                .to_string());
+        }
+        if autonomous.is_some() {
+            return Err("'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must \
+                 not be given together"
+                .to_string());
+        }
+    }
+    let hb = experiment_setup_hb_arg(spec)?;
+    Ok((driven, autonomous, hb))
 }
 
 fn experiment_setup_argv(
@@ -6228,12 +6550,14 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired PSS measure (driven or autonomous, mutually
-            // exclusive): both flags of the present pair are
-            // synthesized (exact stored texts) only when the spec
-            // carries the pair, after the device-package synthesis
-            // and before `--persist`.
-            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            // Paired measure (driven PSS, autonomous PSS, or HB,
+            // mutually exclusive): both flags of the present pair
+            // are synthesized (exact stored texts; the canonical
+            // harmonics integer for HB) only when the spec carries
+            // the pair, after the auto-PSS synthesis position and
+            // before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb) =
+                experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -6241,6 +6565,10 @@ fn experiment_setup_argv(
             if let Some((period, time_step)) = pss_autonomous {
                 experiment_push_arg(&mut argv, "--pss-auto-period", period);
                 experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
+            }
+            if let Some((period, harmonics)) = pss_hb {
+                experiment_push_arg(&mut argv, "--hb-period", period);
+                experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -6284,12 +6612,14 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired PSS measure (driven or autonomous, mutually
-            // exclusive): both flags of the present pair are
-            // synthesized (exact stored texts) only when the spec
-            // carries the pair, after the device-package synthesis
-            // and before `--persist`.
-            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            // Paired measure (driven PSS, autonomous PSS, or HB,
+            // mutually exclusive): both flags of the present pair
+            // are synthesized (exact stored texts; the canonical
+            // harmonics integer for HB) only when the spec carries
+            // the pair, after the auto-PSS synthesis position and
+            // before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb) =
+                experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -6297,6 +6627,10 @@ fn experiment_setup_argv(
             if let Some((period, time_step)) = pss_autonomous {
                 experiment_push_arg(&mut argv, "--pss-auto-period", period);
                 experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
+            }
+            if let Some((period, harmonics)) = pss_hb {
+                experiment_push_arg(&mut argv, "--hb-period", period);
+                experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -6388,12 +6722,14 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired PSS measure (driven or autonomous, mutually
-            // exclusive): both flags of the present pair are
-            // synthesized (exact stored texts) only when the spec
-            // carries the pair, after the device-package synthesis
-            // and before `--persist`.
-            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            // Paired measure (driven PSS, autonomous PSS, or HB,
+            // mutually exclusive): both flags of the present pair
+            // are synthesized (exact stored texts; the canonical
+            // harmonics integer for HB) only when the spec carries
+            // the pair, after the auto-PSS synthesis position and
+            // before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb) =
+                experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -6401,6 +6737,10 @@ fn experiment_setup_argv(
             if let Some((period, time_step)) = pss_autonomous {
                 experiment_push_arg(&mut argv, "--pss-auto-period", period);
                 experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
+            }
+            if let Some((period, harmonics)) = pss_hb {
+                experiment_push_arg(&mut argv, "--hb-period", period);
+                experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -6448,12 +6788,14 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired PSS measure (driven or autonomous, mutually
-            // exclusive): both flags of the present pair are
-            // synthesized (exact stored texts) only when the spec
-            // carries the pair, after the device-package synthesis
-            // and before `--persist`.
-            let (pss_driven, pss_autonomous) = experiment_setup_pss_args(spec).map_err(invalid)?;
+            // Paired measure (driven PSS, autonomous PSS, or HB,
+            // mutually exclusive): both flags of the present pair
+            // are synthesized (exact stored texts; the canonical
+            // harmonics integer for HB) only when the spec carries
+            // the pair, after the auto-PSS synthesis position and
+            // before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb) =
+                experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -6461,6 +6803,10 @@ fn experiment_setup_argv(
             if let Some((period, time_step)) = pss_autonomous {
                 experiment_push_arg(&mut argv, "--pss-auto-period", period);
                 experiment_push_arg(&mut argv, "--pss-auto-time-step", time_step);
+            }
+            if let Some((period, harmonics)) = pss_hb {
+                experiment_push_arg(&mut argv, "--hb-period", period);
+                experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -14584,11 +14930,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -18815,6 +19161,30 @@ mod tests {
         (x * x - 1.0) / (1.0 + x * x).powi(2) * omega * c_farads
     }
 
+    /// Analytic-error band for HB endpoints of the sine-RC fixture
+    /// at the arms' Moderate accuracy, derived from the Newton
+    /// tolerance (not a time-stepping band: HB is spectral, so for
+    /// this linear single-tone circuit the retained harmonics are
+    /// exact up to the `GMIN` shunt and the Newton stopping rule).
+    /// Moderate sets `reltol = 1e-6`, `vntol = 1e-9`, and a Newton
+    /// step is accepted when `|delta| <= vntol + reltol * |value|`;
+    /// on this fixture's ~1 V unknown scale that bounds a
+    /// coefficient's stopping error at roughly
+    /// `1e-9 + 1e-6 * 1 ~= 1e-6` V. The endpoint at tau = T sums the
+    /// DC and cosine coefficients, of which two (DC and cos1) are
+    /// materially nonzero for a linear response (the rest are
+    /// tail-gated), and the `GMIN = 1e-12` S shunt perturbs a
+    /// coefficient by only ~1e-9 V at these admittances -- both
+    /// negligible beside the asserted band. `1e-4` is therefore
+    /// ~100x the per-coefficient Newton bound, the same
+    /// order-of-magnitude margin the spice HB Moderate comparisons
+    /// assert; the HB endpoint of this fixture is the same
+    /// closed-form value as the PSS endpoint
+    /// ([`pss_rc_endpoint_analytic`]).
+    fn hb_rc_endpoint_band() -> f64 {
+        1.0e-4
+    }
+
     /// The expected PSS-extended history descriptor for a descriptor
     /// (legacy, temperature-, package-, or supply-extended) and the
     /// period/time-step texts, built the documented way (append last,
@@ -18838,6 +19208,19 @@ mod tests {
             descriptor.strip_suffix('}').expect("descriptor object"),
             period,
             time_step
+        )
+    }
+
+    /// The expected HB-extended history descriptor for a descriptor
+    /// and the period/harmonics texts, built the documented way
+    /// (append last, in the PSS pairs' position) rather than
+    /// through the production helper.
+    fn extended_hb_descriptor(descriptor: &str, period: &str, harmonics: &str) -> String {
+        format!(
+            "{},\"hbPeriod\":{},\"hbHarmonics\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            period,
+            harmonics
         )
     }
 
@@ -26708,6 +27091,983 @@ mod tests {
         }
         // Only the two successful runs recorded history.
         assert_eq!(experiment_history_records(&root).len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_hb_measures_endpoint_not_operating_point_and_persists() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rcsine", "rval", "1k,2k,3k", "out");
+        let band = hb_rc_endpoint_band();
+
+        // Operating point: the sine source's DC offset is 0, so every
+        // corner measures exactly 0 regardless of rval.
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        for value in corners_values(&op_out) {
+            assert!(value.abs() < 1e-9, "OP corner {value}, expected 0");
+        }
+
+        // HB: each corner measures the endpoint (tau = T) of the
+        // reconstructed periodic steady state. For this linear
+        // single-tone fixture that endpoint is the same closed form
+        // as the PSS endpoint; the band is the Newton-tolerance
+        // derivation in `hb_rc_endpoint_band`, not the PSS
+        // backward-Euler band.
+        let mut hb_args = base.clone();
+        hb_args.extend(["--hb-period", "1e-3", "--hb-harmonics", "5"]);
+        let (status, hb_out, err) = run_capture(&hb_args);
+        assert_eq!(status, 0, "{err}");
+        let hb_parsed = summary(&hb_out);
+        assert_eq!(
+            hb_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{hb_out}"
+        );
+        for key in ["hbPeriod", "hbHarmonics", "hb_period", "hb_harmonics"] {
+            assert!(
+                hb_parsed.get(key).is_none(),
+                "corners output gained '{key}': {hb_out}"
+            );
+        }
+        for (actual, r_ohms) in corners_values(&hb_out).iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pss_rc_endpoint_analytic(r_ohms, 1e-6);
+            assert!(
+                (actual - expected).abs() <= band,
+                "rval={r_ohms}: HB endpoint {actual} vs analytic {expected} (band {band})"
+            );
+            assert!(
+                actual.abs() > 0.04,
+                "rval={r_ohms}: HB endpoint {actual} must differ from the OP value 0"
+            );
+        }
+
+        // Persisted HB corners store `hb` runs with distinct ids.
+        let mut persist_args = hb_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let run_ids: Vec<&str> = persisted
+            .iter()
+            .map(|run| run.as_str().expect("persisted run id"))
+            .collect();
+        for run in &run_ids {
+            assert!(run.starts_with("rcsine-hb-"), "{run}");
+        }
+        let distinct: std::collections::BTreeSet<&str> = run_ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_ids[0]))
+                .expect("persisted hb manifest");
+        assert_eq!(stored.manifest().analysis, "hb");
+
+        // An unknown measure node under HB fails per-corner exactly as
+        // under OP/PSS: structured errors naming the HB traces, null
+        // summary, exit 0.
+        let mut missing_args =
+            experiment_corners_args(&path, "rcsine", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(["--hb-period", "1e-3", "--hb-harmonics", "5"]);
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+            assert!(error.contains("HB"), "{error}");
+        }
+
+        // The sine-only scope rejection (an HB period that is not the
+        // source period) surfaces per-corner the same way: the core
+        // names the offending source and the 1/period mismatch.
+        let mut wrong_period_args =
+            experiment_corners_args(&path, "rcsine", "rval", "1k,2k", "out");
+        wrong_period_args.extend(["--hb-period", "2e-3", "--hb-harmonics", "5"]);
+        let (status, wrong_out, err) = run_capture(&wrong_period_args);
+        assert_eq!(status, 0, "{err}");
+        let wrong_parsed = summary(&wrong_out);
+        assert_eq!(
+            wrong_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(2),
+            "{wrong_out}"
+        );
+        for corner in wrong_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(
+                error.contains("HB sine source") && error.contains("does not match 1/period"),
+                "{error}"
+            );
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; every HB
+        // run (plain, persisted, all-failed) appends the pair last.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rcsine", "rval", &values, "out");
+        let hb_desc = extended_hb_descriptor(&legacy, &json_number(1e-3), "5");
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Hb {
+                    period: 1e-3,
+                    harmonics: 5,
+                }),
+            ),
+            hb_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rcsine", "rval", &values, "missing-node");
+        let missing_hb_desc = extended_hb_descriptor(&missing_legacy, &json_number(1e-3), "5");
+        let values_2k = vec!["1k".to_string(), "2k".to_string()];
+        let wrong_legacy =
+            experiment_history_corners_descriptor("rcsine", "rval", &values_2k, "out");
+        let wrong_hb_desc = extended_hb_descriptor(&wrong_legacy, &json_number(2e-3), "5");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy,
+                hb_desc.clone(),
+                hb_desc,
+                missing_hb_desc,
+                wrong_hb_desc,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_and_yield_hb_measure_endpoints() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let band = hb_rc_endpoint_band();
+
+        // Montecarlo: HB samples measure the analytic endpoint at
+        // each draw (Newton band), where OP samples are all 0.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rcsine",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, op_out, err) = run_capture(&mc_base);
+        assert_eq!(status, 0, "{err}");
+        for sample in summary(&op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+        {
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("OP value");
+            assert!(value.abs() < 1e-9, "OP sample {value}, expected 0");
+        }
+        let mut hb_args = mc_base.clone();
+        hb_args.extend(["--hb-period", "1e-3", "--hb-harmonics", "5"]);
+        let (status, hb_out, err) = run_capture(&hb_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&hb_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{hb_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("HB samples array")
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("HB value");
+            let expected = pss_rc_endpoint_analytic(drawn, 1e-6);
+            assert!(
+                (value - expected).abs() <= band,
+                "drawn rval {drawn}: HB endpoint {value} vs analytic {expected} (band {band})"
+            );
+            assert!(
+                value < -0.03,
+                "HB sample {value} must differ from the OP value 0"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "rcsine",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_hb_desc = extended_hb_descriptor(&mc_legacy, &json_number(1e-3), "5");
+
+        // Yield: spec -0.20:-0.04 contains every analytic endpoint
+        // for rval in [1000, 3000] (endpoints in [-0.156, -0.053])
+        // with margin past the Newton band, and excludes the OP
+        // value 0 -- so HB passes every sample where OP passes none.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let endpoint = pss_rc_endpoint_analytic(draw["rval"], 1e-6);
+            assert!(
+                endpoint > -0.20 + band && endpoint < -0.04 - band,
+                "analytic endpoint {endpoint} at rval {} is within the HB band of a spec bound",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "rcsine",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "-0.20:-0.04",
+        );
+        let (status, op_out, err) = run_capture(&yield_base);
+        assert_eq!(status, 0, "{err}");
+        let op_parsed = summary(&op_out);
+        assert_eq!(
+            op_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+        assert_eq!(
+            op_parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+        let mut yield_hb_args = yield_base.clone();
+        yield_hb_args.extend(["--hb-period", "1e-3", "--hb-harmonics", "5"]);
+        let (status, yield_out, err) = run_capture(&yield_hb_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "rcsine",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            -0.2,
+            -0.04,
+        );
+        let yield_hb_desc = extended_hb_descriptor(&yield_legacy, &json_number(1e-3), "5");
+        assert_history_hashes(&root, &[mc_legacy, mc_hb_desc, yield_legacy, yield_hb_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_hb_use_the_endpoint_landscape() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let band = hb_rc_endpoint_band();
+
+        // Optimize (honest assertion per the PSS precedent): target
+        // the analytic endpoint at rval = 2000, capped at 25
+        // iterations. The claim is that the HB objective is finite,
+        // improves on its initial value, and moves rval from the
+        // 1000 start toward the target -- not full convergence.
+        // Under OP the measure is 0 at every rval (flat landscape).
+        let target_text = format!("{}", pss_rc_endpoint_analytic(2000.0, 1e-6));
+        let args = experiment_optimize_args(
+            &path,
+            "rcsine",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &[
+                "--max-iterations",
+                "25",
+                "--hb-period",
+                "1e-3",
+                "--hb-harmonics",
+                "5",
+            ],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite HB objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        assert!(
+            best > 1000.0,
+            "best rval {best} must move from the 1000 start toward the 2000 target: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective < initial_objective,
+            "objective {objective} must improve on the initial {initial_objective}: {out}"
+        );
+        // The initial point (rval = 1000) objective is the squared
+        // endpoint-target gap; its square root is within the HB
+        // endpoint band (asserted at 10x the band) of the analytic one.
+        let analytic_initial = (pss_rc_endpoint_analytic(1000.0, 1e-6)
+            - pss_rc_endpoint_analytic(2000.0, 1e-6))
+        .powi(2);
+        assert!(
+            (initial_objective.sqrt() - analytic_initial.sqrt()).abs() <= 10.0 * band,
+            "initial objective {initial_objective} vs analytic {analytic_initial}: {out}"
+        );
+        // Sensitivity: HB gradient of the endpoint function at
+        // rval = 1000. Step scale 1000 gives h ~= 1 ohm: central-
+        // difference truncation is O((h/r)^2) ~ 1e-6 relative, and
+        // the HB endpoint itself is spectral (Newton band above),
+        // so the asserted 20% band is generously above both error
+        // terms -- the assertion is finite, positive (the endpoint
+        // rises toward 0 as rval grows past ~159 ohms), and within
+        // that documented band of the analytic gradient, where the
+        // OP gradient is the flat fixture's 0.
+        let sens_args = experiment_sensitivity_args(
+            &path,
+            "rcsine",
+            "out",
+            &["rval"],
+            &[
+                "--step-scale",
+                "1000",
+                "--hb-period",
+                "1e-3",
+                "--hb-harmonics",
+                "5",
+            ],
+        );
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("HB nominal");
+        let expected_nominal = pss_rc_endpoint_analytic(1000.0, 1e-6);
+        assert!(
+            (nominal - expected_nominal).abs() <= band,
+            "HB nominal {nominal} vs analytic {expected_nominal}: {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("HB sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("HB gradient");
+        let expected_gradient = pss_rc_endpoint_gradient_analytic(1000.0, 1e-6);
+        assert!(
+            gradient.is_finite() && gradient > 0.0,
+            "gradient {gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.2 * expected_gradient.abs(),
+            "HB gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("HB relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.2,
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let hb_legacy =
+            experiment_history_sensitivity_descriptor("rcsine", "out", &nominal_parameters, 1000.0);
+        let hb_desc = extended_hb_descriptor(&hb_legacy, &json_number(1e-3), "5");
+        // History in order: the optimize HB run, then the sensitivity
+        // HB run. The optimize descriptor is rebuilt from the
+        // optimize run's own inputs (target, the `--param` spec text,
+        // 25 iterations, the default tolerance) via the shared builder.
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "rcsine",
+            "out",
+            pss_rc_endpoint_analytic(2000.0, 1e-6),
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_hb_desc = extended_hb_descriptor(&opt_legacy, &json_number(1e-3), "5");
+        assert_history_hashes(&root, &[opt_hb_desc, hb_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_hb_precedence_and_rejections_before_any_run() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rcsine", "rval", "1k,2k", "out");
+        let driven_mutual = "experiment corners \
+                             --pss-period/--hb-period are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--hb-period are mutually exclusive";
+        let hb_pairing = "experiment corners --hb-period requires --hb-harmonics";
+
+        // The direct-arm order: driven pairing, driven values,
+        // driven/auto mutual, auto pairing, auto values, auto steps,
+        // PSS/HB mutual (any presence), HB pairing, HB period, HB
+        // harmonics. Each row pins the winning error and, where it
+        // distinguishes the order, the losing error that must not
+        // appear.
+        for (label, extra, needle, forbidden) in [
+            (
+                "(a) hb + driven PSS, both valid: PSS/HB mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                ],
+                driven_mutual,
+                "--hb-period requires --hb-harmonics",
+            ),
+            (
+                "(b) hb + autonomous PSS, both valid: PSS/HB mutual exclusion",
+                vec![
+                    "--pss-auto-period",
+                    "1e-3",
+                    "--pss-auto-time-step",
+                    "5e-6",
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                ],
+                auto_mutual,
+                "--hb-period requires --hb-harmonics",
+            ),
+            (
+                "(c) driven-invalid beats the PSS/HB mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "0",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                ],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(c) autonomous-invalid beats the PSS/HB mutual exclusion",
+                vec![
+                    "--pss-auto-period",
+                    "0",
+                    "--pss-auto-time-step",
+                    "5e-6",
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                ],
+                "--pss-auto-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(d) hb unpaired (period only): HB pairing error",
+                vec!["--hb-period", "1e-3"],
+                hb_pairing,
+                "mutually exclusive",
+            ),
+            (
+                "(d) hb unpaired (harmonics only): HB pairing error",
+                vec!["--hb-harmonics", "5"],
+                "experiment corners --hb-harmonics requires --hb-period",
+                "mutually exclusive",
+            ),
+            (
+                "(d) hb unpaired with an unparseable period: pairing before values",
+                vec!["--hb-period", "abc"],
+                hb_pairing,
+                "requires a number",
+            ),
+            (
+                "(e) hb period unparseable: period error",
+                vec!["--hb-period", "abc", "--hb-harmonics", "5"],
+                "--hb-period requires a number, found 'abc'",
+                "mutually exclusive",
+            ),
+            (
+                "(e) hb period non-positive: period error",
+                vec!["--hb-period", "0", "--hb-harmonics", "5"],
+                "--hb-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(e) hb period non-finite: period error",
+                vec!["--hb-period", "inf", "--hb-harmonics", "5"],
+                "--hb-period requires a finite number, found 'inf'",
+                "mutually exclusive",
+            ),
+            (
+                "(e) hb period invalid beats harmonics invalid",
+                vec!["--hb-period", "abc", "--hb-harmonics", "0"],
+                "--hb-period requires a number, found 'abc'",
+                "integer between 1 and 10",
+            ),
+            (
+                "(f) hb harmonics zero: harmonics error",
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "0"],
+                "--hb-harmonics requires an integer between 1 and 10, found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) hb harmonics above 10: harmonics error",
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "11"],
+                "--hb-harmonics requires an integer between 1 and 10, found '11'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) hb harmonics non-integer: harmonics error",
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "1.5"],
+                "--hb-harmonics requires an integer between 1 and 10, found '1.5'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) hb harmonics unparseable: harmonics error",
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "abc"],
+                "--hb-harmonics requires an integer between 1 and 10, found 'abc'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) hb period missing its value (harmonics present)",
+                vec!["--hb-harmonics", "5", "--hb-period"],
+                "--hb-period requires a value",
+                "mutually exclusive",
+            ),
+            (
+                "(g) hb harmonics missing its value (period valid)",
+                vec!["--hb-period", "1e-3", "--hb-harmonics"],
+                "--hb-harmonics requires a value",
+                "mutually exclusive",
+            ),
+            (
+                "(g) PSS/HB mutual beats an hb missing value (peeked)",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--hb-period",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        }
+
+        // Spot-check another arm through the shared parser: an
+        // unpaired hb pair on montecarlo names that arm.
+        let mut mc_args = experiment_montecarlo_args(
+            &path,
+            "rcsine",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        mc_args.extend(["--hb-period", "1e-3"]);
+        let (status, out, err) = run_capture(&mc_args);
+        assert_eq!(status, 1, "montecarlo spot-check");
+        assert!(out.is_empty(), "montecarlo spot-check: {out}");
+        assert!(
+            err.contains("experiment montecarlo --hb-period requires --hb-harmonics"),
+            "montecarlo spot-check: {err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_hb_runs_like_direct() {
+        let root = pss_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored period text (`1e-3`) and harmonics (`5`)
+        // are preserved by the canonical store and synthesized
+        // verbatim, so the saved run is the direct HB arm's twin
+        // (parsed values identical, hence byte-identical output
+        // including the descriptor hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-hb-spec.json",
+            r#"{"schematic":"rcsine","param":"rval","values":["1k","2k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":5,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-hb-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-hb-setup"))
+                .expect("stored setup text");
+        assert!(
+            stored_text.contains("\"hbPeriod\":1e-3"),
+            "stored text lost the exact period spelling: {stored_text}"
+        );
+        assert!(
+            stored_text.contains("\"hbHarmonics\":5"),
+            "stored text lost the exact harmonics spelling: {stored_text}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-hb-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rcsine", "rval", "1k,2k", "out");
+        direct_args.extend(["--hb-period", "0.001", "--hb-harmonics", "5", "--persist"]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rcsine-hb-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted hb manifest");
+        assert_eq!(stored.manifest().analysis, "hb");
+
+        // A direct OP run hashes the legacy descriptor; both HB runs
+        // hash the HB-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rcsine", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rcsine", "rval", &values, "out");
+        let hb_desc = extended_hb_descriptor(&legacy, &json_number(1e-3), "5");
+        assert_history_hashes(&root, &[hb_desc.clone(), hb_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on specs
+        // that never reach the store validator: a valid HB pair
+        // synthesizes both flags (exact stored texts) after the
+        // PSS-auto synthesis position and before `--persist`, on
+        // every kind; either PSS pair with either HB key, an
+        // unpaired HB key, and an out-of-range harmonics count are
+        // refused by name with the validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-hb-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        for (kind, text) in [
+            (
+                "corners",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":9e-4,"pssAutoTimeStep":5e-6,"persist":true}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"rcsine","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"hbPeriod":1e-3,"hbHarmonics":5,"persist":true}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"rcsine","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"hbPeriod":1e-3,"hbHarmonics":5,"spec":{"low":-0.2,"high":-0.04},"persist":true}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"rcsine","measure":"out","target":-0.08,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"hbPeriod":1e-3,"hbHarmonics":5,"persist":true}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"rcsine","measure":"out","parameters":["rval"],"hbPeriod":1e-3,"hbHarmonics":5,"persist":true}"#,
+            ),
+        ] {
+            if kind == "corners" {
+                // The corners row carries an autonomous pair only to
+                // pin that no HB flags appear; the HB rows below pin
+                // the HB synthesis itself.
+                let argv = experiment_setup_argv(&root, "corners-hb-setup", &argv_spec(kind, text))
+                    .expect("valid autonomous spec synthesizes");
+                assert!(
+                    !argv.iter().any(|arg| arg == "--hb-period"),
+                    "{kind}: {argv:?}"
+                );
+                continue;
+            }
+            let argv = experiment_setup_argv(&root, "corners-hb-setup", &argv_spec(kind, text))
+                .unwrap_or_else(|error| panic!("{kind} HB spec synthesizes: {error:?}"));
+            let hb_index = argv
+                .iter()
+                .position(|arg| arg == "--hb-period")
+                .unwrap_or_else(|| panic!("{kind} synthesized --hb-period: {argv:?}"));
+            assert_eq!(argv[hb_index + 1], "1e-3", "{kind}: {argv:?}");
+            assert_eq!(argv[hb_index + 2], "--hb-harmonics", "{kind}: {argv:?}");
+            assert_eq!(argv[hb_index + 3], "5", "{kind}: {argv:?}");
+            let persist_index = argv
+                .iter()
+                .position(|arg| arg == "--persist")
+                .unwrap_or_else(|| panic!("{kind} synthesized --persist: {argv:?}"));
+            assert!(hb_index < persist_index, "{kind}: {argv:?}");
+        }
+        // The valid corners HB spec (with persist) synthesizes the
+        // HB pair before `--persist` as well.
+        let argv = experiment_setup_argv(
+            &root,
+            "corners-hb-setup",
+            &argv_spec(
+                "corners",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":5,"persist":true}"#,
+            ),
+        )
+        .expect("valid HB corners spec synthesizes");
+        let hb_index = argv
+            .iter()
+            .position(|arg| arg == "--hb-period")
+            .expect("synthesized --hb-period");
+        assert_eq!(argv[hb_index + 1], "1e-3");
+        assert_eq!(argv[hb_index + 2], "--hb-harmonics");
+        assert_eq!(argv[hb_index + 3], "5");
+        let persist_index = argv
+            .iter()
+            .position(|arg| arg == "--persist")
+            .expect("synthesized --persist");
+        assert!(hb_index < persist_index, "{argv:?}");
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        for (label, text, needle) in [
+            (
+                "driven PSS + HB",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"hbPeriod":1e-3,"hbHarmonics":5}"#,
+                "'pssPeriod'/'hbPeriod' are mutually exclusive; pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be given together",
+            ),
+            (
+                "autonomous PSS + HB",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,"hbPeriod":1e-3,"hbHarmonics":5}"#,
+                "'pssAutoPeriod'/'hbPeriod' are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be given together",
+            ),
+            (
+                "unpaired hbPeriod",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3}"#,
+                "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be given together",
+            ),
+            (
+                "harmonics out of range",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":11}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+        ] {
+            let message = failure_text(
+                experiment_setup_argv(&root, "corners-hb-setup", &argv_spec("corners", text))
+                    .unwrap_err(),
+            );
+            assert!(message.contains(needle), "{label}: {message}");
+        }
+
+        // At the CLI surface the same bad specs are never silently
+        // dropped: either the store validator refuses the save
+        // (naming the key, storing nothing) or -- if the save
+        // somehow succeeds -- `experiment run` refuses at synthesis
+        // (naming the key) and prints nothing.
+        for (setup, file, text, needle) in [
+            (
+                "corners-hb-period-only",
+                "corners-hb-period-only.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3}"#,
+                "hbPeriod",
+            ),
+            (
+                "corners-hb-harmonics-only",
+                "corners-hb-harmonics-only.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbHarmonics":5}"#,
+                "hbHarmonics",
+            ),
+            (
+                "corners-hb-zero-harmonics",
+                "corners-hb-zero-harmonics.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":0}"#,
+                "hbHarmonics",
+            ),
+            (
+                "corners-hb-string-harmonics",
+                "corners-hb-string-harmonics.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":"5"}"#,
+                "hbHarmonics",
+            ),
+            (
+                "corners-hb-zero-period",
+                "corners-hb-zero-period.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","hbPeriod":0,"hbHarmonics":5}"#,
+                "hbPeriod",
+            ),
+            (
+                "corners-hb-with-driven",
+                "corners-hb-with-driven.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"hbPeriod":1e-3,"hbHarmonics":5}"#,
+                "mutually exclusive",
+            ),
+            (
+                "corners-hb-with-auto",
+                "corners-hb-with-auto.json",
+                r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,"hbPeriod":1e-3,"hbHarmonics":5}"#,
+                "mutually exclusive",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+                assert!(
+                    !experiment_setup_stored_file(&root, setup).exists(),
+                    "{setup} stored despite the refusal"
+                );
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
         let _ = std::fs::remove_dir_all(root);
     }
 
