@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use icstudio_pdk::{DisplayResources, Layer, Technology};
-use icstudio_project::{Layout, LefLayerType, LefLibrary};
+use icstudio_project::{Layout, LefLibrary};
 
 use crate::layout_scene::{FlightLine, LayoutScene, SceneGeometry};
 use crate::schematic_scene::{PIN_RADIUS, SchematicScene, SymbolShape};
@@ -98,16 +98,19 @@ pub fn layer_display_name(
         .unwrap_or_else(|| synthesized_display_name(layer, datatype))
 }
 
-/// Exact-pair LEF layer names of an attached technology, keyed by
-/// `(gds_layer, gds_datatype)`.
+/// Exact-pair LEF layer `(name, purpose)`s of an attached technology,
+/// keyed by `(gds_layer, gds_datatype)`.
 ///
-/// The numbering is the attached-technology convention shared with
-/// `LefLibrary::to_technology` and the LEF routing helpers in
-/// `icstudio_project`: MASTERSLICE layers are excluded before indexing,
-/// included index `i` (in LEF file order) denotes layer `i + 1` with
-/// datatype `i`, and ROUTING and CUT layers are both named (CUT layers
-/// count in the index). Values are the LEF layer names verbatim, with no
-/// purpose suffix added. A pair matches only on an exact
+/// Built canonically from [`LefLibrary::to_technology`]'s layers rather
+/// than by re-indexing the LEF file here: MASTERSLICE layers are already
+/// excluded by that conversion, included index `i` (in LEF file order)
+/// denotes layer `i + 1` with datatype `i`, and ROUTING and CUT layers
+/// are both present (CUT layers count in the index). Values are
+/// `(layer.name.clone(), layer.purpose.clone())` -- the LEF layer name
+/// verbatim plus the canonical purpose `to_technology` assigns it
+/// (`"drawing"` for routing, `"cut"` for cut) -- so the LSW can render
+/// the canonical `name:purpose` label (see
+/// [`layer_display_name_with_lef`]). A pair matches only on an exact
 /// `(layer, datatype)` match, so a layout pair from another numbering
 /// (for example a foreign `(68, 20)`) simply has no entry.
 ///
@@ -116,20 +119,18 @@ pub fn layer_display_name(
 /// denote. See the conversion documentation in `icstudio_project`'s
 /// LEF/DEF module for that caveat and the provenance condition under
 /// which the numbering is truthful; this map inherits it unchanged.
-pub fn lef_layer_names_exact_pairs(library: &LefLibrary) -> BTreeMap<(u16, u16), String> {
-    let mut names = BTreeMap::new();
-    let mut index = 0usize;
-    for layer in &library.layers {
-        if layer.layer_type == LefLayerType::Masterslice {
-            continue;
-        }
-        if let (Ok(gds_layer), Ok(gds_datatype)) = (u16::try_from(index + 1), u16::try_from(index))
-        {
-            names.insert((gds_layer, gds_datatype), layer.name.clone());
-        }
-        index += 1;
-    }
-    names
+pub fn lef_layer_names_exact_pairs(library: &LefLibrary) -> BTreeMap<(u16, u16), (String, String)> {
+    library
+        .to_technology("")
+        .layers
+        .iter()
+        .map(|layer| {
+            (
+                (layer.gds_layer, layer.gds_datatype),
+                (layer.name.clone(), layer.purpose.clone()),
+            )
+        })
+        .collect()
 }
 
 /// LSW display name of a layer/datatype pair under the decided precedence:
@@ -139,20 +140,26 @@ pub fn lef_layer_names_exact_pairs(library: &LefLibrary) -> BTreeMap<(u16, u16),
 /// [`synthesized_display_name`].
 ///
 /// Display resources still own the name (including its purpose suffix)
-/// and the colour where they map a pair; LEF supplies bare layer names
-/// only, with no purpose suffix added and no colour effect. An empty
-/// `lef_names` (nothing attached, or the cached names could not be
-/// refreshed) reproduces [`layer_display_name`] exactly.
+/// and the colour where they map a pair; LEF supplies the canonical
+/// `name:purpose` label for the exact pair (the purpose from
+/// [`LefLibrary::to_technology`], e.g. `metal1:drawing`, `via1:cut`),
+/// with no colour effect. An empty `lef_names` (nothing attached, or
+/// the cached names could not be refreshed) reproduces
+/// [`layer_display_name`] exactly.
 pub fn layer_display_name_with_lef(
     resources: Option<&DisplayResources>,
-    lef_names: &BTreeMap<(u16, u16), String>,
+    lef_names: &BTreeMap<(u16, u16), (String, String)>,
     layer: u16,
     datatype: u16,
 ) -> String {
     resources
         .and_then(|resources| resources.get(i32::from(layer), i32::from(datatype)))
         .map(|display| display.name.clone())
-        .or_else(|| lef_names.get(&(layer, datatype)).cloned())
+        .or_else(|| {
+            lef_names
+                .get(&(layer, datatype))
+                .map(|(name, purpose)| format!("{name}:{purpose}"))
+        })
         .unwrap_or_else(|| synthesized_display_name(layer, datatype))
 }
 
@@ -996,11 +1003,12 @@ mod tests {
 
         // Included order: metal1 (1, 0), via1 CUT (2, 1), metal2 (3, 2);
         // the interleaved MASTERSLICE layer is excluded before indexing,
-        // so it consumes no pair.
-        let expected: BTreeMap<(u16, u16), String> = [
-            ((1, 0), "metal1".to_string()),
-            ((2, 1), "via1".to_string()),
-            ((3, 2), "metal2".to_string()),
+        // so it consumes no pair. Values carry the canonical
+        // `to_technology` purposes: routing `drawing`, cut `cut`.
+        let expected: BTreeMap<(u16, u16), (String, String)> = [
+            ((1, 0), ("metal1".to_string(), "drawing".to_string())),
+            ((2, 1), ("via1".to_string(), "cut".to_string())),
+            ((3, 2), ("metal2".to_string(), "drawing".to_string())),
         ]
         .into_iter()
         .collect();
@@ -1015,10 +1023,10 @@ mod tests {
              layer\t1\t0\tcustom:drawing\t255\t0\t128\tsolid\tfalse\t0\n",
         )
         .expect("fixture display resources");
-        let lef_names: BTreeMap<(u16, u16), String> = [
-            ((1, 0), "metal1".to_string()),
-            ((2, 1), "via1".to_string()),
-            ((3, 2), "metal2".to_string()),
+        let lef_names: BTreeMap<(u16, u16), (String, String)> = [
+            ((1, 0), ("metal1".to_string(), "drawing".to_string())),
+            ((2, 1), ("via1".to_string(), "cut".to_string())),
+            ((3, 2), ("metal2".to_string(), "drawing".to_string())),
         ]
         .into_iter()
         .collect();
@@ -1028,18 +1036,19 @@ mod tests {
             layer_display_name_with_lef(Some(&resources), &lef_names, 1, 0),
             "custom:drawing"
         );
-        // LEF exact pairs where display resources do not map (CUT included).
+        // LEF exact pairs render `name:purpose` where display resources
+        // do not map (CUT included, with its `cut` purpose).
         assert_eq!(
             layer_display_name_with_lef(Some(&resources), &lef_names, 2, 1),
-            "via1"
+            "via1:cut"
         );
         assert_eq!(
             layer_display_name_with_lef(Some(&resources), &lef_names, 3, 2),
-            "metal2"
+            "metal2:drawing"
         );
         assert_eq!(
             layer_display_name_with_lef(None, &lef_names, 1, 0),
-            "metal1"
+            "metal1:drawing"
         );
         // Foreign and wrong-datatype pairs keep synthesized names.
         assert_eq!(

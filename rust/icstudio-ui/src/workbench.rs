@@ -15,7 +15,7 @@ use crate::markers::{
 };
 use gpui_kit::base::{A11yDisabledExt, Disableable};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -9119,11 +9119,12 @@ pub struct Workbench {
     /// named error that routes/runs nothing rather than a silent
     /// fallback to another rung), and the LSW row labels, which
     /// read the cached
-    /// exact-pair LEF names in `attached_lef_layer_names` (names only,
-    /// refreshed at attach toggles, restore, and layout open -- never
-    /// opened per render). No other DRC or simulation/engine consumer
-    /// reads this record, and display resources still own colours and
-    /// purpose suffixes where they map a pair. Seeded on workspace
+    /// exact-pair LEF names in `attached_lef_layer_names` (canonical
+    /// `name:purpose` labels, refreshed at attach toggles, restore, and
+    /// layout open -- never opened per render). No other DRC or
+    /// simulation/engine consumer reads this record, and display
+    /// resources still own colours and their own purpose suffixes where
+    /// they map a pair. Seeded on workspace
     /// restore; cleared only by attaching toggling the same shown
     /// technology off (see [`Workbench::attach_technology`]) or by
     /// attaching a different shown technology in its place -- a name
@@ -9166,10 +9167,10 @@ pub struct Workbench {
     /// convention (MASTERSLICE excluded, CUT counted; see
     /// [`lef_layer_names_exact_pairs`]).
     ///
-    /// Names only: values are bare LEF layer names, consumed solely as
-    /// the middle LSW label tier (display-resources name, else this
-    /// LEF name, else synthesized; see
-    /// [`layer_display_name_with_lef`]). Refreshed only at
+    /// Values are `(name, purpose)` pairs canonical from
+    /// `LefLibrary::to_technology`, consumed solely as the middle LSW
+    /// label tier (display-resources name, else this LEF `name:purpose`,
+    /// else synthesized; see [`layer_display_name_with_lef`]). Refreshed only at
     /// attach-toggle points (workspace and per-layout), layout
     /// open/install, and session-restore points
     /// ([`Workbench::refresh_attached_lef_layer_names`]), never per
@@ -9184,7 +9185,7 @@ pub struct Workbench {
     /// re-resolves and re-opens the effective library per action and
     /// errors by name. The label is cosmetic, so that bound is
     /// documented rather than revalidated per frame.
-    attached_lef_layer_names: BTreeMap<(u16, u16), String>,
+    attached_lef_layer_names: BTreeMap<(u16, u16), (String, String)>,
     /// Last successful attach/detach confirmation, rendered in the
     /// `technology-attach-confirmation` label; cleared by the next
     /// stored-technology failure or by an
@@ -9367,9 +9368,9 @@ struct LayoutCanvas {
     /// -- the chip is disabled for LVS/PEX, selecting one of them
     /// clears this flag, and toggling it under LVS/PEX is a no-op, so
     /// it can never be silently applied to those engines; see
-    /// [`Workbench::run_signoff_with_rules_path`]). Default off: an
-    /// explicit deck file path is the only rules source unless the
-    /// user opts in, exactly as CLI/MCP.
+    /// [`Workbench::run_signoff_with_rules_path`]). Default off: one
+    /// deck file path or one inline deck text is a rules source
+    /// unless the user opts in, exactly as CLI/MCP for the file arm.
     signoff_from_attached: bool,
     /// Whether the next signoff run also persists its full report
     /// under `<root>/.icstudio/<engine>/<runId>/report.json` (CLI
@@ -9502,10 +9503,23 @@ struct LayoutForm {
     /// Signoff rules deck FILE path (`inspector-signoff-rules-input`):
     /// the text mirrors CLI `--rules FILE` for every engine (absolute,
     /// or relative to the project root). Prefilled blank: a blank field
-    /// is absent, so DRC then requires the from-attached toggle and
-    /// LVS/PEX fail with their named `--rules` error. Read (never
-    /// written) by every Signoff run; session-only form state.
+    /// is absent, so DRC then requires inline deck text or the
+    /// from-attached toggle and LVS/PEX fail with their named
+    /// `--rules` error. Read (never written) by every Signoff run;
+    /// session-only form state (never workspace-persisted, like the
+    /// routing/signoff fields beside it).
     signoff_rules: Entity<InputState>,
+    /// Signoff INLINE deck text (`inspector-signoff-deck-text-input`):
+    /// a multi-line [`TextareaState`] holding a whole deck verbatim,
+    /// the third rules source beside the deck file path above and the
+    /// DRC-only from-attached toggle (exactly one of the three per
+    /// run). Prefilled blank: trimmed-empty counts absent, so a blank
+    /// field reproduces the legacy deck-file/from-attached behaviour
+    /// byte-identically. Session-only form state, never persisted in
+    /// the workspace file -- mirroring the rules path field; a
+    /// non-blank value is used verbatim (not trimmed) as the deck text,
+    /// so it hashes/compiles exactly like the same bytes in a file.
+    signoff_deck_text: Entity<TextareaState>,
 }
 
 /// Symbol canvas state: the laid-out scene, selection, and editing session.
@@ -13966,6 +13980,14 @@ impl Workbench {
                 // Blank on purpose (see the field docs): absent is a
                 // distinct state from any typed path.
                 signoff_rules: cx.new(|cx| InputState::new(window, cx)),
+                // Blank, 3 rows, multi-line (see the field docs): decks
+                // are multi-line text, so this is a Textarea, not the
+                // single-line rules-path Input above.
+                signoff_deck_text: cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(3)
+                        .placeholder("inline deck text")
+                }),
             });
         }
     }
@@ -16281,17 +16303,34 @@ impl Workbench {
         }
     }
 
-    /// Runs the Signoff section's selected engine from its rules field
-    /// (`inspector-signoff-rules-input`, a deck FILE path). The GUI
-    /// click entry point: reads the field text and delegates to
-    /// [`Workbench::run_signoff_with_rules_path`], which owns every
-    /// error/readout rule.
+    /// Runs the Signoff section's selected engine from its rules fields
+    /// (`inspector-signoff-rules-input`, a deck FILE path, and
+    /// `inspector-signoff-deck-text-input`, the inline deck text). The
+    /// GUI click entry point: reads both field texts and delegates to
+    /// [`Workbench::run_signoff_with_rules_path_and_deck_text`], which
+    /// owns every error/readout rule.
     fn run_signoff(&mut self, cx: &mut Context<Self>) {
-        let rules_path = self
+        let (rules_path, deck_text) = self
             .layout_form()
-            .map(|form| form.signoff_rules.read(cx).value().to_string())
+            .map(|form| {
+                (
+                    form.signoff_rules.read(cx).value().to_string(),
+                    form.signoff_deck_text.read(cx).value().to_string(),
+                )
+            })
             .unwrap_or_default();
-        self.run_signoff_with_rules_path(&rules_path);
+        self.run_signoff_with_rules_path_and_deck_text(&rules_path, &deck_text);
+    }
+
+    /// Legacy deck-file entry point: exactly
+    /// [`Workbench::run_signoff_with_rules_path_and_deck_text`] with an empty inline
+    /// deck text, so a blank inline field (the default) reproduces the
+    /// historical file/from-attached behaviour byte-identically,
+    /// including every legacy error wording. Kept for direct callers
+    /// (and tests) that hold only a rules path.
+    #[allow(dead_code)]
+    fn run_signoff_with_rules_path(&mut self, rules_path: &str) {
+        self.run_signoff_with_rules_path_and_deck_text(rules_path, "");
     }
 
     /// Runs the Signoff section's selected engine on the currently
@@ -16304,7 +16343,8 @@ impl Workbench {
     /// summary-report, so all three are implemented with no stub:
     ///
     /// - **DRC**: the open layout only. Rules are exactly one of the
-    ///   deck FILE path in the rules field (CLI `--rules FILE`) or the
+    ///   deck FILE path in the rules field (CLI `--rules FILE`), the
+    ///   inline deck text field (used verbatim, GUI-only), or the
     ///   from-attached toggle (`--rules-from-attached`): the EFFECTIVE
     ///   attached technology's [`LefLibrary::drc_deck_text`] over
     ///   [`icstudio_project::layout_dbu_per_micron`] of the open layout,
@@ -16322,13 +16362,15 @@ impl Workbench {
     /// - **LVS**: the open layout plus the open schematic (session or
     ///   ephemeral, via [`Workbench::schematic_source`]), converted
     ///   through the same `schematic_library` + netlister path CLI/MCP
-    ///   use. Rules are a deck FILE path only: the from-attached toggle
-    ///   is disabled for LVS/PEX (selecting either engine clears it and
-    ///   toggling it there is a no-op) because there is no honest
-    ///   generation source for their extraction roles.
-    /// - **PEX**: the open layout. Rules are a deck FILE path only
-    ///   (same DRC-only bound as LVS). The open schematic is used only
-    ///   when Persist is on, to write the back-annotated SPICE beside
+    ///   use. Rules are a deck FILE path or inline deck text only: the
+    ///   from-attached toggle is disabled for LVS/PEX (selecting either
+    ///   engine clears it and toggling it there is a no-op) because
+    ///   there is no honest generation source for their extraction
+    ///   roles.
+    /// - **PEX**: the open layout. Rules are a deck FILE path or inline
+    ///   deck text only (same DRC-only bound as LVS). The open schematic
+    ///   is used only when Persist is on, to write the back-annotated
+    ///   SPICE beside
     ///   the report exactly as CLI/MCP do when a schematic is given;
     ///   with no schematic open (or Persist off) only the extraction
     ///   runs, matching CLI `pex run` without `--schematic`.
@@ -16338,8 +16380,12 @@ impl Workbench {
     /// Every failure lands in `last_error` (the inspector error slot)
     /// naming its cause, keeps the previous [`SignoffReadout`]
     /// byte-identically, and persists nothing: exactly-one-of
-    /// violations (both sources, or neither for DRC; a set from-attached
-    /// flag under LVS/PEX hand-set state is the same named bound),
+    /// violations (more than one of deck file / inline deck text /
+    /// from-attached -- `signoff run requires exactly one of --rules,
+    /// inline deck text, or --rules-from-attached` -- or neither for
+    /// DRC, which keeps the legacy `drc run requires --rules`; a sole
+    /// set from-attached flag under LVS/PEX hand-set state keeps its
+    /// legacy DRC-only bound),
     /// no-effective-attachment / broken-effective-attachment for the
     /// generated deck (a corrupt sidecar carries the layout store's
     /// wording verbatim under the `for signoff` prefix; a deleted
@@ -16347,11 +16393,15 @@ impl Workbench {
     /// `unknown technology '<name>'` -- neither falls back to the other
     /// rung), an unreadable deck file (`cannot read rules
     /// '<path>': ...`, as CLI), a deck that fails to compile (`invalid
-    /// rules '<path>': ...` for a file, `invalid generated rules: ...`
-    /// for the generated deck, as CLI), and any engine/conversion
-    /// error verbatim. A relative deck path resolves under the project
-    /// root when it exists there, else as given (the GUI has no
-    /// separate invoke root like the CLI's `--project-root`).
+    /// rules '<path>': ...` for a file, `invalid inline rules: ...`
+    /// for inline deck text, `invalid generated rules: ...` for the
+    /// generated deck, as CLI), and any engine/conversion
+    /// error verbatim. Inline deck text counts absent when
+    /// trimmed-empty (so every legacy wording above is byte-identical
+    /// with a blank inline field); non-blank inline text is used
+    /// verbatim, never trimmed. A relative deck path resolves under
+    /// the project root when it exists there, else as given (the GUI
+    /// has no separate invoke root like the CLI's `--project-root`).
     ///
     /// # Persist compatibility
     ///
@@ -16372,9 +16422,12 @@ impl Workbench {
     /// commits a revision before the session state changes); schematic
     /// bytes are the canonical serialization of the open schematic,
     /// exactly the bytes CLI/MCP derive from the stored schematic for
-    /// LVS, and for PEX only on the persisted-annotation path. All
-    /// engine/annotation computation finishes before any file is
-    /// created, so a failed run writes nothing.
+    /// LVS, and for PEX only on the persisted-annotation path. Inline
+    /// deck text hashes verbatim exactly like file content, so the
+    /// same deck bytes typed inline persist under the same run id as
+    /// the same bytes in a file. All engine/annotation computation
+    /// finishes before any file is created, so a failed run writes
+    /// nothing.
     /// The CLI signoff argv honestly constructible at the Signoff
     /// handler (console phase 2), from state the handler itself
     /// reads: the tool chip, the open layout session's root and
@@ -16390,12 +16443,14 @@ impl Workbench {
     /// --rules FILE [--schematic NAME] [--persist]`.
     ///
     /// Bounds, each yielding no argv rather than a guessed one:
-    /// no layout session (or an empty layout name); a rules-source
-    /// combination `execute_signoff` itself refuses (both or
-    /// neither source for DRC, a blank deck or the from-attached
-    /// flag for LVS/PEX) -- the check here reads only the same
-    /// trimmed text and toggle state the runner checks, it does
-    /// not re-read or re-compile any deck; LVS with no
+    /// no layout session (or an empty layout name); inline deck text
+    /// present (the CLI has no inline-deck flag, so no argv can
+    /// honestly replay it); a rules-source combination
+    /// `execute_signoff` itself refuses (more than one or neither
+    /// source for DRC, a blank deck or the from-attached flag for
+    /// LVS/PEX) -- the check here reads only the same trimmed text
+    /// and toggle state the runner checks, it does not re-read or
+    /// re-compile any deck; LVS with no
     /// store-backed schematic session (the CLI reads the STORED
     /// schematic, so an ephemeral GUI copy would replay different
     /// bytes); PEX under persist with an ephemeral schematic open
@@ -16407,10 +16462,21 @@ impl Workbench {
     /// panel copy states). A failed run's entry still carries
     /// this argv when built: replaying it through the CLI fails
     /// the same way, which is the honest record of the attempt.
-    fn signoff_replay_argv(&self, tool: SignoffTool, rules_path: &str) -> Option<Vec<String>> {
+    fn signoff_replay_argv(
+        &self,
+        tool: SignoffTool,
+        rules_path: &str,
+        deck_text: &str,
+    ) -> Option<Vec<String>> {
         let canvas = self.layout.as_ref()?;
         let session = canvas.session.as_ref()?;
         if session.name.is_empty() {
+            return None;
+        }
+        // Inline deck text has no CLI flag, so no argv can honestly
+        // replay it; trimmed-empty inline text counts absent, exactly
+        // as in `execute_signoff`.
+        if !deck_text.trim().is_empty() {
             return None;
         }
         let rules = rules_path.trim();
@@ -16481,7 +16547,7 @@ impl Workbench {
         Some(argv)
     }
 
-    fn run_signoff_with_rules_path(&mut self, rules_path: &str) {
+    fn run_signoff_with_rules_path_and_deck_text(&mut self, rules_path: &str, deck_text: &str) {
         // Session-log params/kind captured before the run (the
         // engine and layout name are read from the open canvas the
         // run itself uses): both exits below record exactly one
@@ -16497,25 +16563,34 @@ impl Workbench {
             .and_then(|canvas| canvas.session.as_ref())
             .map(|session| session.name.clone())
             .unwrap_or_default();
-        let console_params = console_params_json(&[
+        // The inline deck text is recorded verbatim only when it is a
+        // present source (trimmed-non-empty), so a blank inline field
+        // keeps the historical params byte-identically. It yields no
+        // replay argv (see `signoff_replay_argv`), so it can never be
+        // mistaken for a CLI `--rules` file.
+        let mut console_params_list: Vec<(&str, &str)> = vec![
             ("tool", console_tool.cli_name()),
             ("layout", &console_layout),
             ("rules", rules_path),
-        ]);
+        ];
+        if !deck_text.trim().is_empty() {
+            console_params_list.push(("deck_text", deck_text));
+        }
+        let console_params = console_params_json(&console_params_list);
         // Console phase 2: the honestly-replayable CLI argv from
         // the state read at this handler (tool, layout session,
         // rules source as typed/trimmed or the from-attached
         // toggle, persist chip -- see `signoff_replay_argv` for
         // the exact bound). Built before the run so both exits
         // below record the same argv; `None` (no layout session,
-        // an invalid rules-source combination, or a schematic
-        // replay would need an ephemeral copy) records the plain
-        // phase-1 params.
-        let console_params = match self.signoff_replay_argv(console_tool, rules_path) {
+        // inline deck text present, an invalid rules-source
+        // combination, or a schematic replay would need an ephemeral
+        // copy) records the plain phase-1 params.
+        let console_params = match self.signoff_replay_argv(console_tool, rules_path, deck_text) {
             Some(argv) => console_params_with_argv(&console_params, &argv),
             None => console_params,
         };
-        match self.execute_signoff(rules_path) {
+        match self.execute_signoff(rules_path, deck_text) {
             Ok(readout) => {
                 let console_kind = format!("signoff.{}", readout.tool.cli_name());
                 let console_summary = readout.summary.clone();
@@ -16544,12 +16619,18 @@ impl Workbench {
         }
     }
 
-    /// The [`Workbench::run_signoff_with_rules_path`] body: resolves the
-    /// rules source, compiles, runs the selected engine on the open
-    /// designs, optionally persists, and returns the readout. Pure with
-    /// respect to workbench state (reads only), so a failure cannot
-    /// disturb the kept readout.
-    fn execute_signoff(&self, rules_path: &str) -> Result<SignoffReadout, String> {
+    /// The [`Workbench::run_signoff_with_rules_path_and_deck_text`]
+    /// body: resolves the rules source (deck file path, inline deck
+    /// text, or -- DRC only -- the from-attached generated deck),
+    /// compiles, runs the selected engine on the open designs,
+    /// optionally persists, and returns the readout. Pure with respect
+    /// to workbench state (reads only), so a failure cannot disturb
+    /// the kept readout.
+    fn execute_signoff(
+        &self,
+        rules_path: &str,
+        inline_deck_text: &str,
+    ) -> Result<SignoffReadout, String> {
         let canvas = self
             .layout
             .as_ref()
@@ -16566,28 +16647,44 @@ impl Workbench {
         let persist = canvas.signoff_persist;
 
         // Exactly one rules source, checked before any deck read or
-        // store access -- the CLI/MCP order and wordings.
+        // store access -- the CLI/MCP order and wordings, extended
+        // with the GUI-only inline deck text as the third source.
+        // Inline text counts absent when trimmed-empty, and a
+        // non-blank value is used verbatim below, so with a blank
+        // inline field every legacy wording here is byte-identical.
+        // More than one source names all three in the exactly-one-of
+        // error; neither source keeps each engine's legacy
+        // requires-`--rules` wording, and a sole from-attached flag
+        // under LVS/PEX keeps its legacy DRC-only bound.
         let rules_given = rules_path.trim();
         let rules_present = !rules_given.is_empty();
+        let inline_present = !inline_deck_text.trim().is_empty();
+        let source_count =
+            usize::from(rules_present) + usize::from(inline_present) + usize::from(from_attached);
         match tool {
             SignoffTool::Drc => {
-                if rules_present && from_attached {
-                    return Err("signoff run requires exactly one of --rules or \
-                         --rules-from-attached"
+                if source_count > 1 {
+                    return Err("signoff run requires exactly one of --rules, \
+                         inline deck text, or --rules-from-attached"
                         .to_string());
                 }
-                if !rules_present && !from_attached {
+                if source_count == 0 {
                     return Err("drc run requires --rules".to_string());
                 }
             }
             SignoffTool::Lvs | SignoffTool::Pex => {
+                if source_count > 1 {
+                    return Err("signoff run requires exactly one of --rules, \
+                         inline deck text, or --rules-from-attached"
+                        .to_string());
+                }
                 if from_attached {
                     return Err(format!(
                         "{} run requires --rules (from-attached generation is DRC-only)",
                         tool.cli_name()
                     ));
                 }
-                if !rules_present {
+                if !rules_present && !inline_present {
                     return Err(format!("{} run requires --rules", tool.cli_name()));
                 }
             }
@@ -16618,11 +16715,16 @@ impl Workbench {
                 None
             };
 
-        // The deck text: the typed file verbatim, or the generated
-        // DRC-only deck. Exactly-one above leaves only the generated
-        // arm for a blank rules field (DRC with the toggle set).
+        // The deck text: the typed file verbatim, the inline field
+        // verbatim, or the generated DRC-only deck. Exactly-one above
+        // leaves only the generated arm for a blank rules field and
+        // blank inline text (DRC with the toggle set). Inline bytes
+        // flow untouched into compile/run/persist/run-id below, so the
+        // same bytes persist under the same run id as in a file.
         let deck_text: String = if rules_present {
             read_signoff_rules_file(&root, rules_given)?
+        } else if inline_present {
+            inline_deck_text.to_string()
         } else {
             let library = self
                 .attached_lef_library()
@@ -16636,10 +16738,13 @@ impl Workbench {
                 .drc_deck_text(dbu_per_micron)
                 .map_err(|error| error.to_string())?
         };
-        // Compile errors name the source exactly as CLI does.
+        // Compile errors name the source exactly as CLI does (the
+        // inline arm is the GUI-only analogue).
         let compile_error = |message: String| -> String {
             if rules_present {
                 format!("invalid rules '{rules_given}': {message}")
+            } else if inline_present {
+                format!("invalid inline rules: {message}")
             } else {
                 format!("invalid generated rules: {message}")
             }
@@ -26130,8 +26235,9 @@ impl Workbench {
     /// [`Workbench::route_selected_net`]), and the LSW row labels,
     /// which use the EFFECTIVE technology's LEF names cached at this
     /// toggle, at layout open, and at restore as the middle tier
-    /// below display-resources names -- names only, exact-pair, no
-    /// colour or purpose effect (see `attached_lef_layer_names`).
+    /// below display-resources names -- canonical `name:purpose`
+    /// labels, exact-pair, no colour effect (see
+    /// `attached_lef_layer_names`).
     /// While the open layout has a sidecar, toggling this record
     /// therefore does not change the effective routing/signoff/LSW
     /// technology (the toggle still records and persists here, and
@@ -29067,9 +29173,10 @@ struct HierarchyPanels<'a> {
     experiment_controls: StoredExperimentControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
-    /// Cached attached-LEF exact-pair layer names: the LSW's middle
-    /// name tier below display resources (names only, no colours).
-    attached_lef_layer_names: &'a BTreeMap<(u16, u16), String>,
+    /// Cached attached-LEF exact-pair layer `(name, purpose)`s: the
+    /// LSW's middle name tier below display resources (`name:purpose`
+    /// labels, no colours).
+    attached_lef_layer_names: &'a BTreeMap<(u16, u16), (String, String)>,
     /// Last display-resources load or restore error, shown in the LSW.
     display_error: Option<&'a str>,
     /// Net most recently probed; enables the layout panel's Route net button.
@@ -30531,7 +30638,7 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// [`Workbench::route_selected_net`]), and the LSW row labels, which
 /// use the effective technology's exact-pair LEF names cached at
 /// attach toggles, layout open, and restore as the middle tier under
-/// display-resources names (names only; see
+/// display-resources names (canonical `name:purpose` labels; see
 /// `attached_lef_layer_names`). Neither record is a per-library/
 /// per-cell attachment (that remains #29) or enters the project
 /// model beyond the sidecar file; canvas colours are unchanged.
@@ -35920,7 +36027,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
 fn layout_tree(
     canvas: &LayoutCanvas,
     display_resources: Option<&DisplayResources>,
-    attached_lef_layer_names: &BTreeMap<(u16, u16), String>,
+    attached_lef_layer_names: &BTreeMap<(u16, u16), (String, String)>,
     display_error: Option<&str>,
     probed_net: Option<&str>,
     schematic: Option<&SchematicCanvas>,
@@ -36175,8 +36282,9 @@ fn layout_tree(
                 )
                 .child(
                     // Display-file name for a matching pair, else the
-                    // cached attached-LEF name for an exact pair, else
-                    // the synthesized name, so a row always shows a name.
+                    // cached attached-LEF `name:purpose` for an exact
+                    // pair, else the synthesized name, so a row always
+                    // shows a name.
                     // Colours stay on the display/token resolution above.
                     Label::new(layer_display_name_with_lef(
                         display_resources,
@@ -44798,8 +44906,15 @@ fn layout_instance_op_status(canvas: &LayoutCanvas) -> (bool, String) {
 }
 
 /// Signoff controls for the opened layout: engine chips, the rules
-/// source (deck FILE path field plus the DRC-only from-attached
-/// toggle), the Persist toggle, the Run button, and the last readout.
+/// sources (deck FILE path field, the inline deck-text multi-line
+/// field, plus the DRC-only from-attached toggle -- exactly one of
+/// the three per run, named in the hint row), the Persist toggle,
+/// the Run button, and the last readout.
+///
+/// `#[inline(never)]` per the frame-size discipline: this panel's
+/// construction (like the other inspector section helpers outside
+/// `inspector`) keeps its locals out of the inspector/render call
+/// chain's frames.
 ///
 /// Placement rationale (measured at the 288 px inspector): the three
 /// short tool chips fit one row beside nothing, but the toggle row,
@@ -44812,6 +44927,7 @@ fn layout_instance_op_status(canvas: &LayoutCanvas) -> (bool, String) {
 /// unchanged. The section renders only for a store-backed layout
 /// session (the form fields live there); with no layout open there is
 /// nothing to run on and the runner's named error covers direct calls.
+#[inline(never)]
 fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let mut section = div().flex().flex_col().gap(gpui_kit::px(space.xs));
     let Some(session) = canvas.session.as_ref() else {
@@ -44857,12 +44973,17 @@ fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
     ));
     section = section.child(toggle_row);
 
-    if tool != SignoffTool::Drc {
-        section = section.child(info_row(
-            "inspector-signoff-rules-hint",
-            "rules: deck file only (from-attached is DRC-only)",
-        ));
-    }
+    // The three rules sources, named in panel copy on every engine:
+    // deck file, inline deck text, and from-attached (DRC only).
+    section = section.child(info_row(
+        "inspector-signoff-rules-hint",
+        if tool == SignoffTool::Drc {
+            "rules: exactly one of deck file, inline deck text, or from-attached"
+        } else {
+            "rules: exactly one of deck file or inline deck text \
+             (from-attached is DRC-only)"
+        },
+    ));
     if let Some(form) = session.form.as_ref() {
         section = section.child(
             div().h(gpui_kit::px(metrics.field_height)).child(
@@ -44870,6 +44991,24 @@ fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
                     .id("inspector-signoff-rules-input")
                     .aria_label("Signoff rules deck file"),
             ),
+        );
+        // Inline deck text: a multi-line Textarea (decks are
+        // multi-line tab-separated text). Textarea carries no `.id()`
+        // of its own, so the identifying wrapper div takes the stable
+        // element id (with `.test_support()`, the repo convention for
+        // findable plain-div ids) and wraps the field at the same
+        // height; clicking its centre lands on the textarea and
+        // focuses it.
+        section = section.child(
+            div()
+                .id("inspector-signoff-deck-text-input")
+                .h(gpui_kit::px(metrics.field_height * 3.0))
+                .child(
+                    Textarea::new(&form.signoff_deck_text)
+                        .aria_label("Signoff inline deck text")
+                        .h(gpui_kit::px(metrics.field_height * 3.0)),
+                )
+                .test_support(),
         );
     }
     section = section.child(
@@ -49845,6 +49984,17 @@ mod tests {
         window: &mut Window,
         cx: &mut gpui_kit::App,
         state: &Entity<InputState>,
+        text: &str,
+    ) {
+        state.update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
+    /// Replaces the inline signoff deck-text field's whole value
+    /// (typing only appends), byte-verbatim like a deck file's bytes.
+    fn set_deck_text_value(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        state: &Entity<TextareaState>,
         text: &str,
     ) {
         state.update(cx, |state, cx| state.set_value(text, window, cx));
@@ -78353,12 +78503,13 @@ END LIBRARY
     /// at 1000 DBU/um (0.07 um), in DBU.
     const ROUTE_LEF_METAL2_CLEARANCE_DBU: i64 = 70;
 
-    /// The exact-pair names [`ROUTE_LEF_OVERRIDES_B`] attaches under.
-    fn expected_route_lef_names_b() -> BTreeMap<(u16, u16), String> {
+    /// The exact-pair `(name, purpose)`s [`ROUTE_LEF_OVERRIDES_B`]
+    /// attaches under (routing `drawing`, CUT `cut`).
+    fn expected_route_lef_names_b() -> BTreeMap<(u16, u16), (String, String)> {
         [
-            ((1, 0), "mb1".to_string()),
-            ((2, 1), "vb1".to_string()),
-            ((3, 2), "mb2".to_string()),
+            ((1, 0), ("mb1".to_string(), "drawing".to_string())),
+            ((2, 1), ("vb1".to_string(), "cut".to_string())),
+            ((3, 2), ("mb2".to_string(), "drawing".to_string())),
         ]
         .into_iter()
         .collect()
@@ -86490,13 +86641,14 @@ END LIBRARY
         root
     }
 
-    /// The exact-pair names [`ROUTE_LEF_OVERRIDES`] attaches under:
-    /// `metal1` routing (1, 0), `via1` CUT (2, 1), `metal2` routing (3, 2).
-    fn expected_route_lef_names() -> BTreeMap<(u16, u16), String> {
+    /// The exact-pair `(name, purpose)`s [`ROUTE_LEF_OVERRIDES`]
+    /// attaches under: `metal1` routing (1, 0), `via1` CUT (2, 1),
+    /// `metal2` routing (3, 2) -- purposes `drawing`/`cut`/`drawing`.
+    fn expected_route_lef_names() -> BTreeMap<(u16, u16), (String, String)> {
         [
-            ((1, 0), "metal1".to_string()),
-            ((2, 1), "via1".to_string()),
-            ((3, 2), "metal2".to_string()),
+            ((1, 0), ("metal1".to_string(), "drawing".to_string())),
+            ((2, 1), ("via1".to_string(), "cut".to_string())),
+            ((3, 2), ("metal2".to_string(), "drawing".to_string())),
         ]
         .into_iter()
         .collect()
@@ -86512,8 +86664,8 @@ END LIBRARY
             workbench.attached_lef_layer_names,
             expected_route_lef_names()
         );
-        // Names only: with no display file the colours stay on the token
-        // cycle even where an LEF name now labels the row.
+        // Labels only: with no display file the colours stay on the token
+        // cycle even where an LEF `name:purpose` now labels the row.
         assert_eq!(
             layer_color_with_display(workbench.display_resources(), 1, 0),
             crate::draw_list::layer_color(1, 0)
@@ -86525,12 +86677,15 @@ END LIBRARY
             window.render_frame(cx);
             assert_eq!(
                 window.find("layout-layer-1-0-label").value(),
-                Some("metal1")
+                Some("metal1:drawing")
             );
-            assert_eq!(window.find("layout-layer-2-1-label").value(), Some("via1"));
+            assert_eq!(
+                window.find("layout-layer-2-1-label").value(),
+                Some("via1:cut")
+            );
             assert_eq!(
                 window.find("layout-layer-3-2-label").value(),
-                Some("metal2")
+                Some("metal2:drawing")
             );
             // The foreign pair has no exact LEF counterpart: synthesized.
             assert_eq!(
@@ -86580,12 +86735,15 @@ END LIBRARY
             window.render_frame(cx);
             assert_eq!(
                 window.find("layout-layer-1-0-label").value(),
-                Some("metal1")
+                Some("metal1:drawing")
             );
-            assert_eq!(window.find("layout-layer-2-1-label").value(), Some("via1"));
+            assert_eq!(
+                window.find("layout-layer-2-1-label").value(),
+                Some("via1:cut")
+            );
             assert_eq!(
                 window.find("layout-layer-3-2-label").value(),
-                Some("metal2")
+                Some("metal2:drawing")
             );
         })
         .unwrap();
@@ -86625,10 +86783,13 @@ END LIBRARY
                 window.find("layout-layer-1-0-label").value(),
                 Some("custom:drawing")
             );
-            assert_eq!(window.find("layout-layer-2-1-label").value(), Some("via1"));
+            assert_eq!(
+                window.find("layout-layer-2-1-label").value(),
+                Some("via1:cut")
+            );
             assert_eq!(
                 window.find("layout-layer-3-2-label").value(),
-                Some("metal2")
+                Some("metal2:drawing")
             );
             assert_eq!(
                 window.find("layout-layer-68-20-label").value(),
@@ -88449,13 +88610,15 @@ END LIBRARY
             assert!(error.contains("drc run requires --rules"), "{error}");
             assert!(window.try_find("inspector-signoff-readout").is_none());
 
-            // Both sources: the CLI exactly-one wording.
+            // Deck file + from-attached: the three-way exactly-one
+            // wording (inline deck text is blank here).
             type_into(window, cx, "inspector-signoff-rules-input", &deck);
             window.click("inspector-signoff-from-attached-toggle", cx);
             window.click("inspector-signoff-run-button", cx);
             let error = signoff_error(window);
             assert!(
-                error.contains("exactly one of --rules or --rules-from-attached"),
+                error
+                    .contains("exactly one of --rules, inline deck text, or --rules-from-attached"),
                 "{error}"
             );
             assert!(window.try_find("inspector-signoff-readout").is_none());
@@ -89075,6 +89238,337 @@ END LIBRARY
             assert_eq!(window.find("marker-count").value(), Some("1 of 1 markers"));
         })
         .unwrap();
+    }
+
+    /// Inline deck text DRC: the same deck bytes typed inline run with
+    /// the same analytic counts as the same bytes in a deck file, and
+    /// with Persist on they persist under the SAME run id (the inline
+    /// bytes hash verbatim like file content).
+    #[gpui_kit::test]
+    fn signoff_drc_inline_deck_text_matches_file_deck_and_run_id(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        let mut file_run_id = String::new();
+        let mut inline_run_id = String::new();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The DRC hint names all three rules sources.
+            assert_eq!(
+                window.find("inspector-signoff-rules-hint").value(),
+                Some("rules: exactly one of deck file, inline deck text, or from-attached")
+            );
+            let rules_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_rules
+                .clone();
+            let deck_text_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_deck_text
+                .clone();
+
+            // Deck-file run with Persist on: the analytic counts and
+            // the persisted run id for these deck bytes.
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-persist-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("1 violation"), "{readout}");
+            assert!(readout.contains("1 rule"), "{readout}");
+            assert!(readout.contains("1 shape"), "{readout}");
+            file_run_id = window
+                .find("inspector-signoff-persisted-run")
+                .value()
+                .expect("persisted row")
+                .to_string()
+                .trim_start_matches("persisted run: ")
+                .to_string();
+
+            // Inline run of the identical bytes (file path cleared):
+            // same counts, and the same persisted run id.
+            set_input_value(window, cx, &rules_state, "");
+            set_deck_text_value(window, cx, &deck_text_state, SIGNOFF_DRC_DECK);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("1 violation"), "{readout}");
+            assert!(readout.contains("1 rule"), "{readout}");
+            assert!(readout.contains("1 shape"), "{readout}");
+            inline_run_id = window
+                .find("inspector-signoff-persisted-run")
+                .value()
+                .expect("persisted row")
+                .to_string()
+                .trim_start_matches("persisted run: ")
+                .to_string();
+        })
+        .unwrap();
+        assert!(!file_run_id.is_empty(), "file-deck run persisted");
+        assert_eq!(inline_run_id, file_run_id);
+        assert!(
+            root.path()
+                .join(".icstudio/drc")
+                .join(&file_run_id)
+                .join("report.json")
+                .exists()
+        );
+    }
+
+    /// The inline field is a real multi-line field: clicking it and
+    /// typing a whole tab-separated multi-line deck (the wrapper div
+    /// carries the id; the textarea inside takes focus) lands the
+    /// verbatim text in the state and runs with the analytic counts.
+    #[gpui_kit::test]
+    fn signoff_drc_inline_deck_text_typed_into_multiline_field_runs(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, _deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-signoff-deck-text-input")
+                    .is_some()
+            );
+            type_into(
+                window,
+                cx,
+                "inspector-signoff-deck-text-input",
+                SIGNOFF_DRC_DECK,
+            );
+            let deck_text_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_deck_text
+                .clone();
+            assert_eq!(
+                deck_text_state.read(cx).value().to_string().as_str(),
+                SIGNOFF_DRC_DECK
+            );
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("1 violation"), "{readout}");
+            assert!(readout.contains("1 rule"), "{readout}");
+            assert!(readout.contains("1 shape"), "{readout}");
+            assert!(window.try_find("inspector-signoff-persisted-run").is_none());
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    /// Inline deck text conflicts: deck file + inline, and inline +
+    /// from-attached, are each the named three-way exactly-one-of
+    /// error persisting nothing; whitespace-only inline text counts
+    /// absent (the legacy neither-source wording byte-identically,
+    /// and a deck file beside it still runs); a bad inline deck names
+    /// the inline compile source and keeps the previous readout.
+    #[gpui_kit::test]
+    fn signoff_inline_deck_text_conflicts_and_whitespace_absence(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let rules_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_rules
+                .clone();
+            let deck_text_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_deck_text
+                .clone();
+            // Persist on from the start: every error below must
+            // persist nothing.
+            window.click("inspector-signoff-persist-toggle", cx);
+
+            // Deck file + inline deck text: exactly-one-of, no readout.
+            set_input_value(window, cx, &rules_state, &deck);
+            set_deck_text_value(window, cx, &deck_text_state, SIGNOFF_DRC_DECK);
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(
+                error
+                    .contains("exactly one of --rules, inline deck text, or --rules-from-attached"),
+                "{error}"
+            );
+            assert!(window.try_find("inspector-signoff-readout").is_none());
+
+            // Inline deck text + from-attached: the same named error.
+            set_input_value(window, cx, &rules_state, "");
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(
+                error
+                    .contains("exactly one of --rules, inline deck text, or --rules-from-attached"),
+                "{error}"
+            );
+            assert!(window.try_find("inspector-signoff-readout").is_none());
+            assert!(
+                !root.path().join(".icstudio/drc").exists(),
+                "conflicting runs persist nothing"
+            );
+
+            // Whitespace-only inline text counts absent: with the
+            // toggle back off and no deck file, the legacy
+            // neither-source wording (never the exactly-one wording).
+            window.click("inspector-signoff-from-attached-toggle", cx);
+            set_deck_text_value(window, cx, &deck_text_state, "  \n\t ");
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("drc run requires --rules"), "{error}");
+            assert!(!error.contains("exactly one"), "{error}");
+            assert!(window.try_find("inspector-signoff-readout").is_none());
+
+            // Whitespace-only inline text beside a deck file does
+            // not count as a second source: the file deck runs.
+            set_input_value(window, cx, &rules_state, &deck);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(kept.contains("1 violation"), "{kept}");
+
+            // A deck that fails to compile names the inline source
+            // (file and line), and keeps the previous readout.
+            set_input_value(window, cx, &rules_state, "");
+            set_deck_text_value(
+                window,
+                cx,
+                &deck_text_state,
+                "ICSTUDIO_DRC\t1\nbogus\tM1\t1\t0\n",
+            );
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("invalid inline rules"), "{error}");
+            assert!(error.contains("line 2"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-signoff-readout")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept)
+            );
+        })
+        .unwrap();
+    }
+
+    /// LVS accepts inline deck text exactly like a deck file (same
+    /// deck grammar): blank inline text keeps the legacy
+    /// requires-`--rules` wording, and the inline inverter deck
+    /// matches analytically (2/2 devices, 0 mismatches).
+    #[gpui_kit::test]
+    fn signoff_lvs_inline_deck_text_matches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Same analytic inverter fixture as
+        // `signoff_lvs_matches_inverter_on_open_layout_and_schematic`.
+        let shapes = vec![
+            rectangle(12, 0, 50, -20, 60, 330),
+            rectangle(13, 0, 0, 0, 120, 100),
+            rectangle(13, 0, 0, 200, 120, 300),
+            rectangle(11, 0, 10, 10, 20, 20),
+            rectangle(11, 0, 100, 10, 110, 20),
+            rectangle(11, 0, 10, 210, 20, 220),
+            rectangle(11, 0, 100, 210, 110, 220),
+            rectangle(11, 0, 50, 310, 60, 320),
+            rectangle(10, 0, 0, 0, 20, 220),
+            rectangle(10, 0, 95, 0, 115, 30),
+            rectangle(10, 0, 95, 200, 115, 230),
+            rectangle(10, 0, 45, 305, 65, 330),
+            rectangle(15, 0, 5, 150, 15, 160),
+            rectangle(17, 0, 100, 5, 110, 15),
+            rectangle(16, 0, 100, 205, 110, 215),
+            rectangle(14, 0, 50, 310, 60, 320),
+        ];
+        LayoutStore::save_at(
+            root.path(),
+            0,
+            &signoff_test_layout("inv_layout", 1e-9, shapes),
+        )
+        .expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "inv_layout")
+            .expect("open layout")
+            .with_schematic(signoff_inverter_schematic());
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("inspector-signoff-lvs", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-signoff-rules-hint").value(),
+                Some(
+                    "rules: exactly one of deck file or inline deck text \
+                     (from-attached is DRC-only)"
+                )
+            );
+            // No deck file and blank inline text: the legacy wording.
+            window.click("inspector-signoff-run-button", cx);
+            let error = signoff_error(window);
+            assert!(error.contains("lvs run requires --rules"), "{error}");
+            assert!(!error.contains("exactly one"), "{error}");
+
+            // The inline deck runs with the analytic counts.
+            let deck_text_state = content
+                .read(cx)
+                .layout_form()
+                .expect("layout form")
+                .signoff_deck_text
+                .clone();
+            set_deck_text_value(
+                window,
+                cx,
+                &deck_text_state,
+                "ICSTUDIO_LVS\t1\nconductor\tMETAL\t10\t0\ncontact\tVIA\t11\t0\n\
+                 gate\tPOLY\t12\t0\ndiff\tDIFF\t13\t0\nlabel\tin\t14\t0\n\
+                 label\tout\t15\t0\nlabel\tvdd\t16\t0\nlabel\tvss\t17\t0\n",
+            );
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = window
+                .find("inspector-signoff-readout")
+                .value()
+                .expect("readout")
+                .to_string();
+            assert!(readout.contains("matched=true"), "{readout}");
+            assert!(readout.contains("2/2"), "{readout}");
+            assert!(readout.contains("0 mismatch"), "{readout}");
+        })
+        .unwrap();
+        assert!(!root.path().join(".icstudio/lvs").exists());
     }
 
     #[gpui_kit::test]
