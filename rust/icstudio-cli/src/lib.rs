@@ -79,6 +79,8 @@ Commands:\n\
 \x20 layout export --path PATH --name NAME --output FILE --format oasis|gds|def\n\
 \x20 layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]\n\
 \x20 layout route --path PATH --name LAYOUT --schematic SCHEMATIC (--net NET | --all) [--width N] [--clearance N] [--via-cost N] [--ripup N] [--grid N] [--layer LAYER[/DATATYPE]]\n\
+\x20 layout attach-technology --path PATH --layout NAME --name TECH\n\
+\x20 layout detach-technology --path PATH --layout NAME\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results stats --path PATH --run ID\n\
@@ -6380,9 +6382,13 @@ const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 /// [`icstudio_project::TechnologyStore::open`] on the name from
 /// `attached_technology_name`, the same helper `technology attached`
 /// uses) > the `layout import --format def requires --lef` usage
-/// error. `oasis|gds` never consult the attachment (and still reject
-/// `--lef`). See the `layout import` arm for exactly what `to_layout`
-/// produces and what renaming the layout to `--name` changes.
+/// error. Only the attached-fallback branch records that technology
+/// as the imported layout's per-layout sidecar attachment after the
+/// layout is stored (see the `layout import` arm); an explicit
+/// `--lef` never does. `oasis|gds` never consult the attachment (and
+/// still reject `--lef`). See the `layout import` arm for exactly
+/// what `to_layout` produces and what renaming the layout to
+/// `--name` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {
     Oasis,
@@ -6758,6 +6764,22 @@ fn layout_command(
             // `unknown technology '<name>'` error (via the
             // `TechnologyStoreError` conversion) and nothing is read
             // or stored on any of these failure paths.
+            //
+            // Sidecar recording (attached fallback only): when this
+            // branch supplied the library, the imported layout
+            // records that technology as its per-layout sidecar
+            // attachment right after its successful `save_at` below,
+            // so later routing/DRC keep the provenance even if the
+            // workspace attachment is later detached. An explicit
+            // `--lef` import never sets a sidecar. The write cannot
+            // precede `save_at` (the store's create-only layout must
+            // exist first in spirit, and a failed save must record
+            // nothing), so a sidecar-write failure is reported after
+            // the commit as a named error noting the layout was
+            // imported but the attachment was not recorded -- honest
+            // partial state, recoverable with
+            // `layout attach-technology`. The success output is
+            // unchanged either way (no provenance member is added).
             let attached_library = match (layout_format, &lef) {
                 (LayoutFormat::Def, None) => match attached_technology_name(&path)? {
                     Some(attached_name) => {
@@ -6840,13 +6862,103 @@ fn layout_command(
             // A new layout is based on expected revision 0; the store
             // assigns revision 1 to the first save, as `layout create`.
             let revision = icstudio_project::LayoutStore::save_at(&path, 0, &layout)?;
+            // Attached-fallback provenance: record the fallback
+            // technology as this layout's sidecar attachment now
+            // that the layout is durably stored (see the discipline
+            // comment above for why this follows `save_at`, and why
+            // an explicit `--lef` import -- `attached_library` is
+            // `None` there -- never reaches this write). A failure
+            // here leaves the imported layout in place at
+            // `revision` (no revision bump from the sidecar write,
+            // and no summary printed) and is reported as a named
+            // error carrying the store error verbatim; recovery is
+            // re-attaching manually with `layout attach-technology`.
+            if let Some((attached_name, _library)) = &attached_library {
+                icstudio_project::LayoutStore::set_technology(&path, &name, Some(attached_name))
+                    .map_err(|error| {
+                        CliError::Failure(format!(
+                            "layout '{name}' imported at revision {revision} but technology \
+                         attachment not recorded: {error} (recovery: layout \
+                         attach-technology --path {} --layout {name} --name {attached_name})",
+                            path.display()
+                        ))
+                    })?;
+            }
             writeln!(out, "{}", layout_summary_json(&layout, revision))?;
             Ok(())
         }
         "patch" => layout_patch_command(root, &path, args, out),
+        "attach-technology" => {
+            let layout_name = take_option(args, "--layout")?
+                .ok_or_else(|| usage("layout attach-technology requires --layout"))?;
+            let technology_name = take_option(args, "--name")?
+                .ok_or_else(|| usage("layout attach-technology requires --name"))?;
+            require_empty(args)?;
+            // Both names are validated BEFORE any sidecar write: the
+            // layout must be stored (the same named `unknown layout`
+            // error as `layout show`), and the technology must be
+            // stored (the same named `unknown technology` error as
+            // `technology attach`, via the store listing). On either
+            // failure the existing sidecar (or its absence) is
+            // untouched. `set_technology` never bumps the layout
+            // revision.
+            require_known_layout(&path, &layout_name)?;
+            if !icstudio_project::TechnologyStore::list(&path)?.contains(&technology_name) {
+                return Err(CliError::Failure(format!(
+                    "unknown technology '{technology_name}'"
+                )));
+            }
+            icstudio_project::LayoutStore::set_technology(
+                &path,
+                &layout_name,
+                Some(&technology_name),
+            )?;
+            writeln!(
+                out,
+                "{{\"layout\":{},\"technology\":{}}}",
+                json_string(&layout_name),
+                json_string(&technology_name)
+            )?;
+            Ok(())
+        }
+        "detach-technology" => {
+            let layout_name = take_option(args, "--layout")?
+                .ok_or_else(|| usage("layout detach-technology requires --layout"))?;
+            require_empty(args)?;
+            // An unknown layout is the same named error as
+            // `layout show`, before anything is removed. Detaching a
+            // known layout with no sidecar is an idempotent success
+            // (`set_technology` with `None` removes if present).
+            require_known_layout(&path, &layout_name)?;
+            icstudio_project::LayoutStore::set_technology(&path, &layout_name, None)?;
+            writeln!(
+                out,
+                "{{\"layout\":{},\"technology\":null}}",
+                json_string(&layout_name)
+            )?;
+            Ok(())
+        }
         "route" => layout_route_command(&path, args, out),
         other => Err(usage(format!("unknown layout command '{other}'"))),
     }
+}
+
+/// The named `unknown layout '<name>'; available: ...` failure
+/// (the same wording `layout show`/`layout export` produce inline)
+/// for the per-layout technology attach/detach commands, when
+/// `layout_name` is not a stored layout of `project`. Listing (not
+/// opening) is the check, so an unknown name is reported without
+/// decoding any stream, and callers validate before writing
+/// anything.
+fn require_known_layout(project: &Path, layout_name: &str) -> Result<(), CliError> {
+    let available = icstudio_project::LayoutStore::list(project)?;
+    if !available.contains(&layout_name.to_string()) {
+        return Err(CliError::Failure(format!(
+            "unknown layout '{layout_name}'; available: {}",
+            bounded_names(&available)
+        )));
+    }
+    Ok(())
 }
 
 /// Bounded layout JSON: `name`, `top`, `revision`, and per-cell shape and
@@ -7025,27 +7137,58 @@ struct LayoutRouteOutcome {
     shapes_added: usize,
 }
 
-/// The workspace-attached LEF library for one `layout route`
-/// invocation, when a technology is attached in the session of
-/// `project`.
+/// The effective stored-technology name for layout `layout_name`:
+/// the per-layout sidecar attachment
+/// `.icstudio/layouts/<layout_name>.tech` (written by
+/// `layout attach-technology` and by the DEF-import attached
+/// fallback) wins over the workspace session attachment
+/// (`attachedTechnology` via [`attached_technology_name`]).
 ///
-/// `None` when no technology is attached (missing workspace file, or
-/// an absent/null/blank `attachedTechnology`): the caller then
-/// routes with the legacy synthesized directions and via sizes,
-/// byte-identical to having no attachment support at all. A present
+/// Resolution is strictly first-hit with no fallback past a broken
+/// sidecar: a corrupt sidecar (non-UTF-8, or content that is not a
+/// valid technology name) propagates the
+/// [`icstudio_project::LayoutStoreError`] verbatim as a named
+/// [`CliError::Failure`] -- the workspace attachment is never
+/// consulted on that path, mirroring how a sidecar naming a deleted
+/// technology surfaces below. Only a missing or whitespace-only
+/// sidecar reads as `None` from
+/// [`icstudio_project::LayoutStore::technology`] and falls through
+/// to the workspace attachment; absent in both places is `None`
+/// (legacy behaviour, byte-identical). A workspace-side present
 /// name reuses [`attached_technology_name`] verbatim -- same
-/// malformed-session semantics and named errors -- and is opened
-/// with [`icstudio_project::TechnologyStore::open`], so an
-/// attached-but-deleted technology surfaces the store's named
-/// `unknown technology '<name>'` error. The caller loads this
-/// exactly once per invocation, after typed-option resolution (see
+/// malformed-session semantics and named errors.
+fn effective_technology_name(
+    project: &Path,
+    layout_name: &str,
+) -> Result<Option<String>, CliError> {
+    match icstudio_project::LayoutStore::technology(project, layout_name)? {
+        Some(name) => Ok(Some(name)),
+        None => attached_technology_name(project),
+    }
+}
+
+/// The effective LEF library for layout `layout_name`: the name
+/// from [`effective_technology_name`] opened with
+/// [`icstudio_project::TechnologyStore::open`].
+///
+/// `None` when neither the per-layout sidecar nor the workspace
+/// session attaches a technology: callers then use their legacy
+/// synthesized behaviour, byte-identical to having no attachment
+/// support at all. An attached-but-deleted technology -- whether
+/// named by the sidecar or by the workspace -- surfaces the
+/// store's named `unknown technology '<name>'` error verbatim, and
+/// a sidecar naming a deleted technology never falls back to a
+/// valid workspace attachment. Routing loads this exactly once per
+/// invocation, after typed-option resolution (see
 /// [`layout_route_command`] for the documented ordering), and
 /// applies its overrides to the one shared stack/options the batch
-/// router consumes.
-fn attached_route_library(
+/// router consumes; DRC's `--rules-from-attached` loads it for the
+/// already-loaded layout.
+fn effective_technology_library(
     project: &Path,
+    layout_name: &str,
 ) -> Result<Option<icstudio_project::LefLibrary>, CliError> {
-    match attached_technology_name(project)? {
+    match effective_technology_name(project, layout_name)? {
         Some(name) => Ok(Some(icstudio_project::TechnologyStore::open(
             project, &name,
         )?)),
@@ -7119,36 +7262,47 @@ fn attached_route_library(
 ///
 /// # Attached-technology routing overrides
 ///
-/// When a technology is attached in the workspace session
-/// (`attachedTechnology` in `<path>/.icstudio/workspace.json`), this
-/// command additionally consumes that technology's LEF routing
+/// When a technology is effectively attached to the routed layout,
+/// this command additionally consumes that technology's LEF routing
 /// evidence -- preferred directions and via sizes -- through
 /// [`icstudio_project::LefLibrary::preferred_directions_for_stack`]
-/// and [`icstudio_project::LefLibrary::via_sizes_for_stack`]. The
-/// attachment is opt-in by its presence alone: an absent, null, or
-/// blank attachment (or a missing workspace file) routes exactly as
-/// before -- byte-identical legacy routing with the synthesized
+/// and [`icstudio_project::LefLibrary::via_sizes_for_stack`].
+/// Effective attachment resolves per layout, in
+/// [`effective_technology_name`] order: the layout's own
+/// `.icstudio/layouts/<layout>.tech` sidecar (written by
+/// `layout attach-technology` or recorded by a DEF-import attached
+/// fallback) wins over the workspace session attachment
+/// (`attachedTechnology` in `<path>/.icstudio/workspace.json`).
+/// The attachment is opt-in by its presence alone: absent in both
+/// places (missing/blank sidecar, and an absent, null, or blank
+/// workspace attachment or a missing workspace file) routes exactly
+/// as before -- byte-identical legacy routing with the synthesized
 /// direction alternation and via size equal to the typed width --
 /// because no overrides are applied at all.
 ///
-/// Ordering: the attached library is loaded once per invocation,
+/// Ordering: the effective library is loaded once per invocation,
 /// after the typed-option resolution above (explicit flag >
 /// workspace `routerOptions` > built-in defaults), for both `--net`
 /// and `--all` (the batch path applies the one loaded library's
-/// overrides to its shared stack/options, never per net). Loading
+/// overrides to its shared stack/options, never per net; the layout
+/// name for the sidecar lookup is this command's `--name`). Loading
 /// after option resolution preserves `routerOptions`
 /// atomic-validation precedence: a malformed `routerOptions` record
-/// is reported before any attachment error, even though both live
-/// in the same session file. The load itself reuses
-/// [`attached_technology_name`] verbatim (same
+/// is reported before any attachment error, even though the
+/// workspace attachment lives in the same session file and a
+/// corrupt sidecar is read by the same load. The load reuses
+/// [`attached_technology_name`] for the workspace fallback (same
 /// missing/malformed semantics and named errors, e.g. a non-string
-/// `attachedTechnology`) and
-/// [`icstudio_project::TechnologyStore::open`], so an
-/// attached-but-deleted technology is the store's named
-/// `unknown technology '<name>'` error. On either failure nothing
-/// is routed and the layout revision is unchanged: the error
-/// surfaces before `execute_layout_route` runs any routing or
-/// commit.
+/// `attachedTechnology`) and propagates a corrupt sidecar's named
+/// [`icstudio_project::LayoutStoreError`] verbatim, and opens the
+/// winning name with [`icstudio_project::TechnologyStore::open`],
+/// so an attached-but-deleted technology is the store's named
+/// `unknown technology '<name>'` error. A broken sidecar -- corrupt
+/// content, or a name whose technology was deleted -- is a named
+/// error and never falls back to a valid workspace attachment. On
+/// any of these failures nothing is routed and the layout revision
+/// is unchanged: the error surfaces before `execute_layout_route`
+/// runs any routing or commit.
 ///
 /// What the overrides change -- and what they do not: stack
 /// membership, order, active-first selection and the four-layer cap
@@ -7192,10 +7346,10 @@ fn attached_route_library(
 /// byte-identical when no workspace session file supplies defaults,
 /// and when workspace defaults do apply the routed shapes committed
 /// to disk carry the effective values instead. The same precedent
-/// covers attached-technology overrides: the output gains no
-/// provenance/source member for them either -- the committed routed
-/// geometry is the record, and an absent attachment leaves the
-/// output byte-identical to legacy routing.
+/// covers effective-technology overrides (sidecar or workspace):
+/// the output gains no provenance/source member for them either --
+/// the committed routed shapes are the record, and an absent
+/// attachment leaves the output byte-identical to legacy routing.
 fn layout_route_command(
     path: &Path,
     args: &mut Vec<String>,
@@ -7231,14 +7385,16 @@ fn layout_route_command(
     require_empty(args)?;
     let options =
         resolve_layout_route_options(path, width, clearance, grid, via_cost, ripup_iterations)?;
-    // The attached technology is loaded exactly once per invocation
+    // The effective technology for this layout (per-layout sidecar
+    // > workspace attachment) is loaded exactly once per invocation
     // (single-net and `--all` alike), after typed-option resolution
     // above so a malformed `routerOptions` record keeps its
     // validation precedence over attachment errors, and before any
-    // routing or commit so a malformed or deleted attachment routes
-    // nothing (see the handler docs). `None` (no attachment) leaves
-    // `execute_layout_route` on the legacy synthesized values.
-    let attached_library = attached_route_library(path)?;
+    // routing or commit so a corrupt or deleted attachment routes
+    // nothing (see the handler docs). `None` (no attachment in
+    // either place) leaves `execute_layout_route` on the legacy
+    // synthesized values.
+    let attached_library = effective_technology_library(path, &layout_name)?;
     let outcome = execute_layout_route(
         path,
         &layout_name,
@@ -9386,15 +9542,21 @@ const MAX_DRC_VIOLATIONS: usize = 32;
 /// # Generated deck (`--rules-from-attached`)
 ///
 /// With the flag, the stored layout is loaded first (existing order),
-/// then the attached library is loaded once through
-/// [`attached_route_library`] -- the same [`attached_technology_name`]
-/// and [`icstudio_project::TechnologyStore::open`] resolution routing
-/// uses, so a missing/blank attachment is the named [`CliError::Failure`]
-/// `--rules-from-attached requires an attached technology` (Failure,
-/// following the existing store-error conversion in this command:
-/// attached-but-deleted surfaces the store's `unknown technology
-/// '<name>'` verbatim as a Failure) and malformed workspace sessions
-/// keep that helper's named errors. [`icstudio_project::layout_dbu_per_micron`]
+/// then the effective library for that layout is loaded once through
+/// [`effective_technology_library`] -- the layout's sidecar
+/// (`.icstudio/layouts/<layout>.tech`) first, then the workspace
+/// session attachment, exactly the resolution routing uses -- so a
+/// missing/blank attachment in both places is the named
+/// [`CliError::Failure`] `--rules-from-attached requires an attached
+/// technology` (Failure, following the existing store-error
+/// conversion in this command: attached-but-deleted surfaces the
+/// store's `unknown technology '<name>'` verbatim as a Failure;
+/// malformed workspace sessions keep [`attached_technology_name`]'s
+/// named errors; and a corrupt sidecar propagates its named
+/// [`icstudio_project::LayoutStoreError`] verbatim and never falls
+/// back to a valid workspace attachment, just as a sidecar naming a
+/// deleted technology reports `unknown technology '<name>'` for the
+/// sidecar's name). [`icstudio_project::layout_dbu_per_micron`]
 /// then derives the layout's exact integer DBU-per-micron (a
 /// non-integer derivation is a named Failure) and
 /// [`icstudio_project::LefLibrary::drc_deck_text`] generates the deck
@@ -9453,7 +9615,7 @@ fn drc_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
             let deck_text = match &rules {
                 Some(rules) => read_input_text(root, &path, rules, "rules")?,
                 None => {
-                    let library = match attached_route_library(&path)? {
+                    let library = match effective_technology_library(&path, &layout_name)? {
                         Some(library) => library,
                         None => {
                             return Err(CliError::Failure(
@@ -11280,6 +11442,8 @@ mod tests {
             "layout export --path PATH --name NAME --output FILE --format oasis|gds|def",
             "layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]",
             "layout route --path PATH --name LAYOUT --schematic SCHEMATIC (--net NET | --all) [--width N] [--clearance N] [--via-cost N] [--ripup N] [--grid N] [--layer LAYER[/DATATYPE]]",
+            "layout attach-technology --path PATH --layout NAME --name TECH",
+            "layout detach-technology --path PATH --layout NAME",
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results stats --path PATH --run ID",
@@ -31500,6 +31664,821 @@ END LIBRARY
         assert!(
             !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
             "batch via rectangles at the LEF CUT-derived 80x80: {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Path of the per-layout technology sidecar of `layout` (the
+    /// `.icstudio/layouts/<layout>.tech` file the sidecar API owns).
+    fn layout_tech_sidecar_path_for_test(root: &Path, layout: &str) -> PathBuf {
+        icstudio_project::LayoutStore::technology_path(root, layout)
+            .expect("technology sidecar path")
+    }
+
+    /// `route_attached_lef(direction)` with the VIA12 CUT rectangle
+    /// replaced, so two stored technologies can differ only in their
+    /// CUT-derived via size (and direction): the base fixture's
+    /// `(-0.04,-0.03)-(0.04,0.03)` gives 80 DBU at 1000 DBU/um,
+    /// `(-0.01,-0.01)-(0.01,0.01)` gives 20.
+    fn route_sidecar_lef_for_test(direction: &str, cut_rect: &str) -> String {
+        let lef = route_attached_lef(direction);
+        let replaced = lef.replace("-0.04 -0.03 0.04 0.03", cut_rect);
+        assert!(
+            replaced.contains(cut_rect),
+            "CUT rect replacement must apply"
+        );
+        replaced
+    }
+
+    /// Attaches `technology` to `layout` through the
+    /// `layout attach-technology` CLI, asserting its exact output.
+    fn attach_layout_technology_for_test(root: &Path, layout: &str, technology: &str) {
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "attach-technology",
+            "--path",
+            &path,
+            "--layout",
+            layout,
+            "--name",
+            technology,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out.trim(),
+            format!(
+                "{{\"layout\":{},\"technology\":{}}}",
+                json_string(layout),
+                json_string(technology)
+            )
+        );
+    }
+
+    #[test]
+    fn layout_route_sidecar_technology_beats_workspace_attachment() {
+        // Precedence: sidecar tech A (via size 80, metal2
+        // HORIZONTAL) vs workspace tech B (via size 20, metal2
+        // VERTICAL). The tall-wall route via-hops under both, so the
+        // committed via rectangles prove which library was used:
+        // A wins, so every via is 80x80, not B's 20x20.
+        let root = layout_route_project(
+            "cliroutesidecarprecedence",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(
+            &root,
+            "techa",
+            &route_sidecar_lef_for_test("HORIZONTAL", "-0.04 -0.03 0.04 0.03"),
+        );
+        store_def_import_technology(
+            &root,
+            "techb",
+            &route_sidecar_lef_for_test("VERTICAL", "-0.01 -0.01 0.01 0.01"),
+        );
+        attach_layout_technology_for_test(&root, "route", "techa");
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "route").expect("sidecar"),
+            Some("techa".to_string())
+        );
+        assert_eq!(
+            icstudio_project::LayoutStore::open(&root, "route")
+                .expect("reopen")
+                .1,
+            1,
+            "attaching must not bump the layout revision"
+        );
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(
+            layout_route_string_array(reported.get("routed").expect("routed")),
+            ["out"]
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "sidecar tech A (80) must beat workspace tech B (20): {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_sidecar_only_without_workspace_attachment() {
+        // Sidecar-only: no workspace session file at all, yet the
+        // sidecar technology's refinements apply (via size 80).
+        let root = layout_route_project(
+            "cliroutesidecaronly",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        attach_layout_technology_for_test(&root, "route", "techa");
+        assert!(
+            !root.join(".icstudio").join("workspace.json").exists(),
+            "this case must have no workspace attachment"
+        );
+
+        let path = root.to_string_lossy().to_string();
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2);
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "sidecar-only via rectangles at 80x80: {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_batch_sidecar_only_without_workspace_attachment() {
+        // Batch `--all` with only a sidecar attachment (workspace
+        // explicitly detached): the one loaded sidecar library
+        // applies its via-size override to the shared batch route.
+        let root = layout_route_project(
+            "cliroutesidecarbatch",
+            &route_attached_all_layout(),
+            &route_attached_all_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        attach_layout_technology_for_test(&root, "routeall", "techa");
+        write_attached_workspace(&root, r#"{"attachedTechnology":null}"#);
+
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "routeall",
+            "--schematic",
+            "routeall",
+            "--all",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(
+            layout_route_string_array(reported.get("routed").expect("routed")),
+            ["aaa", "bbb"],
+            "{out}"
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "routeall").expect("reopen");
+        assert_eq!(revision, 2, "batch commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (80, 80)),
+            "batch sidecar via rectangles at 80x80: {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_corrupt_sidecar_errors_without_fallback() {
+        // A corrupt sidecar is a named error and never falls back
+        // to the (valid) workspace attachment: even though routing
+        // via workspace tech B would succeed, nothing is routed,
+        // the revision is unchanged, and the stored stream bytes
+        // are untouched.
+        let root = layout_route_project(
+            "cliroutesidecarcorrupt",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(&root, "techb", &route_attached_lef("HORIZONTAL"));
+        attach_layout_technology_for_test(&root, "route", "techa");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+        let sidecar = layout_tech_sidecar_path_for_test(&root, "route");
+        std::fs::write(&sidecar, "bogus tech!!").expect("write corrupt sidecar");
+        let gds_path = icstudio_project::LayoutStore::path(&root, "route").expect("layout path");
+        let gds_before = std::fs::read(&gds_path).expect("stored layout bytes");
+
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("layout 'route' technology file"),
+            "corrupt sidecar named: {err}"
+        );
+        assert!(
+            err.contains("is not a valid technology name"),
+            "corrupt sidecar named: {err}"
+        );
+        assert!(
+            err.contains(&sidecar.display().to_string()),
+            "corrupt sidecar path named: {err}"
+        );
+        assert!(
+            !err.contains("unknown technology"),
+            "workspace fallback must not be consulted: {err}"
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 1, "revision unchanged: {err}");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            2,
+            "nothing routed: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&gds_path).expect("stored layout bytes"),
+            gds_before,
+            "stored stream unchanged: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_sidecar_deleted_technology_errors_without_fallback() {
+        // A sidecar naming a deleted technology is the store's
+        // verbatim `unknown technology '<sidecar name>'` error and
+        // never falls back to the valid workspace attachment.
+        let root = layout_route_project(
+            "cliroutesidecardeleted",
+            &route_attached_layout((1, 0), (3, 2), -1000, 1000),
+            &route_single_schematic(),
+        );
+        store_def_import_technology(&root, "techa", &route_attached_lef("HORIZONTAL"));
+        store_def_import_technology(&root, "techb", &route_attached_lef("HORIZONTAL"));
+        attach_layout_technology_for_test(&root, "route", "techa");
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+        let stored =
+            icstudio_project::TechnologyStore::path(&root, "techa").expect("stored tech path");
+        std::fs::remove_file(&stored).expect("delete sidecar technology");
+
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(err.trim(), "icstudio: unknown technology 'techa'", "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 1, "revision unchanged: {err}");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            2,
+            "nothing routed: {err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_def_fallback_records_sidecar_surviving_workspace_detach() {
+        // A DEF import through the stored-technology fallback
+        // records the sidecar on the imported layout (after its
+        // save, with unchanged legacy output and revision 1). After
+        // the workspace attachment is detached, routing the
+        // imported layout is still refined via the sidecar: the
+        // DEF fixture technologies' CUT-derived via size is
+        // 0.20 um * 1000 = 200 (not the typed width 20).
+        let root = new_commands_project("layoutdefsidecar");
+        let path = root.to_string_lossy().to_string();
+        let def_text = write_text_file(&root, "design.def", DEF_IMPORT_DEF);
+        store_def_import_technology(&root, "tech1", DEF_IMPORT_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert!(
+            !out.contains("technolog"),
+            "no provenance member is added to the import output: {out}"
+        );
+        let sidecar = layout_tech_sidecar_path_for_test(&root, "imported-def");
+        assert!(sidecar.exists(), "fallback import must record the sidecar");
+        assert_eq!(
+            std::fs::read(&sidecar).expect("sidecar bytes"),
+            b"tech1",
+            "sidecar holds the exact technology name bytes"
+        );
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "imported-def").expect("sidecar read"),
+            Some("tech1".to_string())
+        );
+        let (imported, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-def").expect("reopen import");
+        assert_eq!(revision, 1, "recording the sidecar must not bump it");
+
+        // Detach the workspace attachment; the sidecar survives.
+        let (status, out, err) = run_capture(&["technology", "detach", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}");
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "imported-def").expect("sidecar read"),
+            Some("tech1".to_string()),
+            "sidecar survives workspace detach"
+        );
+
+        // Make the imported layout routable without touching the
+        // recorded attachment: pads on (1,0) inside INVX1 (global
+        // centres (1050,5050)/(1450,5050) under instance U1 at
+        // (1000,2000); kept well clear of the DEF path shapes in
+        // `top` along y=2000 and x=3000), a tall (1,0) wall between
+        // them in `top`, and a far (2,1) shape bringing metal2 into
+        // the stack.
+        let mut layout = imported;
+        let top_shapes_before = layout.cells["top"].shapes.len();
+        layout.cells.get_mut("INVX1").expect("INVX1 cell").shapes = vec![
+            route_rectangle(1, 0, 0, 3000, 100, 3100),
+            route_rectangle(1, 0, 400, 3000, 500, 3100),
+        ];
+        let top = layout.cells.get_mut("top").expect("top cell");
+        top.shapes
+            .push(route_rectangle(1, 0, 1200, 4000, 1300, 6000));
+        top.shapes
+            .push(route_rectangle(2, 1, 5000, 5000, 5100, 5100));
+        let revision =
+            icstudio_project::LayoutStore::save_at(&root, revision, &layout).expect("save");
+        assert_eq!(revision, 2);
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "imported-def").expect("sidecar read"),
+            Some("tech1".to_string()),
+            "a later save must not disturb the sidecar"
+        );
+        let schematic = {
+            use icstudio_schematic::{DeviceKind, Instance, Schematic};
+            let instance = Instance::primitive(
+                "X1",
+                DeviceKind::Resistor,
+                vec!["U1".into(), "gnd".into()],
+                "10k",
+            )
+            .expect("schematic instance");
+            Schematic::new("probe-def")
+                .expect("schematic")
+                .with_instance(instance)
+                .expect("add instance")
+        };
+        icstudio_schematic::SchematicStore::save(&root, 0, &schematic).expect("save schematic");
+
+        let (status, _out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--schematic",
+            "probe-def",
+            "--net",
+            "U1",
+            "--via-cost",
+            "5",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-def").expect("reopen");
+        assert_eq!(revision, 3, "routing commits exactly one revision");
+        let routed = &on_disk.cells["top"].shapes[top_shapes_before + 2..];
+        let extents = route_via_extents(routed);
+        assert!(
+            !extents.is_empty() && extents.iter().all(|&extent| extent == (200, 200)),
+            "routing still refined via the recorded sidecar (200), \
+             with the workspace detached: {extents:?} in {routed:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_def_explicit_lef_never_records_sidecar() {
+        // An explicit `--lef` DEF import never sets the sidecar,
+        // even when a workspace attachment is available.
+        let root = new_commands_project("layoutdefexplicitnosidecar");
+        let path = root.to_string_lossy().to_string();
+        let def_text = write_text_file(&root, "design.def", DEF_IMPORT_DEF);
+        let lef_text = write_text_file(&root, "design.lef", DEF_IMPORT_LEF);
+        store_def_import_technology(&root, "tech1", DEF_IMPORT_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1);
+        let sidecar = layout_tech_sidecar_path_for_test(&root, "imported-def");
+        assert!(
+            !sidecar.exists(),
+            "explicit --lef import must not record a sidecar"
+        );
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "imported-def").expect("sidecar read"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_def_fallback_sidecar_failure_reports_partial_import() {
+        // Documented choice: the sidecar is written right after
+        // `save_at`, so a sidecar-write failure (here: the sidecar
+        // path is a directory, so the atomic rename cannot land)
+        // is a named error AFTER the layout committed -- it reports
+        // the imported layout, carries the store error verbatim,
+        // and names the manual re-attach recovery. The layout
+        // stays stored at revision 1.
+        let root = new_commands_project("layoutdefsidecarfail");
+        let path = root.to_string_lossy().to_string();
+        let def_text = write_text_file(&root, "design.def", DEF_IMPORT_DEF);
+        store_def_import_technology(&root, "tech1", DEF_IMPORT_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"tech1"}"#);
+        let sidecar = layout_tech_sidecar_path_for_test(&root, "imported-def");
+        std::fs::create_dir_all(sidecar.parent().expect("layouts directory")).unwrap();
+        std::fs::create_dir(&sidecar).expect("sidecar directory");
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "no summary is printed: {out}");
+        assert!(
+            err.contains(
+                "layout 'imported-def' imported at revision 1 but technology \
+                 attachment not recorded:"
+            ),
+            "partial import is named: {err}"
+        );
+        assert!(
+            err.contains("layout file error:"),
+            "store error carried verbatim: {err}"
+        );
+        assert!(
+            err.contains("(recovery: layout attach-technology"),
+            "recovery is named: {err}"
+        );
+        let (_layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-def").expect("reopen import");
+        assert_eq!(revision, 1, "the layout itself committed");
+        assert!(sidecar.is_dir(), "the failed write recorded nothing");
+
+        // Recovery: remove the obstruction and attach manually.
+        std::fs::remove_dir(&sidecar).expect("remove sidecar directory");
+        attach_layout_technology_for_test(&root, "imported-def", "tech1");
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "imported-def").expect("sidecar read"),
+            Some("tech1".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_attach_detach_technology_round_trip_and_unknowns_leave_sidecar_untouched() {
+        let root = layout_route_project(
+            "clilayouttechattach",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        let path = root.to_string_lossy().to_string();
+        let sidecar = layout_tech_sidecar_path_for_test(&root, "route");
+        let gds_path = icstudio_project::LayoutStore::path(&root, "route").expect("layout path");
+        store_def_import_technology(&root, "techa", DEF_IMPORT_LEF);
+        store_def_import_technology(&root, "techb", DEF_IMPORT_LEF);
+
+        // Usage errors name the missing option (and print USAGE).
+        for (arguments, needle) in [
+            (
+                vec!["layout", "attach-technology", "--path", &path],
+                "layout attach-technology requires --layout",
+            ),
+            (
+                vec![
+                    "layout",
+                    "attach-technology",
+                    "--path",
+                    &path,
+                    "--layout",
+                    "route",
+                ],
+                "layout attach-technology requires --name",
+            ),
+            (
+                vec!["layout", "detach-technology", "--path", &path],
+                "layout detach-technology requires --layout",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{arguments:?}");
+            assert!(out.is_empty(), "{err}");
+            assert!(err.starts_with(&format!("icstudio: {needle}\n\n")), "{err}");
+            assert!(
+                err.contains("layout attach-technology --path PATH --layout NAME --name TECH"),
+                "{err}"
+            );
+            assert!(
+                err.contains("layout detach-technology --path PATH --layout NAME"),
+                "{err}"
+            );
+        }
+        assert!(!sidecar.exists(), "usage errors wrote nothing");
+
+        let gds_before = std::fs::read(&gds_path).expect("stored layout bytes");
+        let assert_untouched = |sidecar_before: &Option<Vec<u8>>| {
+            assert_eq!(
+                icstudio_project::LayoutStore::open(&root, "route")
+                    .expect("reopen")
+                    .1,
+                1,
+                "revision must not move"
+            );
+            assert_eq!(
+                std::fs::read(&gds_path).expect("stored layout bytes"),
+                gds_before,
+                "stored stream must not move"
+            );
+            match sidecar_before {
+                Some(bytes) => assert_eq!(
+                    std::fs::read(&sidecar).expect("sidecar bytes"),
+                    *bytes,
+                    "sidecar bytes must not move"
+                ),
+                None => assert!(!sidecar.exists(), "no sidecar may appear"),
+            }
+        };
+
+        // Attach round-trip: exact output, exact sidecar bytes, no
+        // revision bump; re-attach overwrites.
+        attach_layout_technology_for_test(&root, "route", "techa");
+        assert_eq!(std::fs::read(&sidecar).expect("sidecar bytes"), b"techa");
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "route").expect("sidecar read"),
+            Some("techa".to_string())
+        );
+        assert_untouched(&Some(b"techa".to_vec()));
+        attach_layout_technology_for_test(&root, "route", "techb");
+        assert_eq!(std::fs::read(&sidecar).expect("sidecar bytes"), b"techb");
+
+        // Unknown technology: named error, sidecar byte-identical.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "attach-technology",
+            "--path",
+            &path,
+            "--layout",
+            "route",
+            "--name",
+            "ghost-tech",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(err.trim(), "icstudio: unknown technology 'ghost-tech'");
+        assert_untouched(&Some(b"techb".to_vec()));
+
+        // Unknown layout (valid technology): the `layout show` named
+        // error for both subcommands, sidecar byte-identical, and
+        // no sidecar appears for the ghost layout.
+        for arguments in [
+            vec![
+                "layout",
+                "attach-technology",
+                "--path",
+                &path,
+                "--layout",
+                "ghost-layout",
+                "--name",
+                "techa",
+            ],
+            vec![
+                "layout",
+                "detach-technology",
+                "--path",
+                &path,
+                "--layout",
+                "ghost-layout",
+            ],
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{arguments:?}");
+            assert!(out.is_empty(), "{err}");
+            assert_eq!(
+                err.trim(),
+                "icstudio: unknown layout 'ghost-layout'; available: route",
+                "{err}"
+            );
+            assert_untouched(&Some(b"techb".to_vec()));
+            assert!(
+                !layout_tech_sidecar_path_for_test(&root, "ghost-layout").exists(),
+                "ghost sidecar appeared: {err}"
+            );
+        }
+
+        // Detach: exact null output, sidecar gone, revision still 1;
+        // a second detach is an idempotent success.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "detach-technology",
+            "--path",
+            &path,
+            "--layout",
+            "route",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.trim(), "{\"layout\":\"route\",\"technology\":null}");
+        assert!(!sidecar.exists(), "detach removed the sidecar");
+        assert_eq!(
+            icstudio_project::LayoutStore::technology(&root, "route").expect("sidecar read"),
+            None
+        );
+        assert_untouched(&None);
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "detach-technology",
+            "--path",
+            &path,
+            "--layout",
+            "route",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"layout\":\"route\",\"technology\":null}");
+        assert_untouched(&None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drc_run_rules_from_sidecar_technology_beats_workspace_and_rejects_corrupt_sidecar() {
+        // DRC `--rules-from-attached` resolves the effective
+        // technology for the loaded layout: first with only a
+        // sidecar attachment (no workspace file), then with a
+        // differently-ruled workspace technology attached (the
+        // sidecar still wins), and finally with a corrupt sidecar
+        // (named error, no fallback, nothing persisted).
+        let root = new_commands_project("drcsidecar");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &drc_attached_demo_layout(1e-9))
+            .expect("save layout");
+        store_def_import_technology(&root, "tech1", DRC_ATTACHED_LEF);
+        attach_layout_technology_for_test(&root, "drc_attached_demo", "tech1");
+        assert!(
+            !root.join(".icstudio").join("workspace.json").exists(),
+            "first run has no workspace attachment"
+        );
+        let arguments = [
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed
+                .get("violationCount")
+                .and_then(|value| value.as_i64()),
+            Some(2),
+            "sidecar tech1 deck applies: {out}"
+        );
+
+        // Workspace tech B differs only in metal2 WIDTH (0.04 um =
+        // 40 DBU): under B the 50-DBU-wide shape would be clean and
+        // the count would be 1. The sidecar must still win with 2.
+        let other = DRC_ATTACHED_LEF.replace("WIDTH 0.10 ;", "WIDTH 0.04 ;");
+        assert_ne!(other, DRC_ATTACHED_LEF);
+        store_def_import_technology(&root, "techb", &other);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"techb"}"#);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed
+                .get("violationCount")
+                .and_then(|value| value.as_i64()),
+            Some(2),
+            "sidecar tech1 must beat workspace techb: {out}"
+        );
+
+        // Corrupt sidecar: named error, no fallback to the valid
+        // workspace attachment, nothing persisted.
+        let sidecar = layout_tech_sidecar_path_for_test(&root, "drc_attached_demo");
+        std::fs::write(&sidecar, "bogus tech!!").expect("write corrupt sidecar");
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_attached_demo",
+            "--rules-from-attached",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("is not a valid technology name"),
+            "corrupt sidecar named: {err}"
+        );
+        assert!(
+            !root.join(".icstudio/drc").exists(),
+            "failure persisted a report: {err}"
         );
         let _ = std::fs::remove_dir_all(root);
     }
