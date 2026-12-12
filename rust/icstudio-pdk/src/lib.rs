@@ -12,15 +12,20 @@ use std::collections::{BTreeMap, BTreeSet};
 mod device;
 pub mod display;
 mod pack;
+mod parameter;
 pub mod qualification;
 pub mod technology_file;
 
-pub use device::{DevicePackage, PrimitiveDevice, PrimitiveDeviceKind};
+pub use device::{
+    DevicePackage, PrimitiveDevice, PrimitiveDeviceKind, PrimitiveTerminal, TerminalDirection,
+    default_direction,
+};
 pub use display::{
     DISPLAY_PRIORITY_MAX, DISPLAY_PRIORITY_MIN, DISPLAY_STIPPLES, DisplayCodec, DisplayLayer,
     DisplayResources, DisplayResourcesCodec,
 };
 pub use pack::{PdkPack, PdkPackRegistry};
+pub use parameter::{ParameterDef, ParameterType};
 pub use technology_file::{TechLayer, TechnologyConversion, TechnologyInfo, parse_technology_info};
 
 /// Schema version of the PDK metadata format.

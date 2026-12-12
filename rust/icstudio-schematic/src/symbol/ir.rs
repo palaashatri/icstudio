@@ -97,6 +97,18 @@ impl PinDirection {
     }
 }
 
+impl From<icstudio_pdk::TerminalDirection> for PinDirection {
+    fn from(direction: icstudio_pdk::TerminalDirection) -> Self {
+        match direction {
+            icstudio_pdk::TerminalDirection::Input => PinDirection::Input,
+            icstudio_pdk::TerminalDirection::Output => PinDirection::Output,
+            icstudio_pdk::TerminalDirection::Bidirectional => PinDirection::Bidirectional,
+            icstudio_pdk::TerminalDirection::Passive => PinDirection::Passive,
+            icstudio_pdk::TerminalDirection::Power => PinDirection::Power,
+        }
+    }
+}
+
 /// The graphic decoration drawn at a pin's body end.
 ///
 /// * `Line` is a plain pin.
@@ -614,6 +626,25 @@ mod tests {
         }
         assert!(PinDirection::parse("nope").is_err());
         assert!(PinShape::parse("nope").is_err());
+    }
+
+    #[test]
+    fn pdk_terminal_direction_converts_to_pin_direction() {
+        use icstudio_pdk::TerminalDirection;
+        for (pdk_direction, expected) in [
+            (TerminalDirection::Input, PinDirection::Input),
+            (TerminalDirection::Output, PinDirection::Output),
+            (
+                TerminalDirection::Bidirectional,
+                PinDirection::Bidirectional,
+            ),
+            (TerminalDirection::Passive, PinDirection::Passive),
+            (TerminalDirection::Power, PinDirection::Power),
+        ] {
+            let converted = PinDirection::from(pdk_direction);
+            assert_eq!(converted, expected);
+            assert_eq!(converted.text(), pdk_direction.text());
+        }
     }
 
     #[test]

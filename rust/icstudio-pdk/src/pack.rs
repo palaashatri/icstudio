@@ -20,7 +20,7 @@
 //!
 //! ```toml
 //! format = "icstudio-pdk-pack"
-//! format_version = 1
+//! format_version = 2
 //! name = "sky130_style"
 //! version = "0.1.0"
 //! qualified = false
@@ -38,13 +38,43 @@
 //!
 //! # Devices
 //!
-//! `devices.pdk` starts with `ICSTUDIO_PDK_DEVICES<TAB>1`, followed by one
-//! record per device (TAB-separated, fields escaped like [`PdkCodec`]):
+//! `devices.pdk` starts with a versioned header, followed by one record
+//! per device (TAB-separated, fields escaped like [`PdkCodec`]).
+//!
+//! Pack format version 2 (written by [`PdkPack::save`]) pairs a manifest
+//! `format_version = 2` with a `ICSTUDIO_PDK_DEVICES<TAB>2` header:
 //!
 //! ```text
-//! device NAME KIND MODEL TERMINAL_COUNT TERMINAL...
-//!        PARAMETER_COUNT PARAMETER_NAME PARAMETER_VALUE...
+//! device NAME KIND MODEL TERMINAL_COUNT (TERMINAL DIRECTION)...
+//!        PARAMETER_COUNT (PARAMETER_NAME PARAMETER_VALUE)...
+//!        PARAMETER_DEF_COUNT PARAMETER_DEF...
 //! ```
+//!
+//! Each parameter definition mirrors the schematic codec's `paramdef`
+//! fields, with an explicit value count so definitions can be packed
+//! inline in one device record:
+//!
+//! ```text
+//! NAME TYPE MIN|- MAX|- visible|hidden VALUE_COUNT VALUES...
+//! ```
+//!
+//! `TYPE` is `token|integer|number|enum`, `-` spells an absent bound,
+//! and `min`/`max` bounds are persisted as exact strings parsed only at
+//! validation time (see `ParameterDef::validate` / `check_value` in
+//! `crate::parameter` for the minima/maxima semantics).
+//!
+//! Pack format version 1 is read for compatibility, and only in the
+//! matched pair (manifest 1, devices 1): its record is
+//! `device NAME KIND MODEL TERMINAL_COUNT TERMINAL... PARAMETER_COUNT ...`
+//! with no directions and no parameter definitions. On load, directions
+//! are backfilled with [`crate::default_direction`] (MOSFET `d`/`s`
+//! bidirectional, `g` input, other MOSFET terminals passive; two-terminal
+//! devices passive) and `parameter_defs` is empty. Mixed pairs
+//! (manifest 1 with devices 2, or manifest 2 with devices 1) are rejected
+//! by name, as are unknown direction tokens and trailing fields. Saving
+//! any pack always writes version 2 and recomputes the manifest hashes.
+//! Resistor/capacitor scaffolds carry no parameter definitions pending a
+//! value-semantics decision; see the `crate::device` module docs.
 //!
 //! # Model cards
 //!
@@ -62,8 +92,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::PrimitiveDeviceKind;
 use crate::{
-    DevicePackage, ModelReference, PdkCodec, PdkError, PrimitiveDevice, Technology, escape_field,
-    invalid, unescape_field, validate_identifier,
+    DevicePackage, ModelReference, ParameterDef, ParameterType, PdkCodec, PdkError,
+    PrimitiveDevice, PrimitiveTerminal, Technology, TerminalDirection, default_direction,
+    escape_field, invalid, unescape_field, validate_identifier,
 };
 
 /// Manifest file name inside a pack root.
@@ -74,7 +105,9 @@ pub const TECHNOLOGY_FILE_NAME: &str = "technology.pdk";
 pub const DEVICES_FILE_NAME: &str = "devices.pdk";
 
 const PACK_FORMAT: &str = "icstudio-pdk-pack";
-const PACK_FORMAT_VERSION: u64 = 1;
+/// Written pack format version. Version 1 packs remain readable (paired
+/// with a version-1 devices file; see module docs).
+const PACK_FORMAT_VERSION: u64 = 2;
 const DEVICES_MAGIC: &str = "ICSTUDIO_PDK_DEVICES";
 const MODEL_NAME_HEADER: &str = "* model: ";
 const MODEL_KIND_HEADER: &str = "* kind: ";
@@ -196,6 +229,7 @@ impl PdkPack {
         }
 
         let manifest = Manifest {
+            format_version: PACK_FORMAT_VERSION,
             name: pack.name.clone(),
             version: pack.version.clone(),
             qualified: pack.qualified,
@@ -291,7 +325,7 @@ impl PdkPack {
             required_file(&contents, DEVICES_FILE_NAME)?,
             DEVICES_FILE_NAME,
         )?;
-        let devices = parse_devices(devices_text)?;
+        let devices = parse_devices(devices_text, manifest.format_version)?;
 
         let mut models = Vec::new();
         for (path, bytes) in &contents {
@@ -642,7 +676,8 @@ fn serialize_devices(devices: &[PrimitiveDevice]) -> String {
     let mut sorted: Vec<&PrimitiveDevice> = devices.iter().collect();
     sorted.sort_by(|left, right| left.name.cmp(&right.name));
 
-    let mut output = format!("{DEVICES_MAGIC}\t1\n");
+    // Always version 2 (see module docs); version 1 is read-only.
+    let mut output = format!("{DEVICES_MAGIC}\t2\n");
     for device in sorted {
         let mut fields = vec![
             "device".to_string(),
@@ -652,12 +687,35 @@ fn serialize_devices(devices: &[PrimitiveDevice]) -> String {
             device.terminals.len().to_string(),
         ];
         for terminal in &device.terminals {
-            fields.push(escape_field(terminal));
+            fields.push(escape_field(&terminal.name));
+            fields.push(terminal.direction.text().to_string());
         }
         fields.push(device.parameters.len().to_string());
         for (name, value) in &device.parameters {
             fields.push(escape_field(name));
             fields.push(escape_field(value));
+        }
+        fields.push(device.parameter_defs.len().to_string());
+        for def in &device.parameter_defs {
+            fields.push(escape_field(&def.name));
+            fields.push(def.param_type.text().to_string());
+            fields.push(
+                def.min
+                    .as_deref()
+                    .map(escape_field)
+                    .unwrap_or_else(|| "-".to_string()),
+            );
+            fields.push(
+                def.max
+                    .as_deref()
+                    .map(escape_field)
+                    .unwrap_or_else(|| "-".to_string()),
+            );
+            fields.push(if def.visible { "visible" } else { "hidden" }.to_string());
+            fields.push(def.values.len().to_string());
+            for value in &def.values {
+                fields.push(escape_field(value));
+            }
         }
         output.push_str(&fields.join("\t"));
         output.push('\n');
@@ -665,14 +723,29 @@ fn serialize_devices(devices: &[PrimitiveDevice]) -> String {
     output
 }
 
-fn parse_devices(text: &str) -> Result<Vec<PrimitiveDevice>, PdkError> {
+fn parse_devices(
+    text: &str,
+    manifest_format_version: u64,
+) -> Result<Vec<PrimitiveDevice>, PdkError> {
     let mut lines = text.lines().enumerate();
     let Some((_, header)) = lines.next() else {
         return Err(invalid("PDK device file is empty"));
     };
-    if header != format!("{DEVICES_MAGIC}\t1") {
+    let devices_version = if header == format!("{DEVICES_MAGIC}\t1") {
+        1
+    } else if header == format!("{DEVICES_MAGIC}\t2") {
+        2
+    } else {
         return Err(invalid(format!("unsupported PDK device header '{header}'")));
+    };
+    if devices_version != manifest_format_version {
+        return Err(invalid(format!(
+            "mismatched PDK pack format versions: manifest format_version {manifest_format_version} \
+             requires devices format version {manifest_format_version}, found devices format \
+             version {devices_version}"
+        )));
     }
+    let structured = devices_version == 2;
 
     let mut devices = Vec::new();
     let mut names = BTreeSet::new();
@@ -702,12 +775,19 @@ fn parse_devices(text: &str) -> Result<Vec<PrimitiveDevice>, PdkError> {
             line_number,
         )?;
         let mut terminals = Vec::new();
-        for _ in 0..terminal_count {
-            terminals.push(unescape_field(next_field(
-                &fields,
-                &mut cursor,
-                line_number,
-            )?)?);
+        for terminal_index in 0..terminal_count {
+            let terminal_name = unescape_field(next_field(&fields, &mut cursor, line_number)?)?;
+            let direction = if structured {
+                let token = next_field(&fields, &mut cursor, line_number)?;
+                TerminalDirection::parse(token)
+                    .map_err(|error| invalid(format!("{} at line {line_number}", error.0)))?
+            } else {
+                default_direction(kind, terminal_index, &terminal_name)
+            };
+            terminals.push(PrimitiveTerminal {
+                name: terminal_name,
+                direction,
+            });
         }
         let parameter_count = parse_count(
             next_field(&fields, &mut cursor, line_number)?,
@@ -724,6 +804,66 @@ fn parse_devices(text: &str) -> Result<Vec<PrimitiveDevice>, PdkError> {
                 )));
             }
         }
+        let mut parameter_defs = Vec::new();
+        if structured {
+            let def_count = parse_count(
+                next_field(&fields, &mut cursor, line_number)?,
+                "parameter definition",
+                line_number,
+            )?;
+            let mut def_names = BTreeSet::new();
+            for _ in 0..def_count {
+                let def_name = unescape_field(next_field(&fields, &mut cursor, line_number)?)?;
+                let type_token = next_field(&fields, &mut cursor, line_number)?;
+                let param_type = ParameterType::parse(type_token)
+                    .map_err(|error| invalid(format!("{} at line {line_number}", error.0)))?;
+                let min = parse_optional_bound(
+                    next_field(&fields, &mut cursor, line_number)?,
+                    line_number,
+                )?;
+                let max = parse_optional_bound(
+                    next_field(&fields, &mut cursor, line_number)?,
+                    line_number,
+                )?;
+                let visibility = next_field(&fields, &mut cursor, line_number)?;
+                let visible = match visibility {
+                    "visible" => true,
+                    "hidden" => false,
+                    other => {
+                        return Err(invalid(format!(
+                            "invalid parameter definition visibility '{other}' at line \
+                             {line_number}: expected 'visible' or 'hidden'"
+                        )));
+                    }
+                };
+                let value_count = parse_count(
+                    next_field(&fields, &mut cursor, line_number)?,
+                    "parameter definition value",
+                    line_number,
+                )?;
+                let mut values = Vec::new();
+                for _ in 0..value_count {
+                    values.push(unescape_field(next_field(
+                        &fields,
+                        &mut cursor,
+                        line_number,
+                    )?)?);
+                }
+                if !def_names.insert(def_name.clone()) {
+                    return Err(invalid(format!(
+                        "duplicate parameter definition '{def_name}' at line {line_number}"
+                    )));
+                }
+                parameter_defs.push(ParameterDef {
+                    name: def_name,
+                    param_type,
+                    values,
+                    min,
+                    max,
+                    visible,
+                });
+            }
+        }
         if cursor != fields.len() {
             return Err(invalid(format!(
                 "trailing fields in PDK device record at line {line_number}"
@@ -735,6 +875,7 @@ fn parse_devices(text: &str) -> Result<Vec<PrimitiveDevice>, PdkError> {
             terminals,
             unescape_field(model)?,
             parameters,
+            parameter_defs,
         )?;
         if !names.insert(device.name.clone()) {
             return Err(invalid(format!("duplicate device '{}'", device.name)));
@@ -743,6 +884,22 @@ fn parse_devices(text: &str) -> Result<Vec<PrimitiveDevice>, PdkError> {
     }
     devices.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(devices)
+}
+
+/// Parses an optional parameter-definition bound field: `-` is absent,
+/// anything else is the escaped bound string as written (mirrors the
+/// schematic codec).
+fn parse_optional_bound(field: &str, line_number: usize) -> Result<Option<String>, PdkError> {
+    if field == "-" {
+        Ok(None)
+    } else {
+        unescape_field(field).map(Some).map_err(|error| {
+            invalid(format!(
+                "invalid parameter definition bound at line {line_number}: {}",
+                error.0
+            ))
+        })
+    }
 }
 
 fn next_field<'a>(
@@ -810,6 +967,7 @@ fn parse_model_card(text: &str, path: &str) -> Result<ModelReference, PdkError> 
 /// Deterministic manifest subset of TOML.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Manifest {
+    format_version: u64,
     name: String,
     version: String,
     qualified: bool,
@@ -846,7 +1004,7 @@ impl Manifest {
         let mut output = String::new();
         output.push_str("# ICStudio PDK pack manifest (deterministic; no timestamps)\n");
         output.push_str(&format!("format = {}\n", toml_quote(PACK_FORMAT)));
-        output.push_str(&format!("format_version = {PACK_FORMAT_VERSION}\n"));
+        output.push_str(&format!("format_version = {}\n", self.format_version));
         output.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         output.push_str(&format!("version = {}\n", toml_quote(&self.version)));
         output.push_str(&format!("qualified = {}\n", self.qualified));
@@ -966,7 +1124,7 @@ impl Manifest {
         }
         let format_version = format_version
             .ok_or_else(|| manifest_error(0, "manifest is missing 'format_version'"))?;
-        if format_version != PACK_FORMAT_VERSION {
+        if format_version != 1 && format_version != PACK_FORMAT_VERSION {
             return Err(manifest_error(
                 0,
                 format!("unsupported pack format version {format_version}"),
@@ -977,6 +1135,7 @@ impl Manifest {
         let qualified =
             qualified.ok_or_else(|| manifest_error(0, "manifest is missing 'qualified'"))?;
         Ok(Manifest {
+            format_version,
             name,
             version,
             qualified,
@@ -1170,23 +1329,54 @@ mod tests {
         let mut mosfet_parameters = BTreeMap::new();
         mosfet_parameters.insert("w".to_string(), "1u".to_string());
         mosfet_parameters.insert("l".to_string(), "0.15u".to_string());
+        mosfet_parameters.insert("mode".to_string(), "fast".to_string());
+        let terminal = |name: &str, direction: TerminalDirection| PrimitiveTerminal {
+            name: name.to_string(),
+            direction,
+        };
         let nmos = PrimitiveDevice::new(
             "nmos",
             PrimitiveDeviceKind::Nmos,
-            ["d", "g", "s", "b"]
-                .iter()
-                .map(|pin| pin.to_string())
-                .collect(),
+            vec![
+                terminal("d", TerminalDirection::Bidirectional),
+                terminal("g", TerminalDirection::Input),
+                terminal("s", TerminalDirection::Bidirectional),
+                // Power (not the v1 backfill Passive) proves v2 directions
+                // survive a round trip verbatim.
+                terminal("b", TerminalDirection::Power),
+            ],
             "nmos",
             mosfet_parameters,
+            vec![
+                ParameterDef {
+                    name: "w".to_string(),
+                    param_type: ParameterType::Number,
+                    values: Vec::new(),
+                    min: Some("1n".to_string()),
+                    max: Some("10u".to_string()),
+                    visible: true,
+                },
+                ParameterDef {
+                    name: "mode".to_string(),
+                    param_type: ParameterType::Enum,
+                    values: vec!["fast".to_string(), "slow".to_string()],
+                    min: None,
+                    max: None,
+                    visible: false,
+                },
+            ],
         )
         .unwrap();
         let resistor = PrimitiveDevice::new(
             "res",
             PrimitiveDeviceKind::Resistor,
-            ["p", "n"].iter().map(|pin| pin.to_string()).collect(),
+            vec![
+                terminal("p", TerminalDirection::Passive),
+                terminal("n", TerminalDirection::Passive),
+            ],
             "res",
             BTreeMap::new(),
+            Vec::new(),
         )
         .unwrap();
 
@@ -1474,7 +1664,7 @@ mod tests {
         let root = dir.path().join("pack");
         PdkPack::save(&root, &sample_pack("demo")).unwrap();
 
-        let bad = format!("{DEVICES_MAGIC}\t1\nnot-a-device\n");
+        let bad = format!("{DEVICES_MAGIC}\t2\nnot-a-device\n");
         std::fs::write(root.join(DEVICES_FILE_NAME), &bad).unwrap();
         // Keep the manifest hash valid so the record parser reports the error.
         let manifest_path = root.join(MANIFEST_FILE_NAME);
@@ -1493,5 +1683,252 @@ mod tests {
             "{}",
             error.0
         );
+    }
+
+    /// Writes a pack by hand with an explicit manifest version and devices
+    /// text, with manifest hashes recomputed over the exact bytes -- the
+    /// fixture path for version-1, mixed-pair, and malformed-record packs
+    /// that [`PdkPack::save`] (always version 2) cannot produce.
+    fn write_pack_with_devices(
+        root: &Path,
+        pack: &PdkPack,
+        manifest_version: u64,
+        devices_text: &str,
+    ) {
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        files.insert(
+            TECHNOLOGY_FILE_NAME.to_string(),
+            PdkCodec::serialize(&pack.technology).unwrap().into_bytes(),
+        );
+        files.insert(
+            DEVICES_FILE_NAME.to_string(),
+            devices_text.as_bytes().to_vec(),
+        );
+        for model in &pack.models {
+            files.insert(model.relative_path.clone(), model_card(model).into_bytes());
+        }
+        std::fs::create_dir_all(root).unwrap();
+        for (relative, bytes) in &files {
+            let destination = root.join(relative);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::write(&destination, bytes).unwrap();
+        }
+        let mut manifest_text = String::new();
+        manifest_text.push_str("# ICStudio PDK pack manifest (deterministic; no timestamps)\n");
+        manifest_text.push_str(&format!("format = {}\n", toml_quote(PACK_FORMAT)));
+        manifest_text.push_str(&format!("format_version = {manifest_version}\n"));
+        manifest_text.push_str(&format!("name = {}\n", toml_quote(&pack.name)));
+        manifest_text.push_str(&format!("version = {}\n", toml_quote(&pack.version)));
+        manifest_text.push_str(&format!("qualified = {}\n", pack.qualified));
+        for path in files.keys() {
+            manifest_text.push_str("\n[[file]]\n");
+            manifest_text.push_str(&format!("path = {}\n", toml_quote(path)));
+            manifest_text.push_str(&format!("fnv1a64 = \"{:016x}\"\n", fnv1a64(&files[path])));
+        }
+        std::fs::write(root.join(MANIFEST_FILE_NAME), manifest_text).unwrap();
+    }
+
+    fn v1_devices_text() -> String {
+        format!(
+            "{DEVICES_MAGIC}\t1\n\
+             device\tnmos\tnmos\tnmos\t4\td\tg\ts\tb\t2\tw\t1u\tl\t0.15u\n\
+             device\tres\tresistor\tres\t2\tp\tn\t1\tvalue\t1k\n"
+        )
+    }
+
+    fn directions(device: &PrimitiveDevice) -> Vec<TerminalDirection> {
+        device
+            .terminals
+            .iter()
+            .map(|terminal| terminal.direction)
+            .collect()
+    }
+
+    #[test]
+    fn pack_v2_round_trip_preserves_directions_and_parameter_defs() {
+        let dir = TestDir::new("v2-round-trip");
+        let root = dir.path().join("pack");
+        let pack = sample_pack("demo");
+        PdkPack::save(&root, &pack).unwrap();
+
+        let manifest = std::fs::read_to_string(root.join(MANIFEST_FILE_NAME)).unwrap();
+        assert!(manifest.contains("format_version = 2"), "{manifest}");
+        let devices = std::fs::read_to_string(root.join(DEVICES_FILE_NAME)).unwrap();
+        assert!(
+            devices.starts_with(&format!("{DEVICES_MAGIC}\t2\n")),
+            "{devices}"
+        );
+
+        let loaded = PdkPack::load(&root).unwrap();
+        assert_eq!(loaded, pack);
+        let nmos = loaded.devices.iter().find(|d| d.name == "nmos").unwrap();
+        assert_eq!(
+            directions(nmos),
+            [
+                TerminalDirection::Bidirectional,
+                TerminalDirection::Input,
+                TerminalDirection::Bidirectional,
+                TerminalDirection::Power,
+            ]
+        );
+        assert_eq!(nmos.parameter_defs.len(), 2);
+        let w = &nmos.parameter_defs[0];
+        assert_eq!(w.name, "w");
+        assert_eq!(w.param_type, ParameterType::Number);
+        assert_eq!(w.min.as_deref(), Some("1n"));
+        assert_eq!(w.max.as_deref(), Some("10u"));
+        assert!(w.visible);
+        let mode = &nmos.parameter_defs[1];
+        assert_eq!(mode.name, "mode");
+        assert_eq!(mode.param_type, ParameterType::Enum);
+        assert_eq!(mode.min, None);
+        assert_eq!(mode.max, None);
+        assert!(!mode.visible);
+        assert_eq!(mode.values, vec!["fast".to_string(), "slow".to_string()]);
+    }
+
+    #[test]
+    fn v1_pack_loads_with_default_filled_directions_and_no_defs() {
+        let dir = TestDir::new("v1-load");
+        let root = dir.path().join("pack");
+        write_pack_with_devices(&root, &sample_pack("v1demo"), 1, &v1_devices_text());
+
+        let loaded = PdkPack::load(&root).unwrap();
+        assert_eq!(loaded.name, "v1demo");
+        let nmos = loaded.devices.iter().find(|d| d.name == "nmos").unwrap();
+        assert_eq!(
+            nmos.terminals
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["d", "g", "s", "b"]
+        );
+        assert_eq!(
+            directions(nmos),
+            [
+                TerminalDirection::Bidirectional,
+                TerminalDirection::Input,
+                TerminalDirection::Bidirectional,
+                TerminalDirection::Passive,
+            ]
+        );
+        assert!(nmos.parameter_defs.is_empty());
+        assert_eq!(nmos.parameters.get("w").map(String::as_str), Some("1u"));
+        let res = loaded.devices.iter().find(|d| d.name == "res").unwrap();
+        assert_eq!(
+            directions(res),
+            [TerminalDirection::Passive, TerminalDirection::Passive]
+        );
+        assert!(res.parameter_defs.is_empty());
+        assert_eq!(res.parameters.get("value").map(String::as_str), Some("1k"));
+
+        // Re-saving a loaded v1 pack writes v2 and preserves the backfill.
+        let root2 = dir.path().join("resaved");
+        PdkPack::save(&root2, &loaded).unwrap();
+        let manifest = std::fs::read_to_string(root2.join(MANIFEST_FILE_NAME)).unwrap();
+        assert!(manifest.contains("format_version = 2"), "{manifest}");
+        assert_eq!(PdkPack::load(&root2).unwrap(), loaded);
+    }
+
+    #[test]
+    fn mixed_manifest_and_devices_versions_are_rejected() {
+        let dir = TestDir::new("mixed-versions");
+        let pack = sample_pack("demo");
+
+        // Manifest 2 with devices 1.
+        let root = dir.path().join("m2d1");
+        write_pack_with_devices(&root, &pack, 2, &v1_devices_text());
+        let error = PdkPack::load(&root).unwrap_err();
+        assert!(
+            error.0.contains("mismatched PDK pack format versions"),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("manifest format_version 2"), "{}", error.0);
+        assert!(error.0.contains("devices format version 1"), "{}", error.0);
+
+        // Manifest 1 with devices 2.
+        let root = dir.path().join("m1d2");
+        let v2_text = serialize_devices(&pack.devices);
+        write_pack_with_devices(&root, &pack, 1, &v2_text);
+        let error = PdkPack::load(&root).unwrap_err();
+        assert!(
+            error.0.contains("mismatched PDK pack format versions"),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("manifest format_version 1"), "{}", error.0);
+        assert!(error.0.contains("devices format version 2"), "{}", error.0);
+    }
+
+    #[test]
+    fn unknown_direction_token_and_trailing_fields_are_rejected() {
+        let dir = TestDir::new("bad-direction");
+        let pack = sample_pack("demo");
+
+        let root = dir.path().join("unknown");
+        let bad = format!(
+            "{DEVICES_MAGIC}\t2\n\
+             device\tnmos\tnmos\tnmos\t4\td\tsideways\tg\tinput\ts\tbidirectional\tb\tpassive\t0\t0\n"
+        );
+        write_pack_with_devices(&root, &pack, 2, &bad);
+        let error = PdkPack::load(&root).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("unknown terminal direction 'sideways' at line 2"),
+            "{}",
+            error.0
+        );
+
+        let root = dir.path().join("trailing");
+        let bad = format!(
+            "{DEVICES_MAGIC}\t2\n\
+             device\tres\tresistor\tres\t2\tp\tpassive\tn\tpassive\t0\t0\textra\n"
+        );
+        write_pack_with_devices(&root, &pack, 2, &bad);
+        let error = PdkPack::load(&root).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("trailing fields in PDK device record at line 2"),
+            "{}",
+            error.0
+        );
+    }
+
+    #[test]
+    fn registry_discovers_mixed_v1_and_v2_packs() {
+        let dir = TestDir::new("registry-mixed");
+        let root = dir.path().join("registry");
+        PdkPack::save(&root.join("v2dir"), &sample_pack("vtwo")).unwrap();
+        write_pack_with_devices(
+            &root.join("v1dir"),
+            &sample_pack("vone"),
+            1,
+            &v1_devices_text(),
+        );
+
+        let registry = PdkPackRegistry::discover(&root).unwrap();
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.names().collect::<Vec<_>>(), ["vone", "vtwo"]);
+
+        let vone = registry.open("vone").unwrap();
+        let nmos = vone.devices.iter().find(|d| d.name == "nmos").unwrap();
+        assert_eq!(
+            directions(nmos),
+            [
+                TerminalDirection::Bidirectional,
+                TerminalDirection::Input,
+                TerminalDirection::Bidirectional,
+                TerminalDirection::Passive,
+            ]
+        );
+        assert!(nmos.parameter_defs.is_empty());
+
+        let vtwo = registry.open("vtwo").unwrap();
+        let nmos = vtwo.devices.iter().find(|d| d.name == "nmos").unwrap();
+        assert_eq!(nmos.terminals[3].direction, TerminalDirection::Power);
+        assert_eq!(nmos.parameter_defs.len(), 2);
     }
 }
