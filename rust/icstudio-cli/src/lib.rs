@@ -93,6 +93,8 @@ Commands:\n\
 \x20 technology export --path PATH --name NAME --output FILE\n\
 \x20 technology update --path PATH --name NAME --input FILE --expected-revision N\n\
 \x20 technology attached --path PATH\n\
+\x20 technology attach --path PATH --name NAME\n\
+\x20 technology detach --path PATH\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -8370,7 +8372,7 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
     value.map(json_string).unwrap_or_else(|| "null".to_string())
 }
 
-/// `technology import|list|show|export|update|attached --path PATH ...`.
+/// `technology import|list|show|export|update|attached|attach|detach --path PATH ...`.
 ///
 /// Bounds: storage only. A stored technology is not attached to any library
 /// or cell yet. Storing via `import` is create-only (a duplicate import is
@@ -8451,6 +8453,48 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// with the store's own wording. `exists` is `false` (still a
 /// success, the GUI's attached/(missing) indicator analogue) when
 /// the named technology is no longer stored on disk.
+///
+/// `technology attach` (`--name NAME`, or a single positional `NAME`
+/// alias) and `technology detach` are the headless writers of that
+/// same workspace-session record, so a headless workflow no longer
+/// has to hand-edit `<path>/.icstudio/workspace.json` (which the
+/// DEF-import attached fallback reads; see the `layout import` arm).
+/// Bounds are unchanged: still a project/workspace-session NAME
+/// record only, never a per-library/per-cell attachment and never
+/// part of the authoritative project model. `attach` validates the
+/// name against [`icstudio_project::TechnologyStore::list`] BEFORE
+/// any workspace access or write: an unknown name is the store's
+/// named `unknown technology '<name>'` failure and the workspace
+/// file (or its absence) is untouched. It then sets
+/// `attachedTechnology`, preserving every other top-level member,
+/// and prints `{"attached":"<name>","exists":true}`. `detach`
+/// prints `{"attached":null,"exists":false}`. The GUI writer's
+/// detached representation is an explicit
+/// `"attachedTechnology": null` (its `WorkspaceFile::to_json` emits
+/// `null` for `None` and never omits the key; the parser loads
+/// absent and null alike), so `detach` rewrites a present,
+/// non-blank attachment to exactly that `null`. Both commands are
+/// idempotent where the state already matches: `detach` with an
+/// absent file creates nothing, and `detach` when nothing is
+/// attached (absent, null, or blank member -- the
+/// [`attached_technology_name`] semantics) leaves the file
+/// byte-identical. If the workspace file is absent, `attach`
+/// creates it with precisely the fields the GUI writer emits for a
+/// fresh session with only the attachment set (see
+/// `fresh_workspace_json`). A malformed existing file (invalid
+/// JSON, a non-object, or a non-string `attachedTechnology`) is
+/// the same named failure as `technology attached` and nothing is
+/// written, so a malformed file is never clobbered. Writes go
+/// through a `workspace.json.tmp` sibling and rename, mirroring
+/// the GUI workspace `save` and the technology/layout store
+/// writers. Re-serialization preserves each other member's raw
+/// source value (via platform `parse_top_level_members`); the
+/// resulting member order/whitespace need not match the GUI
+/// writer byte-for-byte because the GUI parser was verified to be
+/// order- and format-insensitive: it parses one JSON value and
+/// looks members up by key (`schemaVersion`, `current`, `saved`,
+/// `displayResourcesPath`, `routerOptions`,
+/// `attachedTechnology`), ignoring unknown keys.
 fn technology_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -8590,6 +8634,68 @@ fn technology_command(
             }
             Ok(())
         }
+        "attach" => {
+            let named = take_option(args, "--name")?;
+            let name = match named {
+                Some(name) => {
+                    require_empty(args)?;
+                    name
+                }
+                None if args.len() == 1 && !args[0].starts_with("--") => args.remove(0),
+                None if args.is_empty() => {
+                    return Err(usage("technology attach requires --name NAME"));
+                }
+                None => {
+                    require_empty(args)?;
+                    unreachable!("require_empty rejects a non-empty argument list")
+                }
+            };
+            if name.trim().is_empty() {
+                return Err(usage("technology attach requires --name NAME"));
+            }
+            // Validate existence in the store BEFORE any workspace
+            // access or write: an unknown name is the store's named
+            // error and leaves the workspace file (or its absence)
+            // untouched.
+            if !icstudio_project::TechnologyStore::list(&path)?.contains(&name) {
+                return Err(CliError::Failure(format!("unknown technology '{name}'")));
+            }
+            let workspace_path = workspace_session_path(&path);
+            match load_workspace_members(&path)? {
+                None => {
+                    write_workspace_session_file(&workspace_path, &fresh_workspace_json(&name))?
+                }
+                Some(members) => write_workspace_session_file(
+                    &workspace_path,
+                    &workspace_json_with_attachment(&members, Some(&name)),
+                )?,
+            }
+            writeln!(
+                out,
+                "{{\"attached\":{},\"exists\":true}}",
+                json_string(&name)
+            )?;
+            Ok(())
+        }
+        "detach" => {
+            require_empty(args)?;
+            let workspace_path = workspace_session_path(&path);
+            if let Some(members) = load_workspace_members(&path)?
+                && workspace_attached_in_members(&members).is_some()
+            {
+                // The GUI writer's detached representation is an
+                // explicit null (see `technology_command` docs);
+                // every other member is preserved. Nothing attached
+                // (or no file at all) is an idempotent no-op: the
+                // file is left byte-identical, or still absent.
+                write_workspace_session_file(
+                    &workspace_path,
+                    &workspace_json_with_attachment(&members, None),
+                )?;
+            }
+            writeln!(out, "{{\"attached\":null,\"exists\":false}}")?;
+            Ok(())
+        }
         other => Err(usage(format!("unknown technology command '{other}'"))),
     }
 }
@@ -8647,6 +8753,173 @@ fn attached_technology_name(project: &Path) -> Result<Option<String>, CliError> 
             ))),
         },
     }
+}
+
+/// The top-level members of `<project>/.icstudio/workspace.json` for
+/// an `attach`/`detach` rewrite, or `None` when the file is absent.
+///
+/// This is the write-side sibling of [`attached_technology_name`]:
+/// it shares exactly that helper's missing/malformed semantics and
+/// named error wordings (`cannot read '<path>': ...`,
+/// `<path>: invalid workspace JSON: ...`, `<path>: workspace is not
+/// an object`, `<path>: attachedTechnology is not a string`), and
+/// validates nothing else (`schemaVersion`, dock layout, and the
+/// other session fields are left alone, as in the reader). The
+/// generic platform parse runs first so invalid JSON and a
+/// non-object report with the reader's wording; the member view
+/// (`parse_top_level_members`) then preserves each member's raw
+/// source value for the rewrite. Callers write nothing when this
+/// returns an error, so a malformed file is never clobbered.
+fn load_workspace_members(project: &Path) -> Result<Option<Members>, CliError> {
+    let path = workspace_session_path(project);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CliError::Failure(format!(
+                "cannot read '{}': {error}",
+                path.display()
+            )));
+        }
+    };
+    let value = icstudio_platform::json::parse(&text).map_err(|error| {
+        CliError::Failure(format!(
+            "{}: invalid workspace JSON: {error}",
+            path.display()
+        ))
+    })?;
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err(CliError::Failure(format!(
+            "{}: workspace is not an object",
+            path.display()
+        )));
+    }
+    let members = parse_top_level_members(&text).map_err(|error| {
+        CliError::Failure(format!(
+            "{}: invalid workspace JSON: {error}",
+            path.display()
+        ))
+    })?;
+    match members.get("attachedTechnology") {
+        None => {}
+        Some(member) if matches!(member.value, JsonValue::Null) => {}
+        Some(member) if member.value.as_str().is_some() => {}
+        Some(_) => {
+            return Err(CliError::Failure(format!(
+                "{}: attachedTechnology is not a string",
+                path.display()
+            )));
+        }
+    }
+    Ok(Some(members))
+}
+
+/// The attached name recorded in parsed workspace `members`: the
+/// same absent/null/blank-to-`None` semantics as
+/// [`attached_technology_name`] (the member value has already been
+/// validated as null-or-string by [`load_workspace_members`]).
+fn workspace_attached_in_members(members: &Members) -> Option<String> {
+    match members.get("attachedTechnology") {
+        None => None,
+        Some(member) => member
+            .value
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string),
+    }
+}
+
+/// Serializes workspace `members` with `attachedTechnology` set to
+/// `attached` (`Some(name)` for attach, `None` for the GUI writer's
+/// explicit-`null` detached representation), appending the member
+/// when it was absent and attaching. Every other member keeps its
+/// raw source value, so unknown and other session keys (for example
+/// `routerOptions`) survive semantically intact. Member order and
+/// whitespace are normalized; the GUI parser is order- and
+/// format-insensitive (see [`technology_command`]), which is what
+/// makes this safe.
+fn workspace_json_with_attachment(members: &Members, attached: Option<&str>) -> String {
+    let replacement = match attached {
+        Some(name) => json_string(name),
+        None => "null".to_string(),
+    };
+    let mut seen = false;
+    let mut entries = Vec::new();
+    for (key, member) in members.iter() {
+        if key == "attachedTechnology" {
+            seen = true;
+            entries.push(format!("{}: {}", json_string(key), replacement));
+        } else {
+            entries.push(format!("{}: {}", json_string(key), member.raw));
+        }
+    }
+    if !seen && let Some(name) = attached {
+        entries.push(format!("\"attachedTechnology\": {}", json_string(name)));
+    }
+    if entries.is_empty() {
+        return "{}\n".to_string();
+    }
+    format!("{{\n  {}\n}}\n", entries.join(",\n  "))
+}
+
+/// The workspace file `attach` creates when none exists: precisely
+/// the fields the GUI writer (`WorkspaceFile::to_json` over
+/// `WorkspaceFile::default`) emits for a fresh session with only
+/// the attachment set -- `schemaVersion: 1` (the current
+/// `SCHEMA_VERSION`), the default Hierarchy `current` layout,
+/// `displayResourcesPath: null`, `routerOptions: null`,
+/// `attachedTechnology: <name>`, and `saved: {}`. Those are also
+/// exactly the fields the GUI parser requires or defaults:
+/// `schemaVersion` must be present and current, `current` must be
+/// present, while the three session fields default from
+/// absent/null and `saved` may be absent. Whitespace is normalized
+/// (the GUI parser is format-insensitive; see
+/// [`technology_command`]); field order, values, and the explicit
+/// nulls mirror the GUI writer.
+fn fresh_workspace_json(attached: &str) -> String {
+    format!(
+        "{{\n\
+         \x20 \"schemaVersion\": 1,\n\
+         \x20 \"current\": {{\n\
+         \x20   \"activity\": \"hierarchy\",\n\
+         \x20   \"docks\": [\n\
+         \x20     {{\"dock\": \"left\", \"collapsed\": false, \"active\": \"hierarchy\", \"tabs\": [\"hierarchy\", \"signals\", \"markers\"]}},\n\
+         \x20     {{\"dock\": \"right\", \"collapsed\": false, \"active\": \"inspector\", \"tabs\": [\"inspector\", \"review\"]}},\n\
+         \x20     {{\"dock\": \"bottom\", \"collapsed\": false, \"active\": null, \"tabs\": []}}\n\
+         \x20   ]\n\
+         \x20 }},\n\
+         \x20 \"displayResourcesPath\": null,\n\
+         \x20 \"routerOptions\": null,\n\
+         \x20 \"attachedTechnology\": {},\n\
+         \x20 \"saved\": {{}}\n\
+         }}\n",
+        json_string(attached)
+    )
+}
+
+/// Writes a workspace session file atomically (temp sibling then
+/// rename), mirroring the GUI workspace `save` (a
+/// `workspace.json.tmp` sibling under the same directory, created
+/// with its parent) and the technology/layout store writers, with
+/// the GUI loader's `cannot create` / `cannot write` /
+/// `cannot replace` wordings.
+fn write_workspace_session_file(path: &Path, text: &str) -> Result<(), CliError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CliError::Failure(format!("cannot create '{}': {error}", parent.display()))
+        })?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text).map_err(|error| {
+        CliError::Failure(format!("cannot write '{}': {error}", temporary.display()))
+    })?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        CliError::Failure(format!("cannot replace '{}': {error}", path.display()))
+    })?;
+    Ok(())
 }
 
 /// Maximum violation entries in one bounded DRC summary (as in the MCP tool).
@@ -10504,6 +10777,8 @@ mod tests {
             "technology export --path PATH --name NAME --output FILE",
             "technology update --path PATH --name NAME --input FILE --expected-revision N",
             "technology attached --path PATH",
+            "technology attach --path PATH --name NAME",
+            "technology detach --path PATH",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -26783,6 +27058,22 @@ END LIBRARY
             ),
             (vec!["technology", "attached"], "technology requires --path"),
             (
+                vec!["technology", "attach", "--path", path],
+                "technology attach requires --name NAME",
+            ),
+            (
+                vec!["technology", "attach", "--path", path, "--bogus", "x"],
+                "unexpected arguments: --bogus x",
+            ),
+            (
+                vec!["technology", "attach", "--path", path, "tech1", "extra"],
+                "unexpected arguments: tech1 extra",
+            ),
+            (
+                vec!["technology", "detach", "--path", path, "extra"],
+                "unexpected arguments: extra",
+            ),
+            (
                 vec!["technology", "frobnicate", "--path", path],
                 "unknown technology command 'frobnicate'",
             ),
@@ -26818,6 +27109,11 @@ END LIBRARY
             "{err}"
         );
         assert!(err.contains("technology attached --path PATH"), "{err}");
+        assert!(
+            err.contains("technology attach --path PATH --name NAME"),
+            "{err}"
+        );
+        assert!(err.contains("technology detach --path PATH"), "{err}");
     }
 
     #[test]
@@ -26916,6 +27212,267 @@ END LIBRARY
         assert_eq!(status, 1);
         assert!(out.is_empty());
         assert!(err.contains("technology file error"), "{err}");
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_attach_detach_round_trip_and_def_fallback() {
+        // Attach a stored technology headlessly: `technology
+        // attached` then reports it (`exists:true`), every other
+        // seeded session key survives, and a DEF import without
+        // `--lef` consumes the attachment through the existing
+        // fallback. Detach then restores the GUI detached
+        // representation, and a second detach is an idempotent
+        // no-op leaving the file byte-identical.
+        let project = new_commands_project("technologyattachdetach");
+        let path = project.to_string_lossy().to_string();
+        let workspace_path = project.join(".icstudio").join("workspace.json");
+        store_def_import_technology(&project, "tech1", DEF_IMPORT_LEF);
+        write_attached_workspace(
+            &project,
+            r#"{"schemaVersion":1,"routerOptions":{"width":40,"clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3},"customKey":[1,2,3]}"#,
+        );
+
+        let (status, out, err) =
+            run_capture(&["technology", "attach", "--path", &path, "--name", "tech1"]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.trim(), "{\"attached\":\"tech1\",\"exists\":true}");
+
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":\"tech1\",\"exists\":true}");
+
+        // Other session keys (and an unknown key) survive intact.
+        let text = std::fs::read_to_string(&workspace_path).unwrap();
+        let parsed = icstudio_platform::json::parse(&text).expect("rewritten workspace parses");
+        assert_eq!(
+            parsed.get("schemaVersion").and_then(|v| v.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed.get("attachedTechnology").and_then(|v| v.as_str()),
+            Some("tech1")
+        );
+        let router_options = parsed
+            .get("routerOptions")
+            .expect("routerOptions preserved");
+        for (key, expected) in [
+            ("width", 40),
+            ("clearance", 30),
+            ("grid", 25),
+            ("viaCost", 7),
+            ("maxRipupIterations", 3),
+        ] {
+            assert_eq!(
+                router_options.get(key).and_then(|v| v.as_i64()),
+                Some(expected),
+                "{key} in {text}"
+            );
+        }
+        assert_eq!(
+            parsed
+                .get("customKey")
+                .and_then(|v| v.as_array())
+                .map(|items| items.len()),
+            Some(3)
+        );
+
+        // The DEF-import attached fallback now works without `--lef`.
+        let def_text = write_text_file(&project, "design.def", DEF_IMPORT_DEF);
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let imported = summary(&out);
+        assert_eq!(
+            imported.get("name").and_then(|v| v.as_str()),
+            Some("imported-def")
+        );
+        assert_eq!(imported.get("top").and_then(|v| v.as_str()), Some("top"));
+        assert_eq!(imported.get("revision").and_then(|v| v.as_i64()), Some(1));
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&project, "imported-def").expect("reopen import");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.top, "top");
+        assert_eq!(layout.cells["top"].instances.len(), 1);
+
+        // Detach: explicit GUI null, other keys preserved, attached
+        // reports nothing.
+        let (status, out, err) = run_capture(&["technology", "detach", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}");
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}");
+        let detached_text = std::fs::read_to_string(&workspace_path).unwrap();
+        assert!(
+            detached_text.contains("\"attachedTechnology\": null"),
+            "{detached_text}"
+        );
+        let detached = icstudio_platform::json::parse(&detached_text).expect("detached parses");
+        assert_eq!(
+            detached
+                .get("routerOptions")
+                .and_then(|v| v.get("width"))
+                .and_then(|v| v.as_i64()),
+            Some(40)
+        );
+        assert_eq!(
+            detached
+                .get("customKey")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(3)
+        );
+
+        // Detach is idempotent: a second detach succeeds and leaves
+        // the file byte-identical.
+        let before = std::fs::read(&workspace_path).unwrap();
+        let (status, out, err) = run_capture(&["technology", "detach", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}");
+        assert_eq!(std::fs::read(&workspace_path).unwrap(), before);
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_attach_unknown_and_malformed_leave_workspace_untouched() {
+        // An unknown name is the store's named error before any
+        // write, and malformed existing files (invalid JSON,
+        // non-object, wrong-typed `attachedTechnology`) are named
+        // failures for both attach and detach: in every case the
+        // workspace file stays byte-identical.
+        let project = new_commands_project("technologyattachunknown");
+        let path = project.to_string_lossy().to_string();
+        let workspace_path = project.join(".icstudio").join("workspace.json");
+        store_def_import_technology(&project, "tech1", DEF_IMPORT_LEF);
+        write_attached_workspace(
+            &project,
+            r#"{"schemaVersion":1,"routerOptions":{"width":40,"clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3}}"#,
+        );
+        let before = std::fs::read(&workspace_path).unwrap();
+
+        // Positional NAME form, unknown technology.
+        let (status, out, err) =
+            run_capture(&["technology", "attach", "--path", &path, "ghost-tech"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(err.trim(), "icstudio: unknown technology 'ghost-tech'");
+        assert_eq!(std::fs::read(&workspace_path).unwrap(), before);
+
+        for (text, needle) in [
+            ("{ broken", "invalid workspace JSON:"),
+            ("[]", "workspace is not an object"),
+            (
+                r#"{"attachedTechnology":7}"#,
+                "attachedTechnology is not a string",
+            ),
+        ] {
+            write_attached_workspace(&project, text);
+            let malformed = std::fs::read(&workspace_path).unwrap();
+            for arguments in [
+                vec!["technology", "attach", "--path", &path, "--name", "tech1"],
+                vec!["technology", "detach", "--path", &path],
+            ] {
+                let (status, out, err) = run_capture(&arguments);
+                assert_eq!(status, 1, "{text}: {arguments:?}");
+                assert!(out.is_empty(), "{text}: {err}");
+                assert!(err.contains(needle), "{text}: {err}");
+                assert!(
+                    err.contains(&workspace_path.display().to_string()),
+                    "{text}: {err}"
+                );
+                assert_eq!(
+                    std::fs::read(&workspace_path).unwrap(),
+                    malformed,
+                    "{text}: {arguments:?} rewrote a malformed file"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_attach_creates_workspace_file_and_detach_without_file_is_a_noop() {
+        // With no workspace file, detach is an idempotent success
+        // that creates nothing, while attach creates the file with
+        // the GUI-default fields (schemaVersion + the default
+        // current layout + explicit null session fields) plus the
+        // attachment, readable back through `technology attached`.
+        let project = new_commands_project("technologyattachcreate");
+        let path = project.to_string_lossy().to_string();
+        let workspace_path = project.join(".icstudio").join("workspace.json");
+        store_def_import_technology(&project, "tech1", DEF_IMPORT_LEF);
+        assert!(!workspace_path.exists());
+
+        let (status, out, err) = run_capture(&["technology", "detach", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}");
+        assert!(!workspace_path.exists(), "detach created a workspace file");
+
+        let (status, out, err) =
+            run_capture(&["technology", "attach", "--path", &path, "--name", "tech1"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":\"tech1\",\"exists\":true}");
+        assert!(workspace_path.exists(), "attach did not create the file");
+
+        let text = std::fs::read_to_string(&workspace_path).unwrap();
+        let parsed = icstudio_platform::json::parse(&text).expect("created file parses");
+        assert_eq!(
+            parsed.get("schemaVersion").and_then(|v| v.as_i64()),
+            Some(1),
+            "{text}"
+        );
+        assert_eq!(
+            parsed.get("attachedTechnology").and_then(|v| v.as_str()),
+            Some("tech1"),
+            "{text}"
+        );
+        assert_eq!(
+            parsed.get("displayResourcesPath"),
+            Some(&JsonValue::Null),
+            "{text}"
+        );
+        assert_eq!(
+            parsed.get("routerOptions"),
+            Some(&JsonValue::Null),
+            "{text}"
+        );
+        let current = parsed.get("current").expect("current layout present");
+        assert_eq!(
+            current.get("activity").and_then(|v| v.as_str()),
+            Some("hierarchy"),
+            "{text}"
+        );
+        let docks = current
+            .get("docks")
+            .and_then(|v| v.as_array())
+            .expect("docks present");
+        let dock_names: Vec<Option<&str>> = docks
+            .iter()
+            .map(|dock| dock.get("dock").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(dock_names, [Some("left"), Some("right"), Some("bottom")]);
+        match parsed.get("saved") {
+            Some(JsonValue::Object(object)) => assert_eq!(object.len(), 0, "{text}"),
+            other => panic!("saved is not an empty object: {other:?} in {text}"),
+        }
+
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":\"tech1\",\"exists\":true}");
 
         let _ = std::fs::remove_dir_all(project);
     }
