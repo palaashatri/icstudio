@@ -73,6 +73,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Maximum parameters measured by one `experiment.sensitivity` call.
 const MAX_EXPERIMENT_SENSITIVITY_PARAMETERS: usize = 64;
+/// Maximum retained harmonics of one `simulate` `hb` call (the core
+/// harmonic-balance cap; at least one harmonic is required).
+const MAX_HB_HARMONICS: i64 = 10;
 
 impl McpServer {
     /// `schematic.create`: persist a new empty schematic at revision 1,
@@ -722,6 +725,31 @@ impl McpServer {
     /// one analysis value; a `pss-auto` summary carries the `pss`
     /// counters block with the solved period.
     ///
+    /// The `hb` analysis is bounded single-tone harmonic balance over
+    /// one stimulus period, truncated to a retained harmonic count
+    /// (see the `icstudio-spice` `hb` module): `period` (seconds) and
+    /// `harmonics` (an integer from 1 to [`MAX_HB_HARMONICS`]) are both
+    /// required -- `period` through the same
+    /// [`required_positive_finite_number`] validation as `pss`, and
+    /// `harmonics` through [`required_hb_harmonics`] -- with every
+    /// refusal `-32602` naming the field (`period` before `harmonics`)
+    /// and checked before the active-project `-32003`. Stray-argument
+    /// discipline mirrors the `pss` precedent exactly: a `period`
+    /// present with a legacy analysis (`op`/`dc`/`tran`/`ac`/`noise`)
+    /// is `-32602` naming `period`, and a `harmonics` present with any
+    /// other known analysis (including `pss`/`pss-auto`) is `-32602`
+    /// naming `harmonics`, rather than either being silently ignored.
+    /// The existing adaptive guard rejects `hb` with `adaptive` as
+    /// `-32602` ("adaptive is only supported for tran analysis"),
+    /// before the `-32003`, exactly as for `pss`. Accuracy, solver,
+    /// temperature, `verilogA`, and package arguments compose exactly
+    /// as for `pss` on every branch (schematic, `parameters`-override
+    /// flattened, and `netlist`), because all branches share the one
+    /// analysis value; an `hb` summary carries the `hb` counters
+    /// block, and every other summary is byte-identical with no such
+    /// block. The `experiment.*` tools gain no `hb` arguments in this
+    /// slice (the core defers HB measure wiring).
+    ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
     /// `simulate --param` discipline: it is a named `-32602` refusal with
@@ -959,18 +987,31 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // `period` belongs to `pss` and `pss-auto` alone: present with a
-        // known legacy analysis it is refused by name here (before the
-        // `-32003`), mirroring the CLI's refusal of a leftover
-        // `--period`. An unknown analysis name falls through to the
-        // unsupported-analysis refusal below.
+        // `period` belongs to `pss`, `pss-auto`, and `hb` alone, and
+        // `harmonics` to `hb` alone: present with a known analysis
+        // that does not take them, either is refused by name here
+        // (before the `-32003`), mirroring the CLI's refusal of a
+        // leftover `--period` (stray arguments are rejected, never
+        // silently ignored). An unknown analysis name falls through
+        // to the unsupported-analysis refusal below.
         if matches!(analysis.as_str(), "op" | "dc" | "tran" | "ac" | "noise")
             && arguments.get("period").is_some()
         {
             return error_response(
                 id,
                 -32602,
-                "invalid 'period': 'period' is only supported for pss and pss-auto analysis",
+                "invalid 'period': 'period' is only supported for pss, pss-auto, and hb analysis",
+            );
+        }
+        if matches!(
+            analysis.as_str(),
+            "op" | "dc" | "tran" | "ac" | "noise" | "pss" | "pss-auto"
+        ) && arguments.get("harmonics").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'harmonics': 'harmonics' is only supported for hb analysis",
             );
         }
         let package_name = match optional_string(arguments, "package") {
@@ -1137,6 +1178,17 @@ impl McpServer {
                     steps_per_period: steps,
                 }
             }
+            "hb" => {
+                let period = match required_positive_finite_number(arguments, "period") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let harmonics = match required_hb_harmonics(arguments) {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Hb { period, harmonics }
+            }
             "ac" => {
                 let start_frequency = match required_number(arguments, "startFrequency") {
                     Ok(value) => value,
@@ -1190,7 +1242,7 @@ impl McpServer {
                     id,
                     -32602,
                     &format!(
-                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', or 'pss-auto'"
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', or 'hb'"
                     ),
                 );
             }
@@ -1423,7 +1475,8 @@ impl McpServer {
             };
         }
         // Schematic branch: `pss-auto` builds through the
-        // `SimulationRequest::pss_autonomous` builder (then the same
+        // `SimulationRequest::pss_autonomous` builder and `hb` through
+        // `SimulationRequest::hb` (then the same
         // package/model/persist/solver/adaptive/temperature plumbing
         // as every other analysis); the netlist and parameters
         // branches above already consumed the same `analysis` value
@@ -1433,6 +1486,13 @@ impl McpServer {
                 initial_period,
                 steps_per_period,
             } => SimulationRequest::pss_autonomous(name, initial_period, steps_per_period)
+                .with_device_package(binding_package_name)
+                .with_model_package(model_package_name)
+                .with_persist(persist)
+                .with_solver(solver)
+                .with_adaptive(adaptive)
+                .with_temperature_k(temperature_k),
+            Analysis::Hb { period, harmonics } => SimulationRequest::hb(name, period, harmonics)
                 .with_device_package(binding_package_name)
                 .with_model_package(model_package_name)
                 .with_persist(persist)
@@ -6703,7 +6763,7 @@ fn required_number(object: &JsonValue, key: &str) -> Result<f64, String> {
 }
 
 /// Reads a required finite positive number member (the `pss`/`pss-auto`
-/// `period` and `timeStep`, in seconds), naming `key` on every refusal: missing, wrong-typed
+/// `period` and `timeStep` and the `hb` `period`, in seconds), naming `key` on every refusal: missing, wrong-typed
 /// (including `null`), non-finite (such as `1e999`), or at/below zero.
 /// Mirrors the core PSS scalar validation wording, but at this
 /// boundary so the refusal is `-32602` before the active-project
@@ -6720,6 +6780,27 @@ fn required_positive_finite_number(object: &JsonValue, key: &str) -> Result<f64,
             )),
         },
         None => Err(format!("missing JSON number field '{key}'")),
+    }
+}
+
+/// Reads the required `hb` retained-harmonic count: an integer in
+/// `1..=[`MAX_HB_HARMONICS`]` (the core HB cap), naming `harmonics`
+/// on every refusal -- missing, wrong-typed (including `null`, a
+/// boolean, or a string such as `"5"`), non-integer (such as `1.5`),
+/// or out of range -- so the refusal is `-32602` before the
+/// active-project check, like [`required_positive_finite_number`].
+fn required_hb_harmonics(object: &JsonValue) -> Result<usize, String> {
+    match object.get("harmonics") {
+        Some(value) => match value.as_i64() {
+            Some(number) if (1..=MAX_HB_HARMONICS).contains(&number) => Ok(number as usize),
+            Some(number) => Err(format!(
+                "invalid 'harmonics' {number}: must be between 1 and {MAX_HB_HARMONICS}"
+            )),
+            None => Err(format!(
+                "invalid 'harmonics': must be an integer between 1 and {MAX_HB_HARMONICS}"
+            )),
+        },
+        None => Err("missing JSON integer field 'harmonics'".to_string()),
     }
 }
 
@@ -9493,6 +9574,387 @@ mod simulate_device_package_tests {
             "{\"name\":\"ring\",\"analysis\":\"pss-auto\",\"period\":1e-3,\"timeStep\":2e-6}",
         );
         assert_eq!(error_code(&response), -32003, "{response:?}");
+    }
+
+    /// Asserts the bounded `hb` summary of the sine-RC fixture against
+    /// the analytic fundamental. For this linear circuit the retained
+    /// fundamental block is the exact steady state (harmonic balance
+    /// of a linear single-tone circuit generates no harmonics), so
+    /// the only error sources are the Newton acceptance tolerance
+    /// (the block residual ratio is at most one on the engine's
+    /// weighted scale) and the summary's six-significant-digit
+    /// rounding (under 1e-7 absolute at the 0.157 gain); the asserted
+    /// 1e-3 band is over 1000x the rounding bound and still 10x
+    /// tighter than the backward-Euler PSS band, with the gain and
+    /// phase derived in-test from omega*tau = 2*pi. The summary
+    /// min/max are over the reconstruction grid (`samplesPerPeriod`
+    /// intervals), so their expected values are the analytic waveform
+    /// sampled on that same grid (a coarse H=1 grid legitimately
+    /// misses the continuum peak), computed in-test below.
+    fn assert_rcsine_hb_analytic(summary: &JsonValue, harmonics: i64) {
+        assert_eq!(
+            summary.get("analysis").and_then(JsonValue::as_str),
+            Some("hb"),
+            "{summary:?}"
+        );
+        let hb = summary.get("hb").expect("hb counters block");
+        let period = hb
+            .get("period")
+            .and_then(JsonValue::as_f64)
+            .expect("hb period");
+        assert!((period - 1e-3).abs() <= 1e-9 * 1e-3, "period {period}");
+        assert_eq!(
+            hb.get("harmonics").and_then(JsonValue::as_i64),
+            Some(harmonics),
+            "hb block {hb:?}"
+        );
+        assert_eq!(
+            hb.get("samplesPerPeriod").and_then(JsonValue::as_i64),
+            Some(3 * (2 * harmonics + 1)),
+            "hb block {hb:?}"
+        );
+        for key in ["newtonIterations", "residualRatio", "tailRatio"] {
+            assert!(hb.get(key).is_some(), "hb block missing '{key}'");
+        }
+        let residual = hb
+            .get("residualRatio")
+            .and_then(JsonValue::as_f64)
+            .expect("residual ratio");
+        assert!(residual <= 1.0, "residual ratio {residual}");
+        let signals = summary
+            .get("signals")
+            .and_then(JsonValue::as_array)
+            .expect("signals");
+        let out = signals
+            .iter()
+            .find(|signal| signal.get("name").and_then(JsonValue::as_str) == Some("out"))
+            .expect("out signal");
+        let omega = 2.0 * std::f64::consts::PI * 1e3;
+        let omega_tau = omega * 1e-3;
+        let gain = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+        let phase = -omega_tau.atan();
+        let minimum = out.get("min").and_then(JsonValue::as_f64).expect("out min");
+        let maximum = out.get("max").and_then(JsonValue::as_f64).expect("out max");
+        // Expected sampled extrema: the analytic waveform on the
+        // reconstruction grid of `samplesPerPeriod` intervals.
+        let samples = hb
+            .get("samplesPerPeriod")
+            .and_then(JsonValue::as_i64)
+            .expect("samples per period") as usize;
+        let mut grid_min = f64::INFINITY;
+        let mut grid_max = f64::NEG_INFINITY;
+        for k in 0..=samples {
+            let axis = period * k as f64 / samples as f64;
+            let exact = gain * (omega * axis + phase).sin();
+            grid_min = grid_min.min(exact);
+            grid_max = grid_max.max(exact);
+        }
+        assert!(
+            (minimum - grid_min).abs() <= 1e-3,
+            "min {minimum} vs sampled analytic {grid_min}"
+        );
+        assert!(
+            (maximum - grid_max).abs() <= 1e-3,
+            "max {maximum} vs sampled analytic {grid_max}"
+        );
+        let preview = out
+            .get("preview")
+            .and_then(JsonValue::as_array)
+            .expect("out preview");
+        assert!(preview.len() > 1, "preview points: {preview:?}");
+        for point in preview {
+            let pair = point.as_array().expect("preview [axis, value]");
+            let axis = pair[0].as_f64().expect("preview axis");
+            let value = pair[1].as_f64().expect("preview value");
+            let exact = gain * (omega * axis + phase).sin();
+            assert!(
+                (value - exact).abs() <= 1e-3,
+                "tau={axis:e} value={value} exact={exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_hb_sine_rc_matches_analytic_fundamental_in_all_modes() {
+        let root = rcsine_project("hb-rcsine");
+        std::fs::write(
+            root.join("rcsine.spice"),
+            "rcsine\n\
+             .subckt rcsine in out\n\
+             V1 in 0 0 waveform=sine:0,1,1k,0,0\n\
+             R1 in out 1k\n\
+             C1 out 0 1u\n\
+             .ends rcsine\n",
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Schematic mode: analytic fundamental, hb block, stable run.
+        let schematic_args =
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":5}";
+        let response = call(&server, 1, "simulate", schematic_args);
+        let first = structured(&response).clone();
+        assert_rcsine_hb_analytic(&first, 5);
+        let response = call(&server, 2, "simulate", schematic_args);
+        assert_eq!(structured(&response), &first, "hb run is not stable");
+
+        // Fundamental-only truncation is the same exact solution for
+        // this linear circuit, with the derived sample count.
+        let response = call(
+            &server,
+            3,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":1}",
+        );
+        assert_rcsine_hb_analytic(structured(&response), 1);
+
+        // Netlist mode runs through the same wrapper chain.
+        let response = call(
+            &server,
+            4,
+            "simulate",
+            "{\"netlist\":\"rcsine.spice\",\"analysis\":\"hb\",\
+             \"period\":1e-3,\"harmonics\":5}",
+        );
+        assert_rcsine_hb_analytic(structured(&response), 5);
+
+        // The parameters-override (flattened netlist) branch composes too.
+        let response = call(
+            &server,
+            5,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\
+             \"harmonics\":5,\"parameters\":{\"unused\":\"1\"}}",
+        );
+        assert_rcsine_hb_analytic(structured(&response), 5);
+
+        // Legacy tran carries no hb block.
+        let response = call(
+            &server,
+            6,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"tran\",\"timeStep\":2e-6,\"stopTime\":1e-3}",
+        );
+        let tran = structured(&response);
+        assert_eq!(
+            tran.get("analysis").and_then(JsonValue::as_str),
+            Some("tran"),
+            "{tran:?}"
+        );
+        assert!(tran.get("hb").is_none(), "legacy tran gained an hb block");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_hb_arguments_are_32602_before_the_active_project_check() {
+        let unconfigured = McpServer::new(unique_temp("hb-unconfigured"), None);
+        // Missing period (harmonics present valid) names period.
+        let response = call(
+            &unconfigured,
+            1,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"harmonics\":5}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("period"),
+            "{}",
+            error_message(&response)
+        );
+        // Invalid period shapes: string, null, zero, negative, non-finite.
+        for arguments in [
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":\"1ms\",\"harmonics\":5}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":null,\"harmonics\":5}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":0,\"harmonics\":5}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":-1,\"harmonics\":5}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e999,\"harmonics\":5}",
+        ] {
+            let response = call(&unconfigured, 2, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            assert!(
+                error_message(&response).contains("'period'"),
+                "{arguments}: {}",
+                error_message(&response)
+            );
+        }
+        // Missing harmonics with a valid period names harmonics.
+        let response = call(
+            &unconfigured,
+            3,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("harmonics"),
+            "{}",
+            error_message(&response)
+        );
+        // Invalid harmonics shapes: out of range, non-integer, wrong type.
+        for arguments in [
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":0}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":11}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":-1}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":1.5}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":\"5\"}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":true}",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":null}",
+        ] {
+            let response = call(&unconfigured, 4, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            assert!(
+                error_message(&response).contains("'harmonics'"),
+                "{arguments}: {}",
+                error_message(&response)
+            );
+        }
+        // Adaptive stays tran-only: the existing guard rejects hb
+        // with the same message shape as pss.
+        let response = call(
+            &unconfigured,
+            5,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\
+             \"harmonics\":5,\"adaptive\":true}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("adaptive is only supported for tran"),
+            "{}",
+            error_message(&response)
+        );
+        // Stray harmonics on tran and on pss are refused by name,
+        // mirroring the stray-period precedent (never ignored).
+        for arguments in [
+            "{\"name\":\"rcsine\",\"analysis\":\"tran\",\"timeStep\":2e-6,\
+             \"stopTime\":1e-3,\"harmonics\":5}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\
+             \"timeStep\":2e-6,\"harmonics\":5}",
+        ] {
+            let response = call(&unconfigured, 6, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            let message = error_message(&response);
+            assert!(message.contains("'harmonics'"), "{arguments}: {message}");
+            assert!(message.contains("hb"), "{arguments}: {message}");
+        }
+        // A period with a legacy analysis is still refused by name,
+        // and the refusal now names hb among the period analyses.
+        let response = call(
+            &unconfigured,
+            7,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"tran\",\"period\":1e-3,\
+             \"timeStep\":2e-6,\"stopTime\":1e-3}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        let message = error_message(&response);
+        assert!(message.contains("'period'"), "{message}");
+        assert!(message.contains("hb"), "{message}");
+        // Well-formed hb arguments without an active project are -32003.
+        let response = call(
+            &unconfigured,
+            8,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"hb\",\"period\":1e-3,\"harmonics\":5}",
+        );
+        assert_eq!(error_code(&response), -32003, "{response:?}");
+    }
+
+    #[test]
+    fn tools_list_advertises_simulate_hb_harmonics_without_requiring_it() {
+        let server = McpServer::new(unique_temp("tools-list-hb"), None);
+        let response = serve(
+            &server,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+        );
+        let tools = response
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let simulate = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("simulate"))
+            .expect("simulate listed");
+        let schema = simulate.get("inputSchema").unwrap();
+        let analyses: Vec<&str> = schema
+            .get("properties")
+            .unwrap()
+            .get("analysis")
+            .unwrap()
+            .get("enum")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert!(analyses.contains(&"hb"), "analyses {analyses:?}");
+        let properties = schema.get("properties").unwrap();
+        let harmonics = properties
+            .get("harmonics")
+            .expect("harmonics property advertised");
+        assert_eq!(
+            harmonics.get("type").and_then(JsonValue::as_str),
+            Some("integer"),
+            "harmonics advertised as an integer property"
+        );
+        let harmonics_description = harmonics
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .expect("harmonics description");
+        assert!(
+            harmonics_description.contains("hb"),
+            "harmonics description {harmonics_description:?}"
+        );
+        // The property is listed immediately after `period`.
+        let JsonValue::Object(object) = properties else {
+            panic!("properties object: {properties:?}");
+        };
+        let keys: Vec<&str> = object.iter().map(|(key, _)| key).collect();
+        let period_index = keys.iter().position(|key| *key == "period").unwrap();
+        let harmonics_index = keys
+            .iter()
+            .position(|key| *key == "harmonics")
+            .expect("harmonics listed");
+        assert_eq!(harmonics_index, period_index + 1, "property order {keys:?}");
+        // Neither period nor harmonics is schema-required (hb is one
+        // analysis among many; requiredness is enforced per-analysis).
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.iter().filter_map(JsonValue::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            !required.contains(&"harmonics"),
+            "harmonics must not be schema-required: {required:?}"
+        );
+        // Annotations are unchanged by the hb addition.
+        let annotations = simulate.get("annotations").expect("simulate annotations");
+        assert_eq!(
+            annotations.get("readOnlyHint"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            annotations.get("destructiveHint"),
+            Some(&JsonValue::Bool(false))
+        );
+        assert_eq!(
+            annotations.get("idempotentHint"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            annotations.get("openWorldHint"),
+            Some(&JsonValue::Bool(false))
+        );
+        let description = simulate
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .expect("simulate description");
+        assert!(description.contains("hb"), "description {description:?}");
     }
 
     #[test]
