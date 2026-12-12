@@ -16,6 +16,85 @@ use std::collections::BTreeMap;
 
 use crate::{Bsim4Subset, DeviceModelError, MosfetModel, invalid_error};
 
+/// Shockley diode model card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiodeModel {
+    pub saturation_current: f64,
+    pub emission: f64,
+    pub thermal_voltage: f64,
+    /// Saturation-current temperature exponent (the SPICE `XTI`
+    /// concept, in a documented subset power-law form):
+    /// `Isat(T) = Isat(TNOM) (T / TNOM)^xti` with
+    /// `TNOM = `[`crate::NOMINAL_TEMPERATURE_K`] (300.15 K).
+    /// This subset form deliberately omits the full SPICE
+    /// band-gap (`EG`) exponential factor; `xti = 0.0` (the default)
+    /// disables the temperature scaling entirely. The explicit
+    /// `thermal_voltage` field is *not* rescaled with temperature.
+    pub xti: f64,
+}
+
+impl Default for DiodeModel {
+    fn default() -> Self {
+        DiodeModel {
+            saturation_current: 1e-14,
+            emission: 1.0,
+            thermal_voltage: 0.025_852,
+            xti: 0.0,
+        }
+    }
+}
+
+impl DiodeModel {
+    /// Saturation current at device temperature `temperature_k` (K):
+    /// `Isat (T / TNOM)^xti`. Exactly `saturation_current` when
+    /// `xti = 0.0` or `T = TNOM`; the ratio is floored at `1e-6` so a
+    /// non-positive temperature cannot produce a NaN (circuit
+    /// temperatures are validated positive before they reach here).
+    pub fn saturation_current_at_temperature(&self, temperature_k: f64) -> f64 {
+        if self.xti == 0.0 || temperature_k == crate::NOMINAL_TEMPERATURE_K {
+            self.saturation_current
+        } else {
+            self.saturation_current
+                * (temperature_k / crate::NOMINAL_TEMPERATURE_K)
+                    .max(1.0e-6)
+                    .powf(self.xti)
+        }
+    }
+
+    /// Checks that the card is finite and physically usable, mirroring
+    /// the diode `.model` card validation in the SPICE binder
+    /// (`saturation current IS` and `emission coefficient N` finite and
+    /// positive, `XTI` finite) plus the explicit `thermal_voltage`
+    /// field, which no card parameter sets: finite and positive.
+    pub fn validate(&self) -> Result<(), DeviceModelError> {
+        if !self.saturation_current.is_finite() || self.saturation_current <= 0.0 {
+            return Err(invalid_error(format!(
+                "diode model saturation current IS must be finite and positive, got {}",
+                self.saturation_current
+            )));
+        }
+        if !self.emission.is_finite() || self.emission <= 0.0 {
+            return Err(invalid_error(format!(
+                "diode model emission coefficient N must be finite and positive, got {}",
+                self.emission
+            )));
+        }
+        if !self.thermal_voltage.is_finite() || self.thermal_voltage <= 0.0 {
+            return Err(invalid_error(format!(
+                "diode model thermal voltage must be finite and positive, got {}",
+                self.thermal_voltage
+            )));
+        }
+        if !self.xti.is_finite() {
+            return Err(invalid_error(format!(
+                "diode model XTI must be finite, got {}",
+                self.xti
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// One compact model card selectable by a netlist model name.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeviceModel {
@@ -23,6 +102,8 @@ pub enum DeviceModel {
     Level1(MosfetModel),
     /// Documented BSIM4-class subset card (n-channel).
     Bsim4(Bsim4Subset),
+    /// Shockley diode card.
+    Diode(DiodeModel),
 }
 
 impl DeviceModel {
@@ -31,6 +112,7 @@ impl DeviceModel {
         match self {
             DeviceModel::Level1(_) => "level1",
             DeviceModel::Bsim4(_) => "bsim4",
+            DeviceModel::Diode(_) => "diode",
         }
     }
 
@@ -47,6 +129,7 @@ impl DeviceModel {
                 }
             }
             DeviceModel::Bsim4(card) => card.validate(),
+            DeviceModel::Diode(card) => card.validate(),
         }
     }
 }
@@ -333,5 +416,112 @@ mod tests {
             ..MosfetModel::nmos(0.4, 1e-3)
         });
         assert!(package(vec![("nmos", level1)]).is_err());
+    }
+
+    #[test]
+    fn diode_card_family_defaults_and_validation() {
+        // Defaults are the historical Shockley subset values.
+        let card = DiodeModel::default();
+        assert_eq!(card.saturation_current, 1e-14);
+        assert_eq!(card.emission, 1.0);
+        assert_eq!(card.thermal_voltage, 0.025_852);
+        assert_eq!(card.xti, 0.0);
+
+        let model = DeviceModel::Diode(card);
+        assert_eq!(model.family(), "diode");
+        model.validate().unwrap();
+        card.validate().unwrap();
+        package(vec![("dmod", model)]).unwrap();
+
+        // Each field refuses by name, mirroring the diode `.model`
+        // card wording for the shared IS/N/XTI checks.
+        let refusals: Vec<(DiodeModel, &str)> = vec![
+            (
+                DiodeModel {
+                    saturation_current: 0.0,
+                    ..card
+                },
+                "saturation current IS must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    saturation_current: -1e-14,
+                    ..card
+                },
+                "saturation current IS must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    saturation_current: f64::NAN,
+                    ..card
+                },
+                "saturation current IS must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    emission: 0.0,
+                    ..card
+                },
+                "emission coefficient N must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    emission: -1.0,
+                    ..card
+                },
+                "emission coefficient N must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    emission: f64::INFINITY,
+                    ..card
+                },
+                "emission coefficient N must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    thermal_voltage: 0.0,
+                    ..card
+                },
+                "thermal voltage must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    thermal_voltage: -0.025_852,
+                    ..card
+                },
+                "thermal voltage must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    thermal_voltage: f64::NAN,
+                    ..card
+                },
+                "thermal voltage must be finite and positive",
+            ),
+            (
+                DiodeModel {
+                    xti: f64::NAN,
+                    ..card
+                },
+                "XTI must be finite",
+            ),
+            (
+                DiodeModel {
+                    xti: f64::INFINITY,
+                    ..card
+                },
+                "XTI must be finite",
+            ),
+        ];
+        for (bad, wording) in refusals {
+            let error = DeviceModel::Diode(bad).validate().unwrap_err();
+            assert!(error.0.contains(wording), "{wording}: {error}");
+            assert!(package(vec![("dmod", DeviceModel::Diode(bad))]).is_err());
+        }
+
+        // A negative (but finite) XTI is physical in the subset
+        // power law and stays valid.
+        DiodeModel { xti: -2.0, ..card }.validate().unwrap();
     }
 }

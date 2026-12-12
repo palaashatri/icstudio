@@ -2461,7 +2461,8 @@ fn bind_circuit(
                 level1_models.insert(instance.model_or_value.clone(), *card);
             }
             Some(DeviceModel::Bsim4(_)) => all_level1 = false,
-            None => {
+            // A diode card is not a MOSFET model in this package.
+            Some(DeviceModel::Diode(_)) | None => {
                 return Err(SimulationError::runtime(format!(
                     "unknown MOSFET model '{}' in model package '{}'",
                     instance.model_or_value, models.name
@@ -2469,8 +2470,25 @@ fn bind_circuit(
             }
         }
     }
+    // Diode cards are read directly from the model package (the
+    // binder's MOSFET pattern; no `mosfet_model`-style structural
+    // accessor is needed for card values), keyed by the instance's
+    // model name. A diode name with no diode card stays out of the
+    // map, so the binder's diode lookup still names it as an
+    // unknown diode model instead of defaulting. The non-Level-1
+    // branch derives the same map inside
+    // [`from_netlist_with_model_package`].
+    let mut diode_models = BTreeMap::new();
+    for instance in top_circuit.instances().values() {
+        if instance.kind != DeviceKind::Diode {
+            continue;
+        }
+        if let Some(DeviceModel::Diode(card)) = models.device(&instance.model_or_value) {
+            diode_models.insert(instance.model_or_value.clone(), *card);
+        }
+    }
     if all_level1 {
-        from_netlist(flattened, &level1_models, &BTreeMap::new()).map_err(SimulationError::from)
+        from_netlist(flattened, &level1_models, &diode_models).map_err(SimulationError::from)
     } else {
         from_netlist_with_model_package(flattened, models).map_err(SimulationError::from)
     }

@@ -16,8 +16,9 @@
 //!
 //! # Device-model packages
 //!
-//! [`DeviceModelPackage`] groups named [`DeviceModel`] cards (Level-1 or
-//! BSIM4 subset) for the native SPICE engine and the MCP `simulate` tool.
+//! [`DeviceModelPackage`] groups named [`DeviceModel`] cards (Level-1,
+//! BSIM4 subset, or Shockley diode) for the native SPICE engine and the
+//! MCP `simulate` tool.
 //! [`DeviceModelPackage::open_demo_level1`] and
 //! [`DeviceModelPackage::open_demo_bsim4`] are clean-room demo packages marked
 //! unqualified.
@@ -130,7 +131,7 @@ pub use level1::{
     DEMO_CGDO, DEMO_CGSO, DEMO_CJ, DEMO_JUNCTION_LENGTH, DEMO_OXIDE_THICKNESS, DEMO_PB,
     JUNCTION_GRADE_MJ, MosfetCharges, MosfetKind, MosfetModel,
 };
-pub use package::{DeviceModel, DeviceModelPackage};
+pub use package::{DeviceModel, DeviceModelPackage, DiodeModel};
 pub use pcell::{
     PackageFile, PackageManager, PackageManifest, PcellAbi, PcellCache, PcellError, PcellKey,
 };

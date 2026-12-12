@@ -640,6 +640,15 @@ fn model_text(name: &str, model: &DeviceModel) -> String {
             text.push_str(&format!("phi\t{}\n", card.phi));
             text.push_str(&format!("temperature_k\t{}\n", card.temperature_k));
         }
+        DeviceModel::Diode(card) => {
+            text.push_str(&format!(
+                "saturation_current\t{}\n",
+                card.saturation_current
+            ));
+            text.push_str(&format!("emission\t{}\n", card.emission));
+            text.push_str(&format!("thermal_voltage\t{}\n", card.thermal_voltage));
+            text.push_str(&format!("xti\t{}\n", card.xti));
+        }
     }
     text
 }

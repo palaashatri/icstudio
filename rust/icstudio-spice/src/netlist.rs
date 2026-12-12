@@ -7,8 +7,8 @@
 //!
 //! Two bindings are provided: [`from_netlist`] with explicit Level-1 MOSFET
 //! cards (the historical signature), and [`from_netlist_with_model_package`]
-//! with an [`icstudio_models::DeviceModelPackage`] that may mix Level-1 and
-//! BSIM4-subset cards. [`from_netlist_with_verilog_a`] additionally binds
+//! with an [`icstudio_models::DeviceModelPackage`] that may mix Level-1,
+//! BSIM4-subset, and diode cards. [`from_netlist_with_verilog_a`] additionally binds
 //! `X`-spelling instances to companion Verilog-A modules from a registry;
 //! see its documentation for the (exact) precedence and bounds.
 
@@ -283,21 +283,23 @@ pub fn from_netlist(
 /// historical default of 1.0 when they are absent). An unknown model name is
 /// an error, never a default.
 ///
-/// Diode instances cannot bind through this entry point yet: a
-/// [`DeviceModelPackage`] carries only MOSFET cards today (whether a
-/// future `DeviceModel::Diode` variant or deck extraction supplies diode
-/// cards is a pending Slice-B decision), so this entry point passes an
-/// empty diode-model map and a `D` instance fails at bind time with the
-/// named `unknown diode model '<name>' for instance '<instance>'` error
+/// Diode (`D`) instances bind from the package's
+/// [`DeviceModel::Diode`] cards: the diode-model map is derived from
+/// the package keyed by model name (see [`diode_models_from_package`]),
+/// and the instance's `model_or_value` names the card exactly as in
+/// [`from_netlist`] (see [`bind_diode`]). A name with no diode card in
+/// the package fails at bind time with the named
+/// `unknown diode model '<name>' for instance '<instance>'` error
 /// rather than silently defaulting.
 pub fn from_netlist_with_model_package(
     netlist: &Netlist,
     models: &DeviceModelPackage,
 ) -> Result<Circuit, SimError> {
+    let diode_models = diode_models_from_package(models);
     build_circuit(
         netlist,
         |circuit, instance| bind_package_mosfet(circuit, instance, models),
-        &BTreeMap::new(),
+        &diode_models,
         &BTreeMap::new(),
     )
 }
@@ -331,19 +333,37 @@ pub fn from_netlist_with_model_package(
 /// module's declared parameter defaults. An empty registry reproduces
 /// [`from_netlist_with_model_package`] exactly; both existing entry
 /// points delegate with an empty registry. Like the package entry point,
-/// this one passes an empty diode-model map (see its diode bound), so a
-/// `D` instance fails with the named `unknown diode model ...` error.
+/// its diode-model map is derived from the package's
+/// [`DeviceModel::Diode`] cards, so a `D` instance with no such card
+/// fails with the named `unknown diode model ...` error.
 pub fn from_netlist_with_verilog_a(
     netlist: &Netlist,
     models: &DeviceModelPackage,
     registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<Circuit, SimError> {
+    let diode_models = diode_models_from_package(models);
     build_circuit(
         netlist,
         |circuit, instance| bind_package_mosfet(circuit, instance, models),
-        &BTreeMap::new(),
+        &diode_models,
         registry,
     )
+}
+
+/// The diode-model map derived from a [`DeviceModelPackage`]: every
+/// [`DeviceModel::Diode`] card keyed by its package model name (the key
+/// a `D` instance's `model_or_value` names, exactly as in Slice A).
+/// MOSFET cards contribute nothing here; they are read directly from
+/// the package by the MOSFET closure (see [`bind_package_mosfet`]).
+fn diode_models_from_package(models: &DeviceModelPackage) -> BTreeMap<String, DiodeModel> {
+    models
+        .models
+        .iter()
+        .filter_map(|(name, model)| match model {
+            DeviceModel::Diode(card) => Some((name.clone(), *card)),
+            DeviceModel::Level1(_) | DeviceModel::Bsim4(_) => None,
+        })
+        .collect()
 }
 
 fn build_circuit(
@@ -637,6 +657,12 @@ fn bind_package_mosfet(
                 )));
             }
             circuit.bsim4_mosfet(&instance.name, drain, gate, source, bulk, card);
+        }
+        DeviceModel::Diode(_) => {
+            return Err(SimError(format!(
+                "unknown MOSFET model '{}' for instance '{}' in model package '{}'",
+                instance.model_or_value, instance.name, models.name
+            )));
         }
     }
     Ok(())
@@ -1218,10 +1244,13 @@ mod tests {
     }
 
     #[test]
-    fn package_entry_points_name_the_missing_diode_model() {
-        // Slice-B bound: `DeviceModelPackage` carries no diode cards yet,
-        // so the package entry point passes an empty diode map and a diode
-        // fails at bind time by name rather than defaulting.
+    fn package_entry_points_name_an_unknown_diode_model() {
+        // Slice B: the package entry points derive the diode map from
+        // the package's `DeviceModel::Diode` cards, so a diode whose
+        // model name has no diode card in the package (here the package
+        // carries only an `nmos` MOSFET card) still fails at bind time
+        // by name rather than defaulting. The known-package-diode half
+        // is `package_entry_points_bind_a_package_diode` below.
         let text = "diode detector\n.subckt top out 0\nI1 out 0 1m\nD1 out 0 dmod\n.ends top\n";
         let netlist = icstudio_netlist::SpiceParser::parse(text).unwrap();
         let models = icstudio_models::DeviceModelPackage::new(
@@ -1247,5 +1276,57 @@ mod tests {
                 .contains("unknown diode model 'dmod' for instance 'D1'"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn package_entry_points_bind_a_package_diode() {
+        // A package carrying a `DeviceModel::Diode` card binds through
+        // both package entry points. Bare topology (1 mA current source
+        // straight into the diode, no parallel resistor), which the
+        // pnjlim limiting now converges: the operating point must match
+        // the Shockley closed form for the *package* card (emission
+        // 1.5, so `vt` differs from the default card's) and sit below
+        // `vcrit` plus one `vt` of margin.
+        let card = DiodeModel {
+            emission: 1.5,
+            ..DiodeModel::default()
+        };
+        let models = icstudio_models::DeviceModelPackage::new(
+            "pkg",
+            false,
+            vec![(
+                "dmod".to_string(),
+                icstudio_models::DeviceModel::Diode(card),
+            )],
+        )
+        .unwrap();
+        let text = "diode detector\n.subckt top out 0\nI1 out 0 1m\nD1 out 0 dmod\n.ends top\n";
+        let netlist = icstudio_netlist::SpiceParser::parse(text).unwrap();
+
+        let vt = card.emission * card.thermal_voltage;
+        let expected = vt * (1e-3 / card.saturation_current + 1.0).ln();
+        let vcrit = vt * (vt / (2.0_f64.sqrt() * card.saturation_current)).ln();
+        let check = |vd: f64, entry: &str| {
+            assert!(
+                vd.abs() < vcrit + vt,
+                "{entry}: vd {vd} must be sane (< vcrit {vcrit} + vt {vt}); \
+                 expected closed form {expected}"
+            );
+            assert!(
+                (vd - expected).abs() <= newton_band(expected),
+                "{entry}: vd {vd} vs closed form {expected} outside the Newton band"
+            );
+        };
+
+        let circuit = from_netlist_with_model_package(&netlist, &models).unwrap();
+        let vd_package = circuit.operating_point().unwrap().voltage("out").unwrap();
+        check(vd_package, "from_netlist_with_model_package");
+
+        // The Verilog-A entry derives the same diode map (empty
+        // registry): the same closed form, reached identically.
+        let circuit = from_netlist_with_verilog_a(&netlist, &models, &BTreeMap::new()).unwrap();
+        let vd_verilog_a = circuit.operating_point().unwrap().voltage("out").unwrap();
+        check(vd_verilog_a, "from_netlist_with_verilog_a");
+        assert_eq!(vd_verilog_a, vd_package);
     }
 }

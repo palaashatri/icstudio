@@ -142,56 +142,12 @@ fn invalid(message: impl Into<String>) -> SimError {
     SimError(message.into())
 }
 
-/// MOSFET polarity.
+/// Device-model cards (MOSFET polarity, cards, charges, and the
+/// Shockley diode card).
 ///
-/// Re-exported from `icstudio-models`, where the card data lives.
-pub use icstudio_models::{Bsim4Subset, MosfetCharges, MosfetKind, MosfetModel};
-
-/// Shockley diode model card.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DiodeModel {
-    pub saturation_current: f64,
-    pub emission: f64,
-    pub thermal_voltage: f64,
-    /// Saturation-current temperature exponent (the SPICE `XTI`
-    /// concept, in a documented subset power-law form):
-    /// `Isat(T) = Isat(TNOM) (T / TNOM)^xti` with
-    /// `TNOM = `[`icstudio_models::NOMINAL_TEMPERATURE_K`] (300.15 K).
-    /// This subset form deliberately omits the full SPICE
-    /// band-gap (`EG`) exponential factor; `xti = 0.0` (the default)
-    /// disables the temperature scaling entirely. The explicit
-    /// `thermal_voltage` field is *not* rescaled with temperature.
-    pub xti: f64,
-}
-
-impl Default for DiodeModel {
-    fn default() -> Self {
-        DiodeModel {
-            saturation_current: 1e-14,
-            emission: 1.0,
-            thermal_voltage: 0.025_852,
-            xti: 0.0,
-        }
-    }
-}
-
-impl DiodeModel {
-    /// Saturation current at device temperature `temperature_k` (K):
-    /// `Isat (T / TNOM)^xti`. Exactly `saturation_current` when
-    /// `xti = 0.0` or `T = TNOM`; the ratio is floored at `1e-6` so a
-    /// non-positive temperature cannot produce a NaN (circuit
-    /// temperatures are validated positive before they reach here).
-    pub fn saturation_current_at_temperature(&self, temperature_k: f64) -> f64 {
-        if self.xti == 0.0 || temperature_k == icstudio_models::NOMINAL_TEMPERATURE_K {
-            self.saturation_current
-        } else {
-            self.saturation_current
-                * (temperature_k / icstudio_models::NOMINAL_TEMPERATURE_K)
-                    .max(1.0e-6)
-                    .powf(self.xti)
-        }
-    }
-}
+/// Re-exported from `icstudio-models`, where the card data lives, so
+/// `icstudio_spice::DiodeModel` (and the other card paths) keep working.
+pub use icstudio_models::{Bsim4Subset, DiodeModel, MosfetCharges, MosfetKind, MosfetModel};
 
 /// Time-domain source waveform for transient analysis.
 #[derive(Debug, Clone, PartialEq)]

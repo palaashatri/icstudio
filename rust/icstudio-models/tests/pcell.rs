@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use icstudio_models::{DeviceModelPackage, PackageManager, PcellCache, PcellKey};
+use icstudio_models::{
+    DeviceModel, DeviceModelPackage, DiodeModel, PackageManager, PcellCache, PcellKey,
+};
 use icstudio_project::{Geometry, Layout, LayoutCell, LayoutShape, Rect, read_gds};
 
 /// Self-cleaning unique temporary directory.
@@ -236,6 +238,55 @@ fn package_install_verify_list_round_trip() {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].package, "open_demo_bsim4");
     assert_eq!(listed[1].package, "open_demo_level1");
+}
+
+#[test]
+fn diode_package_install_verifies_and_serializes_the_diode_card() {
+    // The installed-tree text codec (`model_text`) enumerates every
+    // family; a diode card serializes with `family diode` and its four
+    // fields, and the install verifies/lists like the other families.
+    // (No family has a text *decode* back into a card: installation is
+    // write-only and verification is manifest-hash based.)
+    let directory = TempDir::new("package-diode");
+    let manager = PackageManager::new(directory.path());
+    let card = DiodeModel {
+        saturation_current: 2.0e-14,
+        emission: 1.5,
+        xti: 2.0,
+        ..DiodeModel::default()
+    };
+    let package = DeviceModelPackage::new(
+        "diode_pkg",
+        false,
+        vec![("dmod".to_string(), DeviceModel::Diode(card))],
+    )
+    .unwrap();
+    let manifest = manager.install(&package);
+    manager.verify(&manifest).unwrap();
+    assert_eq!(manager.list(), vec![manifest.clone()]);
+
+    let model_file = manifest
+        .files
+        .iter()
+        .find(|file| file.path.contains("dmod"))
+        .expect("installed diode model file");
+    let text = fs::read_to_string(
+        directory
+            .path()
+            .join(&manifest.package)
+            .join(&model_file.path),
+    )
+    .unwrap();
+    assert!(text.contains("name\tdmod\n"), "{text}");
+    assert!(text.contains("family\tdiode\n"), "{text}");
+    for line in [
+        format!("saturation_current\t{}\n", card.saturation_current),
+        format!("emission\t{}\n", card.emission),
+        format!("thermal_voltage\t{}\n", card.thermal_voltage),
+        format!("xti\t{}\n", card.xti),
+    ] {
+        assert!(text.contains(&line), "missing {line:?} in {text}");
+    }
 }
 
 #[test]
