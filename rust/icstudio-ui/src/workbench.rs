@@ -1958,16 +1958,36 @@ enum SimulationAnalysisChoice {
     /// harmonic count, and the readout prints the summary counters
     /// (see the type docs).
     Hb,
+    /// DC sweep of one independent source at the shared DC fields
+    /// (`inspector-simulate-dc-source-input` and kin -- the same
+    /// fields the DC experiment measure toggle shows): the readout
+    /// prints the `DcSummary` final-value line. Like Op/PSS/HB, `Dc`
+    /// clears adaptive step control (see
+    /// [`SimulationControls::set_analysis`]).
+    Dc,
+    /// Small-signal AC sweep at the chip's own start/stop/points
+    /// fields (distinct from the single-frequency experiment AC
+    /// field): the readout prints the sweep extent. Like Op/PSS/HB,
+    /// `Ac` clears adaptive step control.
+    Ac,
+    /// Small-signal noise sweep at the chip's own start/stop/points
+    /// fields plus output-node/input-source fields: the readout
+    /// prints the `NoiseSummary` counters. Like Op/PSS/HB, `Noise`
+    /// clears adaptive step control.
+    Noise,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 5] = [
+    const ALL: [SimulationAnalysisChoice; 8] = [
         SimulationAnalysisChoice::Op,
         SimulationAnalysisChoice::Tran,
         SimulationAnalysisChoice::Pss,
         SimulationAnalysisChoice::PssAuto,
         SimulationAnalysisChoice::Hb,
+        SimulationAnalysisChoice::Dc,
+        SimulationAnalysisChoice::Ac,
+        SimulationAnalysisChoice::Noise,
     ];
 
     /// Visible chip text.
@@ -1978,6 +1998,9 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Pss => "Pss",
             SimulationAnalysisChoice::PssAuto => "Pss auto",
             SimulationAnalysisChoice::Hb => "HB",
+            SimulationAnalysisChoice::Dc => "DC",
+            SimulationAnalysisChoice::Ac => "AC",
+            SimulationAnalysisChoice::Noise => "Noise",
         }
     }
 
@@ -1989,6 +2012,9 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Pss => "inspector-simulate-analysis-pss",
             SimulationAnalysisChoice::PssAuto => "inspector-simulate-analysis-pss-auto",
             SimulationAnalysisChoice::Hb => "inspector-simulate-analysis-hb",
+            SimulationAnalysisChoice::Dc => "inspector-simulate-analysis-dc",
+            SimulationAnalysisChoice::Ac => "inspector-simulate-analysis-ac",
+            SimulationAnalysisChoice::Noise => "inspector-simulate-analysis-noise",
         }
     }
 
@@ -2019,6 +2045,25 @@ impl SimulationAnalysisChoice {
     /// field replaces the time-step field).
     fn is_hb(self) -> bool {
         matches!(self, SimulationAnalysisChoice::Hb)
+    }
+
+    /// Whether this is the DC-sweep analysis (the shared DC fields
+    /// the experiment DC measure toggle shows are also its fields).
+    fn is_dc(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Dc)
+    }
+
+    /// Whether this is the AC-sweep analysis (its own start/stop/
+    /// points fields, distinct from the experiment AC freq field).
+    fn is_ac(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Ac)
+    }
+
+    /// Whether this is the noise-sweep analysis (its own sweep and
+    /// output/input fields, distinct from the experiment noise freq
+    /// field).
+    fn is_noise(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Noise)
     }
 
     /// Label of the shared period field under this choice: driven PSS
@@ -2352,9 +2397,9 @@ impl SimulationControls {
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
     /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
-    /// PssAuto, or Hb) clears adaptive step control: it is disabled (with a
-    /// hint) there, never carried silently into an operating-point or
-    /// steady-state request.
+    /// PssAuto, Hb, Dc, Ac, or Noise) clears adaptive step control: it is
+    /// disabled (with a hint) there, never carried silently into an
+    /// operating-point or steady-state request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
         self.analysis = analysis;
         if !analysis.is_tran() {
@@ -2441,6 +2486,13 @@ impl SimulationControls {
     /// handler never runs a Pss/PssAuto/Hb request built here (the Hb
     /// placeholder below likewise carries a non-finite period and a
     /// zero harmonic count the spice HB validator rejects by name).
+    /// DC/AC/Noise are not built here either, for the same reason:
+    /// their sweep fields are click-time form text threaded through
+    /// [`Self::dc_request`] / [`Self::ac_request`] /
+    /// [`Self::noise_request`] after parsing, and the placeholders
+    /// below (blank source, non-finite bounds, zero points) are
+    /// rejected by name by the spice validators rather than silently
+    /// simulating at a default.
     fn request(&self, schematic_name: &str) -> SimulationRequest {
         let request = match self.analysis {
             SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
@@ -2454,6 +2506,15 @@ impl SimulationControls {
                 SimulationRequest::pss_autonomous(schematic_name, f64::NAN, 0)
             }
             SimulationAnalysisChoice::Hb => SimulationRequest::hb(schematic_name, f64::NAN, 0),
+            SimulationAnalysisChoice::Dc => {
+                SimulationRequest::dc(schematic_name, "", f64::NAN, f64::NAN, f64::NAN)
+            }
+            SimulationAnalysisChoice::Ac => {
+                SimulationRequest::ac(schematic_name, f64::NAN, f64::NAN, 0)
+            }
+            SimulationAnalysisChoice::Noise => {
+                SimulationRequest::noise(schematic_name, f64::NAN, f64::NAN, 0)
+            }
         };
         self.with_shared_choices(request)
     }
@@ -2526,6 +2587,109 @@ impl SimulationControls {
     /// re-runs the HB analysis it names.
     fn hb_request(&self, schematic_name: &str, period: f64, harmonics: usize) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::hb(schematic_name, period, harmonics))
+    }
+
+    /// The shared DC-sweep [`SimulationRequest`] for a stored schematic
+    /// at the already-parsed `start`/`stop`/`step` (volts; the handler
+    /// parses the shared DC fields, see [`parse_simulate_dc_sweep`])
+    /// and the already-*bound* `source` name (the flattened element
+    /// name the spice DC sweep matches on, e.g. `V_V1` -- the handler
+    /// resolves the typed instance name to it, see
+    /// `resolve_simulate_independent_source`), through the same
+    /// `with_*` setters as the Op/Tran/PSS/HB arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (DC is not Tran). The
+    /// temperature hook is applied by the handler on top, exactly as
+    /// for Op/Tran. Both Simulate paths consume this request: the
+    /// plain `run_simulation` path and the `--param` override runner,
+    /// which re-runs the overridden netlist with the passed request's
+    /// analysis verbatim, so a DC run with parameter overrides sweeps
+    /// the DC analysis it names.
+    fn dc_request(
+        &self,
+        schematic_name: &str,
+        source: &str,
+        start: f64,
+        stop: f64,
+        step: f64,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::dc(
+            schematic_name,
+            source,
+            start,
+            stop,
+            step,
+        ))
+    }
+
+    /// The shared AC-sweep [`SimulationRequest`] for a stored schematic
+    /// at the already-parsed `start_frequency`/`stop_frequency`
+    /// (hertz) and `points` (the handler parses the AC chip's sweep
+    /// fields, see `parse_simulate_ac_sweep`), through the same
+    /// `with_*` setters as the Op/Tran/PSS/HB/DC arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (AC is not Tran). The
+    /// temperature hook is applied by the handler on top, exactly as
+    /// for Op/Tran. Both Simulate paths consume this request: the
+    /// plain `run_simulation` path and the `--param` override runner,
+    /// which re-runs the overridden netlist with the passed request's
+    /// analysis verbatim, so an AC run with parameter overrides sweeps
+    /// the AC analysis it names.
+    fn ac_request(
+        &self,
+        schematic_name: &str,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::ac(
+            schematic_name,
+            start_frequency,
+            stop_frequency,
+            points,
+        ))
+    }
+
+    /// The shared noise-sweep [`SimulationRequest`] for a stored
+    /// schematic at the already-parsed `start_frequency`/
+    /// `stop_frequency` (hertz), `points`, `output_node` (the typed
+    /// node name, verbatim -- the core validates it against the
+    /// circuit's node names at run time) and `input_source` (the
+    /// already-*bound* independent-source name when typed, resolved
+    /// by the handler exactly like the DC source above; `None` keeps
+    /// the core default, the first independent source -- the handler
+    /// parses the noise chip's fields, see
+    /// `parse_simulate_noise_sweep`), through the same `with_*`
+    /// setters as the other arms ([`Self::with_shared_choices`]): the
+    /// selected model package and solver apply, adaptive stays
+    /// cleared (Noise is not Tran). The temperature hook is applied
+    /// by the handler on top, exactly as for Op/Tran (noise thermal
+    /// terms consume it; see the temperature docs on
+    /// [`SimulationControls`]). Both Simulate paths consume this
+    /// request: the plain `run_simulation` path and the `--param`
+    /// override runner, which re-runs the overridden netlist with the
+    /// passed request's analysis verbatim, so a noise run with
+    /// parameter overrides sweeps the noise analysis it names.
+    #[allow(clippy::too_many_arguments)]
+    fn noise_request(
+        &self,
+        schematic_name: &str,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+        output_node: &str,
+        input_source: Option<&str>,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::new(
+            schematic_name,
+            icstudio_spice::Analysis::Noise {
+                start_frequency,
+                stop_frequency,
+                points,
+                output_node: Some(output_node.to_string()),
+                input_source: input_source.map(str::to_string),
+            },
+        ))
     }
 
     /// Inspector text naming the transient defaults in use.
@@ -3631,6 +3795,33 @@ fn parse_experiment_dc_measure(
     if !dc_on {
         return Ok(None);
     }
+    Ok(Some(parse_simulate_dc_sweep(
+        source_text,
+        start_text,
+        stop_text,
+        step_text,
+    )?))
+}
+
+/// Parses the shared Simulate DC fields for one Simulate-button run
+/// under the `Dc` chip: the source through
+/// [`parse_simulate_dc_source`], start/stop through
+/// [`parse_simulate_dc_start`] / [`parse_simulate_dc_stop`] (signed
+/// finite), and the step through [`parse_simulate_dc_step`] (finite
+/// positive) -- in that field order, source first -- then the same
+/// core-mirrored bounds [`parse_experiment_dc_measure`] applies
+/// (`stop >= start`, at most the core's 10000-point safety limit;
+/// see its docs). The returned source is the caller's typed instance
+/// name (trimmed), not yet the bound element name: the Simulate
+/// handler resolves it against the loaded circuit exactly like the
+/// CLI `simulate --analysis dc` arm resolves `--source` (see
+/// `resolve_simulate_independent_source`).
+fn parse_simulate_dc_sweep(
+    source_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    step_text: &str,
+) -> Result<(String, f64, f64, f64), String> {
     let source = parse_simulate_dc_source(source_text)?;
     let start = parse_simulate_dc_start(start_text)?;
     let stop = parse_simulate_dc_stop(stop_text)?;
@@ -3645,7 +3836,7 @@ fn parse_experiment_dc_measure(
             "simulate DC start/stop/step DC sweep must not exceed 10000 points, found start {start:e} V, stop {stop:e} V, step {step:e} V"
         ));
     }
-    Ok(Some((source, start, stop, step)))
+    Ok((source, start, stop, step))
 }
 
 /// Parses one Tran seconds field of the experiment panel
@@ -3874,6 +4065,257 @@ fn parse_experiment_noise_measure(noise_on: bool, freq_text: &str) -> Result<Opt
         return Ok(None);
     }
     Ok(Some(parse_simulate_noise_freq(freq_text)?))
+}
+
+/// Parses one AC sweep bound field of the Simulate AC chip
+/// (`inspector-simulate-ac-start-input` /
+/// `inspector-simulate-ac-stop-input`, hertz): a finite, positive
+/// number. `field` is the short field name the error names (`start`
+/// / `stop`).
+///
+/// There is no absent value: an AC sweep has no sane default bounds
+/// in this panel, so both fields are prefilled blank by the
+/// PSS-field precedent and a blank field is the named blank-field
+/// error on Simulate under the AC chip, never a silent default. A
+/// blank field, non-numeric text, a non-finite value such as
+/// `inf`/`NaN`, or a value at or below zero is a named error echoing
+/// the field and the found text, mirroring the CLI
+/// `simulate --analysis ac` `--start-frequency`/`--stop-frequency`
+/// discipline (`required_number` there -- the core
+/// `ac_frequencies` bound, finite with `0 < start`, refuses the rest
+/// at run time) in GUI wording, the [`parse_simulate_ac_freq`]
+/// precedent's shape.
+fn parse_simulate_ac_sweep_hz(field: &str, text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "simulate AC {field} is required (blank field): enter a finite \
+             positive number of hertz, found ''"
+        ));
+    }
+    let hertz: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate AC {field} must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        )
+    })?;
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return Err(format!(
+            "simulate AC {field} must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        ));
+    }
+    Ok(hertz)
+}
+
+/// Parses the AC start field (`inspector-simulate-ac-start-input`,
+/// hertz): see [`parse_simulate_ac_sweep_hz`].
+fn parse_simulate_ac_start(text: &str) -> Result<f64, String> {
+    parse_simulate_ac_sweep_hz("start", text)
+}
+
+/// Parses the AC stop field (`inspector-simulate-ac-stop-input`,
+/// hertz): see [`parse_simulate_ac_sweep_hz`].
+fn parse_simulate_ac_stop(text: &str) -> Result<f64, String> {
+    parse_simulate_ac_sweep_hz("stop", text)
+}
+
+/// Parses one sweep points field (`inspector-simulate-ac-points-input`
+/// under the AC chip, `inspector-simulate-noise-points-input` under
+/// the Noise chip): a positive integer (`analysis` is the chip name
+/// the error names, `AC` / `noise`).
+///
+/// Mirrors the CLI `simulate --analysis ac|noise --points` discipline
+/// (`required_usize` there: a non-negative integer) plus the core
+/// bound the CLI arm's zero then meets (`ac_frequencies` refuses
+/// zero points -- "AC sweep needs at least one point"): a blank
+/// field is the named blank-field error (no sane default point count
+/// in this panel, the PSS-field precedent), and non-integer text
+/// (`abc`, `2.5`, `-1`) or zero is the named error echoing the found
+/// text. No upper bound is imposed, mirroring the CLI/core pair
+/// exactly (a point count that parses as `usize` is accepted here
+/// and bounded by the engine at run time).
+fn parse_simulate_sweep_points(analysis: &str, text: &str) -> Result<usize, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "simulate {analysis} points is required (blank field): enter a \
+             positive integer, found ''"
+        ));
+    }
+    let points: usize = trimmed.parse().map_err(|_| {
+        format!("simulate {analysis} points must be a positive integer, found '{trimmed}'")
+    })?;
+    if points == 0 {
+        return Err(format!(
+            "simulate {analysis} points must be a positive integer, found '{trimmed}'"
+        ));
+    }
+    Ok(points)
+}
+
+/// Parses the AC points field (`inspector-simulate-ac-points-input`):
+/// see [`parse_simulate_sweep_points`].
+fn parse_simulate_ac_points(text: &str) -> Result<usize, String> {
+    parse_simulate_sweep_points("AC", text)
+}
+
+/// Parses the Simulate AC chip's sweep fields for one Simulate-button
+/// run: start/stop through [`parse_simulate_ac_start`] /
+/// [`parse_simulate_ac_stop`] (finite positive hertz) and the points
+/// through [`parse_simulate_ac_points`] (positive integer) -- in
+/// that field order -- then the core-mirrored bound `ac_frequencies`
+/// applies: `stop >= start` (equal start/stop is the core's valid
+/// repeated-single-frequency sweep). These fields are the chip's
+/// own: the single-frequency experiment AC field
+/// ([`parse_simulate_ac_freq`]) is a different field with different
+/// semantics and is neither read nor written here.
+fn parse_simulate_ac_sweep(
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+) -> Result<(f64, f64, usize), String> {
+    let start = parse_simulate_ac_start(start_text)?;
+    let stop = parse_simulate_ac_stop(stop_text)?;
+    let points = parse_simulate_ac_points(points_text)?;
+    if stop < start {
+        return Err(format!(
+            "simulate AC stop must be greater than or equal to start, found start {start:e} Hz and stop {stop:e} Hz"
+        ));
+    }
+    Ok((start, stop, points))
+}
+
+/// Parses one noise sweep bound field of the Simulate Noise chip
+/// (`inspector-simulate-noise-start-input` /
+/// `inspector-simulate-noise-stop-input`, hertz): a finite, positive
+/// number. `field` is the short field name the error names (`start`
+/// / `stop`). See [`parse_simulate_ac_sweep_hz`] for the shared
+/// blank-as-named-error discipline (the CLI `simulate --analysis
+/// noise` `--start-frequency`/`--stop-frequency` arm, in GUI wording
+/// -- `noise` for `AC`).
+fn parse_simulate_noise_sweep_hz(field: &str, text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "simulate noise {field} is required (blank field): enter a finite \
+             positive number of hertz, found ''"
+        ));
+    }
+    let hertz: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate noise {field} must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        )
+    })?;
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return Err(format!(
+            "simulate noise {field} must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        ));
+    }
+    Ok(hertz)
+}
+
+/// Parses the noise start field (`inspector-simulate-noise-start-input`,
+/// hertz): see [`parse_simulate_noise_sweep_hz`].
+fn parse_simulate_noise_start(text: &str) -> Result<f64, String> {
+    parse_simulate_noise_sweep_hz("start", text)
+}
+
+/// Parses the noise stop field (`inspector-simulate-noise-stop-input`,
+/// hertz): see [`parse_simulate_noise_sweep_hz`].
+fn parse_simulate_noise_stop(text: &str) -> Result<f64, String> {
+    parse_simulate_noise_sweep_hz("stop", text)
+}
+
+/// Parses the noise points field (`inspector-simulate-noise-points-input`):
+/// see [`parse_simulate_sweep_points`].
+fn parse_simulate_noise_points(text: &str) -> Result<usize, String> {
+    parse_simulate_sweep_points("noise", text)
+}
+
+/// Parses the Simulate Noise chip's output-node field
+/// (`inspector-simulate-noise-output-node-input`): a non-empty node
+/// name, trimmed.
+///
+/// There is no absent value in this panel: a noise sweep's whole
+/// point is the density at one output node, and the field is
+/// prefilled blank by the PSS-field precedent, so a blank field is
+/// the named blank-field error on Simulate under the Noise chip,
+/// never a silent default -- the GUI wording of the CLI
+/// `simulate --analysis noise --output-node` option's value (the CLI
+/// leaves the option itself optional, defaulting to the first
+/// non-ground node through the core `resolve` step; this panel
+/// requires the typed node so the readout's node is the node the
+/// user named). A name the circuit does not have is refused by name
+/// by the core at run time (`unknown output node ...`), exactly as
+/// on the CLI.
+fn parse_simulate_noise_output_node(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate noise output node is required (blank field): enter a \
+             non-empty node name, found ''"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parses the Simulate Noise chip's input-source field
+/// (`inspector-simulate-noise-input-source-input`): an optional
+/// independent-source name, trimmed.
+///
+/// A blank field is absent (`None`): the core default (the first
+/// independent source, resolved by the core `resolve` step), exactly
+/// the CLI `simulate --analysis noise` discipline for an omitted
+/// `--input-source`. A non-blank field is the caller's typed name
+/// (a schematic instance name or the bound name directly); the
+/// Simulate handler resolves it to the bound element name exactly
+/// like the DC source (see `resolve_simulate_independent_source`).
+fn parse_simulate_noise_input_source(text: &str) -> Result<Option<String>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Parses the Simulate Noise chip's sweep fields for one
+/// Simulate-button run: start/stop through
+/// [`parse_simulate_noise_start`] / [`parse_simulate_noise_stop`]
+/// (finite positive hertz), the points through
+/// [`parse_simulate_noise_points`] (positive integer), the output
+/// node through [`parse_simulate_noise_output_node`] (required,
+/// trimmed), and the input source through
+/// [`parse_simulate_noise_input_source`] (optional, trimmed) -- in
+/// that field order -- then the core-mirrored bound
+/// `ac_frequencies` applies: `stop >= start` (equal start/stop is
+/// valid). These fields are the chip's own: the single-frequency
+/// experiment noise field ([`parse_simulate_noise_freq`]) is a
+/// different field with different semantics and is neither read nor
+/// written here. The returned input source is the caller's typed
+/// name, not yet the bound element name (see
+/// [`parse_simulate_dc_sweep`]'s source note).
+fn parse_simulate_noise_sweep(
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    output_text: &str,
+    input_text: &str,
+) -> Result<(f64, f64, usize, String, Option<String>), String> {
+    let start = parse_simulate_noise_start(start_text)?;
+    let stop = parse_simulate_noise_stop(stop_text)?;
+    let points = parse_simulate_noise_points(points_text)?;
+    let output_node = parse_simulate_noise_output_node(output_text)?;
+    let input_source = parse_simulate_noise_input_source(input_text)?;
+    if stop < start {
+        return Err(format!(
+            "simulate noise stop must be greater than or equal to start, found start {start:e} Hz and stop {stop:e} Hz"
+        ));
+    }
+    Ok((start, stop, points, output_node, input_source))
 }
 
 /// Parses the shared Simulate fields for one experiment-arm run under
@@ -6752,6 +7194,11 @@ fn simulate_replay_argv_with_pss(
 /// Simulate handler calls this with a non-blank harmonics text, and
 /// only after [`parse_simulate_pss_period`] /
 /// [`parse_simulate_hb_harmonics`] accepted the fields.
+/// Test-only: production goes through
+/// [`simulate_replay_argv_with_dc_ac_noise`] directly, which this
+/// delegates to with blank DC/AC/noise texts (its Dc/Ac/Noise arms
+/// are therefore never taken through here).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn simulate_replay_argv_with_pss_and_hb(
     root: &Path,
@@ -6763,6 +7210,80 @@ fn simulate_replay_argv_with_pss_and_hb(
     pss_period_text: &str,
     pss_time_step_text: &str,
     hb_harmonics_text: &str,
+    structural_registry_text: &str,
+    structural_pack_text: &str,
+) -> Vec<String> {
+    simulate_replay_argv_with_dc_ac_noise(
+        root,
+        schematic,
+        controls,
+        overrides,
+        temperature_k,
+        temperature_text,
+        pss_period_text,
+        pss_time_step_text,
+        hb_harmonics_text,
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        structural_registry_text,
+        structural_pack_text,
+    )
+}
+
+/// [`simulate_replay_argv_with_pss_and_hb`] with the DC/AC/noise
+/// sweep field texts: under a DC selection the argv carries
+/// `--analysis dc --source <exact typed text> --start <exact typed
+/// text> --stop <exact typed text> --step <exact typed text>` (the
+/// CLI `simulate --analysis dc` flag names -- `--source`/`--start`/
+/// `--stop`/`--step`, not the experiment arms' `--dc-*` names; the
+/// source text is the caller's typed instance name verbatim, which
+/// the CLI arm resolves exactly like the handler does); under an AC
+/// selection `--analysis ac --start-frequency <t> --stop-frequency
+/// <t> --points <t>`; under a Noise selection `--analysis noise
+/// --start-frequency <t> --stop-frequency <t> --points <t>
+/// --output-node <t>` plus `--input-source <t>` only when the input
+/// text is non-blank (the CLI option's omission default; the output
+/// token likewise rides only a non-blank text, though the handler
+/// reaches argv construction only after the required-output parse).
+/// All texts are the validated trimmed field texts, verbatim like
+/// the PSS/temperature elements; Op/Tran/PSS/HB arms are
+/// byte-identical to [`simulate_replay_argv_with_pss_and_hb`]. Only
+/// the Simulate handler calls this, and only after the
+/// corresponding sweep parse (and, for DC/noise input, source
+/// resolution) accepted the fields.
+#[allow(clippy::too_many_arguments)]
+fn simulate_replay_argv_with_dc_ac_noise(
+    root: &Path,
+    schematic: &str,
+    controls: &SimulationControls,
+    overrides: &BTreeMap<String, String>,
+    temperature_k: Option<f64>,
+    temperature_text: &str,
+    pss_period_text: &str,
+    pss_time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    ac_start_text: &str,
+    ac_stop_text: &str,
+    ac_points_text: &str,
+    noise_start_text: &str,
+    noise_stop_text: &str,
+    noise_points_text: &str,
+    noise_output_text: &str,
+    noise_input_text: &str,
     structural_registry_text: &str,
     structural_pack_text: &str,
 ) -> Vec<String> {
@@ -6803,6 +7324,45 @@ fn simulate_replay_argv_with_pss_and_hb(
             argv.push(pss_period_text.trim().to_string());
             argv.push("--harmonics".to_string());
             argv.push(hb_harmonics_text.trim().to_string());
+        }
+        SimulationAnalysisChoice::Dc => {
+            argv.push("dc".to_string());
+            argv.push("--source".to_string());
+            argv.push(dc_source_text.trim().to_string());
+            argv.push("--start".to_string());
+            argv.push(dc_start_text.trim().to_string());
+            argv.push("--stop".to_string());
+            argv.push(dc_stop_text.trim().to_string());
+            argv.push("--step".to_string());
+            argv.push(dc_step_text.trim().to_string());
+        }
+        SimulationAnalysisChoice::Ac => {
+            argv.push("ac".to_string());
+            argv.push("--start-frequency".to_string());
+            argv.push(ac_start_text.trim().to_string());
+            argv.push("--stop-frequency".to_string());
+            argv.push(ac_stop_text.trim().to_string());
+            argv.push("--points".to_string());
+            argv.push(ac_points_text.trim().to_string());
+        }
+        SimulationAnalysisChoice::Noise => {
+            argv.push("noise".to_string());
+            argv.push("--start-frequency".to_string());
+            argv.push(noise_start_text.trim().to_string());
+            argv.push("--stop-frequency".to_string());
+            argv.push(noise_stop_text.trim().to_string());
+            argv.push("--points".to_string());
+            argv.push(noise_points_text.trim().to_string());
+            let output_node = noise_output_text.trim();
+            if !output_node.is_empty() {
+                argv.push("--output-node".to_string());
+                argv.push(output_node.to_string());
+            }
+            let input_source = noise_input_text.trim();
+            if !input_source.is_empty() {
+                argv.push("--input-source".to_string());
+                argv.push(input_source.to_string());
+            }
         }
     }
     argv.push("--package".to_string());
@@ -7196,6 +7756,61 @@ fn resolve_simulate_corners_supply_source(
         [only] => Ok(only.clone()),
         many => Err(format!(
             "ambiguous supply source '{requested}'; matches: {}",
+            bounded_store_names(many)
+        )),
+    }
+}
+
+/// Resolves a caller-typed independent-source name to the bound
+/// (flattened) element name the spice DC sweep / noise input source
+/// matches on, against one loaded spice circuit -- the Simulate
+/// handler's mirror of the CLI `simulate` arm's
+/// `resolve_independent_source` (`icstudio-cli`), which resolves
+/// `--source` (DC) and `--input-source` (noise) against the source
+/// circuit before building the analysis.
+///
+/// Callers name the schematic instance (for example `V1`), while a
+/// flattened schematic binds primitive instances as
+/// `{designator}_{encoded instance path}` (so that source is bound
+/// as `V_V1`); a caller may also supply the bound name directly.
+/// Resolution: an exact element name wins; otherwise the unique
+/// independent source whose instance path (the bound name minus its
+/// designator prefix) is exactly the requested name resolves. No
+/// match is the named unknown-source error listing the available
+/// independent sources (the CLI wording), and an ambiguous
+/// instance-path match is the named ambiguous error listing the
+/// matches -- both surface in the inspector error slot before
+/// anything is simulated, exactly like a field parse failure.
+fn resolve_simulate_independent_source(
+    circuit: &icstudio_spice::Circuit,
+    requested: &str,
+) -> Result<String, String> {
+    let mut available = Vec::new();
+    let mut matches = Vec::new();
+    for element in circuit.elements() {
+        let name = match element {
+            icstudio_spice::Element::VoltageSource { name, .. }
+            | icstudio_spice::Element::CurrentSource { name, .. } => name,
+            _ => continue,
+        };
+        available.push(name.clone());
+        let instance = name.split_once('_').map_or(name.as_str(), |(_, rest)| rest);
+        if name == requested || instance == requested {
+            matches.push(name.clone());
+        }
+    }
+    match matches.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(format!(
+            "unknown independent source '{requested}'; available: {}",
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                bounded_store_names(&available)
+            }
+        )),
+        many => Err(format!(
+            "ambiguous independent source '{requested}'; matches: {}",
             bounded_store_names(many)
         )),
     }
@@ -11183,15 +11798,15 @@ struct SchematicForm {
     /// Run-only DC sweep fields (`inspector-simulate-dc-source-input`,
     /// `inspector-simulate-dc-start-input`,
     /// `inspector-simulate-dc-stop-input`, and
-    /// `inspector-simulate-dc-step-input`): rendered only while the
-    /// DC sweep measure toggle ([`Self::experiment_dc_measure`]) is
-    /// on, and parsed by every experiment-arm run only under that
-    /// toggle (the shared PSS/HB fields' precedent: when the toggle
-    /// is off no experiment runner parses these fields at all), never
-    /// applied to the schematic. There is no Simulate DC analysis
-    /// chip in this panel, so these experiment-only fields are their
-    /// own home (their parsers mirror the CLI `simulate --analysis
-    /// dc` `--source`/`--start`/`--stop`/`--step` disciplines). All
+    /// `inspector-simulate-dc-step-input`): rendered while the DC
+    /// sweep measure toggle ([`Self::experiment_dc_measure`]) is on
+    /// OR the Simulate `Dc` chip is selected (the shared PSS/HB
+    /// fields' precedent: one field set, two surfaces), parsed by
+    /// every experiment-arm run only under that toggle and by the
+    /// Simulate button only under the chip (when both are off no
+    /// runner parses these fields at all), never applied to the
+    /// schematic. Their parsers mirror the CLI `simulate --analysis
+    /// dc` `--source`/`--start`/`--stop`/`--step` disciplines. All
     /// prefilled blank by the PSS precedent's inverse: a DC sweep has
     /// no sane default source or bounds in this panel, so a blank
     /// field under the toggle is the named blank-field error, never a
@@ -11240,14 +11855,12 @@ struct SchematicForm {
     /// parsed by every experiment-arm run only under that toggle (the
     /// shared PSS/HB/DC/tran fields' precedent: when the toggle is
     /// off no experiment runner parses this field at all), never
-    /// applied to the schematic. There is no Simulate AC analysis
-    /// chip in this panel (`SimulationAnalysisChoice` has no AC
-    /// variant) and no shared AC frequency field or parser existed to
-    /// reuse -- the core `Analysis::Ac` sweep bounds belong to the
-    /// single-run surfaces' own requests -- so this experiment-only
-    /// field is its own home, on the DC/tran fields' precedent (their
-    /// parsers mirror [`parse_simulate_pss_seconds`]' grammar in
-    /// hertz wording). Prefilled blank by the PSS precedent's inverse:
+    /// applied to the schematic. This single-frequency experiment
+    /// field is separate from the Simulate AC chip's own
+    /// start/stop/points sweep fields ([`Self::simulate_ac_start`]
+    /// and kin, whose semantics -- a multi-point sweep, not one
+    /// measure frequency -- do not share this home). Prefilled blank
+    /// by the PSS precedent's inverse:
     /// an AC measure frequency has no sane experiment default in this
     /// panel, so a blank field under the toggle is the named
     /// blank-field error, never a silent default (see
@@ -11259,20 +11872,68 @@ struct SchematicForm {
     /// is on, and parsed by every experiment-arm run only under that
     /// toggle (the shared PSS/HB/DC/tran/AC fields' precedent: when
     /// the toggle is off no experiment runner parses this field at
-    /// all), never applied to the schematic. There is no Simulate
-    /// Noise analysis chip in this panel (`SimulationAnalysisChoice`
-    /// has no Noise variant, grep-confirmed) and no shared noise
-    /// frequency field or parser existed to reuse -- the core
-    /// `Analysis::Noise` sweep bounds belong to the single-run
-    /// surfaces' own requests -- so this experiment-only field is its
-    /// own home, on the DC/tran/AC fields' precedent (their parsers
-    /// mirror [`parse_simulate_pss_seconds`]' grammar in hertz
-    /// wording). Prefilled blank by the PSS precedent's inverse: a
+    /// all), never applied to the schematic. This single-frequency
+    /// experiment field is separate from the Simulate Noise chip's
+    /// own sweep/output/input fields ([`Self::simulate_noise_start`]
+    /// and kin, whose multi-point-sweep semantics do not share this
+    /// home). Prefilled blank by the PSS precedent's inverse: a
     /// noise measure frequency has no sane experiment default in this
     /// panel, so a blank field under the toggle is the named
     /// blank-field error, never a silent default (see
     /// [`parse_simulate_noise_freq`]).
     simulate_noise_freq: Entity<InputState>,
+    /// Run-only AC sweep start in hertz
+    /// (`inspector-simulate-ac-start-input`): rendered only under
+    /// the Simulate `Ac` chip, and parsed by the Simulate button
+    /// only then (the PSS fields' precedent: when the chip is not
+    /// selected no runner parses this field at all), never applied
+    /// to the schematic and never read by any experiment arm -- the
+    /// single-frequency AC experiment field ([`Self::simulate_ac_freq`])
+    /// is a separate home with separate semantics. Prefilled blank
+    /// by the PSS precedent's inverse: an AC sweep has no sane
+    /// default bounds in this panel, so a blank field under the chip
+    /// is the named blank-field error, never a silent default (see
+    /// [`parse_simulate_ac_start`]).
+    simulate_ac_start: Entity<InputState>,
+    /// Run-only AC sweep stop in hertz
+    /// (`inspector-simulate-ac-stop-input`): see
+    /// [`Self::simulate_ac_start`] / [`parse_simulate_ac_stop`].
+    simulate_ac_stop: Entity<InputState>,
+    /// Run-only AC sweep points
+    /// (`inspector-simulate-ac-points-input`): see
+    /// [`Self::simulate_ac_start`] / [`parse_simulate_ac_points`].
+    simulate_ac_points: Entity<InputState>,
+    /// Run-only noise sweep start in hertz
+    /// (`inspector-simulate-noise-start-input`): rendered only
+    /// under the Simulate `Noise` chip, and parsed by the Simulate
+    /// button only then (the PSS fields' precedent), never applied
+    /// to the schematic and never read by any experiment arm -- the
+    /// single-frequency noise experiment field
+    /// ([`Self::simulate_noise_freq`]) is a separate home. Prefilled
+    /// blank by the PSS precedent's inverse, like the AC sweep start
+    /// above (see [`parse_simulate_noise_start`]).
+    simulate_noise_start: Entity<InputState>,
+    /// Run-only noise sweep stop in hertz
+    /// (`inspector-simulate-noise-stop-input`): see
+    /// [`Self::simulate_noise_start`] / [`parse_simulate_noise_stop`].
+    simulate_noise_stop: Entity<InputState>,
+    /// Run-only noise sweep points
+    /// (`inspector-simulate-noise-points-input`): see
+    /// [`Self::simulate_noise_start`] / [`parse_simulate_noise_points`].
+    simulate_noise_points: Entity<InputState>,
+    /// Run-only noise output node
+    /// (`inspector-simulate-noise-output-node-input`): see
+    /// [`Self::simulate_noise_start`] /
+    /// [`parse_simulate_noise_output_node`] (required non-empty
+    /// under the Noise chip, never a silent default).
+    simulate_noise_output_node: Entity<InputState>,
+    /// Run-only noise input source
+    /// (`inspector-simulate-noise-input-source-input`): see
+    /// [`Self::simulate_noise_start`] /
+    /// [`parse_simulate_noise_input_source`] (blank is absent: the
+    /// core default input source, the CLI `--input-source` omission
+    /// precedent).
+    simulate_noise_input_source: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -20559,6 +21220,40 @@ impl Workbench {
     /// lands in the same slot as the runner's named error, previous
     /// readout kept.
     ///
+    /// DC sweep (`Dc`), AC sweep (`Ac`), and noise sweep (`Noise`)
+    /// parse after the HB fields and only under their own chips,
+    /// through [`parse_simulate_dc_sweep`] (the shared DC fields --
+    /// the same field set the DC experiment toggle parses, source
+    /// first, `stop >= start` and the 10000-point bound included),
+    /// `parse_simulate_ac_sweep` (the AC chip's own start/stop/
+    /// points fields, finite-positive bounds with `stop >= start`
+    /// and a positive integer point count), and
+    /// `parse_simulate_noise_sweep` (the Noise chip's own
+    /// start/stop/points plus the required output node and the
+    /// optional input source), each blank/invalid field naming
+    /// itself in the same slot before argv construction, so a parse
+    /// failure records the plain params and keeps the previous
+    /// readout -- the PSS discipline. The DC source text and a
+    /// non-blank noise input-source text are then resolved to their
+    /// bound (flattened) element names against the loaded circuit
+    /// (`resolve_simulate_independent_source`, the CLI
+    /// `simulate` arm's resolution of `--source`/`--input-source`
+    /// verbatim: a typed instance name `V1` sweeps the bound `V_V1`,
+    /// an unknown or ambiguous name names itself in the same slot,
+    /// still before argv construction); the noise output node rides
+    /// verbatim (the core validates it against the circuit's node
+    /// names at run time). Adaptive is cleared by selecting any of
+    /// the three (the non-Tran precedent) and the requests go
+    /// through [`SimulationControls::dc_request`] /
+    /// [`SimulationControls::ac_request`] /
+    /// [`SimulationControls::noise_request`] with the identical
+    /// shared setters/temperature/override-runner treatment; the
+    /// inspector's DC/AC/noise rows print the summary extent and
+    /// counters. A well-formed request the engine refuses (unknown
+    /// output node, a sweep the core bounds reject, ...) lands in
+    /// the same slot as the runner's named error, previous readout
+    /// kept.
+    ///
     /// Structural selection (the scaffold chips plus the
     /// `pdk registry`/`device pack` fields): resolved by
     /// [`resolve_structural_selection`] after the PSS fields and
@@ -20593,6 +21288,18 @@ impl Workbench {
             pss_period_text,
             pss_time_step_text,
             hb_harmonics_text,
+            dc_source_text,
+            dc_start_text,
+            dc_stop_text,
+            dc_step_text,
+            ac_start_text,
+            ac_stop_text,
+            ac_points_text,
+            noise_start_text,
+            noise_stop_text,
+            noise_points_text,
+            noise_output_text,
+            noise_input_text,
             structural_registry_text,
             structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
@@ -20622,6 +21329,71 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_hb_harmonics.read(cx).value().to_string())
                 .unwrap_or_default();
+            let dc_source_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_dc_source.read(cx).value().to_string())
+                .unwrap_or_default();
+            let dc_start_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_dc_start.read(cx).value().to_string())
+                .unwrap_or_default();
+            let dc_stop_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_dc_stop.read(cx).value().to_string())
+                .unwrap_or_default();
+            let dc_step_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_dc_step.read(cx).value().to_string())
+                .unwrap_or_default();
+            let ac_start_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_ac_start.read(cx).value().to_string())
+                .unwrap_or_default();
+            let ac_stop_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_ac_stop.read(cx).value().to_string())
+                .unwrap_or_default();
+            let ac_points_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_ac_points.read(cx).value().to_string())
+                .unwrap_or_default();
+            let noise_start_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_noise_start.read(cx).value().to_string())
+                .unwrap_or_default();
+            let noise_stop_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_noise_stop.read(cx).value().to_string())
+                .unwrap_or_default();
+            let noise_points_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_noise_points.read(cx).value().to_string())
+                .unwrap_or_default();
+            let noise_output_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_noise_output_node.read(cx).value().to_string())
+                .unwrap_or_default();
+            let noise_input_text = session
+                .form
+                .as_ref()
+                .map(|form| {
+                    form.simulate_noise_input_source
+                        .read(cx)
+                        .value()
+                        .to_string()
+                })
+                .unwrap_or_default();
             let structural_registry_text = session
                 .form
                 .as_ref()
@@ -20642,6 +21414,18 @@ impl Workbench {
                 pss_period_text,
                 pss_time_step_text,
                 hb_harmonics_text,
+                dc_source_text,
+                dc_start_text,
+                dc_stop_text,
+                dc_step_text,
+                ac_start_text,
+                ac_stop_text,
+                ac_points_text,
+                noise_start_text,
+                noise_stop_text,
+                noise_points_text,
+                noise_output_text,
+                noise_input_text,
                 structural_registry_text,
                 structural_pack_text,
             ))
@@ -20659,8 +21443,12 @@ impl Workbench {
         // reuses the same fields): Op/Tran entries stay byte-identical
         // to the pre-PSS params. The HB field texts ride them
         // analogously only under the HB chip (`hbPeriod` is the shared
-        // period field's text, `hbHarmonics` the harmonics field's);
-        // every other entry stays byte-identical.
+        // period field's text, `hbHarmonics` the harmonics field's),
+        // and the DC/AC/noise sweep texts analogously only under
+        // their own chips (`dcSource`/`dcStart`/`dcStop`/`dcStep`,
+        // `acStart`/`acStop`/`acPoints`,
+        // `noiseStart`/`noiseStop`/`noisePoints`/`noiseOutputNode`/
+        // `noiseInputSource`); every other entry stays byte-identical.
         let mut console_param_pairs: Vec<(&str, &str)> = vec![
             ("schematic", &name),
             ("params", &params_text),
@@ -20673,6 +21461,24 @@ impl Workbench {
         if controls.analysis.is_hb() {
             console_param_pairs.push(("hbPeriod", &pss_period_text));
             console_param_pairs.push(("hbHarmonics", &hb_harmonics_text));
+        }
+        if controls.analysis.is_dc() {
+            console_param_pairs.push(("dcSource", &dc_source_text));
+            console_param_pairs.push(("dcStart", &dc_start_text));
+            console_param_pairs.push(("dcStop", &dc_stop_text));
+            console_param_pairs.push(("dcStep", &dc_step_text));
+        }
+        if controls.analysis.is_ac() {
+            console_param_pairs.push(("acStart", &ac_start_text));
+            console_param_pairs.push(("acStop", &ac_stop_text));
+            console_param_pairs.push(("acPoints", &ac_points_text));
+        }
+        if controls.analysis.is_noise() {
+            console_param_pairs.push(("noiseStart", &noise_start_text));
+            console_param_pairs.push(("noiseStop", &noise_stop_text));
+            console_param_pairs.push(("noisePoints", &noise_points_text));
+            console_param_pairs.push(("noiseOutputNode", &noise_output_text));
+            console_param_pairs.push(("noiseInputSource", &noise_input_text));
         }
         let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
@@ -20768,6 +21574,78 @@ impl Workbench {
         } else {
             None
         };
+        // DC sweep fields parse after the HB fields (the handler's
+        // parse order) and only under the DC chip, through
+        // `parse_simulate_dc_sweep` (the shared DC fields, source
+        // first -- a blank/invalid field, `stop < start`, or an
+        // over-limit sweep names itself in the same error slot and
+        // nothing is simulated, still before argv construction, so
+        // its console entry records the plain params like every
+        // other parse failure). Under every other chip the fields
+        // are not parsed at all on this path (the experiment arms'
+        // DC toggle path below parses them independently, exactly
+        // as before).
+        let mut dc_sweep = if controls.analysis.is_dc() {
+            match parse_simulate_dc_sweep(
+                &dc_source_text,
+                &dc_start_text,
+                &dc_stop_text,
+                &dc_step_text,
+            ) {
+                Ok(sweep) => Some(sweep),
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // AC sweep fields parse after the DC fields and only under
+        // the AC chip, through `parse_simulate_ac_sweep` (the chip's
+        // own start/stop/points fields -- a blank/invalid field,
+        // zero or non-integer points, or `stop < start` names itself
+        // in the same slot, before argv construction, the PSS
+        // discipline). Under every other chip they are not parsed.
+        let ac_sweep = if controls.analysis.is_ac() {
+            match parse_simulate_ac_sweep(&ac_start_text, &ac_stop_text, &ac_points_text) {
+                Ok(sweep) => Some(sweep),
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // Noise sweep fields parse after the AC fields and only
+        // under the Noise chip, through `parse_simulate_noise_sweep`
+        // (the chip's own start/stop/points/output/input fields --
+        // a blank/invalid field, a blank output node, or
+        // `stop < start` names itself in the same slot, before argv
+        // construction; a blank input source is the CLI omission
+        // default, not an error). Under every other chip they are
+        // not parsed.
+        let mut noise_sweep = if controls.analysis.is_noise() {
+            match parse_simulate_noise_sweep(
+                &noise_start_text,
+                &noise_stop_text,
+                &noise_points_text,
+                &noise_output_text,
+                &noise_input_text,
+            ) {
+                Ok(sweep) => Some(sweep),
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // Structural selection resolves after the PSS fields (the
         // handler's parse order) and before argv construction: a
         // pairing failure or a verbatim registry failure lands in
@@ -20792,6 +21670,68 @@ impl Workbench {
                 return;
             }
         };
+        // DC source / noise input-source resolution after the
+        // structural selection (its validation package threads into
+        // the load) and before argv construction: the typed instance
+        // names resolve to their bound element names against the
+        // loaded stored circuit (`resolve_simulate_independent_source`,
+        // the CLI `simulate` arm's rule for `--source` /
+        // `--input-source`), exactly one of the two can be present
+        // (one chip selected), and an unknown/ambiguous name -- or a
+        // circuit load failure -- lands in the same error slot with
+        // the plain params recorded, previous readout kept, the
+        // parse-failure discipline. The replay argv below still
+        // carries the typed texts verbatim (the CLI arm resolves
+        // them the same way on replay).
+        let needs_source_resolution =
+            dc_sweep.is_some() || matches!(&noise_sweep, Some((_, _, _, _, Some(_))));
+        if needs_source_resolution {
+            let circuit = match icstudio_spice::load_circuit_with_device_package(
+                &root,
+                &name,
+                controls.structural_package.name(),
+                controls.model_package.name(),
+                Some(&structural_devices),
+            ) {
+                Ok(circuit) => circuit,
+                Err(error) => {
+                    let error = error.message().to_string();
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let dc_typed_source = dc_sweep.as_ref().map(|sweep| sweep.0.clone());
+            if let Some(typed_source) = dc_typed_source {
+                match resolve_simulate_independent_source(&circuit, &typed_source) {
+                    Ok(bound_source) => {
+                        if let Some(sweep) = dc_sweep.as_mut() {
+                            sweep.0 = bound_source;
+                        }
+                    }
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                }
+            }
+            let noise_typed_input = noise_sweep.as_ref().and_then(|sweep| sweep.4.clone());
+            if let Some(typed_input) = noise_typed_input {
+                match resolve_simulate_independent_source(&circuit, &typed_input) {
+                    Ok(bound_input) => {
+                        if let Some(sweep) = noise_sweep.as_mut() {
+                            sweep.4 = Some(bound_input);
+                        }
+                    }
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                }
+            }
+        }
         // Console phase 2: from here on every input is parsed, so
         // the CLI argv is honestly constructible from values this
         // handler already holds (see `simulate_replay_argv_with_pss`)
@@ -20803,7 +21743,7 @@ impl Workbench {
         // records `{}` -- ephemeral sessions are never replayable.
         let console_params = console_params_with_argv(
             &console_params,
-            &simulate_replay_argv_with_pss_and_hb(
+            &simulate_replay_argv_with_dc_ac_noise(
                 &root,
                 &name,
                 &controls,
@@ -20813,11 +21753,36 @@ impl Workbench {
                 &pss_period_text,
                 &pss_time_step_text,
                 &hb_harmonics_text,
+                &dc_source_text,
+                &dc_start_text,
+                &dc_stop_text,
+                &dc_step_text,
+                &ac_start_text,
+                &ac_stop_text,
+                &ac_points_text,
+                &noise_start_text,
+                &noise_stop_text,
+                &noise_points_text,
+                &noise_output_text,
+                &noise_input_text,
                 &structural_registry_text,
                 &structural_pack_text,
             ),
         );
-        let request = if let Some((period, harmonics)) = hb_period_harmonics {
+        let request = if let Some((source, start, stop, step)) = dc_sweep {
+            controls.dc_request(&name, &source, start, stop, step)
+        } else if let Some((start, stop, points)) = ac_sweep {
+            controls.ac_request(&name, start, stop, points)
+        } else if let Some((start, stop, points, output_node, input_source)) = noise_sweep {
+            controls.noise_request(
+                &name,
+                start,
+                stop,
+                points,
+                &output_node,
+                input_source.as_deref(),
+            )
+        } else if let Some((period, harmonics)) = hb_period_harmonics {
             controls.hb_request(&name, period, harmonics)
         } else {
             match (pss_period_step, pss_auto_steps) {
@@ -24360,6 +25325,19 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The AC chip's sweep fields and the Noise chip's
+            // sweep/output/input fields likewise start blank (no
+            // sane chip defaults; see the form-field docs): no
+            // saved-experiment load seeds them, because no experiment
+            // spec carries them -- they are Simulate-chip-only fields.
+            simulate_ac_start: cx.new(|cx| InputState::new(window, cx)),
+            simulate_ac_stop: cx.new(|cx| InputState::new(window, cx)),
+            simulate_ac_points: cx.new(|cx| InputState::new(window, cx)),
+            simulate_noise_start: cx.new(|cx| InputState::new(window, cx)),
+            simulate_noise_stop: cx.new(|cx| InputState::new(window, cx)),
+            simulate_noise_points: cx.new(|cx| InputState::new(window, cx)),
+            simulate_noise_output_node: cx.new(|cx| InputState::new(window, cx)),
+            simulate_noise_input_source: cx.new(|cx| InputState::new(window, cx)),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -49921,6 +50899,100 @@ fn noise_fields_row(form: &SchematicForm) -> impl IntoElement {
     )])
 }
 
+/// The Simulate AC chip's sweep fields, shown only under the `Ac`
+/// chip: the start/stop pair and the points field on two
+/// two-field/one-field micro-rows (the measured-in-view shape at
+/// the 288 px inspector -- see `pss_fields_row`'s placement note;
+/// three fields on one row was the measured overflow shape of the
+/// first field row above, so the points field takes its own row).
+/// These are the chip's own fields, distinct from the experiment
+/// AC freq field ([`ac_fields_row`]) beside them in id space
+/// (`inspector-simulate-ac-freq-input` vs
+/// `inspector-simulate-ac-{start,stop,points}-input`) and in
+/// semantics. Blank stays a named error on Simulate under the chip
+/// (see [`parse_simulate_ac_start`] and kin).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn ac_sweep_fields_row(form: &SchematicForm) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-ac-start-input",
+                "ac start (Hz)",
+                &form.simulate_ac_start,
+            ),
+            text_field(
+                "inspector-simulate-ac-stop-input",
+                "ac stop (Hz)",
+                &form.simulate_ac_stop,
+            ),
+        ]))
+        .child(field_row([text_field(
+            "inspector-simulate-ac-points-input",
+            "ac points",
+            &form.simulate_ac_points,
+        )]))
+}
+
+/// The Simulate Noise chip's sweep fields, shown only under the
+/// `Noise` chip: the start/stop pair, then the points/output-node
+/// pair, then the input-source field on its own micro-row (each
+/// the measured-in-view shape at the 288 px inspector -- see
+/// [`ac_sweep_fields_row`]'s placement note). These are the chip's
+/// own fields, distinct from the experiment noise freq field
+/// ([`noise_fields_row`]). Blank stays a named error on Simulate
+/// under the chip for every field but the input source, whose
+/// blank is the CLI omission default (see
+/// [`parse_simulate_noise_start`] and kin).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn noise_sweep_fields_row(form: &SchematicForm) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-noise-start-input",
+                "noise start (Hz)",
+                &form.simulate_noise_start,
+            ),
+            text_field(
+                "inspector-simulate-noise-stop-input",
+                "noise stop (Hz)",
+                &form.simulate_noise_stop,
+            ),
+        ]))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-noise-points-input",
+                "noise points",
+                &form.simulate_noise_points,
+            ),
+            text_field(
+                "inspector-simulate-noise-output-node-input",
+                "noise output",
+                &form.simulate_noise_output_node,
+            ),
+        ]))
+        .child(field_row([text_field(
+            "inspector-simulate-noise-input-source-input",
+            "noise input source",
+            &form.simulate_noise_input_source,
+        )]))
+}
+
 /// The shared experiment "HB measure" chip
 /// (`inspector-experiment-hb-toggle`) on its own micro-row directly
 /// below [`corners_persist_and_pss_measure_row`]: the joined-row
@@ -50046,6 +51118,57 @@ fn experiment_ac_measure_row(
         ))
 }
 
+/// The analysis chips on their two micro-rows (the five legacy
+/// chips Op/Tran/Pss/PssAuto/Hb on the first, the Dc/Ac/Noise chips
+/// on the second): eight chips on one row was measured first at
+/// the 288 px inspector and does not fit -- the harness finds the
+/// eighth (Noise) chip and reads it visible, but a click at its
+/// centre misses it entirely (the DC chip sixth and the AC chip
+/// seventh in that one-row probe still clicked, `simulate_dc_*` /
+/// `simulate_ac_*` GUI tests against the joined row), so the
+/// toggle never turns on there. Two rows are the minimum that
+/// stays clickable (the HB-measure precedent), at the cost of one
+/// row of height above the Simulate button; the simulate GUI tests
+/// already run in the taller window for the experiment rows below.
+/// The chips are selection chips driving
+/// [`Workbench::set_simulation_analysis`].
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline:
+/// this row's construction must not grow either caller's stack
+/// frame (the chop test at the default stack is the regressor
+/// that pins it).
+#[inline(never)]
+fn analysis_chip_rows(
+    controls: SimulationControls,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut first_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+    let mut second_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+    for choice in SimulationAnalysisChoice::ALL {
+        let chip = simulation_chip(
+            choice.id(),
+            choice.label(),
+            controls.analysis == choice,
+            false,
+            false,
+            cx,
+            move |workbench| workbench.set_simulation_analysis(choice),
+        );
+        if choice.is_dc() || choice.is_ac() || choice.is_noise() {
+            second_row = second_row.child(chip);
+        } else {
+            first_row = first_row.child(chip);
+        }
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(first_row)
+        .child(second_row)
+}
+
 /// Simulation section: the analysis/solver/adaptive controls and
 /// experiment rows for an editable schematic (when present), the
 /// last simulation summary readouts, and the waveform summary
@@ -50079,19 +51202,10 @@ fn simulation_section(
     {
         has_simulation = true;
         let controls = canvas.simulation_controls;
-        let mut analysis_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
-        for choice in SimulationAnalysisChoice::ALL {
-            analysis_row = analysis_row.child(simulation_chip(
-                choice.id(),
-                choice.label(),
-                controls.analysis == choice,
-                false,
-                false,
-                cx,
-                move |workbench| workbench.set_simulation_analysis(choice),
-            ));
-        }
-        simulation = simulation.child(analysis_row);
+        // Analysis chips on two micro-rows (see `analysis_chip_rows`
+        // for the measured one-row overflow at 288 px). Construction
+        // lives in that `#[inline(never)]` helper.
+        simulation = simulation.child(analysis_chip_rows(controls, cx));
         let mut solver_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
         for solver in SimulationControls::SOLVERS {
             let (id, label) = match solver {
@@ -50405,6 +51519,28 @@ fn simulation_section(
             if controls.analysis.is_hb() {
                 simulation = simulation.child(hb_fields_row(form, controls.analysis));
             }
+            // AC sweep fields (only under the AC chip -- the chip's
+            // own start/stop/points fields, distinct from the
+            // experiment AC freq field below; see
+            // `ac_sweep_fields_row`): the same micro-row position
+            // the PSS/HB fields occupy, so the Op/Tran panel height
+            // is byte-identical and the AC tests use the taller
+            // window helper like the PSS/HB tests. Construction
+            // lives in `ac_sweep_fields_row` (`#[inline(never)]`,
+            // outside `inspector`).
+            if controls.analysis.is_ac() {
+                simulation = simulation.child(ac_sweep_fields_row(form));
+            }
+            // Noise sweep fields (only under the Noise chip -- the
+            // chip's own start/stop/points/output/input fields,
+            // distinct from the experiment noise freq field below;
+            // see `noise_sweep_fields_row`): same position and
+            // discipline as the AC fields above. Construction lives
+            // in `noise_sweep_fields_row` (`#[inline(never)]`,
+            // outside `inspector`).
+            if controls.analysis.is_noise() {
+                simulation = simulation.child(noise_sweep_fields_row(form));
+            }
             simulation = simulation.child(
                 div()
                     .flex()
@@ -50522,15 +51658,15 @@ fn simulation_section(
                 form.experiment_noise_measure,
                 cx,
             ));
-            // DC sweep fields (only while the DC measure toggle is
-            // on -- no Simulate DC chip exists in this panel, so
-            // these experiment-only fields render here): two
+            // DC sweep fields (while the DC measure toggle is on OR
+            // the Simulate Dc chip is selected -- one shared field
+            // set, two surfaces, rendered once either way): two
             // two-field micro-rows (source/start, stop/step), the
             // measured-in-view field-row shape (see `pss_fields_row`).
             // Construction lives in `dc_fields_row` (`#[inline(never)]`,
-            // outside `inspector`). Toggle off keeps the panel height
+            // outside `inspector`). Both off keeps the panel height
             // byte-identical and no runner parses the fields.
-            if form.experiment_dc_measure {
+            if form.experiment_dc_measure || controls.analysis.is_dc() {
                 simulation = simulation.child(dc_fields_row(form));
             }
             // Tran fields (only while the tran measure toggle is on
@@ -50545,9 +51681,9 @@ fn simulation_section(
             if form.experiment_tran_measure {
                 simulation = simulation.child(tran_fields_row(form));
             }
-            // AC field (only while the AC measure toggle is on -- no
-            // Simulate AC chip exists in this panel, so this
-            // experiment-only field renders here; see
+            // AC field (only while the AC measure toggle is on -- a
+            // different field from the AC chip's sweep fields above,
+            // which render on their own rows under the chip; see
             // `ac_fields_row`): one single-field micro-row directly
             // below the tran fields' position, the measured-in-view
             // field-row shape. Construction lives in
@@ -50558,9 +51694,10 @@ fn simulation_section(
                 simulation = simulation.child(ac_fields_row(form));
             }
             // Noise field (only while the noise measure toggle is on
-            // -- no Simulate Noise chip exists in this panel, so this
-            // experiment-only field renders here; see
-            // `noise_fields_row`): one single-field micro-row directly
+            // -- a different field from the Noise chip's sweep
+            // fields above, which render on their own rows under the
+            // chip; see `noise_fields_row`): one single-field
+            // micro-row directly
             // below the AC field's position, the measured-in-view
             // field-row shape. Construction lives in
             // `noise_fields_row` (`#[inline(never)]`, outside
@@ -51328,6 +52465,53 @@ fn simulation_section(
                     hb.newton_iterations,
                     hb.residual_ratio,
                     hb.tail_ratio
+                ),
+            ));
+        }
+        // The DC row prints the DcSummary's bound source, swept node,
+        // point count and final (last-point) swept-node value verbatim
+        // from the summary (never recomputed here). Absent on every
+        // non-DC summary, so those readouts stay byte-identical; the
+        // per-output-node endpoints ride the summary itself (the
+        // `outputs` the CLI JSON carries), not extra rows here.
+        if let Some(dc) = summary.dc() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-dc",
+                format!(
+                    "dc: source {}, swept {}, points {}, final {:e} V",
+                    dc.source, dc.swept_node, dc.points, dc.final_value
+                ),
+            ));
+        }
+        // The AC row prints the sweep extent verbatim (there is no
+        // AC-specific summary block; the per-node magnitude traces
+        // ride the sweep summary, exactly as the CLI JSON carries
+        // them). Gated on the AC analysis name so transient/PSS/HB
+        // sweep readouts stay byte-identical.
+        if summary.analysis() == "ac"
+            && let Some(sweep) = summary.sweep()
+        {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-ac",
+                format!(
+                    "ac: points {}, start {:e} Hz, stop {:e} Hz",
+                    sweep.points, sweep.start, sweep.stop
+                ),
+            ));
+        }
+        // The Noise row prints the NoiseSummary counters verbatim
+        // (resolved output node/input source and the integrated
+        // variances). Absent on every non-noise summary, so those
+        // readouts stay byte-identical.
+        if let Some(noise) = summary.noise() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-noise",
+                format!(
+                    "noise: output {}, input {}, integrated output {:e} V^2, integrated input {:e}",
+                    noise.output_node,
+                    noise.input_source,
+                    noise.integrated_output_variance,
+                    noise.integrated_input_variance
                 ),
             ));
         }
@@ -61015,6 +62199,1435 @@ mod tests {
                 );
                 assert_readout_kept!();
             }
+        })
+        .unwrap();
+    }
+
+    /// Temp project holding the stored divider schematic, opened in
+    /// a tall workbench (the DC/noise chip field rows render only
+    /// under their chips and push the Simulate button below the
+    /// default window's fold, the PSS rationale).
+    fn divider_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &divider_fixture()).expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open divider");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    #[test]
+    fn simulate_dc_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then Dc selected: cleared (the
+        // non-Tran clearing rule is generic over non-Tran choices),
+        // toggling there is a no-op, and the DC request carries the
+        // same package/solver setters as Op/Tran/PSS/HB with
+        // adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Dc);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        // The source threaded here is the bound (flattened) name,
+        // exactly as the handler resolves it before building.
+        let request = controls.dc_request("divider", "V_V1", 0.0, 2.0, 0.5);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Dc {
+                source: "V_V1".to_string(),
+                start: 0.0,
+                stop: 2.0,
+                step: 0.5,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        // Solver/package choices thread identically on the DC arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.dc_request("divider", "V_V1", 0.0, 2.0, 0.5);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        // The analysis-independent builder stays total under Dc with
+        // the rejected-by-validator placeholder (blank source,
+        // non-finite bounds), exactly like the PSS/HB arms: the
+        // handler never runs a request built this way.
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Dc);
+        let placeholder = placeholder_controls.request("divider");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Dc { ref source, start, stop, step }
+                if source.is_empty() && start.is_nan() && stop.is_nan() && step.is_nan()
+        ));
+    }
+
+    #[test]
+    fn simulate_ac_request_mirrors_setters_and_clears_adaptive() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Ac);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        let request = controls.ac_request("rcac", 100.0, 10_000.0, 3);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Ac {
+                start_frequency: 100.0,
+                stop_frequency: 10_000.0,
+                points: 3,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.ac_request("rcac", 100.0, 10_000.0, 3);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Ac);
+        let placeholder = placeholder_controls.request("rcac");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Ac { start_frequency, stop_frequency, points }
+                if start_frequency.is_nan() && stop_frequency.is_nan() && points == 0
+        ));
+    }
+
+    #[test]
+    fn simulate_noise_request_mirrors_setters_and_clears_adaptive() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Noise);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        let request = controls.noise_request("divider", 1_000.0, 10_000.0, 3, "out", Some("V_V1"));
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Noise {
+                start_frequency: 1_000.0,
+                stop_frequency: 10_000.0,
+                points: 3,
+                output_node: Some("out".to_string()),
+                input_source: Some("V_V1".to_string()),
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        // A blank input source stays the core default (`None`).
+        let request = controls.noise_request("divider", 1_000.0, 10_000.0, 3, "out", None);
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Noise {
+                input_source: None,
+                ..
+            }
+        ));
+
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.noise_request("divider", 1_000.0, 10_000.0, 3, "out", Some("V_V1"));
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Noise);
+        let placeholder = placeholder_controls.request("divider");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Noise { start_frequency, stop_frequency, points, .. }
+                if start_frequency.is_nan() && stop_frequency.is_nan() && points == 0
+        ));
+    }
+
+    #[test]
+    fn simulate_dc_sweep_fields_parse_blank_invalid_and_valid() {
+        // Valid: source trimmed, signed bounds, positive step.
+        assert_eq!(
+            parse_simulate_dc_sweep(" V1 ", "0", "2", "0.5").expect("dc sweep"),
+            ("V1".to_string(), 0.0, 2.0, 0.5)
+        );
+        // Blank source is the named required error (the CLI
+        // `simulate --analysis dc requires --source` discipline).
+        let error = parse_simulate_dc_sweep("  ", "0", "2", "0.5").expect_err("blank source");
+        assert!(
+            error.contains("simulate DC source is required") && error.contains("blank"),
+            "{error}"
+        );
+        // Non-numeric start, zero step: named, echoing the text.
+        let error = parse_simulate_dc_sweep("V1", "abc", "2", "0.5").expect_err("bad start");
+        assert!(
+            error.contains("simulate DC start") && error.contains("'abc'"),
+            "{error}"
+        );
+        let error = parse_simulate_dc_sweep("V1", "0", "2", "0").expect_err("zero step");
+        assert!(
+            error.contains("simulate DC step") && error.contains("'0'"),
+            "{error}"
+        );
+        // stop < start (positive step): the core-mirrored bound.
+        let error = parse_simulate_dc_sweep("V1", "2", "1", "0.5").expect_err("stop < start");
+        assert!(
+            error.contains("stop must be greater than or equal to start"),
+            "{error}"
+        );
+        // The experiment toggle guard delegates verbatim (off parses
+        // nothing, on is the sweep parser).
+        assert_eq!(parse_experiment_dc_measure(false, "", "", "", ""), Ok(None));
+        assert_eq!(
+            parse_experiment_dc_measure(true, "V1", "0", "2", "0.5"),
+            Ok(Some(("V1".to_string(), 0.0, 2.0, 0.5)))
+        );
+    }
+
+    #[test]
+    fn simulate_ac_sweep_fields_parse_blank_invalid_and_valid() {
+        // Valid: finite positive bounds, positive integer points.
+        assert_eq!(
+            parse_simulate_ac_sweep(" 100 ", "10000", "3").expect("ac sweep"),
+            (100.0, 10_000.0, 3)
+        );
+        // Equal start/stop is the core's valid repeated frequency.
+        assert_eq!(
+            parse_simulate_ac_sweep("1000", "1000", "1").expect("equal bounds"),
+            (1_000.0, 1_000.0, 1)
+        );
+        // Blank start (no silent default), bad stop text.
+        let error = parse_simulate_ac_sweep("", "10000", "3").expect_err("blank start");
+        assert!(
+            error.contains("simulate AC start is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_simulate_ac_sweep("100", "abc", "3").expect_err("bad stop");
+        assert!(
+            error.contains("simulate AC stop") && error.contains("'abc'"),
+            "{error}"
+        );
+        // Points: blank, zero, non-integer, negative all named.
+        let error = parse_simulate_ac_sweep("100", "10000", "").expect_err("blank points");
+        assert!(
+            error.contains("simulate AC points is required") && error.contains("blank"),
+            "{error}"
+        );
+        for text in ["0", "abc", "2.5", "-1"] {
+            let error = parse_simulate_ac_sweep("100", "10000", text).expect_err("invalid points");
+            assert!(
+                error.contains("simulate AC points") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // stop < start: the core `ac_frequencies` bound.
+        let error = parse_simulate_ac_sweep("10000", "100", "3").expect_err("stop < start");
+        assert!(
+            error.contains("stop must be greater than or equal to start"),
+            "{error}"
+        );
+        // Non-positive / non-finite bounds name the field.
+        for text in ["0", "-100", "inf", "NaN"] {
+            let error = parse_simulate_ac_start(text).expect_err("invalid start");
+            assert!(
+                error.contains("simulate AC start") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_noise_sweep_fields_parse_blank_invalid_and_valid() {
+        // Valid with both names; valid with a blank input source
+        // (the CLI omission default, `None`).
+        assert_eq!(
+            parse_simulate_noise_sweep("1000", "10000", "3", " out ", " V1 ").expect("noise sweep"),
+            (
+                1_000.0,
+                10_000.0,
+                3,
+                "out".to_string(),
+                Some("V1".to_string())
+            )
+        );
+        assert_eq!(
+            parse_simulate_noise_sweep("1000", "10000", "3", "out", "  ").expect("blank input"),
+            (1_000.0, 10_000.0, 3, "out".to_string(), None)
+        );
+        // Blank output node is the named required error.
+        let error =
+            parse_simulate_noise_sweep("1000", "10000", "3", " ", "").expect_err("blank output");
+        assert!(
+            error.contains("simulate noise output node is required") && error.contains("blank"),
+            "{error}"
+        );
+        // Blank start names itself first (field order).
+        let error =
+            parse_simulate_noise_sweep("", "10000", "3", "out", "").expect_err("blank start");
+        assert!(
+            error.contains("simulate noise start is required"),
+            "{error}"
+        );
+        // Points zero / non-integer named; stop < start named.
+        for text in ["0", "abc"] {
+            let error = parse_simulate_noise_sweep("1000", "10000", text, "out", "")
+                .expect_err("invalid points");
+            assert!(
+                error.contains("simulate noise points") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        let error =
+            parse_simulate_noise_sweep("10000", "1000", "3", "out", "").expect_err("stop < start");
+        assert!(
+            error.contains("stop must be greater than or equal to start"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn simulate_dc_replay_argv_carries_exact_source_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Dc);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the temperature
+        // element), source/start/stop/step immediately after
+        // `--analysis dc` -- the CLI `simulate --analysis dc` flag
+        // names (`--source`/`--start`/`--stop`/`--step` in
+        // `icstudio-cli`), not the experiment arms' `--dc-*` names;
+        // the source text is the typed instance name verbatim.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "divider",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            "",
+            "",
+            "",
+            " V1 ",
+            "0",
+            " 2 ",
+            "0.5",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "dc",
+                "--source",
+                "V1",
+                "--start",
+                "0",
+                "--stop",
+                "2",
+                "--step",
+                "0.5",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+            ]
+        );
+    }
+
+    #[test]
+    fn simulate_ac_replay_argv_carries_exact_sweep_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Ac);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim), start/stop/points
+        // immediately after `--analysis ac` -- the CLI
+        // `simulate --analysis ac` flag names.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            " 100 ",
+            "10000",
+            " 3 ",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcac",
+                "--analysis",
+                "ac",
+                "--start-frequency",
+                "100",
+                "--stop-frequency",
+                "10000",
+                "--points",
+                "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // Non-AC entries are unchanged by the AC arm: PSS through
+        // the comprehensive builder (with stray AC texts present,
+        // the HB test's precedent) still carries exactly the PSS
+        // tokens and no sweep tokens.
+        controls.set_analysis(SimulationAnalysisChoice::Pss);
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcsine",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "2e-6",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "100",
+            "10000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcsine",
+                "--analysis",
+                "pss",
+                "--period",
+                "1e-3",
+                "--time-step",
+                "2e-6",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+    }
+
+    #[test]
+    fn simulate_noise_replay_argv_carries_exact_sweep_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Noise);
+        let overrides: BTreeMap<String, String> = BTreeMap::new();
+        // Exact typed texts (trimmed, verbatim), start/stop/points/
+        // output immediately after `--analysis noise` -- the CLI
+        // `simulate --analysis noise` flag names; a blank input
+        // source omits `--input-source` entirely (the CLI omission
+        // default), exactly like the temperature token's blank rule.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "divider",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            " 1000 ",
+            "10000",
+            "3",
+            " out ",
+            "  ",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "noise",
+                "--start-frequency",
+                "1000",
+                "--stop-frequency",
+                "10000",
+                "--points",
+                "3",
+                "--output-node",
+                "out",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+
+        // A non-blank input source rides `--input-source` after the
+        // output token (typed text verbatim, like every other token).
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "divider",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "1000",
+            "10000",
+            "3",
+            "out",
+            " V1 ",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "divider",
+                "--analysis",
+                "noise",
+                "--start-frequency",
+                "1000",
+                "--stop-frequency",
+                "10000",
+                "--points",
+                "3",
+                "--output-node",
+                "out",
+                "--input-source",
+                "V1",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_dc_on_divider_matches_the_analytic_endpoint(cx: &mut TestAppContext) {
+        let (_root, window, content) = divider_workbench(cx, "simulate-dc-divider-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No DC sweep fields under the default Op selection; the
+            // three new chips render (and stay inside the 288 px
+            // inspector -- visible at their centres, the harness
+            // click probe the micro-row slices measured).
+            assert!(
+                window
+                    .try_find("inspector-simulate-dc-source-input")
+                    .is_none()
+            );
+            for chip in [
+                "inspector-simulate-analysis-dc",
+                "inspector-simulate-analysis-ac",
+                "inspector-simulate-analysis-noise",
+            ] {
+                assert_eq!(window.find(chip).selected(), Some(false), "{chip}");
+                assert!(window.find(chip).visible(), "{chip} outside the inspector");
+            }
+
+            // Baseline Tran run (adaptive on), for the run-id comparison.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: divider-tran-"), "{tran_run}");
+
+            // Selecting Dc clears adaptive (non-Tran precedent),
+            // shows the shared DC fields, hides the Tran defaults.
+            window.click("inspector-simulate-analysis-dc", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-dc").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            for field in [
+                "inspector-simulate-dc-source-input",
+                "inspector-simulate-dc-start-input",
+                "inspector-simulate-dc-stop-input",
+                "inspector-simulate-dc-step-input",
+            ] {
+                assert!(window.find(field).visible(), "{field}");
+            }
+            // The AC/noise chip fields do not leak into the DC panel.
+            assert!(
+                window
+                    .try_find("inspector-simulate-ac-start-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-noise-start-input")
+                    .is_none()
+            );
+
+            // Sweep V1 0..2 V in 1 V steps (points 0, 1, 2).
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "1");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("dc run label")
+                .to_string();
+            assert!(run.starts_with("run: divider-dc-"), "{run}");
+            assert_ne!(run, tran_run, "dc identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: dc")
+            );
+            let dc_row = window
+                .find("inspector-simulate-dc")
+                .value()
+                .expect("dc readout row")
+                .to_string();
+            assert!(
+                dc_row.starts_with("dc: source V_V1, swept in, points 3, final 2e0 V"),
+                "{dc_row}"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+
+            // Analytic endpoint, derived in-test: the divider halves
+            // the swept source, so at the 2 V stop `out` (the DC
+            // summary's output trace endpoint) is 1.0 V. The typed
+            // instance name `V1` resolved to the bound `V_V1` (the
+            // CLI `--source` rule) -- the summary's source is the
+            // bound name. Band: the linear solve is exact up to the
+            // gmin shunt (~1e-9 relative here); 1e-6 keeps margin.
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored dc summary");
+            assert_eq!(summary.analysis(), "dc");
+            let dc = summary.dc().expect("dc summary");
+            assert_eq!(dc.source, "V_V1");
+            assert_eq!(dc.swept_node, "in");
+            assert_eq!(dc.points, 3);
+            assert!((dc.final_value - 2.0).abs() <= 1e-9, "{dc:?}");
+            let out = dc
+                .outputs
+                .iter()
+                .find(|signal| signal.name == "out")
+                .expect("out output trace");
+            println!("gui dc-divider: out endpoint {} vs analytic 1.0", out.last);
+            assert!((out.last - 1.0).abs() <= 1e-6, "out endpoint {}", out.last);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_dc_fields_show_under_chip_and_experiment_toggle_independently(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, _content) = divider_workbench(cx, "simulate-dc-visibility-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let field = "inspector-simulate-dc-source-input";
+            // Neither surface on: no fields.
+            assert!(window.try_find(field).is_none());
+
+            // Chip on: fields show.
+            window.click("inspector-simulate-analysis-dc", cx);
+            assert!(window.find(field).visible(), "dc fields under the Dc chip");
+
+            // Chip back to Op (toggle still off): fields hide.
+            window.click("inspector-simulate-analysis-op", cx);
+            assert!(
+                window.try_find(field).is_none(),
+                "dc fields hidden under Op"
+            );
+
+            // Experiment DC toggle on (chip Op): fields show again
+            // -- the two surfaces share the one field set.
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(true)
+            );
+            assert!(
+                window.find(field).visible(),
+                "dc fields under the experiment DC toggle"
+            );
+
+            // Both on: still the one shared rendering (found once).
+            window.click("inspector-simulate-analysis-dc", cx);
+            assert!(window.find(field).visible(), "dc fields with both on");
+
+            // Chip off, toggle still on: fields stay.
+            window.click("inspector-simulate-analysis-op", cx);
+            assert!(
+                window.find(field).visible(),
+                "dc fields stay under the toggle alone"
+            );
+
+            // Toggle off (chip Op): fields hide.
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert!(window.try_find(field).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_dc_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = divider_workbench(cx, "simulate-dc-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: divider-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-dc", cx);
+
+            // Blank source: named blank-field error, nothing simulated.
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank source error")
+                .to_string();
+            assert!(
+                error.contains("simulate DC source is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "blank source must keep the previous readout"
+            );
+
+            // Valid fields, then stop < start: the bound names itself.
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "1");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("stop<start error")
+                .to_string();
+            assert!(
+                error.contains("stop must be greater than or equal to start"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "stop<start must keep the previous readout"
+            );
+
+            // Zero step names itself, readout still kept.
+            let stop_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_dc_stop.clone())
+                .expect("dc stop field");
+            set_input_value(window, cx, &stop_state, "2");
+            let step_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_dc_step.clone())
+                .expect("dc step field");
+            set_input_value(window, cx, &step_state, "0");
+            // Start is still 2 == stop, so parse reaches the step.
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("zero step error")
+                .to_string();
+            assert!(
+                error.contains("simulate DC step") && error.contains("'0'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run),
+                "zero step must keep the previous readout"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_ac_on_rc_matches_the_analytic_magnitudes(cx: &mut TestAppContext) {
+        let (_root, window, content) = ac_rc_workbench(cx, "simulate-ac-sweep-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No AC sweep fields (and no experiment AC field) under
+            // the default Op selection; the AC chip itself renders
+            // inside the 288 px inspector.
+            assert!(
+                window
+                    .try_find("inspector-simulate-ac-start-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-ac-freq-input")
+                    .is_none()
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-ac").selected(),
+                Some(false)
+            );
+            assert!(window.find("inspector-simulate-analysis-ac").visible());
+
+            // Selecting Ac shows its own sweep fields (the
+            // experiment freq field stays hidden -- separate homes)
+            // and clears adaptive to the disabled hint.
+            window.click("inspector-simulate-analysis-ac", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-ac").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            for field in [
+                "inspector-simulate-ac-start-input",
+                "inspector-simulate-ac-stop-input",
+                "inspector-simulate-ac-points-input",
+            ] {
+                assert!(window.find(field).visible(), "{field}");
+            }
+            assert!(
+                window
+                    .try_find("inspector-simulate-ac-freq-input")
+                    .is_none(),
+                "experiment AC field must not show under the AC chip"
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-dc-source-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-noise-start-input")
+                    .is_none()
+            );
+
+            // Log sweep 100 Hz .. 10 kHz, 3 points: the middle point
+            // is 100 * sqrt(100) = 1000 Hz.
+            type_into(window, cx, "inspector-simulate-ac-start-input", "100");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "10000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("ac run label")
+                .to_string();
+            assert!(run.starts_with("run: rcac-ac-"), "{run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: ac")
+            );
+            let ac_row = window
+                .find("inspector-simulate-ac")
+                .value()
+                .expect("ac readout row")
+                .to_string();
+            assert!(ac_row.starts_with("ac: points 3, start 1e2 Hz"), "{ac_row}");
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Analytic magnitudes, derived in-test: tau = 1k*1u =
+            // 1 ms, |H(f)| = 1/sqrt(1+(2*pi*f*tau)^2) for the unit
+            // phasor (the AC experiments' closed form). Band: the
+            // existing AC_RC_MAGNITUDE_BAND derivation (direct LU,
+            // gmin ~1e-9 relative -- no discretization term).
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored ac summary");
+            assert_eq!(summary.analysis(), "ac");
+            let sweep = summary.sweep().expect("ac sweep");
+            assert_eq!(sweep.points, 3);
+            let out = sweep
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            let exact = |f: f64| {
+                let omega_tau = 2.0 * std::f64::consts::PI * f * 1e-3;
+                1.0 / (1.0 + omega_tau * omega_tau).sqrt()
+            };
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                let expected = exact(*freq);
+                println!("gui ac-rc: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= AC_RC_MAGNITUDE_BAND,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
+            // Endpoints land exactly on the typed bounds.
+            assert!((out.preview[0].0 - 100.0).abs() <= 1e-9);
+            assert!((out.preview[2].0 - 10_000.0).abs() <= 1e-6);
+            assert!((out.first - exact(100.0)).abs() <= AC_RC_MAGNITUDE_BAND);
+            assert!((out.last - exact(10_000.0)).abs() <= AC_RC_MAGNITUDE_BAND);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_ac_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = ac_rc_workbench(cx, "simulate-ac-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcac-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-ac", cx);
+
+            // Blank start: named blank-field error, readout kept.
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank start error")
+                .to_string();
+            assert!(
+                error.contains("simulate AC start is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "blank start must keep the previous readout"
+            );
+
+            // Valid bounds, points 0 then abc: both named.
+            type_into(window, cx, "inspector-simulate-ac-start-input", "100");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "10000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "0");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("zero points error")
+                .to_string();
+            assert!(
+                error.contains("simulate AC points") && error.contains("'0'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "zero points must keep the previous readout"
+            );
+
+            let points_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_points.clone())
+                .expect("ac points field");
+            set_input_value(window, cx, &points_state, "abc");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("abc points error")
+                .to_string();
+            assert!(
+                error.contains("simulate AC points") && error.contains("'abc'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "abc points must keep the previous readout"
+            );
+
+            // stop < start names the bound, readout kept.
+            set_input_value(window, cx, &points_state, "3");
+            let start_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_start.clone())
+                .expect("ac start field");
+            set_input_value(window, cx, &start_state, "10000");
+            let stop_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_stop.clone())
+                .expect("ac stop field");
+            set_input_value(window, cx, &stop_state, "100");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("stop<start error")
+                .to_string();
+            assert!(
+                error.contains("stop must be greater than or equal to start"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run),
+                "stop<start must keep the previous readout"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_noise_on_resistor_divider_matches_the_analytic_density(cx: &mut TestAppContext) {
+        let (_root, window, content) = divider_workbench(cx, "simulate-noise-divider-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No noise sweep fields under the default Op selection;
+            // the Noise chip renders inside the 288 px inspector.
+            assert!(
+                window
+                    .try_find("inspector-simulate-noise-start-input")
+                    .is_none()
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-noise").selected(),
+                Some(false)
+            );
+            assert!(window.find("inspector-simulate-analysis-noise").visible());
+
+            // Selecting Noise shows its own fields (all five inside
+            // the inspector), the experiment noise freq field stays
+            // hidden, and adaptive is the disabled hint.
+            window.click("inspector-simulate-analysis-noise", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-noise").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            for field in [
+                "inspector-simulate-noise-start-input",
+                "inspector-simulate-noise-stop-input",
+                "inspector-simulate-noise-points-input",
+                "inspector-simulate-noise-output-node-input",
+                "inspector-simulate-noise-input-source-input",
+            ] {
+                assert!(window.find(field).visible(), "{field}");
+            }
+            assert!(
+                window
+                    .try_find("inspector-simulate-noise-freq-input")
+                    .is_none(),
+                "experiment noise field must not show under the Noise chip"
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-ac-start-input")
+                    .is_none()
+            );
+
+            // 1 kHz .. 10 kHz, 3 points, output `out`, typed input
+            // source `V1` (resolved to the bound `V_V1`).
+            type_into(window, cx, "inspector-simulate-noise-start-input", "1000");
+            type_into(window, cx, "inspector-simulate-noise-stop-input", "10000");
+            type_into(window, cx, "inspector-simulate-noise-points-input", "3");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-noise-output-node-input",
+                "out",
+            );
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-noise-input-source-input",
+                "V1",
+            );
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("noise run label")
+                .to_string();
+            assert!(run.starts_with("run: divider-noise-"), "{run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: noise")
+            );
+            let noise_row = window
+                .find("inspector-simulate-noise")
+                .value()
+                .expect("noise readout row")
+                .to_string();
+            assert!(
+                noise_row.starts_with("noise: output out, input V_V1,"),
+                "{noise_row}"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Analytic density, derived in-test (the spice noise
+            // test's divider shape): R1 || R2 = 500 ohm, so the
+            // output PSD is the Johnson-Nyquist `4 k T * 500` in
+            // V^2/Hz at every (pure-resistor) frequency. Relative
+            // band 1e-3 (the core noise test's band for this
+            // circuit; the gmin shunt perturbs it by far less).
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored noise summary");
+            assert_eq!(summary.analysis(), "noise");
+            let block = summary.noise().expect("noise block");
+            assert_eq!(block.output_node, "out");
+            assert_eq!(block.input_source, "V_V1");
+            let expected_psd = 4.0
+                * icstudio_models::BOLTZMANN_CONSTANT
+                * icstudio_models::NOMINAL_TEMPERATURE_K
+                * 500.0;
+            let sweep = summary.sweep().expect("noise sweep");
+            assert_eq!(sweep.points, 3);
+            let signal = sweep
+                .signals
+                .iter()
+                .find(|signal| signal.name == "outputDensity")
+                .expect("output density signal");
+            assert_eq!(signal.unit, "V^2/Hz");
+            for (freq, value) in &signal.preview {
+                println!(
+                    "gui noise-divider: f={freq:e} psd={value:e} vs analytic {expected_psd:e}"
+                );
+                assert!(
+                    (value - expected_psd).abs() / expected_psd <= 1e-3,
+                    "f={freq}: psd {value} vs analytic {expected_psd}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_noise_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = divider_workbench(cx, "simulate-noise-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: divider-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-noise", cx);
+
+            // Valid sweep, blank output node: named, readout kept.
+            type_into(window, cx, "inspector-simulate-noise-start-input", "1000");
+            type_into(window, cx, "inspector-simulate-noise-stop-input", "10000");
+            type_into(window, cx, "inspector-simulate-noise-points-input", "3");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank output error")
+                .to_string();
+            assert!(
+                error.contains("simulate noise output node is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "blank output node must keep the previous readout"
+            );
+
+            // Output set, points abc: named, readout kept.
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-noise-output-node-input",
+                "out",
+            );
+            let points_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_noise_points.clone())
+                .expect("noise points field");
+            set_input_value(window, cx, &points_state, "abc");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("abc points error")
+                .to_string();
+            assert!(
+                error.contains("simulate noise points") && error.contains("'abc'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "abc points must keep the previous readout"
+            );
+
+            // Points valid again, stop < start: named, readout kept.
+            set_input_value(window, cx, &points_state, "3");
+            let stop_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_noise_stop.clone())
+                .expect("noise stop field");
+            set_input_value(window, cx, &stop_state, "100");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("stop<start error")
+                .to_string();
+            assert!(
+                error.contains("stop must be greater than or equal to start"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run),
+                "stop<start must keep the previous readout"
+            );
         })
         .unwrap();
     }
