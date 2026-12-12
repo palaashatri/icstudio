@@ -3141,7 +3141,8 @@ fn layout_route_malformed_workspace_options_fail_even_when_all_args_explicit() {
 // the existing option resolution (explicit > workspace
 // `routerOptions` > defaults), the workspace session's
 // `attachedTechnology` is loaded once and its LEF preferred
-// directions / CUT via sizes refine the derived stack. No
+// directions / CUT via sizes (and, in the width fixture below,
+// per-layer widths/clearances) refine the derived stack. No
 // attachment routes exactly as before (the tests above, unmodified).
 
 /// Attached LEF fixture for routing: interleaved CUT layers under
@@ -3150,9 +3151,11 @@ fn layout_route_malformed_workspace_options_fail_even_when_all_args_explicit() {
 /// directions for a `[(1,0), (3,2), ...]` stack (alternation would
 /// be Horizontal/Vertical; the LEF says Vertical/Horizontal), and a
 /// `VIA12` whose CUT rect is 0.10 um square, i.e. a 100-DBU via at
-/// 1000 DBU/um — distinct from every typed width used below. The
-/// LEF `SPACING` values are deliberately unlike the typed
-/// clearances: spacing is never derived from LEF.
+/// 1000 DBU/um — distinct from every typed width used below.
+/// The ROUTING layers deliberately declare no `WIDTH`/`SPACING`:
+/// the per-layer width/clearance overrides are covered by
+/// `ATTACHED_ROUTE_WIDTH_LEF` below, and keeping this fixture
+/// width-less leaves the direction/via tests on the typed globals.
 const ATTACHED_ROUTE_LEF: &str = r#"VERSION 5.8 ;
 UNITS
   DATABASE MICRONS 1000 ;
@@ -3160,19 +3163,14 @@ END UNITS
 LAYER metal1
   TYPE ROUTING ;
   DIRECTION VERTICAL ;
-  WIDTH 0.20 ;
-  SPACING 0.40 ;
 END metal1
 LAYER via1
   TYPE CUT ;
   WIDTH 0.10 ;
-  SPACING 0.40 ;
 END via1
 LAYER metal2
   TYPE ROUTING ;
   DIRECTION HORIZONTAL ;
-  WIDTH 0.20 ;
-  SPACING 0.40 ;
 END metal2
 LAYER via2
   TYPE CUT ;
@@ -3180,7 +3178,6 @@ LAYER via2
 END via2
 LAYER metal3
   TYPE ROUTING ;
-  WIDTH 0.20 ;
 END metal3
 VIA VIA12
   LAYER metal1 ;
@@ -3624,6 +3621,197 @@ fn layout_route_attached_lef_batch_uses_lef_via_size() {
             .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
         "batch via rectangles carry the LEF CUT size 100: {via_extents:?}"
     );
+}
+
+/// Attached LEF fixture with differing per-layer `WIDTH`/`SPACING`:
+/// metal1 `(1,0)` is 0.04/0.01 um and metal2 `(3,2)` is 0.08/0.02 um,
+/// i.e. widths 40/80 DBU and clearances 10/20 DBU at the layouts'
+/// 1000 DBU/um — distinct from each other and from the typed
+/// defaults (20/20) and the 100-DBU CUT via. Directions match
+/// `ATTACHED_ROUTE_LEF` (Vertical/Horizontal) so the diagonal
+/// fixture below splits across both stack layers.
+const ATTACHED_ROUTE_WIDTH_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.04 ;
+  SPACING 0.01 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.10 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.08 ;
+  SPACING 0.02 ;
+END metal2
+LAYER via2
+  TYPE CUT ;
+  WIDTH 0.10 ;
+END via2
+LAYER metal3
+  TYPE ROUTING ;
+END metal3
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+#[test]
+fn layout_route_attached_lef_per_layer_widths_emitted_and_via_unchanged() {
+    // Diagonal pads with viaCost 0: the route splits across the two
+    // stack layers by the LEF directions (as in the directions
+    // test), so the emitted wires name their layer's LEF WIDTH —
+    // 40 on (1,0), 80 on (3,2) — while every via rectangle keeps
+    // the 100-DBU CUT size. Without an attachment every wire keeps
+    // the typed default width 20.
+    let run = |attached: bool| {
+        let layout = route_pair_layout(
+            (1, 0),
+            (3, 2),
+            vec![
+                Rect::new(0, 0, 100, 100).unwrap(),
+                Rect::new(400, 400, 500, 500).unwrap(),
+            ],
+            Vec::new(),
+        );
+        let root = layout_route_project(&layout, &route_single_schematic());
+        if attached {
+            TechnologyStore::save_new(
+                &root,
+                "routewidthtech",
+                &parse_lef(ATTACHED_ROUTE_WIDTH_LEF).unwrap(),
+            )
+            .unwrap();
+            attach_technology(&root, "routewidthtech");
+        }
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                910,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "attached={attached}: {reported:?}"
+        );
+        assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+        assert!(
+            reported.get("attached").is_none() && reported.get("technology").is_none(),
+            "no provenance member is added to the output: {reported:?}"
+        );
+        // TOP originally held only the dummy (3,2) shape.
+        route_committed(&root, "route", 1)
+    };
+    let (wires, via_extents) = run(true);
+    assert!(
+        wires.iter().any(|(pair, _, _)| *pair == (1, 0))
+            && wires.iter().any(|(pair, _, _)| *pair == (3, 2)),
+        "the attached route emits wires on both stack layers: {wires:?}"
+    );
+    for (pair, _, width) in &wires {
+        let expected = if *pair == (1, 0) { 40 } else { 80 };
+        assert_eq!(
+            *width, expected,
+            "wire on {pair:?} carries its LEF WIDTH ({expected} DBU): {wires:?}"
+        );
+    }
+    assert!(
+        !via_extents.is_empty()
+            && via_extents
+                .iter()
+                .all(|extent| *extent == ATTACHED_ROUTE_VIA_SIZE_DBU),
+        "via rectangles keep the CUT size 100, not a per-layer width: {via_extents:?}"
+    );
+    let (wires, via_extents) = run(false);
+    assert!(
+        wires.iter().all(|(_, _, width)| *width == 20),
+        "absent attachment keeps the typed default width 20 on every wire: {wires:?}"
+    );
+    assert!(
+        !via_extents.is_empty() && via_extents.iter().all(|extent| *extent == 20),
+        "absent attachment keeps the synthesized via size (typed width 20): {via_extents:?}"
+    );
+}
+
+#[test]
+fn layout_route_attached_non_integer_dbu_is_named_error_and_absent_routes() {
+    // A layout at 3e-9 m/DBU has no exact integer DBU-per-micron
+    // (1e-6 / 3e-9 = 333.33...). With an attached technology that
+    // derivation is the named `-32001` and nothing is routed; with
+    // no attachment it is never derived and the same layout routes.
+    let bad_dbu_layout = || {
+        let mut layout = route_pair_layout(
+            (1, 0),
+            (3, 2),
+            vec![
+                Rect::new(0, 0, 100, 100).unwrap(),
+                Rect::new(400, 400, 500, 500).unwrap(),
+            ],
+            Vec::new(),
+        );
+        layout.dbu_in_meters = 3e-9;
+        layout
+    };
+    let root = layout_route_project(&bad_dbu_layout(), &route_single_schematic());
+    store_route_technology(&root);
+    attach_technology(&root, "routetech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            911,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("cannot derive dbu_per_micron for layout 'route'"),
+        "the named DBU derivation error surfaces verbatim: {message}"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed for a non-integer attached DBU");
+    assert_eq!(
+        on_disk.cells["TOP"].shapes.len(),
+        1,
+        "only the dummy shape: nothing was committed"
+    );
+
+    let root = layout_route_project(&bad_dbu_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            912,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\",\"viaCost\":0}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "absent attachment routes the non-integer-DBU layout: {reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
 }
 
 // --- Per-layout technology sidecar: precedence, corrupt/deleted

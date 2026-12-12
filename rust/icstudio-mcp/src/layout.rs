@@ -16,9 +16,10 @@
 //! and the documented divergence from the GUI remains only when it
 //! is absent; when an effective technology is present (per-layout
 //! sidecar, else the workspace-session attachment), its LEF preferred
-//! directions and CUT-derived via sizes refine the derived stack, and
-//! with no effective technology routing is exactly the legacy
-//! behaviour). `layout.attachTechnology`/`layout.detachTechnology`
+//! directions, CUT-derived via sizes, and per-layer widths/clearances
+//! refine the derived stack, and with no effective technology routing
+//! is exactly the legacy behaviour).
+//! `layout.attachTechnology`/`layout.detachTechnology`
 //! write and clear that per-layout sidecar. `layout.export` serializes a stored layout
 //! to a project-relative OASIS,
 //! GDSII or DEF file (creating parent directories and truncating/replacing
@@ -45,8 +46,8 @@ use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError,
     LefLibrary, PreferredDirection, Rect, RouterOptions, RoutingLayer, TechnologyStore, Transform,
-    ViaSpec, parse_def, parse_lef, read_gds, read_oasis, route_nets, write_def, write_gds,
-    write_oasis,
+    ViaSpec, layout_dbu_per_micron, parse_def, parse_lef, read_gds, read_oasis, route_nets,
+    write_def, write_gds, write_oasis,
 };
 use icstudio_schematic::{Schematic, SchematicStore};
 
@@ -979,13 +980,18 @@ fn layout_route_layer_option(
 ///   attached technology's library (see
 ///   [`effective_layout_technology_library`]), its LEF preferred directions
 ///   replace the alternation at each stack index where present
-///   (including `stack[0]`; `None` keeps the alternation) and its
+///   (including `stack[0]`; `None` keeps the alternation), its
 ///   CUT-derived via sizes replace the synthesized via size for each
 ///   adjacent pair where present (the via spacing stays the typed
-///   clearance); stack membership, order, cap and active-first are
+///   clearance), and its per-layer `WIDTH`/`SPACING` values (scaled at
+///   the layout's exact integer DBU-per-micron, see
+///   [`layout_route_attached_dbu_per_micron`]) set each stack entry's
+///   `width`/`clearance` override where present (`None` keeps the
+///   typed global); stack membership, order, cap and active-first are
 ///   unchanged, and no extra output member records the refinement.
 ///   With no attached library the stack and options are the legacy
-///   ones, byte for byte.
+///   ones, byte for byte, and the layout's DBU-per-micron is never
+///   derived (a non-integer-DBU layout routes exactly as before).
 /// - The router's copy of the top cell holds the top cell's shapes on
 ///   stack layers, excluding every attempted net's terminal shapes
 ///   defined in the top cell. All successful segments are appended to
@@ -1017,6 +1023,14 @@ fn execute_layout_route(
     }
     let (mut layout, opened_revision) =
         LayoutStore::open(project, layout_name).map_err(|error| error.to_string())?;
+    // Attached-LEF per-layer width/clearance scaling needs the layout's
+    // exact integer DBU-per-micron, derived only when a library is
+    // attached (the caller loaded it once, after option resolution):
+    // a non-integer derivation is the named `-32001` here, before any
+    // net is routed or written. With no attached library this is
+    // `None` without touching the layout's DBU, so absent-attachment
+    // routing (including non-integer-DBU layouts) is unchanged.
+    let attached_dbu_per_micron = layout_route_attached_dbu_per_micron(&layout, attached_library)?;
     // Same named error as the CLI `open_stored_schematic` for an unknown
     // schematic: name it and list what exists.
     let available = SchematicStore::list(project).map_err(|error| error.0)?;
@@ -1088,9 +1102,16 @@ fn execute_layout_route(
     let active = (stack[0].layer, stack[0].datatype);
     // Attachment refinement (loaded once by the caller, before any
     // net is routed): directions replace the alternation where the
-    // LEF has evidence, and the returned CUT via sizes replace the
-    // synthesized size per adjacent pair in the conversion below.
+    // LEF has evidence, per-layer widths/clearances set the stack
+    // overrides where the LEF has `WIDTH`/`SPACING`, and the returned
+    // CUT via sizes replace the synthesized size per adjacent pair
+    // in the conversion below. Typed globals are untouched.
     let via_sizes = layout_route_apply_attached_overrides(&mut stack, attached_library);
+    layout_route_apply_attached_widths_clearances(
+        &mut stack,
+        attached_library,
+        attached_dbu_per_micron,
+    );
     let router_options = layout_route_router_options(active, &stack, options, &via_sizes);
 
     let top_cell = layout.cells.get(&layout.top).ok_or_else(|| {
@@ -1805,6 +1826,8 @@ fn layout_route_stack(
         layer: active.0,
         datatype: active.1,
         preferred_direction: PreferredDirection::Horizontal,
+        width: None,
+        clearance: None,
     }];
     for &(layer, datatype) in &present {
         if stack.len() >= ROUTE_MAX_STACK_LAYERS {
@@ -1821,6 +1844,8 @@ fn layout_route_stack(
             } else {
                 PreferredDirection::Vertical
             },
+            width: None,
+            clearance: None,
         });
     }
     Ok(stack)
@@ -1865,6 +1890,63 @@ fn layout_route_apply_attached_overrides(
         }
     }
     via_sizes
+}
+
+/// The layout's exact integer DBU-per-micron for attached-LEF
+/// per-layer width/clearance scaling, or `None` when no library is
+/// attached.
+///
+/// The `None`-library arm never touches `layout`'s DBU: absent-
+/// attachment routing is unchanged even for a layout whose
+/// `dbu_in_meters` gives no exact integer DBU-per-micron. With a
+/// library attached, [`layout_dbu_per_micron`] derives the value and
+/// its named error (carrying the layout name and quotient) is the
+/// caller's `-32001` message verbatim, before anything is routed.
+fn layout_route_attached_dbu_per_micron(
+    layout: &Layout,
+    attached_library: Option<&LefLibrary>,
+) -> Result<Option<i64>, String> {
+    match attached_library {
+        None => Ok(None),
+        Some(_) => layout_dbu_per_micron(layout)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+/// Applies an attached technology's LEF per-layer `WIDTH`/`SPACING`
+/// overrides to a derived stack in place: each entry's `width` /
+/// `clearance` becomes the scaled DBU value from
+/// [`LefLibrary::widths_for_stack`] / [`LefLibrary::clearances_for_stack`]
+/// at `dbu_per_micron` (the layout's exact integer DBU-per-micron from
+/// [`layout_route_attached_dbu_per_micron`]), or stays `None` (the
+/// typed global fallback) where the LEF has no surviving value for
+/// that pair. Membership, order, directions and via sizes are not
+/// touched here — directions/vias are
+/// [`layout_route_apply_attached_overrides`], and the typed global
+/// width/clearance the router falls back to are unchanged. With no
+/// attached library (or no derived DBU, which only happens without
+/// one) the stack is unchanged: every entry keeps its `None`
+/// baseline from [`layout_route_stack`], so the router options are
+/// byte-identical to the legacy ones.
+fn layout_route_apply_attached_widths_clearances(
+    stack: &mut [RoutingLayer],
+    attached_library: Option<&LefLibrary>,
+    dbu_per_micron: Option<i64>,
+) {
+    let (Some(library), Some(dbu_per_micron)) = (attached_library, dbu_per_micron) else {
+        return;
+    };
+    let pairs: Vec<(u16, u16)> = stack
+        .iter()
+        .map(|entry| (entry.layer, entry.datatype))
+        .collect();
+    let widths = library.widths_for_stack(&pairs, dbu_per_micron);
+    let clearances = library.clearances_for_stack(&pairs, dbu_per_micron);
+    for ((entry, width), clearance) in stack.iter_mut().zip(widths).zip(clearances) {
+        entry.width = width;
+        entry.clearance = clearance;
+    }
 }
 
 /// Router options for one `layout.route` stack with `active` as the
@@ -2579,7 +2661,12 @@ impl McpServer {
     /// before any net is routed, and its preferred directions and
     /// CUT-derived via sizes replace the synthesized
     /// alternation/sizes per stack entry/pair where the LEF has
-    /// evidence (spacing, width, grid and via cost stay the typed
+    /// evidence, while its per-layer `WIDTH`/`SPACING` values (scaled
+    /// at the layout's exact integer DBU-per-micron; a non-integer
+    /// derivation with an attached library is the named `-32001`
+    /// from [`layout_dbu_per_micron`] and routes nothing) set each
+    /// stack entry's width/clearance override where present (via
+    /// spacing, the typed globals, grid and via cost stay the typed
     /// values; stack membership, order and cap are unchanged). With
     /// no effective technology the routing and output are exactly
     /// the legacy behaviour, and no output member records the rung
@@ -2714,7 +2801,11 @@ impl McpServer {
         // attachment is `None` and routes exactly as before; a
         // corrupt sidecar, a malformed workspace attachment, or an
         // effective-but-deleted technology is a named `-32001` here,
-        // before anything is routed.
+        // before anything is routed. With a library present,
+        // `execute_layout_route` derives the layout's exact integer
+        // DBU-per-micron for its per-layer widths/clearances (a
+        // non-integer derivation is likewise a named `-32001` there,
+        // before routing); with none it never derives it.
         let attached_library = match effective_layout_technology_library(active, &layout_name) {
             Ok(library) => library,
             Err(message) => return error_response(id, -32001, &message),
@@ -2902,6 +2993,8 @@ mod tests {
             layer,
             datatype: 0,
             preferred_direction,
+            width: None,
+            clearance: None,
         }
     }
 
@@ -3039,16 +3132,22 @@ mod tests {
                 layer: 1,
                 datatype: 0,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 3,
                 datatype: 2,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 5,
                 datatype: 4,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
         ];
         let via_sizes = layout_route_apply_attached_overrides(&mut stack, Some(&library));
@@ -3109,6 +3208,108 @@ mod tests {
                 .iter()
                 .all(|entry| entry.preferred_direction == PreferredDirection::Horizontal)
         );
+    }
+
+    #[test]
+    fn layout_route_attached_lef_widths_and_clearances_per_layer() {
+        // Differing per-layer WIDTH/SPACING under the DEF-import
+        // numbering (metal1 (1,0), via1 (2,1), metal2 (3,2), via2
+        // (4,3), metal3 (5,4)): at 1000 DBU/um the widths are
+        // 40/80/(absent) and the clearances 20/30/(absent), so the
+        // stack entries gain exactly those overrides, with the
+        // absent ones keeping the `None` global fallback.
+        let library = parse_lef(
+            "UNITS\n DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n TYPE ROUTING ;\n WIDTH 0.04 ;\n SPACING 0.02 ;\nEND metal1\n\
+             LAYER via1\n TYPE CUT ;\n WIDTH 0.10 ;\nEND via1\n\
+             LAYER metal2\n TYPE ROUTING ;\n WIDTH 0.08 ;\n SPACING 0.03 ;\nEND metal2\n\
+             LAYER via2\n TYPE CUT ;\n WIDTH 0.10 ;\nEND via2\n\
+             LAYER metal3\n TYPE ROUTING ;\nEND metal3\n",
+        )
+        .expect("attached LEF fixture parses");
+        let mut stack = vec![
+            layer(1, PreferredDirection::Horizontal),
+            RoutingLayer {
+                layer: 3,
+                datatype: 2,
+                preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
+            },
+            RoutingLayer {
+                layer: 5,
+                datatype: 4,
+                preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
+            },
+        ];
+        layout_route_apply_attached_widths_clearances(&mut stack, Some(&library), Some(1000));
+        assert_eq!(
+            stack.iter().map(|entry| entry.width).collect::<Vec<_>>(),
+            vec![Some(40), Some(80), None],
+            "per-layer WIDTH overrides; the WIDTH-less metal3 keeps None"
+        );
+        assert_eq!(
+            stack
+                .iter()
+                .map(|entry| entry.clearance)
+                .collect::<Vec<_>>(),
+            vec![Some(20), Some(30), None],
+            "per-layer SPACING overrides; the SPACING-less metal3 keeps None"
+        );
+
+        // No attached library (or no derived DBU): the `None`
+        // baseline is untouched, so the legacy options are identical.
+        let mut legacy = vec![
+            layer(1, PreferredDirection::Horizontal),
+            layer(3, PreferredDirection::Vertical),
+        ];
+        layout_route_apply_attached_widths_clearances(&mut legacy, None, None);
+        layout_route_apply_attached_widths_clearances(&mut legacy, Some(&library), None);
+        assert!(
+            legacy
+                .iter()
+                .all(|entry| entry.width.is_none() && entry.clearance.is_none()),
+            "absent attachment leaves every override None: {legacy:?}"
+        );
+    }
+
+    #[test]
+    fn layout_route_attached_dbu_resolver_only_with_library() {
+        // The DBU-per-micron derivation is reachable only with an
+        // attached library: a non-integer layout (3e-9 m/DBU) errors
+        // named when attached and is `None` (never derived) when not.
+        let library = parse_lef(
+            "UNITS\n DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n TYPE ROUTING ;\n WIDTH 0.04 ;\nEND metal1\n",
+        )
+        .expect("attached LEF fixture parses");
+        let bad = Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 3e-9,
+            top: "TOP".to_string(),
+            cells: BTreeMap::new(),
+        };
+        let error = layout_route_attached_dbu_per_micron(&bad, Some(&library)).unwrap_err();
+        assert!(
+            error.contains("cannot derive dbu_per_micron for layout 'route'"),
+            "{error}"
+        );
+        assert_eq!(
+            layout_route_attached_dbu_per_micron(&bad, None),
+            Ok(None),
+            "absent attachment never derives the DBU"
+        );
+        let good = Layout {
+            dbu_in_meters: 1e-9,
+            ..bad
+        };
+        assert_eq!(
+            layout_route_attached_dbu_per_micron(&good, Some(&library)),
+            Ok(Some(1000))
+        );
+        assert_eq!(layout_route_attached_dbu_per_micron(&good, None), Ok(None));
     }
 
     #[test]
