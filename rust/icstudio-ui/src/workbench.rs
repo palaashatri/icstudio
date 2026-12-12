@@ -35,7 +35,7 @@ use icstudio_experiment::{
 };
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
-use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
+use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources, PrimitiveDevice};
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
     DefDesign, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore, Geometry,
@@ -60,6 +60,7 @@ use icstudio_schematic::{
     ParameterType, PatchOp, PinBinding, PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic,
     SchematicCodec, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
     SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire, generate_symbol,
+    schematic_kind_for_primitive_device, validate_instance_against_device,
     validate_instance_parameters,
 };
 use icstudio_spice::{MAX_SUMMARY_NODES, SimulationRequest, SimulationSummary, SolverKind};
@@ -7809,15 +7810,19 @@ struct MergePlan {
 }
 
 /// One typed instance-parameter field, rendered for one *visible*
-/// master [`ParameterDef`] of the single selected subcircuit instance
-/// (CDF S6b).
+/// [`ParameterDef`] of the single selected instance -- a subcircuit
+/// master's definitions (CDF S6b) or a primitive device's definitions
+/// in the session structural package (see
+/// [`load_primitive_parameter_device`]).
 ///
 /// The field is a plain text [`InputState`] in this slice: even an
 /// `enum` definition gets no picker widget, only the hint text
 /// ([`parameter_def_hint`]) listing its allowed values, and the typed
-/// text is checked by `validate_instance_parameters` on apply. The
-/// field starts at the instance's current value when it has one, else
-/// at the master's declared default (`master.parameters`); see
+/// text is checked on apply (`validate_instance_parameters` for a
+/// subcircuit master, `validate_instance_against_device` on the
+/// resolved copy for a primitive device). The field starts at the
+/// instance's current value when it has one, else at the declared
+/// default (the master's `parameters`, resp. the device's); see
 /// `Workbench::ensure_parameter_def_fields` for when fields are
 /// recreated.
 struct InstanceParameterDefField {
@@ -7873,6 +7878,166 @@ fn load_parameter_def_master(root: &Path, target: &Instance) -> Option<Schematic
     (!master.parameter_defs().is_empty()).then_some(master)
 }
 
+/// The structural device package the GUI Simulate action uses for this
+/// session: the `device_package` of the request
+/// [`SimulationControls::request`] builds. That builder sets the
+/// analysis/solver/adaptive/model-package choices but never overrides
+/// `device_package`, so it carries the shared
+/// [`icstudio_spice::DEFAULT_DEVICE_PACKAGE`] (`sky130_style`) default --
+/// the same package the plain Simulate path (`run_simulation`) and the
+/// experiment runners (`device_package(DEFAULT_DEVICE_PACKAGE)`, above)
+/// resolve through the spice resolver. There is no structural-package
+/// selector in this slice, so reading it off the session's own request
+/// (rather than naming a scaffold here) keeps the form/gate resolution
+/// on exactly the package Simulate would bind against if one is ever
+/// selected.
+#[inline(never)]
+fn session_structural_device_package(
+    controls: SimulationControls,
+    schematic_name: &str,
+) -> Option<DevicePackage> {
+    let request = controls.request(schematic_name);
+    icstudio_spice::device_package(&request.device_package)
+}
+
+/// The primitive device for `target` in `package`, when one resolves:
+/// the primitive sibling of [`load_parameter_def_master`].
+///
+/// Resolution mirrors the netlister/CLI device selection
+/// (`netlist_with_package` and the patch gates): `target`'s
+/// `model_or_value` is first resolved by exact-name substitution from
+/// the session schematic's declared parameters (see
+/// [`resolve_primitive_parameter_value`]; a reference cycle resolves to
+/// `None` here, so the caller passes through unvalidated), then:
+///
+/// * a package device named by the resolved model whose kind maps to
+///   the instance's primitive kind
+///   ([`schematic_kind_for_primitive_device`]) -- the Mosfet path
+///   (`nmos`/`pmos` name the scaffold devices), with a name hit of an
+///   incompatible kind resolving to `None`;
+/// * failing a name hit, a resistor/capacitor resolves by kind alone
+///   (the first kind-compatible device in package order): their
+///   `model_or_value` is a value token such as `1k`/`1p`, never a
+///   device name, and the scaffold resistor/capacitor devices carry
+///   no parameter definitions, so this only completes the resolution
+///   -- fields and the apply gate still key off non-empty
+///   `parameter_defs`.
+///
+/// Voltage/current sources and unknown models resolve to `None`
+/// (legacy form/gate), exactly as a lookup miss does in the netlister.
+#[inline(never)]
+fn load_primitive_parameter_device(
+    target: &Instance,
+    schematic_parameters: &BTreeMap<String, String>,
+    package: &DevicePackage,
+) -> Option<PrimitiveDevice> {
+    let Master::Primitive(kind) = target.master() else {
+        return None;
+    };
+    let model_or_value =
+        resolve_primitive_parameter_value(target.model_or_value(), schematic_parameters)?;
+    if let Some(device) = package.device(&model_or_value) {
+        return (schematic_kind_for_primitive_device(device.kind) == Some(*kind))
+            .then(|| device.clone());
+    }
+    if matches!(kind, DeviceKind::Resistor | DeviceKind::Capacitor) {
+        return package
+            .devices()
+            .values()
+            .find(|device| schematic_kind_for_primitive_device(device.kind) == Some(*kind))
+            .cloned();
+    }
+    None
+}
+
+/// Resolves a value that is exactly a declared schematic parameter
+/// name, recursively -- the netlister's `resolve_parameter` semantics
+/// made iterative over the (single-name) reference chain: a value
+/// naming no declared parameter is returned unchanged (a literal, so
+/// `banana` and an undeclared name alike stay as written and are then
+/// validated as that literal, exactly as the CLI/MCP resolved-then-
+/// validate patch gates check them), and a reference cycle returns
+/// `None` instead of the netlister's flatten-time error -- the GUI
+/// gate passes cyclic references through unvalidated (see
+/// [`validate_resolved_primitive_instance`]) rather than inventing a
+/// new GUI error path, leaving the cycle to be reported where the
+/// netlister reports it.
+#[inline(never)]
+fn resolve_primitive_parameter_value<'a>(
+    value: &'a str,
+    parameters: &'a BTreeMap<String, String>,
+) -> Option<String> {
+    let mut current = value;
+    let mut seen: Vec<&'a str> = Vec::new();
+    while let Some(next) = parameters.get(current) {
+        if seen.contains(&current) {
+            return None;
+        }
+        seen.push(current);
+        current = next.as_str();
+    }
+    Some(current.to_string())
+}
+
+/// A copy of `resulting` with its model and parameter *values*
+/// resolved by [`resolve_primitive_parameter_value`] against the
+/// session schematic's declared parameters -- the resolved copy the
+/// netlister validates (the values actually emitted), here built for
+/// the GUI apply gate so a schematic-parameter reference is checked
+/// as the value it will flatten to, not as its token. A parameter
+/// whose value's reference chain cycles is *excluded* from the copy
+/// (passed through unvalidated, per the resolver's docs); every
+/// other parameter is checked. `None` (a cyclic model reference, or
+/// a resolved copy that no longer constructs) skips the gate
+/// entirely, again passing the written instance through to the
+/// legacy patch path.
+#[inline(never)]
+fn resolved_primitive_instance(
+    resulting: &Instance,
+    schematic_parameters: &BTreeMap<String, String>,
+) -> Option<Instance> {
+    let model_or_value =
+        resolve_primitive_parameter_value(resulting.model_or_value(), schematic_parameters)?;
+    let mut resolved = BTreeMap::new();
+    for (name, value) in resulting.parameters() {
+        if let Some(value) = resolve_primitive_parameter_value(value, schematic_parameters) {
+            resolved.insert(name.clone(), value);
+        }
+    }
+    Instance::from_parts(
+        resulting.name().to_string(),
+        resulting.master().clone(),
+        resulting.terminals().to_vec(),
+        model_or_value,
+        resolved,
+    )
+    .ok()
+}
+
+/// Validates `resulting` against `device` on its resolved copy (see
+/// [`resolved_primitive_instance`]), with the validator's wording
+/// verbatim. Parameters with no definition on the device pass
+/// through untouched, exactly as
+/// [`validate_instance_against_device`] specifies; hidden
+/// definitions are validated like visible ones.
+///
+/// Bounds honesty: the scaffold Mosfet `w`/`l` definitions are
+/// unbounded `number`s, so through this surface only the *type*
+/// clause can fire (`w=banana` is rejected); range enforcement
+/// awaits a bounded package threaded in here. No bounds are
+/// fabricated at this gate.
+#[inline(never)]
+fn validate_resolved_primitive_instance(
+    resulting: &Instance,
+    schematic_parameters: &BTreeMap<String, String>,
+    device: &PrimitiveDevice,
+) -> Result<(), SchematicError> {
+    let Some(resolved) = resolved_primitive_instance(resulting, schematic_parameters) else {
+        return Ok(());
+    };
+    validate_instance_against_device(&resolved, device)
+}
+
 /// A copy of `target` with `updates` applied to its parameters
 /// (insert-or-replace per name, in the copy's map).
 fn instance_with_updated_parameters(
@@ -7903,23 +8068,26 @@ struct SchematicForm {
     add_model: Entity<InputState>,
     parameter_key: Entity<InputState>,
     parameter_value: Entity<InputState>,
-    /// Typed parameter fields for the single selected subcircuit
-    /// instance: one per *visible* definition of its master (hidden
-    /// definitions get no field but are still validated on apply).
-    /// Empty for primitive instances, def-less or unloadable masters,
-    /// and every multi-instance selection. Created/recreated by
-    /// `Workbench::ensure_parameter_def_fields` (the multi-edit input
-    /// precedent), never at form creation, because the definitions
-    /// depend on the selection. The free-form key/value pair above
-    /// stays alongside them and is the only parameter editing surface
-    /// for the legacy cases.
+    /// Typed parameter fields for the single selected instance: one
+    /// per *visible* definition of its subcircuit master, resp. of
+    /// its primitive device in the session structural package
+    /// (hidden definitions get no field but are still validated on
+    /// apply). Empty for primitive instances without a resolved
+    /// device or with a def-less device, def-less or unloadable
+    /// masters, and every multi-instance selection.
+    /// Created/recreated by `Workbench::ensure_parameter_def_fields`
+    /// (the multi-edit input precedent), never at form creation,
+    /// because the definitions depend on the selection. The free-form
+    /// key/value pair above stays alongside them and is the only
+    /// parameter editing surface for the legacy cases.
     parameter_def_fields: Vec<InstanceParameterDefField>,
-    /// Signature of the typed fields above: instance, master, every
-    /// visible definition (type, values, bounds), and each field's
-    /// initial value (current instance value else master default).
-    /// User typing does not change it (so edits survive re-renders);
-    /// a successful apply does (the committed values become the new
-    /// initials), as does a selection or master change.
+    /// Signature of the typed fields above: instance, master (resp.
+    /// primitive device), every visible definition (type, values,
+    /// bounds), and each field's initial value (current instance
+    /// value else master/device default). User typing does not
+    /// change it (so edits survive re-renders); a successful apply
+    /// does (the committed values become the new initials), as does
+    /// a selection or master change.
     parameter_def_signature: String,
     /// Cached master schematic for the typed fields, keyed by
     /// `(root, master name)`: loaded from the store when the key
@@ -7927,7 +8095,11 @@ struct SchematicForm {
     /// re-read the master file every frame. Apply-time validation
     /// always re-reads the master fresh (see
     /// `Workbench::parameter_def_master`), so a stale cache can only
-    /// affect the hints shown, never what validates.
+    /// affect the hints shown, never what validates. Primitive
+    /// devices ride no cache: the structural package is a built-in
+    /// scaffold resolved through the spice resolver (no store read
+    /// per frame), and the apply gate re-resolves it fresh regardless
+    /// (see `Workbench::primitive_device`).
     parameter_def_master_cache: Option<(String, Schematic)>,
     /// Run-only simulation parameter overrides (`name=value;name=value`),
     /// read by every Simulate run and never applied to the schematic.
@@ -14826,10 +14998,15 @@ impl Workbench {
     /// When the instance is a subcircuit whose master loads with
     /// parameter definitions, the resulting instance is validated
     /// against the master ([`validate_instance_parameters`], hidden
-    /// definitions included) before any patch commits: a failure
-    /// records the validator's wording verbatim in the error slot and
-    /// changes neither memory nor disk. Def-less and primitive
-    /// masters take the legacy path unchanged.
+    /// definitions included) before any patch commits; when it is a
+    /// primitive whose device in the session structural package
+    /// carries definitions, the resulting instance is validated on
+    /// its schematic-parameter-resolved copy against the device
+    /// ([`validate_instance_against_device`]; see
+    /// [`set_instance_parameters`](Workbench::set_instance_parameters)).
+    /// A failure records the validator's wording verbatim in the
+    /// error slot and changes neither memory nor disk. Def-less
+    /// masters/devices take the legacy path unchanged.
     pub fn set_instance_parameter(
         &mut self,
         instance: &str,
@@ -14844,38 +15021,65 @@ impl Workbench {
 
     /// Sets or replaces several instance parameters in one revision.
     ///
-    /// The typed-definitions gate (CDF S6b): when the instance's
-    /// master schematic loads with a non-empty `parameter_defs`, the
-    /// master is re-read fresh from the store, the resulting instance
-    /// (current parameters with `updates` applied) is built, and
-    /// [`validate_instance_parameters`] runs on it *before* any patch
-    /// op is constructed or committed. Validation iterates the whole
-    /// resulting parameter map, so hidden definitions and
+    /// The typed-definitions gate: when the instance's master
+    /// schematic loads with a non-empty `parameter_defs` (CDF S6b),
+    /// the master is re-read fresh from the store, the resulting
+    /// instance (current parameters with `updates` applied) is built,
+    /// and [`validate_instance_parameters`] runs on it *before* any
+    /// patch op is constructed or committed. Validation iterates the
+    /// whole resulting parameter map, so hidden definitions and
     /// not-yet-visible values are checked exactly like visible ones,
     /// and undefined names pass through (the validator's documented
     /// passthrough). A failure records the validator's message
     /// verbatim, spends no revision, and commits nothing -- the
-    /// batch is atomic. Without master definitions (primitive
-    /// instance, def-less or unloadable master, or no such instance
-    /// in the session) this is the legacy path: one
-    /// `set_instance_parameter` patch op per entry, in map order,
-    /// through [`apply_patch`](Workbench::apply_patch), whose errors
-    /// (unknown instance, stale revision) name the failure as before.
+    /// batch is atomic.
+    ///
+    /// Primitive branch (after the subcircuit gate): when the
+    /// instance is primitive and its device in the session structural
+    /// package (see [`session_structural_device_package`]) carries a
+    /// non-empty `parameter_defs`, the resulting instance is built
+    /// the same way and validated on its *resolved* copy -- exact-name
+    /// schematic-parameter references in its values substituted from
+    /// the session schematic's declared parameters first (see
+    /// [`validate_resolved_primitive_instance`]; cyclic references
+    /// pass through unvalidated, a documented bound whose error
+    /// surfaces at flatten time) -- with
+    /// [`validate_instance_against_device`], again before any patch
+    /// op is constructed, with the same verbatim-message/no-revision
+    /// atomicity. Without master/device definitions (def-less or
+    /// unloadable master, primitive without a resolved device or
+    /// with a def-less device such as the scaffold resistor/
+    /// capacitor, or no such instance in the session) this is the
+    /// legacy path: one `set_instance_parameter` patch op per entry,
+    /// in map order, through
+    /// [`apply_patch`](Workbench::apply_patch), whose errors (unknown
+    /// instance, stale revision) name the failure as before. The
+    /// resulting instance is only built when a gate will run, so the
+    /// legacy path stays byte-identical.
     fn set_instance_parameters(
         &mut self,
         instance: &str,
         updates: &BTreeMap<String, String>,
     ) -> Result<(), SchematicError> {
-        if let Some(target) = self
+        let target = self
             .schematic_in_session()
             .and_then(|schematic| schematic.instances().get(instance))
-            .cloned()
-            && let Some(master) = self.parameter_def_master(&target)
+            .cloned();
+        if let Some(target) = &target
+            && let Some(master) = self.parameter_def_master(target)
         {
-            let resulting = instance_with_updated_parameters(&target, updates)
+            let resulting = instance_with_updated_parameters(target, updates)
                 .map_err(|error| record_error(&mut self.last_error, error))?;
             validate_instance_parameters(&resulting, &master)
                 .map_err(|error| record_error(&mut self.last_error, error))?;
+        }
+        if let Some(target) = &target
+            && let Some(device) = self.primitive_device(target)
+            && !device.parameter_defs.is_empty()
+        {
+            let resulting = instance_with_updated_parameters(target, updates)
+                .map_err(|error| record_error(&mut self.last_error, error))?;
+            self.gate_primitive_parameters(&resulting, &device)?;
         }
         let mut operations = Vec::with_capacity(updates.len());
         for (key, value) in updates {
@@ -14891,6 +15095,46 @@ impl Workbench {
     fn parameter_def_master(&self, target: &Instance) -> Option<Schematic> {
         let root = self.schematic.as_ref()?.session.as_ref()?.root.clone();
         load_parameter_def_master(&root, target)
+    }
+
+    /// The primitive device for `target` in the open session's
+    /// structural package, resolved fresh on every call (the scaffold
+    /// package is built-in, so there is no store read and no render
+    /// cache to distrust), or `None` for every legacy case (not a
+    /// primitive instance, no schematic/package in the session, a
+    /// cyclic model reference, or no kind-compatible device; see
+    /// [`load_primitive_parameter_device`]).
+    #[inline(never)]
+    fn primitive_device(&self, target: &Instance) -> Option<PrimitiveDevice> {
+        if !matches!(target.master(), Master::Primitive(_)) {
+            return None;
+        }
+        let schematic = self.schematic_in_session()?;
+        let controls = self.schematic.as_ref()?.simulation_controls;
+        let package = session_structural_device_package(controls, schematic.name())?;
+        load_primitive_parameter_device(target, schematic.parameters(), &package)
+    }
+
+    /// The primitive apply gate for an already-built `resulting`
+    /// instance against its resolved `device`: validates on the
+    /// schematic-parameter-resolved copy (see
+    /// [`validate_resolved_primitive_instance`]) and records any
+    /// validator failure verbatim in the error slot, spending no
+    /// revision. Callers gate on a resolved device with non-empty
+    /// definitions first, so def-less primitives take the legacy
+    /// path byte-identical.
+    #[inline(never)]
+    fn gate_primitive_parameters(
+        &mut self,
+        resulting: &Instance,
+        device: &PrimitiveDevice,
+    ) -> Result<(), SchematicError> {
+        let schematic_parameters = self
+            .schematic_in_session()
+            .map(|schematic| schematic.parameters().clone())
+            .unwrap_or_default();
+        validate_resolved_primitive_instance(resulting, &schematic_parameters, device)
+            .map_err(|error| record_error(&mut self.last_error, error))
     }
 
     /// Removes one instance parameter and saves it.
@@ -14940,6 +15184,18 @@ impl Workbench {
         if let Some(master) = self.parameter_def_master(target) {
             validate_instance_parameters(&rebuilt, &master)
                 .map_err(|error| record_error(&mut self.last_error, error))?;
+        }
+        // Primitive branch, identical in shape: when the rebuilt
+        // instance's device in the session structural package carries
+        // definitions, it must validate on its
+        // schematic-parameter-resolved copy before the swap commits
+        // (a pre-existing invalid value is named verbatim; removing
+        // that value itself passes as the escape hatch). Def-less
+        // devices keep the legacy swap unchanged.
+        if let Some(device) = self.primitive_device(target)
+            && !device.parameter_defs.is_empty()
+        {
+            self.gate_primitive_parameters(&rebuilt, &device)?;
         }
         self.apply_patch(vec![
             PatchOp::remove_instance(instance)?,
@@ -18335,23 +18591,34 @@ impl Workbench {
     /// states when their signature changes.
     ///
     /// The typed context exists only for a *single* selected
-    /// subcircuit instance whose master schematic loads with a
-    /// non-empty `parameter_defs` (multi-instance selections keep the
-    /// legacy path: `selected_one` is `None` there, so they never
-    /// reach the parameter form at all, and a primitive or def-less
-    /// master yields no fields). One field is created per *visible*
-    /// definition, initialised to the instance's current value when
-    /// it has one and otherwise to the master's declared default
-    /// (`master.parameters`); hidden definitions get no field.
+    /// instance with typed definitions: a subcircuit instance whose
+    /// master schematic loads with a non-empty `parameter_defs`
+    /// (below), or a primitive instance whose device in the session
+    /// structural package carries definitions (see
+    /// `Workbench::ensure_primitive_parameter_def_fields`).
+    /// Multi-instance selections keep the legacy path:
+    /// `selected_one` is `None` there, so they never reach the
+    /// parameter form at all, and a def-less master/device (the
+    /// scaffold resistor/capacitor included), an unloadable master,
+    /// or a primitive without a resolved device yields no fields.
+    /// One field is created per *visible* definition, initialised to
+    /// the instance's current value when it has one and otherwise to
+    /// the declared default (`master.parameters`, resp.
+    /// `device.parameters`); hidden definitions get no field.
     ///
-    /// The signature covers the instance, the master, every visible
-    /// definition, and those initials -- but not the user's typing,
-    /// so in-progress edits survive re-renders. A successful apply
-    /// changes the committed values and therefore the initials, so
-    /// the fields are recreated once with the new values (which are
-    /// exactly what was just applied); a validation failure changes
-    /// nothing in the schematic, so the signature is unchanged and
-    /// the invalid typed text stays for correction.
+    /// The signature covers the instance, the master/device, every
+    /// visible definition, and those initials -- but not the user's
+    /// typing, so in-progress edits survive re-renders. A successful
+    /// apply changes the committed values and therefore the
+    /// initials, so the fields are recreated once with the new values
+    /// (which are exactly what was just applied); a validation
+    /// failure changes nothing in the schematic, so the signature is
+    /// unchanged and the invalid typed text stays for correction.
+    /// The signature/field sync itself lives in
+    /// `Workbench::sync_parameter_def_fields` (`#[inline(never)]`,
+    /// shared by both branches) so no new render-path code lands in
+    /// this `Render`-called helper or in `inspector` -- the frame-
+    /// size lesson the chop stack test pins at the default stack.
     ///
     /// The master schematic comes from the form's cache keyed by
     /// `(root, master name)`, reloaded only when that key changes --
@@ -18378,9 +18645,12 @@ impl Workbench {
             self.clear_parameter_def_fields();
             return;
         };
-        let Master::Subcircuit(master_name) = target.master().clone() else {
-            self.clear_parameter_def_fields();
-            return;
+        let master_name = match target.master().clone() {
+            Master::Subcircuit(master_name) => master_name,
+            Master::Primitive(_) => {
+                self.ensure_primitive_parameter_def_fields(window, cx, &instance_name, &target);
+                return;
+            }
         };
         let cache_key = format!("{}::{master_name}", root.display());
         let cached = self
@@ -18412,7 +18682,6 @@ impl Workbench {
             self.clear_parameter_def_fields();
             return;
         }
-        let mut signature = format!("{instance_name}\u{1f}{master_name}");
         let mut visible: Vec<(ParameterDef, String)> = Vec::new();
         for def in master.parameter_defs().iter().filter(|def| def.visible) {
             let initial = target
@@ -18421,6 +18690,74 @@ impl Workbench {
                 .or_else(|| master.parameters().get(&def.name))
                 .cloned()
                 .unwrap_or_default();
+            visible.push((def.clone(), initial));
+        }
+        self.sync_parameter_def_fields(window, cx, &instance_name, &master_name, visible);
+    }
+
+    /// The primitive branch of
+    /// [`ensure_parameter_def_fields`](Workbench::ensure_parameter_def_fields):
+    /// resolves `target`'s device in the session structural package
+    /// (see [`load_primitive_parameter_device`]) and, when it carries
+    /// definitions, syncs one field per *visible* definition with
+    /// initials from the instance's current value else the device
+    /// default (`device.parameters`) -- e.g. a scaffold Mosfet shows
+    /// `w`/`l` at `1u`/`0.15u` when the instance sets neither. No
+    /// device, a def-less device (scaffold resistor/capacitor), or a
+    /// cyclic model reference clears the fields (legacy form).
+    /// `#[inline(never)]`, outside `inspector`: all field-state
+    /// creation is delegated to `sync_parameter_def_fields`, and the
+    /// rendering loop itself is the existing shared one.
+    #[inline(never)]
+    fn ensure_primitive_parameter_def_fields(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        instance_name: &str,
+        target: &Instance,
+    ) {
+        let Some(device) = self.primitive_device(target) else {
+            self.clear_parameter_def_fields();
+            return;
+        };
+        if device.parameter_defs.is_empty() {
+            self.clear_parameter_def_fields();
+            return;
+        }
+        let mut visible: Vec<(ParameterDef, String)> = Vec::new();
+        for def in device.parameter_defs.iter().filter(|def| def.visible) {
+            let initial = target
+                .parameters()
+                .get(&def.name)
+                .or_else(|| device.parameters.get(&def.name))
+                .cloned()
+                .unwrap_or_default();
+            visible.push((def.clone(), initial));
+        }
+        self.sync_parameter_def_fields(window, cx, instance_name, &device.name, visible);
+    }
+
+    /// Syncs the typed fields to `visible` (visible definitions with
+    /// their initials) for `instance_name` under `source_name` (the
+    /// master name, resp. device name): builds the signature
+    /// (instance, source, every visible definition's type/values/
+    /// bounds, and initial) and recreates the field states only when
+    /// it changes, so user typing survives re-renders (see
+    /// `ensure_parameter_def_fields`). Shared by the subcircuit and
+    /// primitive branches; `#[inline(never)]` so neither caller's
+    /// `Render`-path frame grows (the chop stack test pins the
+    /// default stack).
+    #[inline(never)]
+    fn sync_parameter_def_fields(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        instance_name: &str,
+        source_name: &str,
+        visible: Vec<(ParameterDef, String)>,
+    ) {
+        let mut signature = format!("{instance_name}\u{1f}{source_name}");
+        for (def, initial) in &visible {
             signature.push_str(&format!(
                 "\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 def.name,
@@ -18430,7 +18767,6 @@ impl Workbench {
                 def.max.as_deref().unwrap_or_default(),
                 initial,
             ));
-            visible.push((def.clone(), initial));
         }
         let current = self.form().map(|form| {
             (
@@ -18513,30 +18849,36 @@ impl Workbench {
     /// Applies the instance-parameter form (the `Set parameter`
     /// button).
     ///
-    /// With no typed fields (primitive instance, def-less or
-    /// unloadable master) this is the historical behaviour verbatim:
-    /// the trimmed free-form key/value go through
+    /// With no typed fields (primitive instance without a resolved
+    /// device or with a def-less device, def-less or unloadable
+    /// master) this is the historical behaviour verbatim: the
+    /// trimmed free-form key/value go through
     /// [`set_instance_parameter`](Workbench::set_instance_parameter)
     /// and both fields clear on success.
     ///
     /// With typed fields (single subcircuit instance whose master
-    /// carries definitions), one click applies the whole form as a
-    /// single batch through
+    /// carries definitions, resp. single primitive instance whose
+    /// device in the session structural package carries
+    /// definitions), one click applies the whole form as a single
+    /// batch through
     /// [`set_instance_parameters`](Workbench::set_instance_parameters):
     /// every non-blank typed field (trimmed) sets its parameter --
     /// blank typed fields are skipped, so a cleared field leaves any
     /// existing instance value in place and an unset one keeps
-    /// relying on the master default -- and a non-blank free-form
-    /// key (trimmed) sets its parameter last, overriding a typed
-    /// field of the same name in this click. Undefined free-form
-    /// names pass through untouched (the validator's documented
-    /// passthrough), and a hidden definition named free-form is
-    /// validated like any other: the whole resulting instance must
-    /// pass `validate_instance_parameters` or nothing commits and
-    /// both the typed text and the free-form pair stay for
-    /// correction. On success the free-form pair clears (the typed
-    /// fields are recreated by `ensure_parameter_def_fields` with
-    /// the committed values as their new initials).
+    /// relying on the master/device default -- and a non-blank
+    /// free-form key (trimmed) sets its parameter last, overriding a
+    /// typed field of the same name in this click. Undefined
+    /// free-form names pass through untouched (the validator's
+    /// documented passthrough), and a hidden definition named
+    /// free-form is validated like any other: the whole resulting
+    /// instance must pass its typed gate
+    /// (`validate_instance_parameters`, resp.
+    /// `validate_instance_against_device` on the resolved copy) or
+    /// nothing commits and both the typed text and the free-form
+    /// pair stay for correction. On success the free-form pair
+    /// clears (the typed fields are recreated by
+    /// `ensure_parameter_def_fields` with the committed values as
+    /// their new initials).
     fn apply_parameter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(instance) = self.selected_instance_name() else {
             self.last_error = Some("no instance selected".to_string());
@@ -42207,12 +42549,13 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
 
     if let Some(selected) = selected {
         section = section.child(Label::new(format!("editing: {selected}")).id("inspector-editing"));
-        // Typed parameter fields (CDF S6b): one plain text field per
-        // *visible* master ParameterDef of the single selected
-        // subcircuit instance, in declaration order, label = the
-        // parameter name, hint = [`parameter_def_hint`] (an enum's
-        // allowed values are listed there; there is no picker widget
-        // in this slice, and its text is checked on apply). Hidden
+        // Typed parameter fields (CDF S6b + primitive devices): one
+        // plain text field per *visible* ParameterDef of the single
+        // selected instance's subcircuit master, resp. primitive
+        // device, in declaration order, label = the parameter name,
+        // hint = [`parameter_def_hint`] (an enum's allowed values
+        // are listed there; there is no picker widget in this slice,
+        // and its text is checked on apply). Hidden
         // definitions get no field here -- they still validate on
         // apply and still appear in the read-only `parameters:` line
         // above from the instance's value map. Placement extends the
@@ -59717,6 +60060,486 @@ mod tests {
                 .len()
         });
         assert_eq!(field_count, 0);
+    }
+
+    /// Parent schematic for the primitive parameter tests: `primtop`
+    /// (resp. a caller-named top) with the given Mosfet `M1` (`nmos`)
+    /// and a resistor `R1` (`1k`, the def-less legacy pin).
+    fn primitive_parameter_top(name: &str, m1: Instance) -> Schematic {
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "1k",
+        )
+        .expect("R1");
+        Schematic::new(name)
+            .expect("top")
+            .with_instance(m1)
+            .expect("add M1")
+            .with_instance(r1)
+            .expect("add R1")
+    }
+
+    fn mosfet_instance(name: &str, model: &str) -> Instance {
+        Instance::primitive(
+            name,
+            DeviceKind::Mosfet,
+            vec!["vdd".into(), "out".into(), "in".into(), "gnd".into()],
+            model,
+        )
+        .expect("mosfet instance")
+    }
+
+    #[test]
+    fn parameter_def_primitive_resolution_and_reference_resolution() {
+        let package = DevicePackage::sky130_style();
+        let declared = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+        let none: BTreeMap<String, String> = BTreeMap::new();
+
+        // Mosfet by model name, with the scaffold w/l defaults.
+        let nmos = mosfet_instance("M1", "nmos");
+        let device = load_primitive_parameter_device(&nmos, &none, &package).expect("nmos device");
+        assert_eq!(device.name, "nmos");
+        assert_eq!(device.parameter_defs.len(), 2);
+        assert_eq!(device.parameters.get("w").map(String::as_str), Some("1u"));
+        assert_eq!(
+            device.parameters.get("l").map(String::as_str),
+            Some("0.15u")
+        );
+        let pmos = mosfet_instance("M2", "pmos");
+        assert_eq!(
+            load_primitive_parameter_device(&pmos, &none, &package)
+                .expect("pmos device")
+                .name,
+            "pmos"
+        );
+
+        // Resistor/capacitor resolve by kind (their model is a value
+        // token, never a device name) and carry no definitions in
+        // the scaffold, so no fields and no gate.
+        let resistor = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "1k",
+        )
+        .expect("R1");
+        let res_device =
+            load_primitive_parameter_device(&resistor, &none, &package).expect("res device");
+        assert_eq!(res_device.name, "res");
+        assert!(res_device.parameter_defs.is_empty());
+        let capacitor = Instance::primitive(
+            "C1",
+            DeviceKind::Capacitor,
+            vec!["out".into(), "gnd".into()],
+            "1p",
+        )
+        .expect("C1");
+        let cap_device =
+            load_primitive_parameter_device(&capacitor, &none, &package).expect("cap device");
+        assert_eq!(cap_device.name, "cap");
+        assert!(cap_device.parameter_defs.is_empty());
+
+        // Unknown models, kind-incompatible name hits, and sources
+        // resolve to no device (legacy path).
+        assert!(
+            load_primitive_parameter_device(&mosfet_instance("M3", "res"), &none, &package)
+                .is_none()
+        );
+        assert!(
+            load_primitive_parameter_device(&mosfet_instance("M4", "unknown"), &none, &package)
+                .is_none()
+        );
+        let source = Instance::primitive(
+            "V1",
+            DeviceKind::VoltageSource,
+            vec!["in".into(), "0".into()],
+            "1",
+        )
+        .expect("V1");
+        assert!(load_primitive_parameter_device(&source, &none, &package).is_none());
+
+        // A model naming a declared schematic parameter resolves
+        // first, exactly as the netlister resolves it.
+        let refs = declared(&[("mymos", "nmos")]);
+        assert_eq!(
+            load_primitive_parameter_device(&mosfet_instance("M5", "mymos"), &refs, &package)
+                .expect("referenced nmos")
+                .name,
+            "nmos"
+        );
+
+        // Exact-name reference resolution: chains pass through
+        // declared values, literals (including undeclared names)
+        // stay as written, and cycles resolve to `None`.
+        let params = declared(&[
+            ("good", "2u"),
+            ("alias", "good"),
+            ("bad", "banana"),
+            ("c1", "c2"),
+            ("c2", "c1"),
+        ]);
+        assert_eq!(
+            resolve_primitive_parameter_value("alias", &params).as_deref(),
+            Some("2u")
+        );
+        assert_eq!(
+            resolve_primitive_parameter_value("banana", &params).as_deref(),
+            Some("banana")
+        );
+        assert_eq!(
+            resolve_primitive_parameter_value("2u", &params).as_deref(),
+            Some("2u")
+        );
+        assert_eq!(resolve_primitive_parameter_value("c1", &params), None);
+
+        // The gate validates the resolved copy: a reference to a
+        // declared bad value fails on the resolved text, a reference
+        // to a good value passes, undefined names pass through, and
+        // a cyclic value is excluded (unvalidated) while the other
+        // parameters still validate.
+        let with = |pairs: &[(&str, &str)]| {
+            let mut instance = mosfet_instance("M1", "nmos");
+            for &(key, value) in pairs {
+                instance = instance.with_parameter(key, value).expect("parameter");
+            }
+            instance
+        };
+        let error = validate_resolved_primitive_instance(&with(&[("w", "bad")]), &params, &device)
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "instance 'M1' parameter 'w': expected a finite number \
+             (SPICE value), found 'banana'"
+        );
+        validate_resolved_primitive_instance(&with(&[("w", "alias")]), &params, &device)
+            .expect("resolved good value");
+        validate_resolved_primitive_instance(
+            &with(&[("w", "2u"), ("extra", "xyz")]),
+            &params,
+            &device,
+        )
+        .expect("undefined parameter passthrough");
+        validate_resolved_primitive_instance(&with(&[("w", "c1"), ("l", "2u")]), &params, &device)
+            .expect("cyclic value passes through unvalidated");
+        let resolved = resolved_primitive_instance(&with(&[("w", "c1"), ("l", "2u")]), &params)
+            .expect("resolved copy");
+        assert!(!resolved.parameters().contains_key("w"));
+        assert_eq!(
+            resolved.parameters().get("l").map(String::as_str),
+            Some("2u")
+        );
+        let error = validate_resolved_primitive_instance(
+            &with(&[("w", "c1"), ("l", "bad")]),
+            &params,
+            &device,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.0,
+            "instance 'M1' parameter 'l': expected a finite number \
+             (SPICE value), found 'banana'"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_primitive_form_shows_mosfet_fields_and_validates_on_apply(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = SchematicStore::save(
+            root.path(),
+            0,
+            &primitive_parameter_top("primtop", mosfet_instance("M1", "nmos")),
+        )
+        .expect("save primtop");
+        assert_eq!(saved.revision(), 1);
+        let workbench = Workbench::open_schematic(root.path(), "primtop").expect("open primtop");
+        // Tall-window rationale: the two visible typed fields stack
+        // above the free-form row and the Set button in the same
+        // inspector column, pushing the button below the default
+        // window's fold; the tall helper (see its docs) keeps the
+        // clicks landing. The inspector width stays 288 px and every
+        // assertion below is the default-height one.
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        // Phase 1: the Mosfet instance (no parameters of its own)
+        // shows w/l fields initialised from the device defaults.
+        // The scaffold definitions are unbounded numbers, so the
+        // hints are the bare type token.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-M1", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: M1")
+            );
+            assert_eq!(window.find("parameter-def-w-label").value(), Some("w"));
+            assert_eq!(window.find("parameter-def-w-hint").value(), Some("number"));
+            assert_eq!(window.find("parameter-def-l-label").value(), Some("l"));
+            assert_eq!(window.find("parameter-def-l-hint").value(), Some("number"));
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: none")
+            );
+        })
+        .unwrap();
+        assert_eq!(parameter_def_field_value(cx, &content, "w"), "1u");
+        assert_eq!(parameter_def_field_value(cx, &content, "l"), "0.15u");
+        let w_state = parameter_def_field_state(cx, &content, "w");
+        let l_state = parameter_def_field_state(cx, &content, "l");
+
+        // Phase 2: a non-number w is rejected with the validator's
+        // wording verbatim, no revision is spent, and neither
+        // memory nor disk changes.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &w_state, "banana");
+            window.click("set-parameter-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "instance 'M1' parameter 'w': expected a finite \
+                     number (SPICE value), found 'banana'"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: none")
+            );
+            let on_disk = SchematicStore::open(root.path(), "primtop").expect("reopen primtop");
+            assert_eq!(on_disk.revision(), 1);
+            assert!(on_disk.instances()["M1"].parameters().is_empty());
+        })
+        .unwrap();
+        // The invalid typed text is retained for correction.
+        assert_eq!(parameter_def_field_value(cx, &content, "w"), "banana");
+
+        // Phase 3: a valid w (with the typed l) commits in one
+        // revision and updates the instance on disk.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &w_state, "2u");
+            set_input_value(window, cx, &l_state, "0.15u");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            let on_disk = SchematicStore::open(root.path(), "primtop").expect("reopen primtop");
+            assert_eq!(on_disk.revision(), 2);
+            assert_eq!(
+                on_disk.instances()["M1"]
+                    .parameters()
+                    .get("w")
+                    .map(String::as_str),
+                Some("2u")
+            );
+            assert_eq!(
+                on_disk.instances()["M1"]
+                    .parameters()
+                    .get("l")
+                    .map(String::as_str),
+                Some("0.15u")
+            );
+        })
+        .unwrap();
+
+        // Phase 4: a free-form undefined parameter name still
+        // applies (passthrough) through the same button.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(window, cx, "parameter-key", "extra");
+            type_into(window, cx, "parameter-value", "xyz");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            let on_disk = SchematicStore::open(root.path(), "primtop").expect("reopen primtop");
+            assert_eq!(on_disk.revision(), 3);
+            assert_eq!(
+                on_disk.instances()["M1"]
+                    .parameters()
+                    .get("extra")
+                    .map(String::as_str),
+                Some("xyz")
+            );
+            assert_eq!(
+                on_disk.instances()["M1"]
+                    .parameters()
+                    .get("w")
+                    .map(String::as_str),
+                Some("2u")
+            );
+        })
+        .unwrap();
+
+        // Phase 5: the resistor primitive (def-less scaffold device)
+        // keeps the legacy form: no typed fields, free-form applies.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-R1", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: R1")
+            );
+            assert!(window.try_find("parameter-def-w").is_none());
+            assert!(window.try_find("parameter-def-l").is_none());
+            type_into(window, cx, "parameter-key", "tol");
+            type_into(window, cx, "parameter-value", "5");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            let on_disk = SchematicStore::open(root.path(), "primtop").expect("reopen primtop");
+            assert_eq!(on_disk.revision(), 4);
+            assert_eq!(
+                on_disk.instances()["R1"]
+                    .parameters()
+                    .get("tol")
+                    .map(String::as_str),
+                Some("5")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_primitive_remove_gate_validates_resulting_instance(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // A pre-existing invalid w on disk (stored schematics are
+        // not gate-checked at save time here): removing any other
+        // parameter must still fail the gate, removing w itself is
+        // the escape hatch.
+        let m1 = mosfet_instance("M1", "nmos")
+            .with_parameter("w", "banana")
+            .expect("w")
+            .with_parameter("l", "2u")
+            .expect("l");
+        let saved = SchematicStore::save(root.path(), 0, &primitive_parameter_top("remtop", m1))
+            .expect("save remtop");
+        assert_eq!(saved.revision(), 1);
+        let workbench = Workbench::open_schematic(root.path(), "remtop").expect("open remtop");
+        // Tall window: same rationale as
+        // `parameter_def_primitive_form_shows_mosfet_fields_and_validates_on_apply`.
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-M1", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: M1")
+            );
+        })
+        .unwrap();
+        // The typed field shows the stored (invalid) value.
+        assert_eq!(parameter_def_field_value(cx, &content, "w"), "banana");
+        let key_state = cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .parameter_key
+                .clone()
+        });
+
+        // Removing l leaves w=banana on the rebuilt instance: the
+        // gate names it verbatim and nothing commits.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "parameter-key", "l");
+            window.click("remove-parameter", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "instance 'M1' parameter 'w': expected a finite \
+                     number (SPICE value), found 'banana'"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            let on_disk = SchematicStore::open(root.path(), "remtop").expect("reopen remtop");
+            assert_eq!(on_disk.revision(), 1);
+            assert_eq!(
+                on_disk.instances()["M1"]
+                    .parameters()
+                    .get("l")
+                    .map(String::as_str),
+                Some("2u")
+            );
+        })
+        .unwrap();
+
+        // Removing the invalid w itself passes (the escape hatch)
+        // and commits one revision.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &key_state, "w");
+            window.click("remove-parameter", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            let on_disk = SchematicStore::open(root.path(), "remtop").expect("reopen remtop");
+            assert_eq!(on_disk.revision(), 2);
+            assert!(!on_disk.instances()["M1"].parameters().contains_key("w"));
+            assert_eq!(
+                on_disk.instances()["M1"]
+                    .parameters()
+                    .get("l")
+                    .map(String::as_str),
+                Some("2u")
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
