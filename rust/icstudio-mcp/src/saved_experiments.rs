@@ -27,8 +27,8 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    json_string, optional_string, optional_usize, reject_unknown_fields, required_string,
-    tool_result,
+    EXPERIMENT_PSS_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
+    reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
 
@@ -458,7 +458,13 @@ impl McpServer {
     /// through in its stored source text when present (absent stays
     /// absent) on every kind, so a saved PSS run measures the endpoint
     /// voltage, persists, and records history exactly like the direct
-    /// PSS call.
+    /// PSS call; likewise the mutually exclusive paired
+    /// `pssAutoPeriod`/`pssAutoTimeStep` passes through in its exact
+    /// stored source text after the driven pair when present (both
+    /// pairs, or exactly one of a pair, is refused by name at store
+    /// open or at synthesis), so a saved autonomous PSS run measures
+    /// the endpoint voltage at the solved period, persists, and
+    /// records history exactly like the direct autonomous call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -715,51 +721,120 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
-/// stored source text>` fragment for a stored spec, when the pair is
-/// present (absent stays absent); every kind's synthesis passes them
-/// through. Exactly one present (a present `null` counts as present)
-/// is an invalid-spec synthesis failure naming the missing partner,
-/// checked before either value, mirroring the validator; when both
-/// are present, a wrong-typed/non-finite value or a non-positive
-/// value is likewise an invalid-spec synthesis failure naming the
-/// argument (in integrated flows the store's open-time shallow
-/// validation reports it first, as a corrupt file).
+/// The PSS fragment for a stored spec: when the driven pair is
+/// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
+/// stored source text>`; when the mutually exclusive autonomous pair
+/// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
+/// stored source text>` after the driven pair's position (both pairs
+/// can never be present together -- see below). Absent pairs stay
+/// absent; every kind's synthesis passes the fragment through.
+/// The ordering mirrors the validator exactly: the driven pair's
+/// presence pairing (exactly one present in a pair -- a present
+/// `null` counts as present -- is an invalid-spec synthesis failure
+/// naming the missing partner, checked before either value) and
+/// values first; then any driven key with any autonomous key is the
+/// shared mutual-exclusion failure naming both pairs
+/// ([`EXPERIMENT_PSS_MUTUAL_EXCLUSION`], the validator's wording),
+/// before the autonomous pair's own pairing or values; then the
+/// autonomous pairing and values. A wrong-typed/non-finite value or
+/// a non-positive value is likewise an invalid-spec synthesis
+/// failure naming the argument (in integrated flows the store's
+/// open-time shallow validation reports it first, as a corrupt file).
+/// The autonomous pair's derived step count is not re-derived here:
+/// the synthesized arguments flow through the dispatched handler,
+/// which owns that validation exactly like a direct call.
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
-    match (spec.get("pssPeriod"), spec.get("pssTimeStep")) {
-        (None, None) => Ok(None),
-        (Some(_), None) => Err(ExperimentRunArgumentsError::InvalidSpec(
-            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
-             given together"
-                .to_string(),
-        )),
-        (None, Some(_)) => Err(ExperimentRunArgumentsError::InvalidSpec(
-            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
-             given together"
-                .to_string(),
-        )),
-        (Some(period), Some(time_step)) => {
-            let period_text = experiment_number_value(period, "pssPeriod")?;
-            let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
-            if !period_value.is_finite() || period_value <= 0.0 {
-                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
-                    "'pssPeriod' must be positive, found '{period_text}'"
-                )));
-            }
-            let time_step_text = experiment_number_value(time_step, "pssTimeStep")?;
-            let time_step_value: f64 = time_step_text.parse().unwrap_or(f64::NAN);
-            if !time_step_value.is_finite() || time_step_value <= 0.0 {
-                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
-                    "'pssTimeStep' must be positive, found '{time_step_text}'"
-                )));
-            }
-            Ok(Some(format!(
-                ",\"pssPeriod\":{period_text},\"pssTimeStep\":{time_step_text}"
-            )))
+    // The validator's ordering, mirrored: driven pairing (a present
+    // `null` counts as present) and driven values first, then the
+    // mutual exclusion on any driven key with any autonomous key,
+    // then the autonomous pairing below.
+    let driven = match (spec.get("pssPeriod"), spec.get("pssTimeStep")) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (Some(period), Some(time_step)) => Some((period, time_step)),
+    };
+    let mut fragment = String::new();
+    if let Some((period, time_step)) = driven {
+        let period_text = experiment_number_value(period, "pssPeriod")?;
+        let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pssPeriod' must be positive, found '{period_text}'"
+            )));
+        }
+        let time_step_text = experiment_number_value(time_step, "pssTimeStep")?;
+        let time_step_value: f64 = time_step_text.parse().unwrap_or(f64::NAN);
+        if !time_step_value.is_finite() || time_step_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pssTimeStep' must be positive, found '{time_step_text}'"
+            )));
+        }
+        fragment.push_str(&format!(
+            ",\"pssPeriod\":{period_text},\"pssTimeStep\":{time_step_text}"
+        ));
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_MUTUAL_EXCLUSION.to_string(),
+            ));
         }
     }
+    let autonomous = match (spec.get("pssAutoPeriod"), spec.get("pssAutoTimeStep")) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                 pssAutoTimeStep must be given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                 pssAutoTimeStep must be given together"
+                    .to_string(),
+            ));
+        }
+        (Some(period), Some(time_step)) => Some((period, time_step)),
+    };
+    if let Some((period, time_step)) = autonomous {
+        let period_text = experiment_number_value(period, "pssAutoPeriod")?;
+        let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pssAutoPeriod' must be positive, found '{period_text}'"
+            )));
+        }
+        let time_step_text = experiment_number_value(time_step, "pssAutoTimeStep")?;
+        let time_step_value: f64 = time_step_text.parse().unwrap_or(f64::NAN);
+        if !time_step_value.is_finite() || time_step_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pssAutoTimeStep' must be positive, found '{time_step_text}'"
+            )));
+        }
+        fragment.push_str(&format!(
+            ",\"pssAutoPeriod\":{period_text},\"pssAutoTimeStep\":{time_step_text}"
+        ));
+    }
+    Ok(if fragment.is_empty() {
+        None
+    } else {
+        Some(fragment)
+    })
 }
 
 /// Converts a validated stored spec into the argument object of the
@@ -798,7 +873,15 @@ fn experiment_optional_pss(
 /// `persist`); exactly one present, or a wrong-typed/non-finite or
 /// non-positive value, is an invalid-spec synthesis failure (in
 /// practice the store's open-time validation reports it first, as a
-/// corrupt stored file).
+/// corrupt stored file). Every kind's paired
+/// `pssAutoPeriod`/`pssAutoTimeStep` likewise passes through in its
+/// exact stored source text when present (absent stays absent, after
+/// the driven pair and before `persist`); exactly one present, both
+/// pairs present, or a wrong-typed/non-finite or non-positive value,
+/// is an invalid-spec synthesis failure (in practice the store's
+/// open-time validation reports it first, as a corrupt stored file);
+/// the derived step count is re-validated by the dispatched handler
+/// as `-32602`, exactly like a direct call.
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -843,10 +926,11 @@ fn experiment_run_arguments(
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
             }
-            // A stored PSS pair passes through in its exact stored
-            // source text when present (absent stays absent); the
-            // dispatched handler re-validates it (`-32602` naming the
-            // argument or the missing partner).
+            // A stored PSS pair (driven, or the mutually exclusive
+            // autonomous pair after it) passes through in its exact
+            // stored source text when present (absent stays absent);
+            // the dispatched handler re-validates it (`-32602` naming
+            // the argument, the missing partner, or the other pair).
             if let Some(pss) = experiment_optional_pss(spec)? {
                 text.push_str(&pss);
             }
@@ -900,10 +984,11 @@ fn experiment_run_arguments(
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
             }
-            // A stored PSS pair passes through in its exact stored
-            // source text when present (absent stays absent); the
-            // dispatched handler re-validates it (`-32602` naming the
-            // argument or the missing partner).
+            // A stored PSS pair (driven, or the mutually exclusive
+            // autonomous pair after it) passes through in its exact
+            // stored source text when present (absent stays absent);
+            // the dispatched handler re-validates it (`-32602` naming
+            // the argument, the missing partner, or the other pair).
             if let Some(pss) = experiment_optional_pss(spec)? {
                 text.push_str(&pss);
             }
@@ -970,10 +1055,11 @@ fn experiment_run_arguments(
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
             }
-            // A stored PSS pair passes through in its exact stored
-            // source text when present (absent stays absent); the
-            // dispatched handler re-validates it (`-32602` naming the
-            // argument or the missing partner).
+            // A stored PSS pair (driven, or the mutually exclusive
+            // autonomous pair after it) passes through in its exact
+            // stored source text when present (absent stays absent);
+            // the dispatched handler re-validates it (`-32602` naming
+            // the argument, the missing partner, or the other pair).
             if let Some(pss) = experiment_optional_pss(spec)? {
                 text.push_str(&pss);
             }
@@ -1016,10 +1102,11 @@ fn experiment_run_arguments(
             if let Some(device_package) = experiment_optional_device_package(spec)? {
                 text.push_str(&device_package);
             }
-            // A stored PSS pair passes through in its exact stored
-            // source text when present (absent stays absent); the
-            // dispatched handler re-validates it (`-32602` naming the
-            // argument or the missing partner).
+            // A stored PSS pair (driven, or the mutually exclusive
+            // autonomous pair after it) passes through in its exact
+            // stored source text when present (absent stays absent);
+            // the dispatched handler re-validates it (`-32602` naming
+            // the argument, the missing partner, or the other pair).
             if let Some(pss) = experiment_optional_pss(spec)? {
                 text.push_str(&pss);
             }

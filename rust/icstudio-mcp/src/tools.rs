@@ -1123,33 +1123,18 @@ impl McpServer {
                 // per period is `round(period / timeStep)`, exactly as
                 // `SimulationRequest::pss_autonomous` carries it (the
                 // schematic branch builds through that builder below).
-                let steps = (period / time_step).round();
-                if steps < 2.0 {
-                    return error_response(
-                        id,
-                        -32602,
-                        &format!(
-                            "invalid 'period'/'timeStep': round(period/timeStep)={steps} \
-                             steps per period is below the minimum 2 \
-                             (period={period}, timeStep={time_step})"
-                        ),
-                    );
-                }
-                if !steps.is_finite() || steps > f64::from(u32::MAX) {
-                    return error_response(
-                        id,
-                        -32602,
-                        &format!(
-                            "invalid 'period'/'timeStep': round(period/timeStep)={steps} \
-                             steps per period exceeds the maximum {} \
-                             (period={period}, timeStep={time_step})",
-                            u32::MAX
-                        ),
-                    );
-                }
+                // The shared [`pss_autonomous_steps_per_period`] owns
+                // the raw-ratio and `u32`-fit discipline for this arm
+                // and the `experiment.*` autonomous pair alike.
+                let steps = match pss_autonomous_steps_per_period(
+                    period, time_step, "period", "timeStep",
+                ) {
+                    Ok(steps) => steps,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
                 Analysis::PssAutonomous {
                     initial_period: period,
-                    steps_per_period: steps as u32,
+                    steps_per_period: steps,
                 }
             }
             "ac" => {
@@ -1512,17 +1497,24 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
-    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
-    /// specification ([`optional_pss_period`]): exactly one present is
-    /// `-32602` naming the missing partner (checked before the
-    /// active-project check, and before either value is inspected,
-    /// mirroring the supply pair), and each must be a finite positive
-    /// number of seconds (a wrong-typed, non-finite, or non-positive
-    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
-    /// validation). Present, every measure/persist evaluation runs
-    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
-    /// Verilog-A, and package composition unchanged, and the measure is
-    /// the endpoint (tau = T) node voltage via
+    /// `pssPeriod`/`pssTimeStep` (driven) and
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
+    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// exactly one present in a pair is `-32602` naming the missing
+    /// partner (checked before the active-project check, and before
+    /// either value is inspected, mirroring the supply pair), each
+    /// value must be a finite positive number of seconds (a
+    /// wrong-typed, non-finite, or non-positive value is `-32602`
+    /// naming the field, mirroring `simulate`'s PSS validation), the
+    /// autonomous pair's derived `round(period/timeStep)` step count
+    /// must come from a raw ratio of at least 2 and fit in `u32`
+    /// (`-32602` naming both fields and echoing both values), and
+    /// both pairs together are `-32602` mutually exclusive naming
+    /// both pairs. Present, every measure/persist evaluation runs the
+    /// selected PSS ([`experiment_analysis`]) with temperature,
+    /// supply, Verilog-A, and package composition unchanged, and the
+    /// measure is the endpoint (tau = T; the solved period for
+    /// autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent, every run is the legacy operating point byte-identically.
@@ -1629,10 +1621,13 @@ impl McpServer {
     /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical. A present PSS pair appends
+    /// descriptor byte-identical. A present driven PSS pair appends
     /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
     /// supply fields when present (see [`with_optional_pss_descriptor`]);
-    /// absent leaves the descriptor byte-identical. A recording failure is silent best-effort and never
+    /// a present autonomous pair appends
+    /// `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` last
+    /// instead (the pairs are mutually exclusive); absent leaves the
+    /// descriptor byte-identical. A recording failure is silent best-effort and never
     /// fails the call (this gateway has no stderr-warning convention, so
     /// — unlike the CLI — nothing is surfaced and the output shape is
     /// unchanged).
@@ -1699,15 +1694,20 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // Optional paired driven-PSS parameters, validated before the
-        // active-project check: exactly one present names the missing
-        // partner, and a present pair must be finite positive numbers
-        // of seconds (see `optional_pss_period`). Absent keeps the
-        // legacy operating-point measure byte-identically; present,
-        // every measure/persist evaluation runs driven PSS and the
-        // measure is the endpoint (tau = T) node voltage (see
+        // Optional paired PSS parameters, validated before the
+        // active-project check: the driven `pssPeriod`/`pssTimeStep`
+        // pair and the mutually exclusive autonomous
+        // `pssAutoPeriod`/`pssAutoTimeStep` pair; exactly one present
+        // in a pair names the missing partner, both pairs present is
+        // the mutual-exclusion refusal, and present values must be
+        // finite positive numbers of seconds (the autonomous pair's
+        // derived step count too; see `optional_experiment_pss`).
+        // Absent keeps the legacy operating-point measure
+        // byte-identically; present, every measure/persist evaluation
+        // runs the selected PSS and the measure is the endpoint
+        // (tau = T) node voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
-        let pss = match optional_pss_period(arguments) {
+        let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
@@ -2084,17 +2084,24 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
-    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
-    /// specification ([`optional_pss_period`]): exactly one present is
-    /// `-32602` naming the missing partner (checked before the
-    /// active-project check, and before either value is inspected,
-    /// mirroring the supply pair), and each must be a finite positive
-    /// number of seconds (a wrong-typed, non-finite, or non-positive
-    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
-    /// validation). Present, every measure/persist evaluation runs
-    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
-    /// Verilog-A, and package composition unchanged, and the measure is
-    /// the endpoint (tau = T) node voltage via
+    /// `pssPeriod`/`pssTimeStep` (driven) and
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
+    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// exactly one present in a pair is `-32602` naming the missing
+    /// partner (checked before the active-project check, and before
+    /// either value is inspected, mirroring the supply pair), each
+    /// value must be a finite positive number of seconds (a
+    /// wrong-typed, non-finite, or non-positive value is `-32602`
+    /// naming the field, mirroring `simulate`'s PSS validation), the
+    /// autonomous pair's derived `round(period/timeStep)` step count
+    /// must come from a raw ratio of at least 2 and fit in `u32`
+    /// (`-32602` naming both fields and echoing both values), and
+    /// both pairs together are `-32602` mutually exclusive naming
+    /// both pairs. Present, every measure/persist evaluation runs the
+    /// selected PSS ([`experiment_analysis`]) with temperature,
+    /// supply, Verilog-A, and package composition unchanged, and the
+    /// measure is the endpoint (tau = T; the solved period for
+    /// autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent, every run is the legacy operating point byte-identically.
@@ -2207,10 +2214,13 @@ impl McpServer {
     /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical. A present PSS pair appends
+    /// descriptor byte-identical. A present driven PSS pair appends
     /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
     /// supply fields when present (see [`with_optional_pss_descriptor`]);
-    /// absent leaves the descriptor byte-identical.
+    /// a present autonomous pair appends
+    /// `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` last
+    /// instead (the pairs are mutually exclusive); absent leaves the
+    /// descriptor byte-identical.
     pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_montecarlo_tool_with_setup(id, arguments, None)
     }
@@ -2277,15 +2287,20 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // Optional paired driven-PSS parameters, validated before the
-        // active-project check: exactly one present names the missing
-        // partner, and a present pair must be finite positive numbers
-        // of seconds (see `optional_pss_period`). Absent keeps the
-        // legacy operating-point measure byte-identically; present,
-        // every measure/persist evaluation runs driven PSS and the
-        // measure is the endpoint (tau = T) node voltage (see
+        // Optional paired PSS parameters, validated before the
+        // active-project check: the driven `pssPeriod`/`pssTimeStep`
+        // pair and the mutually exclusive autonomous
+        // `pssAutoPeriod`/`pssAutoTimeStep` pair; exactly one present
+        // in a pair names the missing partner, both pairs present is
+        // the mutual-exclusion refusal, and present values must be
+        // finite positive numbers of seconds (the autonomous pair's
+        // derived step count too; see `optional_experiment_pss`).
+        // Absent keeps the legacy operating-point measure
+        // byte-identically; present, every measure/persist evaluation
+        // runs the selected PSS and the measure is the endpoint
+        // (tau = T) node voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
-        let pss = match optional_pss_period(arguments) {
+        let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
@@ -2637,17 +2652,24 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
-    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
-    /// specification ([`optional_pss_period`]): exactly one present is
-    /// `-32602` naming the missing partner (checked before the
-    /// active-project check, and before either value is inspected,
-    /// mirroring the supply pair), and each must be a finite positive
-    /// number of seconds (a wrong-typed, non-finite, or non-positive
-    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
-    /// validation). Present, every measure/persist evaluation runs
-    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
-    /// Verilog-A, and package composition unchanged, and the measure is
-    /// the endpoint (tau = T) node voltage via
+    /// `pssPeriod`/`pssTimeStep` (driven) and
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
+    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// exactly one present in a pair is `-32602` naming the missing
+    /// partner (checked before the active-project check, and before
+    /// either value is inspected, mirroring the supply pair), each
+    /// value must be a finite positive number of seconds (a
+    /// wrong-typed, non-finite, or non-positive value is `-32602`
+    /// naming the field, mirroring `simulate`'s PSS validation), the
+    /// autonomous pair's derived `round(period/timeStep)` step count
+    /// must come from a raw ratio of at least 2 and fit in `u32`
+    /// (`-32602` naming both fields and echoing both values), and
+    /// both pairs together are `-32602` mutually exclusive naming
+    /// both pairs. Present, every measure/persist evaluation runs the
+    /// selected PSS ([`experiment_analysis`]) with temperature,
+    /// supply, Verilog-A, and package composition unchanged, and the
+    /// measure is the endpoint (tau = T; the solved period for
+    /// autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent, every run is the legacy operating point byte-identically.
@@ -2784,10 +2806,13 @@ impl McpServer {
     /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical. A present PSS pair appends
+    /// descriptor byte-identical. A present driven PSS pair appends
     /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
     /// supply fields when present (see [`with_optional_pss_descriptor`]);
-    /// absent leaves the descriptor byte-identical.
+    /// a present autonomous pair appends
+    /// `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` last
+    /// instead (the pairs are mutually exclusive); absent leaves the
+    /// descriptor byte-identical.
     /// Numbers are rendered
     /// exactly as `experiment.corners` renders them
     /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
@@ -2862,15 +2887,20 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // Optional paired driven-PSS parameters, validated before the
-        // active-project check: exactly one present names the missing
-        // partner, and a present pair must be finite positive numbers
-        // of seconds (see `optional_pss_period`). Absent keeps the
-        // legacy operating-point measure byte-identically; present,
-        // every measure/persist evaluation runs driven PSS and the
-        // measure is the endpoint (tau = T) node voltage (see
+        // Optional paired PSS parameters, validated before the
+        // active-project check: the driven `pssPeriod`/`pssTimeStep`
+        // pair and the mutually exclusive autonomous
+        // `pssAutoPeriod`/`pssAutoTimeStep` pair; exactly one present
+        // in a pair names the missing partner, both pairs present is
+        // the mutual-exclusion refusal, and present values must be
+        // finite positive numbers of seconds (the autonomous pair's
+        // derived step count too; see `optional_experiment_pss`).
+        // Absent keeps the legacy operating-point measure
+        // byte-identically; present, every measure/persist evaluation
+        // runs the selected PSS and the measure is the endpoint
+        // (tau = T) node voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
-        let pss = match optional_pss_period(arguments) {
+        let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
@@ -3210,17 +3240,24 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
-    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
-    /// specification ([`optional_pss_period`]): exactly one present is
-    /// `-32602` naming the missing partner (checked before the
-    /// active-project check, and before either value is inspected,
-    /// mirroring the supply pair), and each must be a finite positive
-    /// number of seconds (a wrong-typed, non-finite, or non-positive
-    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
-    /// validation). Present, every measure/persist evaluation runs
-    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
-    /// Verilog-A, and package composition unchanged, and the measure is
-    /// the endpoint (tau = T) node voltage via
+    /// `pssPeriod`/`pssTimeStep` (driven) and
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
+    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// exactly one present in a pair is `-32602` naming the missing
+    /// partner (checked before the active-project check, and before
+    /// either value is inspected, mirroring the supply pair), each
+    /// value must be a finite positive number of seconds (a
+    /// wrong-typed, non-finite, or non-positive value is `-32602`
+    /// naming the field, mirroring `simulate`'s PSS validation), the
+    /// autonomous pair's derived `round(period/timeStep)` step count
+    /// must come from a raw ratio of at least 2 and fit in `u32`
+    /// (`-32602` naming both fields and echoing both values), and
+    /// both pairs together are `-32602` mutually exclusive naming
+    /// both pairs. Present, every measure/persist evaluation runs the
+    /// selected PSS ([`experiment_analysis`]) with temperature,
+    /// supply, Verilog-A, and package composition unchanged, and the
+    /// measure is the endpoint (tau = T; the solved period for
+    /// autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent, every run is the legacy operating point byte-identically.
@@ -3366,10 +3403,13 @@ impl McpServer {
     /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical. A present PSS pair appends
+    /// descriptor byte-identical. A present driven PSS pair appends
     /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
     /// supply fields when present (see [`with_optional_pss_descriptor`]);
-    /// absent leaves the descriptor byte-identical.
+    /// a present autonomous pair appends
+    /// `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` last
+    /// instead (the pairs are mutually exclusive); absent leaves the
+    /// descriptor byte-identical.
     pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_optimize_tool_with_setup(id, arguments, None)
     }
@@ -3442,15 +3482,20 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // Optional paired driven-PSS parameters, validated before the
-        // active-project check: exactly one present names the missing
-        // partner, and a present pair must be finite positive numbers
-        // of seconds (see `optional_pss_period`). Absent keeps the
-        // legacy operating-point measure byte-identically; present,
-        // every measure/persist evaluation runs driven PSS and the
-        // measure is the endpoint (tau = T) node voltage (see
+        // Optional paired PSS parameters, validated before the
+        // active-project check: the driven `pssPeriod`/`pssTimeStep`
+        // pair and the mutually exclusive autonomous
+        // `pssAutoPeriod`/`pssAutoTimeStep` pair; exactly one present
+        // in a pair names the missing partner, both pairs present is
+        // the mutual-exclusion refusal, and present values must be
+        // finite positive numbers of seconds (the autonomous pair's
+        // derived step count too; see `optional_experiment_pss`).
+        // Absent keeps the legacy operating-point measure
+        // byte-identically; present, every measure/persist evaluation
+        // runs the selected PSS and the measure is the endpoint
+        // (tau = T) node voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
-        let pss = match optional_pss_period(arguments) {
+        let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
@@ -3829,17 +3874,24 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
-    /// `pssPeriod`/`pssTimeStep` are a paired optional driven-PSS
-    /// specification ([`optional_pss_period`]): exactly one present is
-    /// `-32602` naming the missing partner (checked before the
-    /// active-project check, and before either value is inspected,
-    /// mirroring the supply pair), and each must be a finite positive
-    /// number of seconds (a wrong-typed, non-finite, or non-positive
-    /// value is `-32602` naming the field, mirroring `simulate`'s PSS
-    /// validation). Present, every measure/persist evaluation runs
-    /// driven PSS ([`experiment_analysis`]) with temperature, supply,
-    /// Verilog-A, and package composition unchanged, and the measure is
-    /// the endpoint (tau = T) node voltage via
+    /// `pssPeriod`/`pssTimeStep` (driven) and
+    /// `pssAutoPeriod`/`pssAutoTimeStep` (autonomous) are paired
+    /// optional PSS specifications ([`optional_experiment_pss`]):
+    /// exactly one present in a pair is `-32602` naming the missing
+    /// partner (checked before the active-project check, and before
+    /// either value is inspected, mirroring the supply pair), each
+    /// value must be a finite positive number of seconds (a
+    /// wrong-typed, non-finite, or non-positive value is `-32602`
+    /// naming the field, mirroring `simulate`'s PSS validation), the
+    /// autonomous pair's derived `round(period/timeStep)` step count
+    /// must come from a raw ratio of at least 2 and fit in `u32`
+    /// (`-32602` naming both fields and echoing both values), and
+    /// both pairs together are `-32602` mutually exclusive naming
+    /// both pairs. Present, every measure/persist evaluation runs the
+    /// selected PSS ([`experiment_analysis`]) with temperature,
+    /// supply, Verilog-A, and package composition unchanged, and the
+    /// measure is the endpoint (tau = T; the solved period for
+    /// autonomous PSS) node voltage via
     /// [`pss_endpoint_node_voltage`] ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent, every run is the legacy operating point byte-identically.
@@ -3962,10 +4014,13 @@ impl McpServer {
     /// `,"supplySource":"<name>","supplyVolts":<value>` after
     /// the model-package field when present (see
     /// [`with_optional_supply_descriptor`]); absent leaves the
-    /// descriptor byte-identical. A present PSS pair appends
+    /// descriptor byte-identical. A present driven PSS pair appends
     /// `,"pssPeriod":<value>,"pssTimeStep":<value>` last, after the
     /// supply fields when present (see [`with_optional_pss_descriptor`]);
-    /// absent leaves the descriptor byte-identical.
+    /// a present autonomous pair appends
+    /// `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` last
+    /// instead (the pairs are mutually exclusive); absent leaves the
+    /// descriptor byte-identical.
     /// Numbers are rendered exactly as `experiment.corners` renders
     /// them ([`experiment_corner_number`]).
     pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -4030,15 +4085,20 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // Optional paired driven-PSS parameters, validated before the
-        // active-project check: exactly one present names the missing
-        // partner, and a present pair must be finite positive numbers
-        // of seconds (see `optional_pss_period`). Absent keeps the
-        // legacy operating-point measure byte-identically; present,
-        // every measure/persist evaluation runs driven PSS and the
-        // measure is the endpoint (tau = T) node voltage (see
+        // Optional paired PSS parameters, validated before the
+        // active-project check: the driven `pssPeriod`/`pssTimeStep`
+        // pair and the mutually exclusive autonomous
+        // `pssAutoPeriod`/`pssAutoTimeStep` pair; exactly one present
+        // in a pair names the missing partner, both pairs present is
+        // the mutual-exclusion refusal, and present values must be
+        // finite positive numbers of seconds (the autonomous pair's
+        // derived step count too; see `optional_experiment_pss`).
+        // Absent keeps the legacy operating-point measure
+        // byte-identically; present, every measure/persist evaluation
+        // runs the selected PSS and the measure is the endpoint
+        // (tau = T) node voltage (see
         // `experiment_analysis`/`experiment_measure_voltage`).
-        let pss = match optional_pss_period(arguments) {
+        let pss = match optional_experiment_pss(arguments) {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
@@ -6265,64 +6325,234 @@ fn with_optional_supply_descriptor(descriptor: String, supply: Option<&(String, 
     }
 }
 
-/// Reads the paired optional `pssPeriod`/`pssTimeStep` arguments of the
-/// `experiment.*` tools: driven periodic-steady-state measurement
-/// parameters in seconds. Absent pair is `None` (the legacy operating-point
-/// measure, byte-identical behaviour and run identity). Exactly one
-/// present is refused naming the missing partner, and that presence
-/// pairing is checked before either value -- mirroring
-/// [`optional_supply`]. When both are present, each must be a finite
-/// positive number ([`required_positive_finite_number`]: wrong-typed
-/// including a present `null`, non-finite such as `1e999`, or at/below
-/// zero is `-32602` naming the field, mirroring `simulate`'s PSS
-/// validation just landed). Callers validate this before the
-/// active-project check, exactly like `temperatureCelsius`.
-fn optional_pss_period(object: &JsonValue) -> Result<Option<(f64, f64)>, String> {
-    match (object.get("pssPeriod"), object.get("pssTimeStep")) {
-        (None, None) => Ok(None),
-        (Some(_), None) => Err(
-            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
-             given together"
-                .to_string(),
-        ),
-        (None, Some(_)) => Err(
-            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
-             given together"
-                .to_string(),
-        ),
-        (Some(_), Some(_)) => Ok(Some((
-            required_positive_finite_number(object, "pssPeriod")?,
-            required_positive_finite_number(object, "pssTimeStep")?,
-        ))),
+/// The both-pairs refusal shared by the direct `experiment.*`
+/// handlers and the saved-experiment synthesis, verbatim from the
+/// project validator's autonomous-pair check
+/// (`experiment_validate_optional_pss_auto_pair` in
+/// `icstudio-project`): the driven pair and the autonomous pair are
+/// mutually exclusive, naming both pairs.
+pub(crate) const EXPERIMENT_PSS_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pssAutoPeriod' are \
+    mutually exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+    given together";
+
+/// Derives the autonomous-PSS fixed step count from a period and its
+/// step divisor: `steps = round(period / time_step)` as `u32` (the
+/// count [`SimulationRequest::pss_autonomous`] carries). The raw
+/// ratio must be at least 2 before rounding -- mirroring the CLI and
+/// UI `pss-auto` helpers, so a ratio of 1.6 (rounding to 2) is still
+/// refused -- and the rounded count must fit in `u32`. Both refusals
+/// name the two fields (`period_name`/`time_step_name`, so the same
+/// helper serves `simulate`'s `period`/`timeStep` and the
+/// experiments' `pssAutoPeriod`/`pssAutoTimeStep`) and echo both
+/// values and the ratio. This is the sole steps-validation logic for
+/// autonomous PSS in this crate; callers have already validated each
+/// input as a finite positive number.
+fn pss_autonomous_steps_per_period(
+    period: f64,
+    time_step: f64,
+    period_name: &str,
+    time_step_name: &str,
+) -> Result<u32, String> {
+    let ratio = period / time_step;
+    let steps = ratio.round();
+    if ratio < 2.0 {
+        return Err(format!(
+            "invalid '{period_name}'/'{time_step_name}': round(period/timeStep)={steps} \
+             steps per period is below the minimum 2 (ratio {ratio}) \
+             (period={period}, timeStep={time_step})"
+        ));
+    }
+    if !steps.is_finite() || steps > f64::from(u32::MAX) {
+        return Err(format!(
+            "invalid '{period_name}'/'{time_step_name}': round(period/timeStep)={steps} \
+             steps per period exceeds the maximum {} (ratio {ratio}) \
+             (period={period}, timeStep={time_step})",
+            u32::MAX
+        ));
+    }
+    Ok(steps as u32)
+}
+
+/// The PSS measure mode selected by an `experiment.*` call's optional
+/// arguments: the driven pair (`pssPeriod`/`pssTimeStep`, a given
+/// stimulus period on a fixed step grid) or the autonomous pair
+/// (`pssAutoPeriod`/`pssAutoTimeStep`, an initial period guess plus a
+/// step divisor whose count is derived once at validation). The two
+/// are mutually exclusive by construction ([`optional_experiment_pss`]
+/// refuses both pairs together), so one enum value carries either.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExperimentPss {
+    /// Driven PSS: `period`/`time_step` in seconds.
+    Driven {
+        /// Stimulus period in seconds.
+        period: f64,
+        /// Fixed integration step in seconds.
+        time_step: f64,
+    },
+    /// Autonomous PSS: initial `period` guess in seconds, the step
+    /// divisor it was given with, and the derived fixed step count.
+    Autonomous {
+        /// Initial period guess in seconds (the period is solved).
+        period: f64,
+        /// Step divisor in seconds (`round(period / time_step)` steps).
+        time_step: f64,
+        /// Fixed steps per period, `round(period / time_step)`.
+        steps_per_period: u32,
+    },
+}
+
+/// Reads the paired optional PSS arguments of the `experiment.*`
+/// tools: the driven `pssPeriod`/`pssTimeStep` pair and the mutually
+/// exclusive autonomous `pssAutoPeriod`/`pssAutoTimeStep` pair, all in
+/// seconds. Both pairs absent is `None` (the legacy operating-point
+/// measure, byte-identical behaviour and run identity). The check
+/// order mirrors the project validator exactly: the driven pair's
+/// presence pairing (exactly one present refused naming the missing
+/// partner, before either value -- mirroring [`optional_supply`])
+/// and values first, then the mutual exclusion (any driven key with
+/// any autonomous key refused naming both pairs,
+/// [`EXPERIMENT_PSS_MUTUAL_EXCLUSION`], before the autonomous pair's
+/// own pairing or values), then the autonomous pair's presence
+/// pairing and values. Each present value must be a finite positive
+/// number ([`required_positive_finite_number`]: wrong-typed
+/// including a present `null`, non-finite such as `1e999`, or
+/// at/below zero is `-32602` naming the field, mirroring `simulate`'s
+/// PSS validation), and the autonomous pair additionally derives
+/// its step count through [`pss_autonomous_steps_per_period`] (the
+/// same helper the `simulate` `pss-auto` arm uses). Callers validate
+/// this before the active-project check, exactly like
+/// `temperatureCelsius`.
+fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
+    let driven = match (object.get("pssPeriod"), object.get("pssTimeStep")) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err(
+                "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            );
+        }
+        (Some(_), Some(_)) => Some(()),
+    };
+    // The driven pair is validated first (pairing above, values
+    // here), then the mutual exclusion, then the autonomous pair --
+    // the project validator's ordering
+    // (`experiment_validate_optional_pss_auto_pair` runs immediately
+    // after the driven-pair check), mirrored so a direct call and a
+    // saved spec refuse with the same first error.
+    let driven_values = match driven {
+        Some(()) => Some(ExperimentPss::Driven {
+            period: required_positive_finite_number(object, "pssPeriod")?,
+            time_step: required_positive_finite_number(object, "pssTimeStep")?,
+        }),
+        None => None,
+    };
+    if driven_values.is_some()
+        && (object.get("pssAutoPeriod").is_some() || object.get("pssAutoTimeStep").is_some())
+    {
+        return Err(EXPERIMENT_PSS_MUTUAL_EXCLUSION.to_string());
+    }
+    let autonomous = match (object.get("pssAutoPeriod"), object.get("pssAutoTimeStep")) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(
+                "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                 pssAutoTimeStep must be given together"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err(
+                "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                 pssAutoTimeStep must be given together"
+                    .to_string(),
+            );
+        }
+        (Some(_), Some(_)) => Some(()),
+    };
+    match autonomous {
+        Some(()) => {
+            let period = required_positive_finite_number(object, "pssAutoPeriod")?;
+            let time_step = required_positive_finite_number(object, "pssAutoTimeStep")?;
+            let steps_per_period = pss_autonomous_steps_per_period(
+                period,
+                time_step,
+                "pssAutoPeriod",
+                "pssAutoTimeStep",
+            )?;
+            Ok(Some(ExperimentPss::Autonomous {
+                period,
+                time_step,
+                steps_per_period,
+            }))
+        }
+        None => Ok(driven_values),
     }
 }
 
 /// The analysis every `experiment.*` measure/persist evaluation runs
 /// under: the legacy operating point when no PSS pair was given, else
-/// driven PSS over one stimulus `period` on the fixed `time_step` grid.
-/// Temperature/supply/verilog-A/package composition is unchanged by the
-/// switch (the same wrapper call arguments thread through either way).
-fn experiment_analysis(pss: Option<(f64, f64)>) -> Analysis {
+/// driven PSS over one stimulus `period` on the fixed `time_step`
+/// grid, or autonomous PSS from the initial period guess on its
+/// fixed derived step count (the solved period comes from the
+/// engine; the endpoint is at tau = T for the solved period).
+/// Temperature/supply/verilog-A/package composition is unchanged by
+/// the switch (the same wrapper call arguments thread through either
+/// way).
+fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
     match pss {
-        Some((period, time_step)) => Analysis::Pss { period, time_step },
+        Some(ExperimentPss::Driven { period, time_step }) => Analysis::Pss { period, time_step },
+        Some(ExperimentPss::Autonomous {
+            period,
+            steps_per_period,
+            ..
+        }) => Analysis::PssAutonomous {
+            initial_period: period,
+            steps_per_period,
+        },
         None => Analysis::Op,
     }
 }
 
-/// Appends `,"pssPeriod":<value>,"pssTimeStep":<value>` as the last
-/// fields of a history descriptor, but only when the PSS pair was
-/// present: absent leaves the legacy descriptor byte-identical. Both
-/// values use the shared [`experiment_history_number`] spelling.
-/// Callers apply this after [`with_optional_supply_descriptor`], so the
-/// pair lands last, after `supplySource`/`supplyVolts` when present.
-fn with_optional_pss_descriptor(descriptor: String, pss: Option<(f64, f64)>) -> String {
+/// Appends the present PSS pair as the last fields of a history
+/// descriptor, but only when a pair was present: absent leaves the
+/// legacy descriptor byte-identical. The driven pair appends
+/// `,"pssPeriod":<value>,"pssTimeStep":<value>`; the autonomous pair
+/// appends `,"pssAutoPeriod":<value>,"pssAutoTimeStep":<value>` (the
+/// derived step count is not recorded -- it is recomputed from the
+/// pair on every run). Both values use the shared
+/// [`experiment_history_number`] spelling. Callers apply this after
+/// [`with_optional_supply_descriptor`], so the pair lands last, after
+/// `supplySource`/`supplyVolts` when present (the two pairs are
+/// mutually exclusive, so no caller ever appends both).
+fn with_optional_pss_descriptor(descriptor: String, pss: Option<ExperimentPss>) -> String {
     match pss {
-        Some((period, time_step)) => {
+        Some(ExperimentPss::Driven { period, time_step }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
             extended.pop();
             extended.push_str(&format!(
                 ",\"pssPeriod\":{},\"pssTimeStep\":{}}}",
+                experiment_history_number(period),
+                experiment_history_number(time_step)
+            ));
+            extended
+        }
+        Some(ExperimentPss::Autonomous {
+            period, time_step, ..
+        }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"pssAutoPeriod\":{},\"pssAutoTimeStep\":{}}}",
                 experiment_history_number(period),
                 experiment_history_number(time_step)
             ));
@@ -6337,14 +6567,16 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<(f64, f64)>) -> 
 /// legacy extraction, including its non-finite and unknown-node wording
 /// -- `available` lists the summary's node voltages), else the PSS
 /// endpoint voltage at tau = T via
-/// [`pss_endpoint_node_voltage`] (its named runtime errors surface
-/// verbatim, so each arm's existing per-slot/objective/whole-call
-/// failure routing carries them unchanged).
+/// [`pss_endpoint_node_voltage`] -- for the autonomous pair T is the
+/// solved period the summary's PSS block carries, and the same helper
+/// serves both pairs (its named runtime errors surface verbatim, so
+/// each arm's existing per-slot/objective/whole-call failure routing
+/// carries them unchanged).
 fn experiment_measure_voltage(
     run_summary: &SimulationSummary,
     measure: &str,
     schematic_name: &str,
-    pss: Option<(f64, f64)>,
+    pss: Option<ExperimentPss>,
 ) -> Result<f64, String> {
     if pss.is_some() {
         return pss_endpoint_node_voltage(run_summary, measure)
