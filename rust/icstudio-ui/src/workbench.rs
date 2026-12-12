@@ -7998,18 +7998,21 @@ enum DevicePalette {
     CurrentSource,
     /// Four-terminal MOSFET.
     Mosfet,
+    /// Two-terminal diode (anode/cathode).
+    Diode,
     /// Subcircuit instance.
     Subcircuit,
 }
 
 impl DevicePalette {
     /// Palette entries in display order.
-    const ALL: [DevicePalette; 6] = [
+    const ALL: [DevicePalette; 7] = [
         DevicePalette::Resistor,
         DevicePalette::Capacitor,
         DevicePalette::VoltageSource,
         DevicePalette::CurrentSource,
         DevicePalette::Mosfet,
+        DevicePalette::Diode,
         DevicePalette::Subcircuit,
     ];
 
@@ -8021,6 +8024,7 @@ impl DevicePalette {
             DevicePalette::VoltageSource => "V",
             DevicePalette::CurrentSource => "I",
             DevicePalette::Mosfet => "M",
+            DevicePalette::Diode => "D",
             DevicePalette::Subcircuit => "X",
         }
     }
@@ -8033,6 +8037,7 @@ impl DevicePalette {
             DevicePalette::VoltageSource => "Place voltage source",
             DevicePalette::CurrentSource => "Place current source",
             DevicePalette::Mosfet => "Place MOSFET",
+            DevicePalette::Diode => "Place diode",
             DevicePalette::Subcircuit => "Place subcircuit",
         }
     }
@@ -8045,6 +8050,7 @@ impl DevicePalette {
             DevicePalette::VoltageSource => "palette-v",
             DevicePalette::CurrentSource => "palette-i",
             DevicePalette::Mosfet => "palette-mos",
+            DevicePalette::Diode => "palette-d",
             DevicePalette::Subcircuit => "palette-subckt",
         }
     }
@@ -8057,6 +8063,7 @@ impl DevicePalette {
             DevicePalette::VoltageSource => "V",
             DevicePalette::CurrentSource => "I",
             DevicePalette::Mosfet => "M",
+            DevicePalette::Diode => "D",
             DevicePalette::Subcircuit => "X",
         }
     }
@@ -8069,6 +8076,7 @@ impl DevicePalette {
             DevicePalette::VoltageSource => Master::Primitive(DeviceKind::VoltageSource),
             DevicePalette::CurrentSource => Master::Primitive(DeviceKind::CurrentSource),
             DevicePalette::Mosfet => Master::Primitive(DeviceKind::Mosfet),
+            DevicePalette::Diode => Master::Primitive(DeviceKind::Diode),
             DevicePalette::Subcircuit => Master::Subcircuit("inv".to_string()),
         }
     }
@@ -8093,6 +8101,7 @@ impl DevicePalette {
                 format!("{name}_s"),
                 format!("{name}_b"),
             ],
+            DevicePalette::Diode => vec![format!("{name}_a"), format!("{name}_k")],
             DevicePalette::Subcircuit => vec![format!("{name}_a"), format!("{name}_y")],
         }
     }
@@ -8111,6 +8120,12 @@ impl DevicePalette {
             DevicePalette::VoltageSource => "1",
             DevicePalette::CurrentSource => "1m",
             DevicePalette::Mosfet => "nmos",
+            // Like a MOSFET, a diode carries its model name (no value
+            // token); `primitive_instance_for_symbol` places a diode
+            // device the same way. Until a diode model card is bound
+            // by the session package the binder refuses this name by
+            // name rather than silently evaluating it.
+            DevicePalette::Diode => "diode",
             DevicePalette::Subcircuit => "inv",
         }
     }
@@ -29999,6 +30014,7 @@ fn merge_warning(schematic: &Schematic, keep: &str, rename: &str) -> Option<Stri
 fn terminal_pin_name(master: &Master, index: usize) -> String {
     let names: &[&str] = match master {
         Master::Primitive(DeviceKind::Mosfet) => &["d", "g", "s", "b"],
+        Master::Primitive(DeviceKind::Diode) => &["a", "k"],
         Master::Primitive(DeviceKind::Resistor)
         | Master::Primitive(DeviceKind::Capacitor)
         | Master::Primitive(DeviceKind::VoltageSource)
@@ -31443,7 +31459,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         )
         .child(toolbar_separator());
 
-    // Device palette. No visible "Place" label: the six compact buttons
+    // Device palette. No visible "Place" label: the seven compact buttons
     // (each with a "Place …" tooltip) already fill the toolbar width
     // available at the editor window size, and a label would push the
     // zoom controls off the right edge.
@@ -54228,6 +54244,33 @@ mod tests {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
                         size: size(px(ds::window::EDITOR.0), px(1800.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open test window")
+        })
+    }
+
+    /// Like [`open_workbench`] in a wider window: the toolbar's
+    /// seven compact device-palette buttons fill the editor width,
+    /// pushing the zoom-fit button past the right edge at
+    /// `ds::window::EDITOR.0`, so the zoom tests (which click
+    /// zoom-fit and compare against the initially fitted zoom) open
+    /// here instead; their assertions are relative to the fitted
+    /// zoom captured at runtime and are unchanged.
+    fn open_wide_workbench(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::EDITOR.0 + 200.0), px(ds::window::EDITOR.1)),
                     })),
                     ..Default::default()
                 },
@@ -90758,6 +90801,17 @@ END LIBRARY
         (root, window)
     }
 
+    /// Like [`editable_window`] in the wider window (see
+    /// `open_wide_workbench`): for the zoom tests that click the
+    /// toolbar's zoom-fit button at the editor width.
+    fn editable_wide_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_wide_workbench(cx, workbench);
+        (root, window)
+    }
+
     /// Like [`editable_tall_window`] in the extra-tall (2400 px)
     /// window, for the three exact-Y drag/move tests only: the
     /// phase-3 console input row in the Session log section (one
@@ -95835,7 +95889,10 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn palette_command_produces_the_same_effect_as_its_button(cx: &mut TestAppContext) {
-        let (_root, window) = editable_window(cx);
+        // The wider window: see `open_wide_workbench` (the zoom-fit
+        // button sits past the editor width behind the seventh
+        // palette button; assertions unchanged).
+        let (_root, window) = editable_wide_window(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -98295,6 +98352,58 @@ END LIBRARY
         assert_eq!(device.model(), "1m");
     }
 
+    #[test]
+    fn diode_palette_entry_places_like_a_mosfet_model_token() {
+        let device = DevicePalette::Diode;
+        assert!(DevicePalette::ALL.contains(&device));
+        assert_eq!(device.glyph(), "D");
+        assert_eq!(device.label(), "Place diode");
+        assert_eq!(device.id(), "palette-d");
+        assert_eq!(device.prefix(), "D");
+        assert_eq!(device.master(), Master::Primitive(DeviceKind::Diode));
+        assert_eq!(device.terminals("D1").as_slice(), ["D1_a", "D1_k"]);
+        // Like a MOSFET, the model slot carries the model name, not a
+        // value token (see `primitive_instance_for_symbol`).
+        assert_eq!(device.model(), "diode");
+    }
+
+    #[gpui_kit::test]
+    fn palette_places_a_diode(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("canvas-grid", cx);
+            assert!(window.try_find("schematic-instance-D1").is_none());
+            assert!(window.find("palette-d").visible());
+            window.click("palette-d", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.find("schematic-instance-D1").visible());
+            assert_eq!(window.find("schematic-instance-D1").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-instance-name").value(),
+                Some("name: D1")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        // One placement revision (the fixture is stored at revision 1):
+        // the durable instance is a diode primitive on anode/cathode
+        // nets carrying the palette's model name.
+        let stored = stored(root.path(), 2);
+        let placed = &stored.instances()["D1"];
+        assert_eq!(placed.master(), &Master::Primitive(DeviceKind::Diode));
+        assert_eq!(placed.terminals(), ["D1_a", "D1_k"]);
+        assert_eq!(placed.model_or_value(), "diode");
+    }
+
     #[gpui_kit::test]
     fn palette_places_a_current_source(cx: &mut TestAppContext) {
         let (root, window) = editable_window(cx);
@@ -98600,6 +98709,17 @@ END LIBRARY
     }
 
     #[test]
+    fn diode_terminal_pin_names_are_anode_cathode_and_passive() {
+        // `a`/`k` mirror the diode device terminals; both stay Passive
+        // under ERC (the wildcard arm of `erc_pin_direction`).
+        let diode = Master::Primitive(DeviceKind::Diode);
+        assert_eq!(terminal_pin_name(&diode, 0), "a");
+        assert_eq!(terminal_pin_name(&diode, 1), "k");
+        assert_eq!(erc_pin_direction(&diode, 0), ErcPinDirection::Passive);
+        assert_eq!(erc_pin_direction(&diode, 1), ErcPinDirection::Passive);
+    }
+
+    #[test]
     fn erc_port_directions_reach_the_erc_netlist() {
         // Every stored symbol direction maps one-to-one.
         assert_eq!(
@@ -98777,7 +98897,9 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn zoom_buttons_and_arrow_pan_update_the_canvas_state(cx: &mut TestAppContext) {
-        let (_root, window) = editable_window(cx);
+        // The wider window: see `open_wide_workbench` (assertions
+        // unchanged).
+        let (_root, window) = editable_wide_window(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);

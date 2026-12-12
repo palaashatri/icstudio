@@ -451,6 +451,8 @@ pub enum SymbolKind {
     CurrentSource,
     /// Four-terminal MOSFET.
     Mosfet,
+    /// Two-terminal diode.
+    Diode,
     /// Subcircuit block.
     Subcircuit,
 }
@@ -465,6 +467,7 @@ impl SymbolKind {
             "primitive:voltage_source" => SymbolKind::VoltageSource,
             "primitive:current_source" => SymbolKind::CurrentSource,
             "primitive:mosfet" => SymbolKind::Mosfet,
+            "primitive:diode" => SymbolKind::Diode,
             _ => SymbolKind::Subcircuit,
         }
     }
@@ -477,6 +480,7 @@ impl SymbolKind {
             SymbolKind::VoltageSource => "voltage source",
             SymbolKind::CurrentSource => "current source",
             SymbolKind::Mosfet => "MOSFET",
+            SymbolKind::Diode => "diode",
             SymbolKind::Subcircuit => "subcircuit",
         }
     }
@@ -668,6 +672,40 @@ pub fn symbol_shapes(kind: SymbolKind, rect: Rect) -> Vec<SymbolShape> {
             line(
                 point(center_x - 6.0, center_y + 8.0),
                 point(center_x + 30.0, center_y + 8.0),
+            ),
+        ],
+        // Textbook diode symbol (public knowledge): an anode triangle
+        // pointing at a cathode bar, pin 0 (`a`) on the left and pin 1
+        // (`k`) on the right. The triangle's two slanted sides are
+        // diagonal `Line` strokes, which both painters render as true
+        // diagonals (the canvas via its diagonal-segment branch, the
+        // draw list as a two-point polyline).
+        SymbolKind::Diode => vec![
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 12.0, center_y),
+            ),
+            // Triangle base and slanted sides (apex at the bar).
+            line(
+                point(center_x - 12.0, center_y - 10.0),
+                point(center_x - 12.0, center_y + 10.0),
+            ),
+            line(
+                point(center_x - 12.0, center_y - 10.0),
+                point(center_x + 8.0, center_y),
+            ),
+            line(
+                point(center_x - 12.0, center_y + 10.0),
+                point(center_x + 8.0, center_y),
+            ),
+            // Cathode bar at the apex, then the cathode lead.
+            line(
+                point(center_x + 8.0, center_y - 10.0),
+                point(center_x + 8.0, center_y + 10.0),
+            ),
+            line(
+                point(center_x + 8.0, center_y),
+                point(center_x + lead, center_y),
             ),
         ],
         SymbolKind::Subcircuit => vec![
@@ -4693,6 +4731,82 @@ mod tests {
             }
             seen.push(shapes);
         }
+    }
+
+    #[test]
+    fn diode_symbol_is_a_triangle_and_bar() {
+        assert_eq!(SymbolKind::of("primitive:diode"), SymbolKind::Diode);
+        assert_eq!(SymbolKind::Diode.label(), "diode");
+
+        let rect = Rect::new(0.0, 0.0, INSTANCE_WIDTH, INSTANCE_HEIGHT);
+        let center_x = rect.x + rect.width / 2.0;
+        let center_y = rect.y + rect.height * 0.66;
+        let lead = rect.width / 2.0 - 12.0;
+        let shapes = symbol_shapes(SymbolKind::Diode, rect);
+        // Anode lead into the triangle base, two slanted sides to the
+        // apex, the cathode bar through the apex, and the cathode lead.
+        for expected in [
+            SymbolShape::Line {
+                from: Point::new(center_x - lead, center_y),
+                to: Point::new(center_x - 12.0, center_y),
+            },
+            SymbolShape::Line {
+                from: Point::new(center_x - 12.0, center_y - 10.0),
+                to: Point::new(center_x - 12.0, center_y + 10.0),
+            },
+            SymbolShape::Line {
+                from: Point::new(center_x - 12.0, center_y - 10.0),
+                to: Point::new(center_x + 8.0, center_y),
+            },
+            SymbolShape::Line {
+                from: Point::new(center_x - 12.0, center_y + 10.0),
+                to: Point::new(center_x + 8.0, center_y),
+            },
+            SymbolShape::Line {
+                from: Point::new(center_x + 8.0, center_y - 10.0),
+                to: Point::new(center_x + 8.0, center_y + 10.0),
+            },
+            SymbolShape::Line {
+                from: Point::new(center_x + 8.0, center_y),
+                to: Point::new(center_x + lead, center_y),
+            },
+        ] {
+            assert!(shapes.contains(&expected), "missing {expected:?}");
+        }
+        for kind in [
+            SymbolKind::Resistor,
+            SymbolKind::Capacitor,
+            SymbolKind::VoltageSource,
+            SymbolKind::CurrentSource,
+            SymbolKind::Mosfet,
+            SymbolKind::Subcircuit,
+        ] {
+            assert_ne!(shapes, symbol_shapes(kind, rect), "{kind:?}");
+        }
+
+        // A placed diode primitive classifies as the diode glyph with
+        // its two pins on the left/right box edges.
+        let diode = Instance::primitive(
+            "D1",
+            DeviceKind::Diode,
+            vec!["out".to_string(), "0".to_string()],
+            "diode",
+        )
+        .expect("D1");
+        let schematic = Schematic::new("diode")
+            .expect("schematic")
+            .with_instance(diode)
+            .expect("add D1");
+        let scene = SchematicScene::layout(&schematic);
+        let instance = scene.instance("D1").expect("D1");
+        assert_eq!(instance.symbol(), SymbolKind::Diode);
+        assert_eq!(
+            instance.symbol_shapes(),
+            symbol_shapes(SymbolKind::Diode, instance.rect())
+        );
+        assert_eq!(instance.pins().len(), 2);
+        assert_eq!(instance.pins()[0].side(), PinSide::Left);
+        assert_eq!(instance.pins()[1].side(), PinSide::Right);
     }
 
     #[test]
