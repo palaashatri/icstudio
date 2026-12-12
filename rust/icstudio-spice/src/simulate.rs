@@ -923,6 +923,61 @@ impl SimulationSummary {
     }
 }
 
+/// The PSS endpoint voltage of `node`: its trace value at the end of the
+/// period (`tau = T`; by periodicity this equals the value at `tau = 0`).
+///
+/// This is the measure value under a periodic-steady-state run: a PSS
+/// summary carries the converged waveform as its sweep summary (the
+/// `TransientSolution` conversion in the PSS arms of `run_bound`), one
+/// [`SignalSummary`] per non-ground node, and the endpoint is that
+/// signal's last sample -- [`SignalSummary::last`], which the bounded
+/// preview also ends on. Both driven (`pss`) and autonomous (`pss-auto`)
+/// runs carry a PSS block, so both report an endpoint here; operating
+/// point summaries are unaffected (they have no sweep and never reach
+/// this helper's success path).
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no PSS sweep traces (a non-PSS run: no PSS
+///   block, or no sweep at all, as for an operating-point summary);
+/// - `node` is absent from the sweep traces (including a node dropped
+///   by the [`MAX_SUMMARY_SIGNALS`] cap);
+/// - the node's trace is empty;
+/// - the endpoint value itself is non-finite.
+pub fn pss_endpoint_node_voltage(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    if summary.pss.is_none() || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no PSS sweep traces for analysis '{}'; \
+             pss endpoint node voltage requires a PSS run summary",
+            summary.analysis
+        )));
+    }
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == node)
+        .ok_or_else(|| {
+            SimulationError::runtime(format!("unknown node '{node}' in PSS sweep traces"))
+        })?;
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "PSS sweep trace for node '{node}' is empty"
+        )));
+    }
+    let endpoint = signal.last;
+    if !endpoint.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "PSS endpoint voltage for node '{node}' is a non-finite value {endpoint}"
+        )));
+    }
+    Ok(endpoint)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -2986,5 +3041,168 @@ mod tests {
         .unwrap();
         assert_eq!(packaged.run_id(), legacy.run_id());
         assert_eq!(packaged.to_json(), legacy.to_json());
+    }
+
+    /// A summary skeleton for the PSS-endpoint tests: only `analysis`,
+    /// `pss`, and `sweep` vary; everything else is inert.
+    fn endpoint_test_summary(
+        analysis: &str,
+        pss: Option<PssSummary>,
+        sweep: Option<SweepSummary>,
+    ) -> SimulationSummary {
+        SimulationSummary {
+            analysis: analysis.to_string(),
+            run_id: "endpoint-test".to_string(),
+            persisted_run: None,
+            accuracy: AccuracyMode::Moderate,
+            solver: SolverKind::Dense,
+            adaptive: None,
+            pss,
+            iterations: 0,
+            converged: true,
+            warning: None,
+            node_voltages: Vec::new(),
+            dc: None,
+            sweep,
+            noise: None,
+        }
+    }
+
+    fn endpoint_pss_block() -> PssSummary {
+        PssSummary {
+            period: 1e-3,
+            shooting_iterations: 1,
+            period_evaluations: 2,
+            residual_ratio: 0.5,
+        }
+    }
+
+    #[test]
+    fn pss_endpoint_is_the_last_trace_point() {
+        // The analytic RC-sine PSS fixture of `tests/pss.rs` at
+        // `omega * tau = 1`: the exact steady state of `out` is
+        // `sin(omega * t - pi/4) / sqrt(2)`, so at `t = T` (one period,
+        // `omega * T = 2*pi`) it is `sin(7*pi/4) / sqrt(2) = -1/2`, and
+        // the input node ends at `sin(2*pi) = 0`. The traces go through
+        // `transient_summary`, exactly the `TransientSolution`
+        // conversion the PSS arm of `run_bound` feeds the summary.
+        let period = 1e-3;
+        let steps = 200usize;
+        let times: Vec<f64> = (0..=steps)
+            .map(|index| period * index as f64 / steps as f64)
+            .collect();
+        let out: Vec<f64> = times
+            .iter()
+            .map(|tau| {
+                (2.0 * std::f64::consts::PI * tau / period - std::f64::consts::PI / 4.0).sin()
+                    / std::f64::consts::SQRT_2
+            })
+            .collect();
+        let input: Vec<f64> = times
+            .iter()
+            .map(|tau| (2.0 * std::f64::consts::PI * tau / period).sin())
+            .collect();
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), out.clone());
+        traces.insert("in".to_string(), input);
+        let sweep = transient_summary(&TransientSolution { times, traces });
+        let summary = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep.clone()));
+
+        let endpoint = pss_endpoint_node_voltage(&summary, "out").unwrap();
+        assert_eq!(endpoint, *out.last().unwrap());
+        assert!(
+            (endpoint + 0.5).abs() <= 1e-12,
+            "analytic endpoint {endpoint}"
+        );
+        // The bounded preview ends on the same endpoint.
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out")
+            .unwrap();
+        assert_eq!(endpoint, signal.last);
+        assert_eq!(endpoint, signal.preview.last().unwrap().1);
+        let input_endpoint = pss_endpoint_node_voltage(&summary, "in").unwrap();
+        assert!(
+            input_endpoint.abs() <= 1e-12,
+            "input endpoint {input_endpoint}"
+        );
+    }
+
+    #[test]
+    fn pss_endpoint_names_missing_sweep_missing_node_empty_and_non_finite() {
+        // An operating-point summary has node voltages but no sweep and
+        // no PSS block: the named no-PSS-sweep error, never a fallback
+        // to the OP voltage.
+        let op = endpoint_test_summary("op", None, None);
+        let error = pss_endpoint_node_voltage(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "summary has no PSS sweep traces for analysis 'op'; \
+             pss endpoint node voltage requires a PSS run summary"
+        );
+
+        // A sweep without a PSS block (a transient-shaped summary) is
+        // not a PSS run either.
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let tran = endpoint_test_summary(
+            "tran",
+            None,
+            Some(transient_summary(&TransientSolution { times, traces })),
+        );
+        let error = pss_endpoint_node_voltage(&tran, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "summary has no PSS sweep traces for analysis 'tran'; \
+             pss endpoint node voltage requires a PSS run summary"
+        );
+
+        // Missing node in an otherwise valid PSS sweep.
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let pss = endpoint_test_summary(
+            "pss",
+            Some(endpoint_pss_block()),
+            Some(transient_summary(&TransientSolution { times, traces })),
+        );
+        let error = pss_endpoint_node_voltage(&pss, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), "unknown node 'nope' in PSS sweep traces");
+
+        // Empty trace for the named node.
+        let empty_signal = signal_summary("out", "V", &[], &[]);
+        assert_eq!(empty_signal.samples, 0);
+        let sweep = SweepSummary {
+            points: 0,
+            sampled: 0,
+            start: 0.0,
+            stop: 0.0,
+            truncated: false,
+            signals: vec![empty_signal],
+        };
+        let empty = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep));
+        let error = pss_endpoint_node_voltage(&empty, "out").unwrap_err();
+        assert_eq!(error.message(), "PSS sweep trace for node 'out' is empty");
+
+        // A non-finite endpoint (a failed node) is a named error, never
+        // a silently returned NaN.
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, f64::NAN]);
+        let failed = endpoint_test_summary(
+            "pss",
+            Some(endpoint_pss_block()),
+            Some(transient_summary(&TransientSolution { times, traces })),
+        );
+        let error = pss_endpoint_node_voltage(&failed, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "PSS endpoint voltage for node 'out' is a non-finite value NaN"
+        );
     }
 }

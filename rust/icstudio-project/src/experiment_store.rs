@@ -5,21 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
-//!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?, persist?}`
+//!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
+//!   pssPeriod?, pssTimeStep?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
-//!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?, persist?}`
+//!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
+//!   pssPeriod?, pssTimeStep?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -122,10 +124,35 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then `persist`. The store checks only the
-//! non-empty-string shape and the pairing: whether the name is a
+//! device-package pair, then the PSS pair, then `persist`. The store
+//! checks only the non-empty-string shape and the pairing: whether the
+//! name is a
 //! known scaffold or a registered pack is the surfaces' business at
 //! synthesis/handler time, exactly as `simulate` resolves it there.
+//!
+//! A spec of any kind may also carry the paired optional keys
+//! `pssPeriod` and `pssTimeStep`: a periodic-steady-state (PSS) period
+//! and integration step in seconds, threaded into every measure
+//! evaluation by the surfaces as a driven shooting PSS run whose
+//! measure value is the measure node's trace value at the end of the
+//! period. The two keys must be given together: exactly one present
+//! is refused at save (and at read) with `'pssPeriod' requires
+//! 'pssTimeStep'; pssPeriod and pssTimeStep must be given together`
+//! (or the mirrored wording naming `pssTimeStep` first); that presence
+//! pairing is checked before either value, mirroring the supply
+//! pairing. When both are present, each must be a finite number
+//! (otherwise `'pssPeriod' must be a finite number` /
+//! `'pssTimeStep' must be a finite number`, the wording of
+//! [`experiment_number_value`] -- a present `null`, boolean, or string
+//! is wrong-typed, and a number text such as `1e999` is non-finite)
+//! and positive (otherwise `'pssPeriod' must be positive, found
+//! '<text>'`, naming the stored number text). Both absent stays valid
+//! everywhere (byte-identical legacy specs). The check applies on
+//! every kind (corners, montecarlo, optimize, sensitivity, and
+//! yield), at the same point in each branch's ordering after the
+//! device-package pair and before `persist`: temperature, then
+//! `modelPackage`, then supply, then device-package pair, then the
+//! PSS pair, then `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -148,9 +175,10 @@
 //! optional finite `temperatureCelsius` above absolute zero on every
 //! kind, and an optional string `modelPackage` naming a known model
 //! package on every kind, a paired optional
-//! `supplySource`/`supplyVolts` on every kind, and an optional
+//! `supplySource`/`supplyVolts` on every kind, an optional
 //! non-empty `devicePackage` with an optional non-empty
-//! `pdkRegistry` requiring it on every kind). Full
+//! `pdkRegistry` requiring it on every kind, and a paired optional
+//! positive finite `pssPeriod`/`pssTimeStep` on every kind). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -166,8 +194,10 @@
 //! and ignored at run time, except the validated `persist`,
 //! `temperatureCelsius`, and `modelPackage` handling above (all on
 //! every kind), the validated paired `supplySource`/`supplyVolts`
-//! handling (also on every kind), and the validated
-//! `devicePackage`/`pdkRegistry` selection (also on every kind).
+//! handling (also on every kind), the validated
+//! `devicePackage`/`pdkRegistry` selection (also on every kind), and
+//! the validated paired `pssPeriod`/`pssTimeStep` handling (also on
+//! every kind).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1269,6 +1299,50 @@ fn experiment_validate_optional_device_package_pair(spec: &JsonValue) -> Result<
     }
 }
 
+/// Paired optional `pssPeriod`/`pssTimeStep` on every kind: both
+/// absent is valid (the legacy non-PSS measure, byte-identical specs);
+/// exactly one present is refused by name before either value is
+/// examined -- `'pssPeriod' requires 'pssTimeStep'; pssPeriod and
+/// pssTimeStep must be given together`, or the mirrored wording --
+/// mirroring [`experiment_validate_optional_supply_pair`]'s pairing.
+/// When both are present, each must be a finite number
+/// ([`experiment_number_value`]'s `'<key>' must be a finite number`;
+/// a present `null`, boolean, or string is wrong-typed, as is a
+/// non-finite number text such as `1e999`) and positive
+/// (`'<key>' must be positive, found '<text>'`, naming the stored
+/// number text). A present `null` counts as present for the pairing
+/// and is then wrong-typed. Every kind branch calls this after the
+/// device-package pair and before `persist`: temperature, then
+/// `modelPackage`, then supply, then device-package pair, then the
+/// PSS pair, then `persist`.
+fn experiment_validate_optional_pss_pair(spec: &JsonValue) -> Result<(), String> {
+    match (spec.get("pssPeriod"), spec.get("pssTimeStep")) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(
+            "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(period), Some(time_step)) => {
+            for (value, label) in [(period, "pssPeriod"), (time_step, "pssTimeStep")] {
+                let text = experiment_number_value(value, label)?;
+                // `experiment_number_value` already proved the text is a
+                // finite number; the positivity bound is this pair's own.
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(format!("'{label}' must be positive, found '{text}'"));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1407,6 +1481,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
+            experiment_validate_optional_pss_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1420,6 +1495,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
+            experiment_validate_optional_pss_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1474,6 +1550,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
+            experiment_validate_optional_pss_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1491,6 +1568,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
             experiment_validate_optional_device_package_pair(spec)?;
+            experiment_validate_optional_pss_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -3227,6 +3305,317 @@ mod tests {
                     "empty",
                     r#","devicePackage":"""#,
                     "'devicePackage' must be a non-empty string",
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pss_period_and_time_step_are_validated_on_every_kind() {
+        // One valid-per-kind spec template per kind, with the PSS pair
+        // as a replaceable `__EXTRA__` segment (its leading comma
+        // included, so the absent form is the bare template).
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+
+        // Absent and the valid pair round-trip save/open on every kind
+        // with their exact number texts preserved in the stored file.
+        let root = temporary("pss-pair-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [
+                ("absent", ""),
+                ("pair", r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6"#),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                if suffix == "pair" {
+                    let text =
+                        std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap())
+                            .unwrap();
+                    assert!(text.contains("\"pssPeriod\":1.25e-3"), "{kind}: {text}");
+                    assert!(text.contains("\"pssTimeStep\":2.5e-6"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Exactly one of the pair present (a present `null` counts as
+        // present) is the named pairing refusal on every kind, at
+        // validation and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":1.25e-3"#,
+                    "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                     given together",
+                ),
+                (
+                    r#","pssPeriod":null"#,
+                    "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                     given together",
+                ),
+                (
+                    r#","pssTimeStep":2.5e-6"#,
+                    "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                     given together",
+                ),
+                (
+                    r#","pssTimeStep":null"#,
+                    "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                     given together",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pss-pair-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Zero and negative values are the named positive refusals on
+        // every kind, at validation and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":0,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be positive, found '0'",
+                ),
+                (
+                    r#","pssPeriod":-0,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be positive, found '-0'",
+                ),
+                (
+                    r#","pssPeriod":-1.25e-3,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be positive, found '-1.25e-3'",
+                ),
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":0"#,
+                    "'pssTimeStep' must be positive, found '0'",
+                ),
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":-2.5e-6"#,
+                    "'pssTimeStep' must be positive, found '-2.5e-6'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pss-pair-nonpositive");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Wrong-typed and non-finite values are the named finite-number
+        // refusals on every kind, at validation and at save_new,
+        // storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":"1.25e-3","pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":null,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":true,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":1e999,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":"2.5e-6""#,
+                    "'pssTimeStep' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":null"#,
+                    "'pssTimeStep' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":false"#,
+                    "'pssTimeStep' must be a finite number",
+                ),
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":1e999"#,
+                    "'pssTimeStep' must be a finite number",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pss-pair-wrong-type");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering: the PSS pair sits after the device-package pair
+        // and before persist -- an unpaired supply and an unpaired
+        // registry still win over an unpaired PSS period, and a bad
+        // PSS pair wins over a wrong-typed persist.
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","pssPeriod":1.25e-3}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pdkRegistry":"pdk-registry","pssPeriod":1.25e-3}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'pdkRegistry' requires 'devicePackage'"
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0,"pssTimeStep":2.5e-6,"persist":"yes"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'pssPeriod' must be positive, found '0'"
+        );
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind, named as a corrupt setup; absent and valid
+        // hand-written specs (exact text preserved) open.
+        let root = temporary("pss-pair-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-{kind}"), "".to_string()),
+                (
+                    format!("good-{kind}"),
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6"#.to_string(),
+                ),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "only-period",
+                    r#","pssPeriod":1.25e-3"#,
+                    "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                     given together",
+                ),
+                (
+                    "only-timestep",
+                    r#","pssTimeStep":2.5e-6"#,
+                    "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                     given together",
+                ),
+                (
+                    "zero-period",
+                    r#","pssPeriod":0,"pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be positive, found '0'",
+                ),
+                (
+                    "negative-timestep",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":-2.5e-6"#,
+                    "'pssTimeStep' must be positive, found '-2.5e-6'",
+                ),
+                (
+                    "bad-period-string",
+                    r#","pssPeriod":"1.25e-3","pssTimeStep":2.5e-6"#,
+                    "'pssPeriod' must be a finite number",
+                ),
+                (
+                    "bad-timestep-finite",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":1e999"#,
+                    "'pssTimeStep' must be a finite number",
                 ),
             ] {
                 let name = format!("{case}-{kind}");
