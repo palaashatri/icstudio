@@ -7950,6 +7950,105 @@ fn load_primitive_parameter_device(
     None
 }
 
+/// Builds and pre-checks the primitive instance placed for a stored
+/// `symbol` whose name resolved to `device` in the session
+/// structural package (S8 Phase 6 GUI placement; the caller is
+/// `Workbench::place_symbol`).
+///
+/// Construction rules:
+///
+/// * terminals are named `{instance_name}_{terminal}` in *device*
+///   order (the SPICE terminal order of `device.terminals`), not
+///   symbol order -- a symbol whose pins are not already in device
+///   order fails the pre-check below instead of being reordered;
+/// * the schematic kind is
+///   [`schematic_kind_for_primitive_device`]`(device.kind)` (both
+///   MOSFET polarities map to `Mosfet`);
+/// * for MOSFET devices `model_or_value` is the device name (the
+///   model [`Symbol::bind_primitive`] checks) and `parameters` is a
+///   clone of the device defaults, so the defaults ride the
+///   instance itself: production Simulate never binds the package
+///   at run time, so defaults held only by the package would not
+///   reach the emitted netlist;
+/// * for resistor/capacitor devices `model_or_value` is the
+///   device's `value` default and `parameters` is empty (the
+///   value-token semantics of `bind_primitive`: their model or
+///   value is a value such as `1k`, never a device name). A
+///   resistor/capacitor with no `value` default is a named refusal
+///   here, before anything is built -- there is no value token to
+///   place.
+///
+/// The candidate is pre-checked with [`Symbol::bind_primitive`];
+/// any failure (pin order/kind/count/name mismatches) is returned
+/// as the error text verbatim. Callers place nothing on `Err` -- in
+/// particular they do not fall back to subcircuit placement
+/// silently.
+///
+/// A diode device has no schematic primitive kind, so no candidate
+/// can be built for it. `bind_primitive` checks the diode mapping
+/// before kind compatibility, so binding a two-terminal probe
+/// surfaces its refusal verbatim instead of duplicating its
+/// wording here (the `Ok` arm is unreachable for a diode; a
+/// malformed diode whose terminal count is not two fails probe
+/// construction instead -- still a named refusal, nothing placed).
+#[inline(never)]
+fn primitive_instance_for_symbol(
+    symbol: &Symbol,
+    instance_name: &str,
+    device: &PrimitiveDevice,
+) -> Result<Instance, String> {
+    let terminals: Vec<String> = device
+        .terminals
+        .iter()
+        .map(|terminal| format!("{instance_name}_{}", terminal.name))
+        .collect();
+    let Some(kind) = schematic_kind_for_primitive_device(device.kind) else {
+        let probe = Instance::from_parts(
+            instance_name,
+            Master::Primitive(DeviceKind::Resistor),
+            terminals,
+            device.name.clone(),
+            BTreeMap::new(),
+        )
+        .map_err(|error| error.to_string())?;
+        return Err(match symbol.bind_primitive(&probe, device) {
+            Err(error) => error.to_string(),
+            Ok(_) => format!(
+                "device '{}' of kind 'diode' has no schematic primitive kind for \
+                 instance '{instance_name}' of symbol '{}'",
+                device.name,
+                symbol.name()
+            ),
+        });
+    };
+    let (model_or_value, parameters) = if device.kind.is_mosfet() {
+        (device.name.clone(), device.parameters.clone())
+    } else {
+        let value = device.parameters.get("value").cloned().ok_or_else(|| {
+            format!(
+                "device '{}' of kind '{}' has no 'value' default parameter for \
+                 instance '{instance_name}' of symbol '{}'",
+                device.name,
+                device.kind.canonical_name(),
+                symbol.name()
+            )
+        })?;
+        (value, BTreeMap::new())
+    };
+    let instance = Instance::from_parts(
+        instance_name,
+        Master::Primitive(kind),
+        terminals,
+        model_or_value,
+        parameters,
+    )
+    .map_err(|error| error.to_string())?;
+    symbol
+        .bind_primitive(&instance, device)
+        .map_err(|error| error.to_string())?;
+    Ok(instance)
+}
+
 /// Resolves a value that is exactly a declared schematic parameter
 /// name, recursively -- the netlister's `resolve_parameter` semantics
 /// made iterative over the (single-name) reference chain: a value
@@ -10599,8 +10698,36 @@ impl Workbench {
         }
     }
 
-    /// Places a subcircuit instance for a stored symbol: the symbol's pins
-    /// become the instance's terminal nets (the symbol palette).
+    /// Places an instance for a stored symbol (the symbol
+    /// palette).
+    ///
+    /// When the symbol's name resolves to a primitive device in
+    /// the session structural package (see
+    /// [`Workbench::session_device_for_symbol`]), the placed
+    /// instance is that primitive device: built and pre-checked
+    /// by [`primitive_instance_for_symbol`] (device-order
+    /// terminals, MOSFET model with device-default parameters
+    /// riding the instance, or resistor/capacitor `value` token,
+    /// and the [`Symbol::bind_primitive`] verdict), then committed
+    /// through the same single-revision patch path as every
+    /// placement. A pre-check failure -- pin order/kind/count/
+    /// name mismatches, a diode device (no schematic diode kind),
+    /// or a resistor/capacitor with no `value` default -- records
+    /// the named error in the error slot and places nothing.
+    /// There is deliberately no silent fallback to subcircuit
+    /// placement in that case: the user removes/renames the
+    /// symbol or fixes the device instead of receiving a silently
+    /// different instance.
+    ///
+    /// When no device resolves (a hand-authored symbol), the
+    /// placement is the legacy subcircuit instance, unchanged:
+    /// the symbol's pins, in symbol order, become the instance's
+    /// terminal nets under the symbol's name as master.
+    ///
+    /// Bounds of this slice: place actions are canvas edits and
+    /// are not console-logged (outside the console hook's scope),
+    /// and primitive instances render their existing hardcoded
+    /// glyphs -- stored-symbol scene rendering is deferred.
     fn place_symbol(&mut self, symbol_name: &str) {
         let Some(root) = self.project_root.clone() else {
             self.last_error = Some("no project root is open".to_string());
@@ -10614,16 +10741,27 @@ impl Workbench {
             }
         };
         let name = self.next_instance_name("X");
-        let terminals: Vec<String> = symbol
-            .pins()
-            .iter()
-            .map(|pin| format!("{name}_{}", pin.name()))
-            .collect();
-        let instance = match Instance::subcircuit(&name, symbol_name, terminals) {
-            Ok(instance) => instance,
-            Err(error) => {
-                self.last_error = Some(error.to_string());
-                return;
+        let instance = match self.session_device_for_symbol(symbol.name()) {
+            Some(device) => match primitive_instance_for_symbol(&symbol, &name, &device) {
+                Ok(instance) => instance,
+                Err(message) => {
+                    self.last_error = Some(message);
+                    return;
+                }
+            },
+            None => {
+                let terminals: Vec<String> = symbol
+                    .pins()
+                    .iter()
+                    .map(|pin| format!("{name}_{}", pin.name()))
+                    .collect();
+                match Instance::subcircuit(&name, symbol_name, terminals) {
+                    Ok(instance) => instance,
+                    Err(error) => {
+                        self.last_error = Some(error.to_string());
+                        return;
+                    }
+                }
             }
         };
         if self.add_instance(instance).is_ok() {
@@ -15113,6 +15251,29 @@ impl Workbench {
         let controls = self.schematic.as_ref()?.simulation_controls;
         let package = session_structural_device_package(controls, schematic.name())?;
         load_primitive_parameter_device(target, schematic.parameters(), &package)
+    }
+
+    /// The primitive device named `symbol_name` in the open
+    /// session's structural package (see
+    /// [`session_structural_device_package`]), resolved fresh on
+    /// every call, or `None` when no schematic/package is in the
+    /// session or no device carries that exact name.
+    ///
+    /// This is the S8 Phase 6 placement resolution: a stored
+    /// symbol whose name resolves here places as that primitive
+    /// device (see [`primitive_instance_for_symbol`]); `None`
+    /// keeps the legacy subcircuit placement. There is
+    /// deliberately no kind-compatibility pre-filter here -- the
+    /// lookup is by exact name only, and kind/pin agreement is
+    /// `Symbol::bind_primitive`'s verdict at candidate pre-check
+    /// time (a diode device likewise surfaces there, as a named
+    /// refusal, rather than being filtered into legacy placement).
+    #[inline(never)]
+    fn session_device_for_symbol(&self, symbol_name: &str) -> Option<PrimitiveDevice> {
+        let schematic = self.schematic_in_session()?;
+        let controls = self.schematic.as_ref()?.simulation_controls;
+        let package = session_structural_device_package(controls, schematic.name())?;
+        package.device(symbol_name).cloned()
     }
 
     /// The primitive apply gate for an already-built `resulting`
@@ -36327,7 +36488,9 @@ fn bus_glyph_element(
 }
 
 /// In-canvas symbol palette: one entry per stored symbol. Placing an entry
-/// creates a subcircuit instance whose terminals are the symbol's pins.
+/// creates a primitive instance when the symbol's name resolves to a
+/// device in the session structural package, else a subcircuit instance
+/// whose terminals are the symbol's pins (see `Workbench::place_symbol`).
 fn symbol_palette(
     schematic: &SchematicCanvas,
     symbols: &[String],
@@ -47172,10 +47335,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use icstudio_pdk::{PrimitiveDeviceKind, PrimitiveTerminal, TerminalDirection};
     use icstudio_schematic::{
         DeviceKind, Instance, ParameterDef, ParameterType, PatchOp, PinDirection, PinShape,
         Schematic, SchematicPatch, SchematicStore, Symbol, SymbolPatch, SymbolPatchOp, SymbolPin,
-        SymbolShape, SymbolStore,
+        SymbolShape, SymbolStore, generate_device_symbol, netlist, symbol_from_pins,
     };
 
     static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -77456,6 +77620,296 @@ END LIBRARY
         let placed = &stored.instances()["X1"];
         assert_eq!(placed.master(), &Master::Subcircuit("inv_sym".to_string()));
         assert_eq!(placed.terminals(), ["X1_A", "X1_Y"]);
+    }
+
+    /// The generated device symbol for a scaffold device (S8
+    /// Phase 6 placement fixtures: the symbol a
+    /// `pdk.symbols import` / generated import would store).
+    fn device_symbol_fixture(device_name: &str) -> Symbol {
+        let device = DevicePackage::sky130_style()
+            .device(device_name)
+            .unwrap_or_else(|| panic!("scaffold device {device_name}"))
+            .clone();
+        generate_device_symbol(&device).expect("device symbol")
+    }
+
+    /// The amp fixture at revision 1 plus one stored device
+    /// symbol at revision 1.
+    fn root_with_device_symbol(device_name: &str) -> TempRoot {
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save schematic");
+        let saved = SymbolStore::save(root.path(), 0, &device_symbol_fixture(device_name))
+            .expect("save device symbol");
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    #[gpui_kit::test]
+    fn symbol_palette_places_nmos_symbol_as_primitive_mosfet_with_device_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        // The taller window: see `open_tall_workbench` (placement
+        // assertions unchanged).
+        let root = root_with_device_symbol("nmos");
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("symbol-palette-nmos").visible());
+            window.click("symbol-palette-nmos", cx);
+            if let Some(error) = window.try_find("inspector-error") {
+                panic!("place failed: {:?}", error.value());
+            }
+            assert!(window.find("schematic-instance-X1").visible());
+        })
+        .unwrap();
+
+        // One placement revision (the fixture is stored at
+        // revision 1): a primitive Mosfet, not a subcircuit, with
+        // device-order terminals and the scaffold w/l defaults
+        // riding the instance.
+        let stored = stored(root.path(), 2);
+        let placed = &stored.instances()["X1"];
+        assert_eq!(placed.master(), &Master::Primitive(DeviceKind::Mosfet));
+        assert_eq!(placed.model_or_value(), "nmos");
+        assert_eq!(placed.terminals(), ["X1_d", "X1_g", "X1_s", "X1_b"]);
+        assert_eq!(placed.parameters().get("w").map(String::as_str), Some("1u"));
+        assert_eq!(
+            placed.parameters().get("l").map(String::as_str),
+            Some("0.15u")
+        );
+
+        // The placed instance binds to the stored device symbol
+        // against the scaffold device...
+        let symbol = SymbolStore::open(root.path(), "nmos").expect("reopen nmos symbol");
+        let device = DevicePackage::sky130_style()
+            .device("nmos")
+            .expect("nmos device")
+            .clone();
+        stored
+            .bind_primitive_symbol(&symbol, "X1", &device)
+            .expect("placed nmos binds");
+
+        // ...and its defaults ride the instance into the emitted
+        // netlist (production simulate binds no package, so w/l
+        // held only by the package would never be emitted).
+        let netlist = netlist(&stored, &BTreeMap::new()).expect("netlist placed schematic");
+        let top = netlist.circuits().get("amp").expect("top circuit");
+        let emitted = top
+            .instances()
+            .values()
+            .find(|instance| {
+                instance.parameters.get("w").map(String::as_str) == Some("1u")
+                    && instance.parameters.get("l").map(String::as_str) == Some("0.15u")
+            })
+            .expect("placed mosfet emits w/l defaults");
+        assert_eq!(emitted.model_or_value, "nmos");
+    }
+
+    #[gpui_kit::test]
+    fn symbol_palette_places_pmos_symbol_as_pmos_model_primitive(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The taller window: see `open_tall_workbench`.
+        let root = root_with_device_symbol("pmos");
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("symbol-palette-pmos").visible());
+            window.click("symbol-palette-pmos", cx);
+            if let Some(error) = window.try_find("inspector-error") {
+                panic!("place failed: {:?}", error.value());
+            }
+            assert!(window.find("schematic-instance-X1").visible());
+        })
+        .unwrap();
+
+        // A pmos-model Mosfet primitive, distinct from the nmos
+        // placement above: same schematic kind, different model.
+        let stored = stored(root.path(), 2);
+        let placed = &stored.instances()["X1"];
+        assert_eq!(placed.master(), &Master::Primitive(DeviceKind::Mosfet));
+        assert_eq!(placed.model_or_value(), "pmos");
+        assert_ne!(placed.model_or_value(), "nmos");
+        assert_eq!(placed.terminals(), ["X1_d", "X1_g", "X1_s", "X1_b"]);
+        assert_eq!(placed.parameters().get("w").map(String::as_str), Some("1u"));
+        assert_eq!(
+            placed.parameters().get("l").map(String::as_str),
+            Some("0.15u")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn symbol_palette_places_res_symbol_as_primitive_resistor_with_value_default(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        // The taller window: see `open_tall_workbench`.
+        let root = root_with_device_symbol("res");
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("symbol-palette-res").visible());
+            window.click("symbol-palette-res", cx);
+            if let Some(error) = window.try_find("inspector-error") {
+                panic!("place failed: {:?}", error.value());
+            }
+            assert!(window.find("schematic-instance-X1").visible());
+        })
+        .unwrap();
+
+        // The scaffold `res` device carries a `value` default
+        // (`1k`): the placed resistor's model or value is that
+        // value token and its parameters stay empty (the value
+        // lives in the model-or-value slot, per `bind_primitive`).
+        let stored = stored(root.path(), 2);
+        let placed = &stored.instances()["X1"];
+        assert_eq!(placed.master(), &Master::Primitive(DeviceKind::Resistor));
+        assert_eq!(placed.model_or_value(), "1k");
+        assert!(placed.parameters().is_empty());
+        assert_eq!(placed.terminals(), ["X1_p", "X1_n"]);
+
+        let symbol = SymbolStore::open(root.path(), "res").expect("reopen res symbol");
+        let device = DevicePackage::sky130_style()
+            .device("res")
+            .expect("res device")
+            .clone();
+        stored
+            .bind_primitive_symbol(&symbol, "X1", &device)
+            .expect("placed res binds");
+    }
+
+    #[gpui_kit::test]
+    fn symbol_palette_place_pin_order_mismatched_nmos_symbol_is_refused_and_places_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        // The taller window: see `open_tall_workbench`.
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save schematic");
+        // A hand-built `nmos` symbol with the first two pins
+        // swapped (g before d) against the scaffold device order
+        // (d, g, s, b): placement must refuse through
+        // `bind_primitive`, place nothing, and not silently fall
+        // back to a subcircuit instance.
+        let mismatched = symbol_from_pins(
+            "nmos",
+            &[
+                ("g", PinDirection::Input),
+                ("d", PinDirection::Bidirectional),
+                ("s", PinDirection::Bidirectional),
+                ("b", PinDirection::Passive),
+            ],
+        )
+        .expect("mismatched nmos symbol");
+        SymbolStore::save(root.path(), 0, &mismatched).expect("save mismatched symbol");
+
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("symbol-palette-nmos").visible());
+            window.click("symbol-palette-nmos", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("bind refusal error")
+                .to_string();
+            assert!(
+                error.contains(
+                    "pin 'g' at index 0 does not match device 'nmos' terminal 'd' at index 0"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("schematic-instance-X1").is_none());
+        })
+        .unwrap();
+
+        // Nothing was placed and no revision was spent.
+        let stored = stored(root.path(), 1);
+        assert_eq!(stored.instances().len(), 2);
+        assert!(!stored.instances().contains_key("X1"));
+    }
+
+    #[test]
+    fn symbol_placement_helper_refuses_diode_and_missing_value_devices() {
+        // Scaffold res/cap place through the helper as value-token
+        // primitives with empty parameters (the gpui res test
+        // above covers res end-to-end; cap shares the branch).
+        let package = DevicePackage::sky130_style();
+        for (name, kind, value) in [
+            ("res", DeviceKind::Resistor, "1k"),
+            ("cap", DeviceKind::Capacitor, "1p"),
+        ] {
+            let device = package.device(name).expect("scaffold device").clone();
+            let symbol = generate_device_symbol(&device).expect("device symbol");
+            let instance =
+                primitive_instance_for_symbol(&symbol, "X1", &device).expect("place helper");
+            assert_eq!(instance.master(), &Master::Primitive(kind), "{name}");
+            assert_eq!(instance.model_or_value(), value, "{name}");
+            assert!(instance.parameters().is_empty(), "{name}");
+            assert_eq!(instance.terminals(), ["X1_p", "X1_n"], "{name}");
+        }
+
+        // Diode refusal: no scaffold diode exists and the session
+        // package is the scaffold, so this path is exercised at
+        // the helper seam with a hand-built device (the
+        // untestable-via-scaffold bound for end-to-end placement).
+        let diode = PrimitiveDevice::new(
+            "mydiode",
+            PrimitiveDeviceKind::Diode,
+            vec![
+                PrimitiveTerminal::new("a", TerminalDirection::Passive).expect("a terminal"),
+                PrimitiveTerminal::new("k", TerminalDirection::Passive).expect("k terminal"),
+            ],
+            "mydiode",
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .expect("diode device");
+        let symbol = generate_device_symbol(&diode).expect("diode symbol");
+        let error = primitive_instance_for_symbol(&symbol, "X1", &diode).unwrap_err();
+        assert!(
+            error.contains("device 'mydiode' of kind 'diode' has no schematic primitive kind"),
+            "{error}"
+        );
+        assert!(
+            error.contains("instance 'X1' of symbol 'mydiode'"),
+            "{error}"
+        );
+
+        // Missing `value` default: likewise helper-seam only --
+        // the scaffold res/cap both carry `value`, so a
+        // missing-value refusal cannot be reached through the
+        // session package today.
+        let novalue = PrimitiveDevice::new(
+            "novalue",
+            PrimitiveDeviceKind::Resistor,
+            vec![
+                PrimitiveTerminal::new("p", TerminalDirection::Passive).expect("p terminal"),
+                PrimitiveTerminal::new("n", TerminalDirection::Passive).expect("n terminal"),
+            ],
+            "novalue",
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .expect("novalue device");
+        let symbol = generate_device_symbol(&novalue).expect("novalue symbol");
+        let error = primitive_instance_for_symbol(&symbol, "X1", &novalue).unwrap_err();
+        assert!(
+            error.contains("device 'novalue' of kind 'resistor' has no 'value' default parameter"),
+            "{error}"
+        );
     }
 
     #[gpui_kit::test]
