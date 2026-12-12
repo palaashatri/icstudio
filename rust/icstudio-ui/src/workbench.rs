@@ -54372,6 +54372,33 @@ mod tests {
             .expect("add R2")
     }
 
+    /// V1 drives `in`; D1 (model `diode`, the palette diode's model
+    /// token) drops a diode voltage onto `out`, loaded by R1 to ground.
+    fn diode_load_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("diode-load")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .expect("V1"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("D1", DeviceKind::Diode, nets(&["in", "out"]), "diode")
+                    .expect("D1"),
+            )
+            .expect("add D1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["out", "0"]), "1k")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+    }
+
     /// Like [`divider_fixture`], but the resistor values come from the
     /// schematic parameters `rval`/`r2val` (both `1k`): the CLI
     /// `simulate --param` fixture, so `rval=2k` moves `out` to 1/3 V.
@@ -54704,6 +54731,57 @@ mod tests {
             assert_eq!(
                 window.find("schematic-pin-annotation-V1-0").value(),
                 Some("in 1.000")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_action_runs_op_through_a_diode_instance(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-diode-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &diode_load_fixture()).expect("save diode load");
+        let workbench =
+            Workbench::open_schematic(root.path(), "diode-load").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("simulate-schematic", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            assert!(run.starts_with("run: diode-load-op-"), "{run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: op")
+            );
+            // The diode conducts with a forward drop: `out` sits strictly
+            // between the shorted (1.000 V) and open (0.000 V) readings.
+            let out = window
+                .find("inspector-net-out")
+                .value()
+                .expect("out net")
+                .to_string();
+            let volts: f64 = out
+                .strip_prefix("out = ")
+                .expect("out = <volts>")
+                .parse()
+                .expect("out volts parse");
+            assert!(
+                (0.2..0.5).contains(&volts),
+                "diode-loaded out {volts} V must show the forward drop"
             );
         })
         .unwrap();

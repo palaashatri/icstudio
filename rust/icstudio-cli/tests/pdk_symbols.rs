@@ -73,7 +73,7 @@ fn names(out: &str, key: &str) -> Vec<String> {
 
 /// The scaffold devices in pack (sorted) order: the `sky130_style`
 /// structural scaffold exported through `PdkPack::from_device_package`.
-const SCAFFOLD_DEVICES: [&str; 4] = ["cap", "nmos", "pmos", "res"];
+const SCAFFOLD_DEVICES: [&str; 5] = ["cap", "diode", "nmos", "pmos", "res"];
 
 /// Saves a hand-built registry pack named `custom_pack` under
 /// `registry/custom_pack`: the scaffold pack with the `res` device
@@ -184,7 +184,7 @@ fn registry_pack_imports_its_devices() {
     // pack, not the scaffold fallback.
     assert_eq!(
         names(&out, "imported"),
-        ["cap", "custom_res", "nmos", "pmos"].to_vec(),
+        ["cap", "custom_res", "diode", "nmos", "pmos"].to_vec(),
         "{out}"
     );
     assert!(names(&out, "skipped").is_empty(), "{out}");
@@ -277,7 +277,7 @@ fn hand_modified_symbol_conflict_aborts_and_writes_nothing_else() {
     // file is byte-identical and no other device symbol was written.
     assert_eq!(std::fs::read(symbol_file(&root, "cap")).unwrap(), before);
     assert_eq!(SymbolStore::list(&root).unwrap(), ["cap"]);
-    for name in ["nmos", "pmos", "res"] {
+    for name in ["diode", "nmos", "pmos", "res"] {
         assert!(!symbol_file(&root, name).exists(), "{name}");
     }
 

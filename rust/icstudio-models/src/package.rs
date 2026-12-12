@@ -216,14 +216,16 @@ impl DeviceModelPackage {
         Ok(())
     }
 
-    /// Clean-room demo Level-1 package with one n- and one p-channel card.
+    /// Clean-room demo Level-1 package with one n- and one p-channel card
+    /// plus the default diode card under the model name `diode`.
     ///
     /// This is a structural demonstration set, not a foundry-qualified PDK
     /// model: the card values are round numbers chosen for the reference
-    /// engine, and `qualified` is false. Both cards carry the documented
-    /// demo capacitances ([`MosfetModel::with_demo_capacitances`]), so a
-    /// transient simulation through this package has intrinsic gate/junction
-    /// delay even without an explicit load capacitor.
+    /// engine, and `qualified` is false. Both MOSFET cards carry the
+    /// documented demo capacitances
+    /// ([`MosfetModel::with_demo_capacitances`]), so a transient simulation
+    /// through this package has intrinsic gate/junction delay even without
+    /// an explicit load capacitor.
     pub fn open_demo_level1() -> Self {
         DeviceModelPackage {
             name: "open_demo_level1".to_string(),
@@ -237,6 +239,10 @@ impl DeviceModelPackage {
                     "pmos".to_string(),
                     DeviceModel::Level1(MosfetModel::pmos(0.4, 1.0e-3).with_demo_capacitances()),
                 ),
+                (
+                    "diode".to_string(),
+                    DeviceModel::Diode(DiodeModel::default()),
+                ),
             ]),
         }
     }
@@ -245,43 +251,50 @@ impl DeviceModelPackage {
     ///
     /// The [`Bsim4Subset`] describes an n-channel device only (see the
     /// `icstudio-models` crate docs), so this package declares a single
-    /// `nmos` model. A p-channel instance is rejected by name instead of being
-    /// silently evaluated with the wrong polarity. The card is a structural
+    /// `nmos` MOSFET model (plus the default diode card under `diode`). A
+    /// p-channel instance is rejected by name instead of being silently
+    /// evaluated with the wrong polarity. The card is a structural
     /// demonstration set, not a foundry-qualified model, and `qualified` is
     /// false.
     pub fn open_demo_bsim4() -> Self {
         DeviceModelPackage {
             name: "open_demo_bsim4".to_string(),
             qualified: false,
-            models: BTreeMap::from([(
-                "nmos".to_string(),
-                DeviceModel::Bsim4(Bsim4Subset {
-                    vth0: 0.45,
-                    k1: 0.5,
-                    eta0: 0.05,
-                    nfactor: 1.3,
-                    u0: 400.0,
-                    vsat: 1.0e5,
-                    lambda: 0.02,
-                    width: 2.0e-6,
-                    length: 1.0e-6,
-                    toxe: 2.0e-9,
-                    phi: 0.6,
-                    temperature_k: crate::NOMINAL_TEMPERATURE_K,
-                    kt1: -1.0e-3,
-                    ute: -1.5,
-                    ua: 0.0,
-                    rds: 0.0,
-                    // Same documented demo overlap/junction constants as
-                    // the Level-1 demo package; the intrinsic charge uses
-                    // this card's Cox from TOXE.
-                    cgso: crate::DEMO_CGSO,
-                    cgdo: crate::DEMO_CGDO,
-                    cj: crate::DEMO_CJ,
-                    pb: crate::DEMO_PB,
-                    junction_length: crate::DEMO_JUNCTION_LENGTH,
-                }),
-            )]),
+            models: BTreeMap::from([
+                (
+                    "nmos".to_string(),
+                    DeviceModel::Bsim4(Bsim4Subset {
+                        vth0: 0.45,
+                        k1: 0.5,
+                        eta0: 0.05,
+                        nfactor: 1.3,
+                        u0: 400.0,
+                        vsat: 1.0e5,
+                        lambda: 0.02,
+                        width: 2.0e-6,
+                        length: 1.0e-6,
+                        toxe: 2.0e-9,
+                        phi: 0.6,
+                        temperature_k: crate::NOMINAL_TEMPERATURE_K,
+                        kt1: -1.0e-3,
+                        ute: -1.5,
+                        ua: 0.0,
+                        rds: 0.0,
+                        // Same documented demo overlap/junction constants as
+                        // the Level-1 demo package; the intrinsic charge uses
+                        // this card's Cox from TOXE.
+                        cgso: crate::DEMO_CGSO,
+                        cgdo: crate::DEMO_CGDO,
+                        cj: crate::DEMO_CJ,
+                        pb: crate::DEMO_PB,
+                        junction_length: crate::DEMO_JUNCTION_LENGTH,
+                    }),
+                ),
+                (
+                    "diode".to_string(),
+                    DeviceModel::Diode(DiodeModel::default()),
+                ),
+            ]),
         }
     }
 }
@@ -374,9 +387,22 @@ mod tests {
             assert!(!package.models.is_empty());
         }
         let bsim4 = DeviceModelPackage::open_demo_bsim4();
-        assert_eq!(bsim4.models.len(), 1);
+        assert_eq!(bsim4.models.len(), 2);
         assert!(matches!(bsim4.device("nmos"), Some(DeviceModel::Bsim4(_))));
         assert!(bsim4.device("pmos").is_none());
+        // Both demo packages carry the default diode card under `diode`,
+        // so a placed palette diode (model token `diode`) binds by name.
+        for package in [
+            DeviceModelPackage::open_demo_level1(),
+            DeviceModelPackage::open_demo_bsim4(),
+        ] {
+            assert_eq!(
+                package.device("diode"),
+                Some(&DeviceModel::Diode(DiodeModel::default())),
+                "{}",
+                package.name
+            );
+        }
     }
 
     #[test]

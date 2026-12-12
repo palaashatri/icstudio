@@ -395,6 +395,7 @@ fn structural_scaffold(name: &str) -> Result<DevicePackage, PdkError> {
         PrimitiveDeviceKind::Capacitor,
         "1p",
     ))?;
+    package.add_device(diode_device())?;
     Ok(package)
 }
 
@@ -450,6 +451,30 @@ fn two_terminal_device(name: &str, kind: PrimitiveDeviceKind, value: &str) -> Pr
     // the default passes through unconstrained for now. See module docs.
     PrimitiveDevice::new(name, kind, terminals, name, parameters, Vec::new())
         .expect("built-in two-terminal descriptor is valid")
+}
+
+fn diode_device() -> PrimitiveDevice {
+    // Unlike res/cap, the diode carries no `value` default: its model
+    // slot carries the model name ("diode"), matching the palette.
+    let terminals = vec![
+        PrimitiveTerminal {
+            name: "a".to_string(),
+            direction: TerminalDirection::Passive,
+        },
+        PrimitiveTerminal {
+            name: "k".to_string(),
+            direction: TerminalDirection::Passive,
+        },
+    ];
+    PrimitiveDevice::new(
+        "diode",
+        PrimitiveDeviceKind::Diode,
+        terminals,
+        "diode",
+        BTreeMap::new(),
+        Vec::new(),
+    )
+    .expect("built-in diode descriptor is valid")
 }
 
 #[cfg(test)]
@@ -572,7 +597,7 @@ mod tests {
                     .gds_datatype,
                 16
             );
-            for name in ["nmos", "pmos", "res", "cap"] {
+            for name in ["nmos", "pmos", "res", "cap", "diode"] {
                 assert!(package.device(name).is_some(), "{name} missing");
             }
         }
@@ -692,6 +717,24 @@ mod tests {
                 assert!(device.parameter_defs.is_empty(), "{name} defs deferred");
                 assert!(device.parameters.contains_key("value"), "{name}");
             }
+            let diode = package.device("diode").unwrap();
+            assert_eq!(diode.kind, PrimitiveDeviceKind::Diode);
+            assert_eq!(diode.model, "diode");
+            let directions: Vec<(&str, TerminalDirection)> = diode
+                .terminals
+                .iter()
+                .map(|terminal| (terminal.name.as_str(), terminal.direction))
+                .collect();
+            assert_eq!(
+                directions,
+                [
+                    ("a", TerminalDirection::Passive),
+                    ("k", TerminalDirection::Passive),
+                ],
+                "diode"
+            );
+            assert!(diode.parameters.is_empty(), "diode parameters");
+            assert!(diode.parameter_defs.is_empty(), "diode defs");
         }
     }
 

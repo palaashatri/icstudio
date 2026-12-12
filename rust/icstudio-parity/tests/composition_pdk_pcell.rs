@@ -68,8 +68,8 @@ fn a_saved_pack_round_trips_into_the_pcell_generator() {
     let package = DevicePackage::sky130_style();
     let pack = PdkPack::from_device_package(&package).expect("device package exports to a pack");
     assert_eq!(pack.name, "sky130_style");
-    assert_eq!(pack.devices.len(), 4);
-    assert_eq!(pack.models.len(), 4);
+    assert_eq!(pack.devices.len(), 5);
+    assert_eq!(pack.models.len(), 5);
     assert!(!pack.qualified);
 
     let registry_root = dir.path().join("registry");

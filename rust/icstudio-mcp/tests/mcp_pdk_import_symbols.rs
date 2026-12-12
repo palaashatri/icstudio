@@ -122,7 +122,7 @@ fn scaffold_fallback_imports_all_devices_at_revision_1() {
     let root = pdk_project();
     let server = server_for(&root);
     let expected = scaffold_device_names();
-    assert_eq!(expected, ["cap", "nmos", "pmos", "res"]);
+    assert_eq!(expected, ["cap", "diode", "nmos", "pmos", "res"]);
 
     let responses = serve(&server, &[tool_call(1, "pdk.importSymbols", "{}")]);
     let result = structured(&responses[0]).clone();
