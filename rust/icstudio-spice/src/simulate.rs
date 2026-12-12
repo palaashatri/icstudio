@@ -1234,6 +1234,99 @@ pub fn tran_endpoint_node_voltage(
     Ok(endpoint)
 }
 
+/// The AC magnitude of `node`: `|V(node)|` at the single requested
+/// frequency of an AC measure run.
+///
+/// This is the measure value under an AC experiment: the magnitude
+/// `|V(measure_node)|` at the single requested frequency (`acFreq` in a
+/// saved experiment spec), read from the run's magnitude signal. This
+/// definition is the documented invented-but-precise measure semantics
+/// for the AC mode, in the same precedent as the waveform family stats:
+/// the magnitude at the requested frequency, never an interpolation
+/// between swept frequencies and never a fallback to another analysis.
+///
+/// The summary shape it adapts to, read from the landed code: there is
+/// no AC-specific summary block (no `AcSummary`; the
+/// [`SimulationSummary`] blocks are DC, sweep, noise, PSS, HB, and
+/// adaptive), so the strict gate mirrors
+/// [`tran_endpoint_node_voltage`]'s -- the analysis name itself
+/// (`analysis == "ac"`) together with a sweep summary. The AC arm of
+/// `run_bound` feeds `Circuit::ac_results_with_accuracy` (the sweep API)
+/// through `result_set_summary` into that sweep: one signal per
+/// non-ground node named `<node>|mag|` with unit `V`, whose axis is the
+/// log-spaced frequency vector and whose values are the magnitudes of
+/// the complex node voltage at each swept frequency point.
+///
+/// The single-point bound: [`Analysis::Ac`] is a sweep
+/// (`start_frequency`/`stop_frequency`/`points`, log-spaced), and this
+/// helper carries no frequency argument with which to select among
+/// swept points -- inventing an interpolation or a nearest-point rule
+/// would state a measure value no run defined. It therefore succeeds
+/// only when the node's magnitude trace carries exactly one sample: the
+/// single-frequency run a measure surface builds as
+/// `start_frequency == stop_frequency == acFreq` with `points == 1`
+/// (the core's `ac_frequencies` returns the single start frequency for
+/// one point), where that one sample is the magnitude at `acFreq`. A
+/// multi-point magnitude trace is a named error, never a silently
+/// chosen endpoint.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no AC sweep traces (a non-AC run: a different
+///   analysis name, or no sweep at all, as for an operating-point
+///   summary; OP, DC, tran, PSS, and HB summaries all land here, never
+///   falling back to operating-point voltages, a DC summary, or a
+///   tran/PSS/HB sweep whose traces look similar);
+/// - `node` has no `<node>|mag|` magnitude signal in the sweep traces
+///   (including a node dropped by the [`MAX_SUMMARY_SIGNALS`] cap, and
+///   a plainly named trace: only the `|mag|` signal counts);
+/// - the node's magnitude trace is empty;
+/// - the node's magnitude trace carries more than one point (see the
+///   single-point bound above);
+/// - the magnitude value itself is non-finite.
+pub fn ac_node_magnitude(summary: &SimulationSummary, node: &str) -> Result<f64, SimulationError> {
+    if summary.analysis != "ac" || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no AC sweep traces for analysis '{}'; \
+             ac node magnitude requires an AC run summary",
+            summary.analysis
+        )));
+    }
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal_name = format!("{node}|mag|");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == signal_name)
+        .ok_or_else(|| {
+            SimulationError::runtime(format!(
+                "unknown node '{node}' in AC sweep traces \
+                 (expected magnitude signal '{signal_name}')"
+            ))
+        })?;
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "AC magnitude trace for node '{node}' ('{signal_name}') is empty"
+        )));
+    }
+    if signal.samples != 1 {
+        return Err(SimulationError::runtime(format!(
+            "AC magnitude trace for node '{node}' ('{signal_name}') has {} points; \
+             ac node magnitude measure supports only single-frequency summaries \
+             (exactly one point)",
+            signal.samples
+        )));
+    }
+    let magnitude = signal.last;
+    if !magnitude.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "AC magnitude for node '{node}' is a non-finite value {magnitude}"
+        )));
+    }
+    Ok(magnitude)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -4388,6 +4481,234 @@ mod tests {
         assert_eq!(
             error.message(),
             "tran endpoint voltage for node 'out' is a non-finite value NaN"
+        );
+    }
+
+    #[test]
+    fn ac_node_magnitude_is_the_single_frequency_point_via_run_bound() {
+        // An RC low-pass through `run_bound`'s Ac arm as a
+        // single-frequency measure run: R = 1 k, C = 1 uF (tau = 1 ms,
+        // fc = 159.15... Hz), driven by a unit AC phasor, swept at
+        // exactly `2 * fc` as start == stop with one point. The analytic
+        // magnitude is `1 / sqrt(1 + (f/fc)^2) = 1/sqrt(5)`. The
+        // 1e-12 S gmin shunt perturbs this by ~1e-9 relative and the
+        // linear solve is exact at these tolerances, so the derived
+        // band is 1e-6 absolute (the `tests/analog.rs` AC tolerance).
+        const BAND: f64 = 1.0e-6;
+        let root = package_unique_temp();
+        let cutoff = 1.0 / (2.0 * std::f64::consts::PI * 1e-3);
+        let frequency = 2.0 * cutoff;
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source_ac("V1", input, ground, 0.0, crate::Complex::real(1.0));
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-6);
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Ac {
+                start_frequency: frequency,
+                stop_frequency: frequency,
+                points: 1,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("ac summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "ac");
+        assert!(summary.dc().is_none());
+        let sweep = summary.sweep().expect("ac sweep");
+        assert_eq!(sweep.points, 1, "single-frequency run");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out|mag|")
+            .expect("out magnitude signal");
+        assert_eq!(signal.samples, 1);
+        assert_eq!(signal.preview, vec![(frequency, signal.last)]);
+
+        let magnitude = ac_node_magnitude(&summary, "out").unwrap();
+        assert_eq!(magnitude, signal.last);
+        let expected = 1.0 / (1.0 + (frequency / cutoff).powi(2)).sqrt();
+        println!("ac magnitude {magnitude}, analytic expected {expected}");
+        assert!(
+            (magnitude - expected).abs() <= BAND,
+            "analytic magnitude at acFreq {magnitude} vs {expected}"
+        );
+        // The driven node is a unit phasor: magnitude 1 at any frequency.
+        let input_magnitude = ac_node_magnitude(&summary, "in").unwrap();
+        assert!(
+            (input_magnitude - 1.0).abs() <= BAND,
+            "input magnitude {input_magnitude}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ac_node_magnitude_names_missing_sweep_missing_node_empty_multi_point_and_non_finite() {
+        const NO_AC: &str = "summary has no AC sweep traces for analysis";
+        // An operating-point summary has node voltages but no sweep:
+        // the named no-AC-sweep error, never a fallback to the OP
+        // voltage.
+        let op = endpoint_test_summary("op", None, None);
+        let error = ac_node_magnitude(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            format!("{NO_AC} 'op'; ac node magnitude requires an AC run summary")
+        );
+
+        // An ac-named summary with no sweep at all is likewise refused.
+        let ac_no_sweep = endpoint_test_summary("ac", None, None);
+        let error = ac_node_magnitude(&ac_no_sweep, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_AC} 'ac'; ac node magnitude requires an AC run summary")
+        );
+
+        // DC, tran, PSS, and HB summaries are not AC runs however
+        // similar their traces look: the strict analysis-name gate
+        // refuses each by name, PSS/HB/tran sweeps included.
+        let times = vec![0.0, 1.0];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let dc = dc_endpoint_test_summary(
+            vec![signal_summary("out", "V", &[0.0, 1.0], &[0.0, 1.0])],
+            2,
+            1.0,
+        );
+        let error = ac_node_magnitude(&dc, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_AC} 'dc'; ac node magnitude requires an AC run summary")
+        );
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let error = ac_node_magnitude(&tran, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            format!("{NO_AC} 'tran'; ac node magnitude requires an AC run summary")
+        );
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let error = ac_node_magnitude(&pss, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_AC} 'pss'; ac node magnitude requires an AC run summary")
+        );
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let error = ac_node_magnitude(&hb, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_AC} 'hb'; ac node magnitude requires an AC run summary")
+        );
+
+        // A valid single-point AC sweep: the one magnitude sample.
+        let valid_signal = signal_summary("out|mag|", "V", &[1_000.0], &[0.5]);
+        let valid_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![valid_signal],
+        };
+        let valid = endpoint_test_summary("ac", None, Some(valid_sweep));
+        assert_eq!(ac_node_magnitude(&valid, "out").unwrap(), 0.5);
+
+        // Missing node in an otherwise valid AC sweep: the refusal
+        // names the expected `<node>|mag|` magnitude lookup.
+        let error = ac_node_magnitude(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'nope' in AC sweep traces \
+             (expected magnitude signal 'nope|mag|')"
+        );
+
+        // A plainly named trace is not a magnitude signal: only
+        // `<node>|mag|` counts, so a tran-shaped `out` trace under an
+        // ac analysis name is still the named unknown-node refusal.
+        let plain = endpoint_test_summary("ac", None, Some(sweep()));
+        let error = ac_node_magnitude(&plain, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "unknown node 'out' in AC sweep traces \
+             (expected magnitude signal 'out|mag|')"
+        );
+
+        // Empty trace for the named node.
+        let empty_signal = signal_summary("out|mag|", "V", &[], &[]);
+        assert_eq!(empty_signal.samples, 0);
+        let empty_sweep = SweepSummary {
+            points: 0,
+            sampled: 0,
+            start: 0.0,
+            stop: 0.0,
+            truncated: false,
+            signals: vec![empty_signal],
+        };
+        let empty = endpoint_test_summary("ac", None, Some(empty_sweep));
+        let error = ac_node_magnitude(&empty, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "AC magnitude trace for node 'out' ('out|mag|') is empty"
+        );
+
+        // A multi-point magnitude trace (a real swept Ac run) is the
+        // named multi-point refusal: the helper invents no selection
+        // or interpolation among swept frequencies.
+        let multi_signal = signal_summary(
+            "out|mag|",
+            "V",
+            &[100.0, 1_000.0, 10_000.0],
+            &[0.9, 0.5, 0.1],
+        );
+        assert_eq!(multi_signal.samples, 3);
+        let multi_sweep = SweepSummary {
+            points: 3,
+            sampled: 3,
+            start: 100.0,
+            stop: 10_000.0,
+            truncated: false,
+            signals: vec![multi_signal],
+        };
+        let multi = endpoint_test_summary("ac", None, Some(multi_sweep));
+        let error = ac_node_magnitude(&multi, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "AC magnitude trace for node 'out' ('out|mag|') has 3 points; \
+             ac node magnitude measure supports only single-frequency summaries \
+             (exactly one point)"
+        );
+
+        // A non-finite magnitude is a named error, never a silently
+        // returned NaN.
+        let failed_signal = signal_summary("out|mag|", "V", &[1_000.0], &[f64::NAN]);
+        let failed_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![failed_signal],
+        };
+        let failed = endpoint_test_summary("ac", None, Some(failed_sweep));
+        let error = ac_node_magnitude(&failed, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "AC magnitude for node 'out' is a non-finite value NaN"
         );
     }
 

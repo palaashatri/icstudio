@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,7 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then the DC quad, then the tran pair, then `persist`.
+//! then the DC quad, then the tran pair, then the AC frequency, then `persist`.
 //!
 //! A spec of any kind may also carry the all-or-none optional keys
 //! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
@@ -266,13 +266,14 @@
 //! in each branch's ordering after the HB pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then device-package
 //! pair, then the driven PSS pair, then the autonomous PSS pair, then
-//! the HB pair, then the DC quad, then the tran pair, then `persist`. Precedence pinned
+//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then `persist`. Precedence pinned
 //! by the ordering: the driven/autonomous mutual exclusion wins over
 //! the PSS/HB mutual exclusion, which wins over the DC mutual
 //! exclusion, which wins over the DC pairing, which wins over the DC
 //! values, which win over the tran mutual exclusion, which wins over
 //! the tran pairing, which wins over the tran values, which win over
-//! `persist`.
+//! the AC mutual exclusion, which wins over the `acFreq` value, which
+//! wins over `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `tranStop` and `tranStep`: a fixed-step transient stop time and
@@ -320,7 +321,56 @@
 //! quad and before `persist`: temperature, then `modelPackage`, then
 //! supply, then device-package pair, then the driven PSS pair, then
 //! the autonomous PSS pair, then the HB pair, then the DC quad, then
-//! the tran pair, then `persist`.
+//! the tran pair, then the AC frequency, then `persist`.
+//!
+//! A spec of any kind may also carry the single optional numeric key
+//! `acFreq`: a small-signal AC frequency in hertz, threaded into every
+//! measure evaluation by the surfaces as a single-frequency AC run
+//! whose measure value is the documented invented-but-precise AC
+//! measure definition -- the magnitude `|V(measure_node)|` at that one
+//! requested frequency, read from the run's `<node>|mag|` magnitude
+//! signal (`icstudio_spice::ac_node_magnitude`). The AC arm of the
+//! shared runner is a sweep (`Analysis::Ac` start/stop/points through
+//! the `ac_results_with_accuracy` sweep API), so the measure surface
+//! builds the single-frequency run `start == stop == acFreq` with one
+//! point; a multi-point magnitude trace carries no defined measure
+//! value (the helper invents no interpolation or point selection) and
+//! is refused by name there. `acFreq` is mutually exclusive with every
+//! prior pair: after the tran pair above has been validated, a spec
+//! carrying `acFreq` together with any of `pssPeriod`/`pssTimeStep`
+//! (driven wording first), then any of
+//! `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, then any of `dcSource`/`dcStart`/
+//! `dcStop`/`dcStep`, then any of `tranStop`/`tranStep`, is refused at
+//! save (and at read) with `'pssPeriod'/'acFreq' are mutually
+//! exclusive; pssPeriod/pssTimeStep and acFreq must not be given
+//! together` (or the autonomous / HB / DC / tran analog naming
+//! `pssAutoPeriod`/`pssAutoTimeStep`, `hbPeriod`/`hbHarmonics`,
+//! `dcSource`/`dcStart`/`dcStop`/`dcStep`, or `tranStop`/`tranStep`),
+//! before the `acFreq` value is examined and before `persist`. When
+//! present, `acFreq` must be a finite number (otherwise `'acFreq'
+//! must be a finite number`, the wording of
+//! [`experiment_number_value`] -- a present `null`, boolean, or string
+//! is wrong-typed, and a number text such as `1e999` is non-finite)
+//! and positive (otherwise `'acFreq' must be positive, found
+//! '<text>'`). Those are the only numeric bounds: they mirror the
+//! core AC frequency validation exactly (`Circuit::ac` and
+//! `ac_frequencies` in `icstudio-spice` require finite frequencies
+//! with `0 < start <= stop`, refused there as `AC frequency must be
+//! positive`; there is no frequency cap in the core, so none is
+//! imposed here, and the single-frequency run's `start == stop ==
+//! acFreq` satisfies the ordering bound by construction). An absent
+//! `acFreq` stays valid everywhere (byte-identical legacy specs). The
+//! check applies on every kind (corners, montecarlo, optimize,
+//! sensitivity, and yield), at the same point in each branch's
+//! ordering after the tran pair and before `persist`: temperature,
+//! then `modelPackage`, then supply, then device-package pair, then
+//! the driven PSS pair, then the autonomous PSS pair, then the HB
+//! pair, then the DC quad, then the tran pair, then the AC frequency,
+//! then `persist`. Precedence pinned by the ordering: every earlier
+//! check (including all tran errors) wins over the AC mutual
+//! exclusion, which wins over the `acFreq` value, which wins over
+//! `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -360,7 +410,9 @@
 //! paired optional positive finite `tranStop`/`tranStep` on every
 //! kind (the core's rounded step count, at most 10000000), mutually
 //! exclusive with either PSS pair, with the HB pair, and with the DC
-//! quad). Full
+//! quad), and a single optional positive finite `acFreq` on every
+//! kind, mutually exclusive with either PSS pair, with the HB pair,
+//! with the DC quad, and with the tran pair). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -388,7 +440,10 @@
 //! kind, mutually exclusive with either PSS pair and with the HB
 //! pair), and the validated paired `tranStop`/`tranStep` handling
 //! (also on every kind, mutually exclusive with either PSS pair,
-//! with the HB pair, and with the DC quad).
+//! with the HB pair, and with the DC quad), and the validated single
+//! optional `acFreq` handling (also on every kind, mutually exclusive
+//! with either PSS pair, with the HB pair, with the DC quad, and with
+//! the tran pair).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1943,6 +1998,81 @@ fn experiment_validate_optional_tran_pair(spec: &JsonValue) -> Result<(), String
     Ok(())
 }
 
+/// Single optional `acFreq` on every kind, mutually exclusive with
+/// either PSS pair, with the HB pair, with the DC quad, and with the
+/// tran pair: absent is valid (the legacy non-AC measure,
+/// byte-identical specs when every prior pair and quad is also
+/// absent); any `acFreq` present alongside any driven key, then any
+/// autonomous key, then any HB key, then any DC key, then any tran
+/// key is refused by name before the `acFreq` value is examined --
+/// `'pssPeriod'/'acFreq' are mutually exclusive;
+/// pssPeriod/pssTimeStep and acFreq must not be given together` (or
+/// the autonomous / HB / DC / tran analog). Every kind branch calls
+/// this immediately after [`experiment_validate_optional_tran_pair`],
+/// so the driven pair, the driven/autonomous mutual exclusion, the
+/// autonomous pair, the PSS/HB mutual exclusion, the HB pair, the DC
+/// mutual exclusions, the DC quad, the tran mutual exclusion, and the
+/// tran pair (pairing, values, and step-count bound) all win over the
+/// AC mutual exclusion, and the AC mutual exclusion wins over the
+/// `acFreq` value and over `persist`. When present, `acFreq` must be
+/// a finite number ([`experiment_number_value`]'s `'acFreq' must be a
+/// finite number` -- a present `null`, boolean, or string is
+/// wrong-typed, and a number text such as `1e999` is non-finite) and
+/// positive (`'acFreq' must be positive, found '<text>'`, naming the
+/// stored number text). Those are the only numeric bounds: they
+/// mirror the core AC frequency validation exactly
+/// (`Circuit::ac`/`ac_at` and `ac_frequencies` in `icstudio-spice`
+/// require a finite frequency with `0 < start <= stop` and refuse
+/// non-finite or non-positive frequencies with `AC frequency must be
+/// positive`; there is no frequency cap in the core, so none is
+/// imposed here -- a single-frequency measure run built as
+/// `start == stop == acFreq` satisfies the core's ordering bound by
+/// construction). A present `null` counts as present for the mutual
+/// exclusion and is then wrong-typed.
+fn experiment_validate_optional_ac_freq(spec: &JsonValue) -> Result<(), String> {
+    let Some(freq) = spec.get("acFreq") else {
+        return Ok(());
+    };
+    if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+        return Err("'pssPeriod'/'acFreq' are mutually exclusive; \
+             pssPeriod/pssTimeStep and acFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+        return Err("'pssAutoPeriod'/'acFreq' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and acFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+        return Err("'hbPeriod'/'acFreq' are mutually exclusive; \
+             hbPeriod/hbHarmonics and acFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("dcSource").is_some()
+        || spec.get("dcStart").is_some()
+        || spec.get("dcStop").is_some()
+        || spec.get("dcStep").is_some()
+    {
+        return Err("'dcSource'/'acFreq' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and acFreq must not be given together"
+            .to_string());
+    }
+    if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+        return Err("'tranStop'/'acFreq' are mutually exclusive; \
+             tranStop/tranStep and acFreq must not be given together"
+            .to_string());
+    }
+    let text = experiment_number_value(freq, "acFreq")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is the core AC frequency bound (see
+    // above).
+    let frequency = text.parse::<f64>().unwrap_or(f64::NAN);
+    if !frequency.is_finite() || frequency <= 0.0 {
+        return Err(format!("'acFreq' must be positive, found '{text}'"));
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -2086,6 +2216,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
+            experiment_validate_optional_ac_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2104,6 +2235,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
+            experiment_validate_optional_ac_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -2163,6 +2295,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
+            experiment_validate_optional_ac_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2185,6 +2318,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_hb_pair(spec)?;
             experiment_validate_optional_dc_quad(spec)?;
             experiment_validate_optional_tran_pair(spec)?;
+            experiment_validate_optional_ac_freq(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -5879,6 +6013,318 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-tran-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ac_freq_is_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        const FREQ: &str = r#","acFreq":1000"#;
+        const MUTUAL_DRIVEN_AC: &str = "'pssPeriod'/'acFreq' are mutually exclusive; \
+             pssPeriod/pssTimeStep and acFreq must not be given together";
+        const MUTUAL_AUTO_AC: &str = "'pssAutoPeriod'/'acFreq' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and acFreq must not be given together";
+        const MUTUAL_HB_AC: &str = "'hbPeriod'/'acFreq' are mutually exclusive; \
+             hbPeriod/hbHarmonics and acFreq must not be given together";
+        const MUTUAL_DC_AC: &str = "'dcSource'/'acFreq' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and acFreq must not be given together";
+        const MUTUAL_TRAN_AC: &str = "'tranStop'/'acFreq' are mutually exclusive; \
+             tranStop/tranStep and acFreq must not be given together";
+        const MUTUAL_DRIVEN_AUTO: &str = "'pssPeriod'/'pssAutoPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together";
+        const MUTUAL_DRIVEN_HB: &str = "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be given together";
+        const MUTUAL_DRIVEN_TRAN: &str = "'pssPeriod'/'tranStop' are mutually exclusive; \
+             pssPeriod/pssTimeStep and tranStop/tranStep must not be given together";
+        const PAIRING_STOP: &str = "'tranStop' requires 'tranStep'; tranStop and tranStep \
+             must be given together";
+
+        // Absent and a valid `acFreq` round-trip save/open on every
+        // kind with their exact stored texts preserved; the absent
+        // specs store no `acFreq` key at all (byte-identical legacy).
+        let root = temporary("ac-freq-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [("absent", ""), ("freq", FREQ)] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-ac-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                if suffix == "freq" {
+                    assert!(text.contains("\"acFreq\":1000"), "{kind}: {text}");
+                } else {
+                    assert!(!text.contains("acFreq"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Wrong-typed, non-finite, and non-positive values are the
+        // named refusals on every kind, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (r##","acFreq":"1000""##, "'acFreq' must be a finite number"),
+                (r#","acFreq":null"#, "'acFreq' must be a finite number"),
+                (r#","acFreq":true"#, "'acFreq' must be a finite number"),
+                (r#","acFreq":1e999"#, "'acFreq' must be a finite number"),
+                (r#","acFreq":0"#, "'acFreq' must be positive, found '0'"),
+                (r#","acFreq":-0"#, "'acFreq' must be positive, found '-0'"),
+                (
+                    r#","acFreq":-1000"#,
+                    "'acFreq' must be positive, found '-1000'",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("ac-freq-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // `acFreq` together with either PSS pair, the HB pair, the DC
+        // quad, or the tran pair is the named AC mutual-exclusion
+        // refusal on every kind, driven wording first, then
+        // autonomous, then HB, then DC, then tran. The mutual
+        // exclusion fires before the `acFreq` value is examined: a
+        // wrong-typed `acFreq` alongside the driven pair, and a `null`
+        // `acFreq` alongside the tran pair, still get the mutual
+        // wording.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"acFreq":1000"#,
+                    MUTUAL_DRIVEN_AC,
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"acFreq":1000"#,
+                    MUTUAL_AUTO_AC,
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5,"acFreq":1000"#,
+                    MUTUAL_HB_AC,
+                ),
+                (
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"acFreq":1000"#,
+                    MUTUAL_DC_AC,
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":0.00001,"acFreq":1000"#,
+                    MUTUAL_TRAN_AC,
+                ),
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"acFreq":"bad""##,
+                    MUTUAL_DRIVEN_AC,
+                ),
+                (
+                    r#","tranStop":0.0011,"tranStep":0.00001,"acFreq":null"#,
+                    MUTUAL_TRAN_AC,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("ac-freq-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): supply, driven pairing, the
+        // driven/autonomous and PSS/HB mutual exclusions, HB values,
+        // DC pairing/values, and every tran error (mutual, pairing,
+        // values, step-count bound) all win over the AC mutual
+        // exclusion; the AC mutual exclusion wins over the `acFreq`
+        // value and `persist`; the `acFreq` value wins over `persist`.
+        let ordering: &[(&str, &str)] = &[
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","acFreq":1000}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"acFreq":1000}"#,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"acFreq":1000}"#,
+                MUTUAL_DRIVEN_AUTO,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5,"acFreq":1000}"#,
+                MUTUAL_DRIVEN_HB,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":11,"acFreq":1000}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","acFreq":1000}"#,
+                "'dcSource' requires 'dcStart'; dcSource, dcStart, dcStop and dcStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0,"acFreq":1000}"#,
+                "'dcStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"tranStop":0.0011,"tranStep":0.00001,"acFreq":1000}"#,
+                MUTUAL_DRIVEN_TRAN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"acFreq":1000}"#,
+                PAIRING_STOP,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.0011,"tranStep":0,"acFreq":1000}"#,
+                "'tranStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":3,"acFreq":1000}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, \
+                 found tranStop '1', tranStep '3'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"acFreq":"bad","persist":"yes"}"#,
+                MUTUAL_DRIVEN_AC,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":-5,"persist":"yes"}"#,
+                "'acFreq' must be positive, found '-5'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":1000,"persist":"yes"}"#,
+                "'persist' must be a boolean",
+            ),
+        ];
+        for (text, needle) in ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind; absent and valid `acFreq` specs (exact text
+        // preserved) open.
+        let root = temporary("ac-freq-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-ac-{kind}"), "".to_string()),
+                (format!("good-ac-{kind}"), FREQ.to_string()),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "string-freq",
+                    r#","acFreq":"1000""#.to_string(),
+                    "'acFreq' must be a finite number".to_string(),
+                ),
+                (
+                    "zero-freq",
+                    r#","acFreq":0"#.to_string(),
+                    "'acFreq' must be positive, found '0'".to_string(),
+                ),
+                (
+                    "driven-and-ac",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"acFreq":1000"#.to_string(),
+                    MUTUAL_DRIVEN_AC.to_string(),
+                ),
+                (
+                    "dc-and-ac",
+                    r#","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3,"acFreq":1000"#
+                        .to_string(),
+                    MUTUAL_DC_AC.to_string(),
+                ),
+                (
+                    "tran-and-ac",
+                    r#","tranStop":0.0011,"tranStep":0.00001,"acFreq":1000"#.to_string(),
+                    MUTUAL_TRAN_AC.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-ac-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),
