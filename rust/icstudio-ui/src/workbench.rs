@@ -8780,13 +8780,20 @@ pub struct Workbench {
     /// always loads the registry fresh from disk before writing.
     library_technologies: LibraryTechnologies,
     /// Name entry of the Hierarchy manager controls (the new
-    /// library/cell name for Copy/Rename/New cell), created on first
+    /// library/cell/view name for Copy/Rename/New cell; for view
+    /// Rename/Copy it is the new view name), created on first
     /// render. Typed-but-unsent text is session-only UI state.
     manager_name_input: Option<Entity<InputState>>,
     /// Destination-library entry of the Hierarchy manager controls
-    /// for copying a cell (blank: the cell's own library), created
-    /// on first render.
+    /// for copying a cell (blank: the cell's own library) or a view
+    /// (blank: the source view's library; see
+    /// [`Workbench::manager_copy_view`]), created on first render.
     manager_dest_library_input: Option<Entity<InputState>>,
+    /// Destination-cell entry of the Hierarchy manager controls
+    /// for copying a view (blank: the source view's cell), created
+    /// on first render. Added for the view manager controls; the
+    /// library/cell controls do not render it.
+    manager_dest_cell_input: Option<Entity<InputState>>,
     /// Hierarchy-manager delete of a non-empty library/cell awaiting
     /// its inline cascade confirmation (see
     /// [`ManagerDeleteTarget`]); `None` when no delete is armed.
@@ -9583,6 +9590,7 @@ impl Workbench {
             library_technologies: LibraryTechnologies::new(),
             manager_name_input: None,
             manager_dest_library_input: None,
+            manager_dest_cell_input: None,
             manager_delete_confirm: None,
             lsw_active_layer: None,
             last_drc_run: None,
@@ -9942,10 +9950,12 @@ impl Workbench {
     }
 
     /// Re-points the hierarchy selection after a successful manager
-    /// operation: a selection inside a renamed library/cell follows
-    /// to the new path, a selection inside a deleted target clears,
-    /// and any other selection is rebuilt from the new snapshot by
-    /// id (cleared when its id no longer exists).
+    /// operation: a selection inside a renamed library/cell/view
+    /// follows to the new path, a selection of a copied view's
+    /// source follows to the destination view, a selection inside a
+    /// deleted target clears, and any other selection is rebuilt
+    /// from the new snapshot by id (cleared when its id no longer
+    /// exists).
     fn repoint_selection_after_manager(&mut self, operation: &ManagerOperation) {
         let Some(snapshot) = self.snapshot.clone() else {
             self.selection = None;
@@ -9960,6 +9970,11 @@ impl Workbench {
             ManagerOperation::DeleteCell {
                 library, cell_name, ..
             } => Some(format!("{library}/{cell_name}")),
+            ManagerOperation::DeleteView {
+                library,
+                cell,
+                name,
+            } => Some(format!("{library}/{cell}/{name}")),
             _ => None,
         };
         if let Some(deleted) = deleted_path
@@ -9997,10 +10012,48 @@ impl Workbench {
                     }
                 })
             }
+            ManagerOperation::RenameView {
+                library,
+                cell,
+                old_name,
+                new_name,
+            } => {
+                let old_prefix = format!("{library}/{cell}/{old_name}");
+                selection.path.strip_prefix(&old_prefix).and_then(|rest| {
+                    if rest.is_empty() || rest.starts_with('/') {
+                        Some(format!("{library}/{cell}/{new_name}{rest}"))
+                    } else {
+                        None
+                    }
+                })
+            }
             _ => None,
         };
         if let Some(path) = renamed_path
             && let Some(found) = Self::selection_in_snapshot(&snapshot, selection.kind, &path)
+        {
+            self.selection = Some(found);
+            return;
+        }
+        // Copied view: a selection of the source view follows to the
+        // destination view (the copied view has a re-derived id, so
+        // the by-id fallback below would keep the source). Any other
+        // selection is untouched here and falls through to by-id.
+        if let ManagerOperation::CopyView {
+            source_library,
+            source_cell,
+            source_view,
+            dest_library,
+            dest_cell,
+            dest_view,
+        } = operation
+            && selection.kind == SelectionKind::View
+            && selection.path == format!("{source_library}/{source_cell}/{source_view}")
+            && let Some(found) = Self::selection_in_snapshot(
+                &snapshot,
+                SelectionKind::View,
+                &format!("{dest_library}/{dest_cell}/{dest_view}"),
+            )
         {
             self.selection = Some(found);
             return;
@@ -10231,6 +10284,105 @@ impl Workbench {
             cascade,
         };
         self.commit_manager_inner(&operation)
+    }
+
+    /// Renames view `old_name` in `library`/`cell` to `new_name`
+    /// via the Hierarchy manager controls under the selected view
+    /// row; a selection of the view follows to the new path. See
+    /// [`Workbench::commit_manager_inner`] for the commit, refresh,
+    /// and error-slot semantics.
+    ///
+    /// Shared form state (the S3 cell-manager controls, extended
+    /// minimally for views): the shared manager name entry
+    /// (`manager_name_input`, rendered as
+    /// `hierarchy-manager-name-input`) carries the new view name
+    /// for Rename and Copy; the destination-library entry
+    /// (`manager_dest_library_input`) and the destination-cell
+    /// entry (`manager_dest_cell_input`, added for view copy) are
+    /// read only by Copy, blank meaning the source view's
+    /// library/cell. Invalid or colliding names and unknown
+    /// library/cell/view paths are the core operation's named
+    /// errors, recorded in `view_link_error`/`last_error` with
+    /// nothing written.
+    ///
+    /// Bound: view operations touch the hierarchy snapshot and the
+    /// view-links registry only — no schematic, layout, or symbol
+    /// artifact is created, moved, copied, or deleted, and the
+    /// library-technology registry (keyed by library/cell) is
+    /// untouched by view operations (its reload after a commit is
+    /// the shared S3 refresh, harmless and unchanged). Canvas and
+    /// hierarchy edits are outside the phase-1 console-log scope,
+    /// so no console hook records these operations.
+    pub fn manager_rename_view(
+        &mut self,
+        library: &str,
+        cell: &str,
+        old_name: &str,
+        new_name: &str,
+    ) {
+        let operation = ManagerOperation::RenameView {
+            library: library.to_string(),
+            cell: cell.to_string(),
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Deletes view `name` in `library`/`cell` via the Hierarchy
+    /// manager controls under the selected view row; a selection of
+    /// the view clears, and its view link (if any) is dropped by
+    /// the commit's registry fix-up.
+    ///
+    /// Views are leaves, so unlike library/cell Delete there is no
+    /// cascade and no inline confirmation: the core operation
+    /// always allows removing an existing view, so Delete commits
+    /// in a single click (success then clears the shared error
+    /// slots, the named-confirmation-after pattern of this panel's
+    /// other destructive controls). No cascade state is armed
+    /// ([`ManagerDeleteTarget`] has no view variant). See
+    /// [`Workbench::manager_rename_view`] for the shared form
+    /// state, the artifact bound, and the no-console-hook bound.
+    pub fn manager_delete_view(&mut self, library: &str, cell: &str, name: &str) {
+        let operation = ManagerOperation::DeleteView {
+            library: library.to_string(),
+            cell: cell.to_string(),
+            name: name.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
+    }
+
+    /// Copies view `source_view` of `source_library`/`source_cell`
+    /// to `dest_view` in `dest_library`/`dest_cell` (either the
+    /// source cell or another library/cell) via the Hierarchy
+    /// manager controls; a selection of the source view follows to
+    /// the destination view. The destination view link, if the
+    /// source view has one, duplicates the same stored-design
+    /// target; the stored artifact itself is not copied (see the
+    /// bound in [`Workbench::manager_rename_view`]). See
+    /// [`Workbench::commit_manager_inner`] for the commit,
+    /// refresh, and error-slot semantics.
+    pub fn manager_copy_view(
+        &mut self,
+        source_library: &str,
+        source_cell: &str,
+        source_view: &str,
+        dest_library: &str,
+        dest_cell: &str,
+        dest_view: &str,
+    ) {
+        let operation = ManagerOperation::CopyView {
+            source_library: source_library.to_string(),
+            source_cell: source_cell.to_string(),
+            source_view: source_view.to_string(),
+            dest_library: dest_library.to_string(),
+            dest_cell: dest_cell.to_string(),
+            dest_view: dest_view.to_string(),
+        };
+        let outcome = self.commit_manager_inner(&operation);
+        self.record_manager_outcome(outcome);
     }
 
     /// Creates the empty cell `name` in `library` via the Hierarchy
@@ -23593,14 +23745,18 @@ impl Workbench {
         }
     }
 
-    /// Creates the Hierarchy manager name and destination-library
-    /// inputs on first render.
+    /// Creates the Hierarchy manager name, destination-library,
+    /// and destination-cell inputs on first render (the cell input
+    /// is rendered only by the view copy controls).
     fn ensure_manager_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.manager_name_input.is_none() {
             self.manager_name_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
         if self.manager_dest_library_input.is_none() {
             self.manager_dest_library_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.manager_dest_cell_input.is_none() {
+            self.manager_dest_cell_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
     }
 
@@ -28291,8 +28447,13 @@ struct HierarchyPanels<'a> {
     /// Name entry of the manager controls under a selected
     /// library/cell row.
     manager_name: Option<&'a Entity<InputState>>,
-    /// Destination-library entry of the cell manager controls.
+    /// Destination-library entry of the cell manager controls
+    /// (blank: the source cell's library) and of the view manager
+    /// controls (blank: the source view's library).
     manager_dest_library: Option<&'a Entity<InputState>>,
+    /// Destination-cell entry of the view manager controls
+    /// (blank: the source view's cell).
+    manager_dest_cell: Option<&'a Entity<InputState>>,
     /// Armed cascade-delete confirmation, if any, rendered inline
     /// under its target row.
     manager_delete_confirm: Option<&'a ManagerDeleteTarget>,
@@ -28349,6 +28510,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         library_technologies,
         manager_name,
         manager_dest_library,
+        manager_dest_cell,
         manager_delete_confirm,
         technology_selected,
         current_design,
@@ -28509,6 +28671,17 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                         }
                         if view_selected && let Some(current) = current_design {
                             content = content.child(link_current_controls(cx, current));
+                        }
+                        if view_selected {
+                            content = content.child(manager_view_controls(
+                                cx,
+                                &library.name,
+                                &cell.name,
+                                &view.name,
+                                manager_name,
+                                manager_dest_library,
+                                manager_dest_cell,
+                            ));
                         }
                     }
                 }
@@ -32233,6 +32406,168 @@ fn manager_cell_controls(
     controls
 }
 
+/// Hierarchy manager controls under a selected view row: the
+/// shared name entry (the new view name for Rename/Copy), the
+/// destination-library entry for Copy (blank: this view's
+/// library), the destination-cell entry for Copy (blank: this
+/// view's cell), and Copy / Rename / Delete for the view. Every
+/// button commits through `TransactionalProjectService` at click
+/// time (see [`Workbench::manager_copy_view`] and siblings);
+/// Delete is a single click with no cascade confirmation (views
+/// are leaves — see [`Workbench::manager_delete_view`]). No
+/// schematic/layout/symbol artifact is operated on: the commit
+/// touches the hierarchy and the view links only.
+///
+/// Rendered by its own `#[inline(never)]` helper so its frame
+/// stays off the hierarchy panel's (and the inspector's) render
+/// path, like [`cell_technology_controls`].
+#[inline(never)]
+fn manager_view_controls(
+    cx: &mut Context<Workbench>,
+    library: &str,
+    cell: &str,
+    view: &str,
+    name_input: Option<&Entity<InputState>>,
+    dest_library_input: Option<&Entity<InputState>>,
+    dest_cell_input: Option<&Entity<InputState>>,
+) -> impl IntoElement {
+    let copy_source_library = library.to_string();
+    let copy_source_cell = cell.to_string();
+    let copy_source_view = view.to_string();
+    let rename_library = library.to_string();
+    let rename_cell = cell.to_string();
+    let rename_view = view.to_string();
+    let delete_library = library.to_string();
+    let delete_cell = cell.to_string();
+    let delete_view = view.to_string();
+    let name_state_for_copy = name_input.cloned();
+    let dest_library_state_for_copy = dest_library_input.cloned();
+    let dest_cell_state_for_copy = dest_cell_input.cloned();
+    let name_state_for_rename = name_input.cloned();
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .pl(gpui_kit::px(space.xs + 3.0 * space.lg))
+        .pr(gpui_kit::px(space.xs));
+    if let Some(state) = name_input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("hierarchy-manager-name-input")
+                    .aria_label("manager new name"),
+            ),
+        );
+    }
+    if let Some(state) = dest_library_input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("hierarchy-manager-dest-library-input")
+                    .aria_label("destination library (blank: same library)"),
+            ),
+        );
+    }
+    if let Some(state) = dest_cell_input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("hierarchy-manager-dest-cell-input")
+                    .aria_label("destination cell (blank: same cell)"),
+            ),
+        );
+    }
+    let buttons = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .child(
+            Button::new("hierarchy-manager-copy-view")
+                .label("Copy")
+                .compact()
+                .tooltip(format!(
+                    "Copy view '{library}/{cell}/{view}' to the typed name/destination"
+                ))
+                .accessibility_label(format!("Copy view {library}/{cell}/{view}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_copy.clone(), cx);
+                        let dest_library_text =
+                            manager_input_value(dest_library_state_for_copy.clone(), cx);
+                        let dest_cell_text =
+                            manager_input_value(dest_cell_state_for_copy.clone(), cx);
+                        let dest_library = if dest_library_text.is_empty() {
+                            &copy_source_library
+                        } else {
+                            &dest_library_text
+                        };
+                        let dest_cell = if dest_cell_text.is_empty() {
+                            &copy_source_cell
+                        } else {
+                            &dest_cell_text
+                        };
+                        this.manager_copy_view(
+                            &copy_source_library,
+                            &copy_source_cell,
+                            &copy_source_view,
+                            dest_library,
+                            dest_cell,
+                            &name,
+                        );
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-rename-view")
+                .label("Rename")
+                .compact()
+                .tooltip(format!(
+                    "Rename view '{library}/{cell}/{view}' to the typed name"
+                ))
+                .accessibility_label(format!("Rename view {library}/{cell}/{view}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let name = manager_input_value(name_state_for_rename.clone(), cx);
+                        this.manager_rename_view(
+                            &rename_library,
+                            &rename_cell,
+                            &rename_view,
+                            &name,
+                        );
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("hierarchy-manager-delete-view")
+                .label("Delete")
+                .compact()
+                .tooltip(format!(
+                    "Delete view '{library}/{cell}/{view}' (leaf: no cascade)"
+                ))
+                .accessibility_label(format!("Delete view {library}/{cell}/{view}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.manager_delete_view(&delete_library, &delete_cell, &delete_view);
+                        cx.notify();
+                    },
+                )),
+        );
+    controls.child(buttons)
+}
+
 /// One stored design file row; clicking opens it on the matching canvas.
 fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl IntoElement {
     let name_owned = name.to_string();
@@ -34527,6 +34862,7 @@ fn dock_content(
                         library_technologies: &workbench.library_technologies,
                         manager_name: workbench.manager_name_input.as_ref(),
                         manager_dest_library: workbench.manager_dest_library_input.as_ref(),
+                        manager_dest_cell: workbench.manager_dest_cell_input.as_ref(),
                         manager_delete_confirm: workbench.manager_delete_confirm.as_ref(),
                         technology_selected: workbench.technology_selected.as_deref(),
                         current_design: current_design.as_ref(),
@@ -79016,6 +79352,415 @@ END LIBRARY
             workbench.selection.as_ref().map(|s| s.path.as_str()),
             Some("analog/amp2")
         );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_rename_view_rekeys_links_and_follows_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        // The taller window: the manager controls under the
+        // selected view row sit below the stored-designs section
+        // (see `open_tall_workbench`).
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-manager-rename-view").visible());
+            assert!(window.find("hierarchy-manager-copy-view").visible());
+            assert!(window.find("hierarchy-manager-delete-view").visible());
+            assert!(window.find("hierarchy-manager-dest-cell-input").visible());
+
+            type_into(window, cx, "hierarchy-manager-name-input", "schematic2");
+            window.click("hierarchy-manager-rename-view", cx);
+            window.render_frame(cx);
+
+            // The tree shows the new name and the selection followed.
+            let renamed = window.find("hierarchy-view-analog/inverter/schematic2-label");
+            assert!(renamed.visible());
+            assert_eq!(renamed.value(), Some("analog / inverter / schematic2"));
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            let selected = content.read(cx).selection.clone();
+            assert_eq!(
+                selected.map(|s| s.path),
+                Some("analog/inverter/schematic2".to_string())
+            );
+        })
+        .unwrap();
+
+        // View links were rekeyed on disk by the manager commit;
+        // the sibling symbol view is intact.
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert_eq!(
+            loaded
+                .get("analog", "inverter", "schematic2")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        assert!(loaded.get("analog", "inverter", "schematic").is_none());
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("reopen snapshot");
+        let inverter = snapshot
+            .libraries
+            .get("analog")
+            .expect("analog library")
+            .cells
+            .get("inverter")
+            .expect("inverter cell");
+        assert!(inverter.views.contains_key("schematic2"));
+        assert!(!inverter.views.contains_key("schematic"));
+        assert!(inverter.views.contains_key("symbol"));
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_delete_view_drops_link_and_keeps_siblings(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-manager-delete-view").visible());
+
+            // Single click: a view is a leaf, so there is no
+            // cascade confirmation to arm or confirm.
+            window.click("hierarchy-manager-delete-view", cx);
+            window.render_frame(cx);
+
+            assert!(
+                window
+                    .try_find("hierarchy-view-analog/inverter/schematic-label")
+                    .is_none()
+            );
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            assert!(content.read(cx).selection.is_none());
+        })
+        .unwrap();
+
+        // The link was dropped on disk and the sibling view remains.
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert!(loaded.is_empty());
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("reopen snapshot");
+        let inverter = snapshot
+            .libraries
+            .get("analog")
+            .expect("analog library")
+            .cells
+            .get("inverter")
+            .expect("inverter cell");
+        assert!(!inverter.views.contains_key("schematic"));
+        assert!(inverter.views.contains_key("symbol"));
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_copy_view_same_cell_via_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-manager-copy-view").visible());
+
+            // Blank destination library/cell: the source cell.
+            type_into(window, cx, "hierarchy-manager-name-input", "schematic_copy");
+            window.click("hierarchy-manager-copy-view", cx);
+            window.render_frame(cx);
+
+            let copied = window.find("hierarchy-view-analog/inverter/schematic_copy-label");
+            assert!(copied.visible());
+            assert_eq!(copied.value(), Some("analog / inverter / schematic_copy"));
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            // The selection follows to the copied view.
+            let selected = content.read(cx).selection.clone();
+            assert_eq!(
+                selected.map(|s| s.path),
+                Some("analog/inverter/schematic_copy".to_string())
+            );
+        })
+        .unwrap();
+
+        // The link duplicated the same target; the source is intact.
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert_eq!(
+            loaded
+                .get("analog", "inverter", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        assert_eq!(
+            loaded
+                .get("analog", "inverter", "schematic_copy")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("reopen snapshot");
+        let inverter = snapshot
+            .libraries
+            .get("analog")
+            .expect("analog library")
+            .cells
+            .get("inverter")
+            .expect("inverter cell");
+        assert!(inverter.views.contains_key("schematic"));
+        assert_eq!(
+            inverter
+                .views
+                .get("schematic_copy")
+                .map(|view| view.kind.as_str()),
+            Some("schematic")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_manager_copy_view_across_libraries_via_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-manager-copy-view").visible());
+
+            type_into(window, cx, "hierarchy-manager-name-input", "sch_copy");
+            type_into(
+                window,
+                cx,
+                "hierarchy-manager-dest-library-input",
+                "digital",
+            );
+            type_into(window, cx, "hierarchy-manager-dest-cell-input", "nand2");
+            window.click("hierarchy-manager-copy-view", cx);
+            window.render_frame(cx);
+
+            let copied = window.find("hierarchy-view-digital/nand2/sch_copy-label");
+            assert!(copied.visible());
+            assert_eq!(copied.value(), Some("digital / nand2 / sch_copy"));
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            // The selection follows to the copied view.
+            let selected = content.read(cx).selection.clone();
+            assert_eq!(
+                selected.map(|s| s.path),
+                Some("digital/nand2/sch_copy".to_string())
+            );
+        })
+        .unwrap();
+
+        // The link duplicated the same target across libraries;
+        // the source view and the destination cell's own view stay.
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert_eq!(
+            loaded
+                .get("analog", "inverter", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        assert_eq!(
+            loaded
+                .get("digital", "nand2", "sch_copy")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("reopen snapshot");
+        let nand2 = snapshot
+            .libraries
+            .get("digital")
+            .expect("digital library")
+            .cells
+            .get("nand2")
+            .expect("nand2 cell");
+        assert!(nand2.views.contains_key("layout"));
+        assert_eq!(
+            nand2.views.get("sch_copy").map(|view| view.kind.as_str()),
+            Some("schematic")
+        );
+    }
+
+    #[test]
+    fn hierarchy_manager_view_stale_revision_shows_conflict_and_writes_nothing() {
+        let root = view_link_root();
+        write_view_link(root.path());
+        let project_file = root.path().join(".icstudio/project.icst");
+        let mut registry = icstudio_project::LibraryTechnologies::new();
+        registry
+            .set("analog", "tech1")
+            .expect("seed library technology");
+        icstudio_project::LibraryTechnologies::save(root.path(), &registry)
+            .expect("save library technology");
+
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+
+        // Mutate the project externally between open and commit:
+        // a fresh transactional writer adds a library (revision +1).
+        let current = icstudio_project::ProjectStore::open_snapshot(root.path())
+            .expect("snapshot before external commit");
+        let mut external = icstudio_command::TransactionalProjectService::open(root.path())
+            .expect("open external service");
+        let commands: Vec<Box<dyn icstudio_command::ProjectCommand>> =
+            vec![Box::new(icstudio_command::AddLibrary {
+                name: "otherlib".to_string(),
+            })];
+        external
+            .commit(
+                current.revision,
+                "external-writer",
+                "test",
+                &commands,
+                icstudio_command::CommitFailpoint::None,
+            )
+            .expect("external commit");
+        drop(external);
+
+        let project_after_external =
+            std::fs::read(&project_file).expect("project bytes after external commit");
+        let links_after_external =
+            std::fs::read(icstudio_project::ViewLinks::file_path(root.path()))
+                .expect("view-link bytes after external commit");
+        let technology_after_external = std::fs::read(
+            icstudio_project::LibraryTechnologies::file_path(root.path()),
+        )
+        .expect("library-technology bytes after external commit");
+
+        workbench.manager_rename_view("analog", "inverter", "schematic", "schematic2");
+
+        // The conflict diff (cached vs fresh) is shown, naming the
+        // external addition, and nothing was written by the rename.
+        let error = workbench
+            .view_link_error
+            .as_deref()
+            .expect("conflict error recorded");
+        assert!(error.contains("library + otherlib"), "{error}");
+        assert_eq!(
+            workbench.last_error.as_deref(),
+            workbench.view_link_error.as_deref()
+        );
+        assert_eq!(
+            std::fs::read(&project_file).expect("project bytes after refused rename"),
+            project_after_external
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::ViewLinks::file_path(root.path()))
+                .expect("view-link bytes after refused rename"),
+            links_after_external
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::LibraryTechnologies::file_path(
+                root.path()
+            ))
+            .expect("library-technology bytes after refused rename"),
+            technology_after_external
+        );
+        // The display snapshot is untouched (still the revision the
+        // user opened; refreshed only at reopen).
+        assert_eq!(
+            workbench.snapshot.as_ref().expect("snapshot").revision,
+            current.revision
+        );
+    }
+
+    #[test]
+    fn hierarchy_manager_view_unknown_and_invalid_names_error_without_writing() {
+        let root = view_link_root();
+        write_view_link(root.path());
+        let project_file = root.path().join(".icstudio/project.icst");
+        let project_before =
+            std::fs::read(&project_file).expect("project bytes before refused view ops");
+        let links_before = std::fs::read(icstudio_project::ViewLinks::file_path(root.path()))
+            .expect("view-link bytes before refused view ops");
+
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+
+        // Blank (invalid) new view name.
+        workbench.manager_rename_view("analog", "inverter", "schematic", "");
+        let error = workbench
+            .view_link_error
+            .as_deref()
+            .expect("invalid-name error recorded");
+        assert!(
+            error.contains("view name must contain 1 to 128 bytes"),
+            "{error}"
+        );
+        assert_eq!(
+            workbench.last_error.as_deref(),
+            workbench.view_link_error.as_deref()
+        );
+
+        // Unknown view on delete (leaf, no cascade pre-check).
+        workbench.manager_delete_view("analog", "inverter", "nosuchview");
+        let error = workbench
+            .view_link_error
+            .as_deref()
+            .expect("unknown-view error recorded");
+        assert!(
+            error.contains("view 'analog/inverter/nosuchview' does not exist"),
+            "{error}"
+        );
+
+        // Colliding destination view on copy.
+        workbench.manager_copy_view(
+            "analog",
+            "inverter",
+            "schematic",
+            "analog",
+            "inverter",
+            "symbol",
+        );
+        let error = workbench
+            .view_link_error
+            .as_deref()
+            .expect("collision error recorded");
+        assert!(
+            error.contains("view 'analog/inverter/symbol' already exists"),
+            "{error}"
+        );
+
+        // Nothing was written by any refused operation.
+        assert_eq!(
+            std::fs::read(&project_file).expect("project bytes after refused view ops"),
+            project_before
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::ViewLinks::file_path(root.path()))
+                .expect("view-link bytes after refused view ops"),
+            links_before
+        );
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("reopen snapshot");
+        let inverter = snapshot
+            .libraries
+            .get("analog")
+            .expect("analog library")
+            .cells
+            .get("inverter")
+            .expect("inverter cell");
+        assert!(inverter.views.contains_key("schematic"));
+        assert!(inverter.views.contains_key("symbol"));
     }
 
     #[gpui_kit::test]
