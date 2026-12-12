@@ -27,7 +27,7 @@ use icstudio_schematic::{
 };
 
 use crate::{
-    AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, Element, MosfetModel,
+    AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, Element, HbOptions, MosfetModel,
     NoiseResult, PssOptions, SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
     from_netlist_with_model_package,
 };
@@ -97,6 +97,22 @@ pub enum Analysis {
         /// Fixed number of integration steps per period.
         steps_per_period: u32,
     },
+    /// Periodic steady state by harmonic balance (single-tone driven)
+    /// over one stimulus period, truncated to `harmonics` harmonics.
+    ///
+    /// The sample count `M = 3 * (2H + 1)` per period is derived from
+    /// `harmonics` by the core solver, so it is not stored or folded
+    /// into the run identity separately. HB measure experiments are
+    /// deferred: this slice wires no experiment/measurement surface to
+    /// HB runs (no experiment wiring), only the analysis, its sweep
+    /// summary, and its bounded HB summary block.
+    Hb {
+        /// Stimulus period in seconds.
+        period: f64,
+        /// Number of retained harmonics `H` (1..=10, enforced by the
+        /// core HB validation at run time).
+        harmonics: usize,
+    },
     /// Small-signal AC sweep, logarithmically spaced.
     Ac {
         /// First frequency in hertz.
@@ -131,6 +147,7 @@ impl Analysis {
             Analysis::Tran { .. } => "tran",
             Analysis::Pss { .. } => "pss",
             Analysis::PssAutonomous { .. } => "pss-auto",
+            Analysis::Hb { .. } => "hb",
             Analysis::Ac { .. } => "ac",
             Analysis::Noise { .. } => "noise",
         }
@@ -171,6 +188,10 @@ impl Analysis {
                 "analysis: pss-auto initial-period={} steps={}\n",
                 canonical_number(*initial_period),
                 steps_per_period
+            ),
+            Analysis::Hb { period, harmonics } => format!(
+                "analysis: hb period={} harmonics={harmonics}\n",
+                canonical_number(*period)
             ),
             Analysis::Ac {
                 start_frequency,
@@ -399,6 +420,12 @@ impl SimulationRequest {
                 steps_per_period,
             },
         )
+    }
+
+    /// A harmonic-balance request: periodic steady state truncated to
+    /// `harmonics` harmonics of `period` (seconds).
+    pub fn hb(schematic_name: impl Into<String>, period: f64, harmonics: usize) -> Self {
+        Self::new(schematic_name, Analysis::Hb { period, harmonics })
     }
 
     /// A noise-sweep request with the default output node and input source.
@@ -712,6 +739,31 @@ pub struct PssSummary {
     pub residual_ratio: f64,
 }
 
+/// Bounded HB counters of a harmonic-balance run.
+///
+/// Only the period, harmonic count, and convergence counters are
+/// carried: no per-evaluation data leaves the engine through a summary
+/// (the waveform itself is in the sweep summary and, when persisted, in
+/// the result set). HB measure experiments are deferred, so no measure
+/// results appear here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HbSummary {
+    /// Stimulus period in seconds.
+    pub period: f64,
+    /// Number of retained harmonics `H`.
+    pub harmonics: usize,
+    /// Time samples per period, `M = 3 * (2H + 1)` (derived from
+    /// `harmonics` by the core solver, reported here for convenience).
+    pub samples_per_period: usize,
+    /// Accepted block Newton updates, summed over the continuation
+    /// stages.
+    pub newton_iterations: usize,
+    /// Final weighted max residual ratio (at most one on convergence).
+    pub residual_ratio: f64,
+    /// Highest-retained-harmonic tail-guard ratio.
+    pub tail_ratio: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationSummary {
     analysis: String,
@@ -721,6 +773,7 @@ pub struct SimulationSummary {
     solver: SolverKind,
     adaptive: Option<AdaptiveSummary>,
     pss: Option<PssSummary>,
+    hb: Option<HbSummary>,
     iterations: usize,
     converged: bool,
     warning: Option<String>,
@@ -731,7 +784,8 @@ pub struct SimulationSummary {
 }
 
 impl SimulationSummary {
-    /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `ac`, or `noise`).
+    /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `hb`, `ac`, or
+    /// `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -764,6 +818,11 @@ impl SimulationSummary {
     /// PSS shooting counters, for a periodic-steady-state run only.
     pub fn pss(&self) -> Option<&PssSummary> {
         self.pss.as_ref()
+    }
+
+    /// HB counters, for a harmonic-balance run only.
+    pub fn hb(&self) -> Option<&HbSummary> {
+        self.hb.as_ref()
     }
 
     /// Newton iterations spent by the analysis (the operating-point solve for
@@ -887,10 +946,24 @@ impl SimulationSummary {
                     ),
                     None => String::new(),
                 };
+                // Emitted only for HB runs, so every legacy summary JSON
+                // stays byte-identical.
+                let hb = match &self.hb {
+                    Some(hb) => format!(
+                        ",\"hb\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\"newtonIterations\":{},\"residualRatio\":{},\"tailRatio\":{}}}",
+                        format_voltage(hb.period),
+                        hb.harmonics,
+                        hb.samples_per_period,
+                        hb.newton_iterations,
+                        format_voltage(hb.residual_ratio),
+                        format_voltage(hb.tail_ratio)
+                    ),
+                    None => String::new(),
+                };
                 let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
                 format!(
                     "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
-\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{noise},\"signals\":[{}]{persisted}}}",
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{noise},\"signals\":[{}]{persisted}}}",
                     escape(&self.analysis),
                     escape(&self.run_id),
                     sweep.points,
@@ -1873,6 +1946,7 @@ fn run_bound(
         solver,
         adaptive: None,
         pss: None,
+        hb: None,
         iterations: 0,
         converged: true,
         warning: None,
@@ -2085,6 +2159,44 @@ fn run_bound(
                 shooting_iterations: solution.shooting_iterations,
                 period_evaluations: solution.period_evaluations,
                 residual_ratio: solution.residual_ratio,
+            });
+            let waveforms = TransientSolution {
+                times: solution.times,
+                traces: solution.traces,
+            };
+            summary.sweep = Some(transient_summary(&waveforms));
+            if persist {
+                stored = Some(waveforms.result_set(manifest.clone())?);
+            }
+        }
+        Analysis::Hb { period, harmonics } => {
+            // Harmonic balance with the library defaults for the budgets;
+            // the run's accuracy mode threads into the core solve. The
+            // request temperature was already applied to the bound
+            // circuit before dispatch (see the callers of `run_bound`),
+            // and the HB core honors the circuit's effective temperature,
+            // so there is nothing HB-specific to thread here. The
+            // solution converts to a transient-shaped waveform set over
+            // its period axis -- `HbSolution` carries node traces only
+            // (no branch traces), exactly like the PSS conversion above --
+            // so the summary and the persisted result set (manifest
+            // analysis `hb`, via `analysis.name()`) share the tran path.
+            // HB measure experiments are deferred: no experiment wiring
+            // reaches this arm in this slice.
+            let options = HbOptions {
+                period: *period,
+                harmonics: *harmonics,
+                ..HbOptions::default()
+            };
+            let solution = circuit.harmonic_balance(&options, accuracy)?;
+            summary.iterations = solution.newton_iterations;
+            summary.hb = Some(HbSummary {
+                period: solution.period,
+                harmonics: solution.harmonics,
+                samples_per_period: solution.samples_per_period,
+                newton_iterations: solution.newton_iterations,
+                residual_ratio: solution.residual_ratio,
+                tail_ratio: solution.tail_ratio,
             });
             let waveforms = TransientSolution {
                 times: solution.times,
@@ -3058,6 +3170,7 @@ mod tests {
             solver: SolverKind::Dense,
             adaptive: None,
             pss,
+            hb: None,
             iterations: 0,
             converged: true,
             warning: None,
@@ -3204,5 +3317,366 @@ mod tests {
             error.message(),
             "PSS endpoint voltage for node 'out' is a non-finite value NaN"
         );
+    }
+
+    /// RC low-pass (R = 1 k, C = 1 uF, tau = 1 ms) driven by a unit sine
+    /// with `omega * tau = 1` (the `tests/pss.rs`/`tests/hb.rs` fixture),
+    /// so the exact steady state of `out` is
+    /// `(sin(omega t) - cos(omega t)) / 2`.
+    fn hb_rc_sine_circuit() -> (Circuit, f64) {
+        let tau = 1e-3;
+        let omega = 1.0 / tau;
+        let frequency = omega / (2.0 * std::f64::consts::PI);
+        let period = 1.0 / frequency;
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            "V1",
+            input,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-6);
+        (circuit, period)
+    }
+
+    /// Direct `run_bound` call for the HB tests: a non-persisted Moderate-
+    /// style dispatch against an inert canonical text (the identity hash
+    /// only), with the accuracy/adaptive knobs the caller names.
+    fn run_bound_for_test(
+        root: &Path,
+        circuit: &Circuit,
+        analysis: &Analysis,
+        accuracy: AccuracyMode,
+        adaptive: bool,
+    ) -> Result<SimulationSummary, SimulationError> {
+        run_bound(
+            root,
+            circuit,
+            "rcsine-canonical",
+            "rcsine",
+            "open_demo_level1",
+            analysis,
+            accuracy,
+            false,
+            SolverKind::Dense,
+            adaptive,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn hb_identity_folds_period_and_harmonics_not_the_derived_sample_count() {
+        let analysis = Analysis::Hb {
+            period: 1e-3,
+            harmonics: 5,
+        };
+        assert_eq!(analysis.name(), "hb");
+        // The exact per-analysis format, mirroring the PSS line. The
+        // derived sample count M = 3 * (2H + 1) = 33 is not folded, so
+        // the text carries period and harmonics only.
+        assert_eq!(
+            analysis.identity_text(),
+            "analysis: hb period=0.001 harmonics=5\n"
+        );
+        assert!(!analysis.identity_text().contains("33"));
+        assert!(!analysis.identity_text().contains("samples"));
+
+        // Differing period or harmonics fold differently (and therefore
+        // hash to a different run id); the identical analysis folds alike.
+        let other_period = Analysis::Hb {
+            period: 2e-3,
+            harmonics: 5,
+        };
+        let other_harmonics = Analysis::Hb {
+            period: 1e-3,
+            harmonics: 3,
+        };
+        assert_ne!(analysis.identity_text(), other_period.identity_text());
+        assert_ne!(analysis.identity_text(), other_harmonics.identity_text());
+        assert_eq!(analysis.identity_text(), analysis.identity_text());
+        let base = "model-package: open_demo_level1\n";
+        let run = |text: &str| run_identity("rcsine", "hb", &format!("{base}{text}"));
+        assert_ne!(
+            run(&analysis.identity_text()),
+            run(&other_period.identity_text())
+        );
+        assert_ne!(
+            run(&analysis.identity_text()),
+            run(&other_harmonics.identity_text())
+        );
+        // HB does not collide with PSS at the same period.
+        let pss_identity = Analysis::Pss {
+            period: 1e-3,
+            time_step: 5e-6,
+        }
+        .identity_text();
+        assert_ne!(analysis.identity_text(), pss_identity);
+
+        // The builder mirrors `pss()`: same defaults, HB analysis only.
+        let request = SimulationRequest::hb("rcsine", 1e-3, 5);
+        assert_eq!(request.schematic_name, "rcsine");
+        assert_eq!(request.analysis, analysis);
+        assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
+        assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
+        assert!(!request.persist);
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.temperature_k, None);
+    }
+
+    #[test]
+    fn hb_json_block_is_absent_from_legacy_op_tran_and_pss_summaries() {
+        // `endpoint_test_summary` carries `hb: None`, exactly as every
+        // non-HB run_bound arm does, so its three legacy shapes must emit
+        // no hb block (legacy JSON byte-identical).
+        let op = endpoint_test_summary("op", None, None);
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        for summary in [&op, &tran, &pss] {
+            assert!(
+                !summary.to_json().contains("\"hb\":{"),
+                "legacy {} JSON gained an hb block: {}",
+                summary.analysis(),
+                summary.to_json()
+            );
+            assert!(summary.hb().is_none());
+        }
+        // The op shape is pinned byte-for-byte at its legacy form.
+        assert_eq!(
+            op.to_json(),
+            "{\"analysis\":\"op\",\"runId\":\"endpoint-test\",\"accuracy\":\
+             {\"mode\":\"moderate\",\"reltol\":1.00000e-6,\"abstol\":1.00000e-9,\
+             \"vntol\":1.00000e-9,\"maxIterations\":200},\"iterations\":0,\
+             \"converged\":true,\"solver\":\"dense\",\"nodeVoltages\":[]}"
+        );
+        // The PSS block still appears for pss and only for pss.
+        assert!(!tran.to_json().contains("\"pss\":"));
+        assert!(pss.to_json().contains("\"pss\":{"));
+    }
+
+    #[test]
+    fn hb_run_bound_matches_the_analytic_rc_sine_steady_state() {
+        // Band derivation (mirrors `tests/hb.rs`): the analytic solution
+        // ignores the `GMIN = 1e-12` S shunt (~5e-10 perturbation at these
+        // admittances), and at Conservative (`reltol = 1e-9`,
+        // `abstol = vntol = 1e-12`) the weighted Newton stopping rule
+        // bounds a coefficient error by ~2e-9 V. Asserted band 5e-9.
+        const BAND: f64 = 5.0e-9;
+        let root = package_unique_temp();
+        let (circuit, period) = hb_rc_sine_circuit();
+        let harmonics = 2usize;
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Hb { period, harmonics },
+            AccuracyMode::Conservative,
+            false,
+        )
+        .unwrap();
+        println!("hb summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "hb");
+        assert!(summary.pss().is_none());
+        let counters = summary.hb().expect("hb counters");
+        assert!((counters.period - period).abs() <= 1e-12 * period);
+        assert_eq!(counters.harmonics, harmonics);
+        assert_eq!(counters.samples_per_period, 3 * (2 * harmonics + 1));
+        assert!(counters.newton_iterations >= 1, "{counters:?}");
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(counters.tail_ratio <= 1.0, "{counters:?}");
+        assert_eq!(
+            summary.iterations(),
+            counters.newton_iterations,
+            "summary iterations must be the HB Newton count"
+        );
+
+        let json = summary.to_json();
+        assert!(json.contains("\"analysis\":\"hb\""), "{json}");
+        assert!(json.contains("\"hb\":{\"period\":"), "{json}");
+        assert!(json.contains("\"harmonics\":2"), "{json}");
+        assert!(json.contains("\"samplesPerPeriod\":15"), "{json}");
+        assert!(json.contains("\"newtonIterations\":"), "{json}");
+        assert!(json.contains("\"residualRatio\":"), "{json}");
+        assert!(json.contains("\"tailRatio\":"), "{json}");
+        assert!(!json.contains("\"pss\":{"), "{json}");
+
+        // H = 2 gives 15 samples + the endpoint = 16 points, so the
+        // bounded preview carries the whole trace.
+        let sweep = summary.sweep().expect("hb sweep");
+        assert_eq!(sweep.points, counters.samples_per_period + 1);
+        assert_eq!(sweep.start, 0.0);
+        assert!((sweep.stop - period).abs() <= 1e-12 * period);
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out")
+            .expect("out signal");
+        assert_eq!(signal.samples, counters.samples_per_period + 1);
+        assert_eq!(signal.preview.len(), signal.samples);
+        let omega = 2.0 * std::f64::consts::PI / period;
+        let mut worst = 0.0f64;
+        for &(t, value) in &signal.preview {
+            let exact = (omega * t - std::f64::consts::PI / 4.0).sin() / std::f64::consts::SQRT_2;
+            worst = worst.max((value - exact).abs());
+        }
+        println!("hb rc-sine: worst |vout - analytic| = {worst:e} (band {BAND:e})");
+        assert!(worst <= BAND, "worst preview error {worst:e}");
+        // Endpoint (`tau = T`; by periodicity, the `tau = 0` value):
+        // sin(2*pi - pi/4) / sqrt(2) = -1/2.
+        let endpoint = signal.last;
+        assert_eq!(endpoint, signal.preview.last().unwrap().1);
+        assert!(
+            (endpoint + 0.5).abs() <= BAND,
+            "analytic endpoint {endpoint}"
+        );
+        assert!(
+            (signal.first + 0.5).abs() <= BAND,
+            "analytic start {}",
+            signal.first
+        );
+        // Fundamental coefficients from the preview samples (the last
+        // preview point is the duplicated period endpoint, excluded):
+        // vout = (sin wt - cos wt) / 2, i.e. cos1 = -0.5, sin1 = +0.5.
+        let samples = counters.samples_per_period;
+        let values: Vec<f64> = signal.preview[..samples]
+            .iter()
+            .map(|&(_, value)| value)
+            .collect();
+        let dc = values.iter().sum::<f64>() / samples as f64;
+        let mut cos_sum = 0.0;
+        let mut sin_sum = 0.0;
+        for (index, value) in values.iter().enumerate() {
+            let theta = 2.0 * std::f64::consts::PI * index as f64 / samples as f64;
+            cos_sum += value * theta.cos();
+            sin_sum += value * theta.sin();
+        }
+        let cos1 = 2.0 * cos_sum / samples as f64;
+        let sin1 = 2.0 * sin_sum / samples as f64;
+        println!("hb rc-sine: dc={dc:e} cos1={cos1:e} sin1={sin1:e}");
+        assert!((cos1 + 0.5).abs() <= BAND, "cos1 {cos1:e}");
+        assert!((sin1 - 0.5).abs() <= BAND, "sin1 {sin1:e}");
+        assert!(dc.abs() <= 1e-9, "dc {dc:e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hb_adaptive_request_is_rejected_as_a_request_error() {
+        // `validate_adaptive` rejects every non-tran analysis centrally;
+        // HB inherits that rejection through `run_bound` before any solve,
+        // mirroring the PSS adaptive-rejection test in `tests/pss.rs`.
+        let root = package_unique_temp();
+        let (circuit, period) = hb_rc_sine_circuit();
+        let analysis = Analysis::Hb {
+            period,
+            harmonics: 5,
+        };
+        let direct = validate_adaptive(true, &analysis).unwrap_err();
+        assert_eq!(direct.kind(), SimulationErrorKind::Request);
+        assert!(
+            direct
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{}",
+            direct.message()
+        );
+        let error = run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, true)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hb_named_core_rejections_surface_through_run_bound() {
+        let root = package_unique_temp();
+
+        // Pulse source: the core HB rejection surfaces unchanged as a
+        // runtime simulation error naming the source.
+        {
+            let mut circuit = Circuit::new();
+            let input = circuit.node("in");
+            let ground = circuit.ground();
+            circuit.voltage_waveform(
+                "VP",
+                input,
+                ground,
+                crate::Waveform::Pulse {
+                    initial: 0.0,
+                    pulsed: 1.0,
+                    delay: 0.0,
+                    rise: 0.0,
+                    fall: 0.0,
+                    width: 1.0e-4,
+                    period: 1.0e-3,
+                },
+            );
+            circuit.resistor("R1", input, ground, 1_000.0);
+            let error = run_bound_for_test(
+                &root,
+                &circuit,
+                &Analysis::Hb {
+                    period: 1e-3,
+                    harmonics: 5,
+                },
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert!(error.message().contains("pulse source"), "{error}");
+            assert!(error.message().contains("VP"), "{error}");
+        }
+
+        // Harmonics outside 1..=10: `HbOptions::validate` runs inside
+        // `harmonic_balance`, so the named validation error surfaces
+        // through `run_bound` as a runtime simulation error.
+        let (circuit, period) = hb_rc_sine_circuit();
+        for harmonics in [0usize, 11usize] {
+            let error = run_bound_for_test(
+                &root,
+                &circuit,
+                &Analysis::Hb { period, harmonics },
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert!(
+                error
+                    .message()
+                    .contains("HB harmonics must be between 1 and 10"),
+                "{error}"
+            );
+            assert!(
+                error.message().contains(&format!("got {harmonics}")),
+                "{error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

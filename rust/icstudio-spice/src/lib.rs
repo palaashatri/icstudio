@@ -78,7 +78,7 @@ pub use oracle::{
 pub use pss::{AutonomousPssOptions, PssOptions, PssSolution};
 pub use rf::Sparams;
 pub use simulate::{
-    AdaptiveSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
+    AdaptiveSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary, HbSummary,
     MAX_SUMMARY_NODES, MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, PssSummary, SOLVER,
     SOLVER_VERSION, SignalSummary, SimulationError, SimulationErrorKind, SimulationRequest,
     SimulationSummary, SweepSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
