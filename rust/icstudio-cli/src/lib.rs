@@ -48,13 +48,14 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   pss: --period S --time-step S\n\
 \x20   pss-auto: --period S --time-step S\n\
 \x20   hb: --period S --harmonics N\n\
 \x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME]\n\
+\x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1041,7 +1042,7 @@ fn commit_manager_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf ...`
 ///
 /// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
 /// netlist file, for example the PEX back-annotated `backannotated.spice`) is
@@ -1124,6 +1125,9 @@ fn commit_manager_mutation(
 /// `--period/--harmonics` (hb),
 /// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
 /// (pac; `--input-source` optional, see the PAC paragraph below),
+/// `--period/--harmonics` plus the repeatable `--input-source` and
+/// `--start-frequency/--stop-frequency/--points` (pxf; see the PXF
+/// paragraph below),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1310,6 +1314,75 @@ fn commit_manager_mutation(
 /// work-cap/DC-crossing constraints surface by name at run time
 /// through each arm's usual failure routing (not pre-checked at
 /// parse time).
+///
+/// PXF (`--analysis pxf`) is bounded periodic transfer function:
+/// the single-probe PAC computation above generalized to several
+/// probe sources at once. The circuit is linearized about the
+/// single-tone HB trajectory at `--period` (exactly as `hb`/`pac`,
+/// retaining `--harmonics` harmonics `H` in `1..=10`) -- the HB
+/// trajectory and conversion coefficients are computed ONCE and
+/// shared by every probe column -- and for each input frequency
+/// each named `--input-source` is driven in turn with a unit
+/// phasor in the `k = 0` block, solving the sideband response at
+/// `f_in + k*f0`, `k = -H..=H`. The honest cost is one trajectory
+/// plus `probes * points` dense LU solves: the shared solver has
+/// no factor/solve split, so there is NO multi-RHS reuse across
+/// probes (each probe re-solves by LU at every input frequency).
+/// `--period` and `--start-frequency`/`--stop-frequency` take
+/// `required_positive_number` validation, `--harmonics` takes the
+/// shared HB `required_harmonics`, and `--points` takes the
+/// shared `required_usize` parser the `ac`/`pac` arms use --
+/// literally the pac arm's flag shapes, before any schematic is
+/// loaded or run starts. `--input-source` is repeatable and
+/// required at least once: occurrences accumulate in argv order
+/// through `take_all_options` (the `--param`/`--verilog-a`
+/// precedent on this command; a valueless occurrence is the shared
+/// `take_option` `--input-source requires a value` error), and
+/// zero occurrences are the named usage error below. Each typed
+/// name is resolved against the loaded source circuit through
+/// `source_circuit`/`resolve_independent_source` exactly as the
+/// pac arm's single `--input-source` is (schematic instance name
+/// or flattened/netlisted name; an unknown name is the named
+/// `unknown independent source '<name>'; available: ...` usage
+/// error) and the resolved bound names are passed through to the
+/// core in order -- including duplicates, which the CLI does not
+/// pre-check: the core PXF validation refuses a duplicate probe
+/// by name at run time. Ordering (`start <= stop`), the probe cap
+/// (at most 8 distinct probes), the points cap (at most 64),
+/// DC-crossing rejections, and the graded TOTAL work budget
+/// (`probes * points * block^3 <= 2.0e9` block-cubed units, the
+/// core PAC budget multiplied by the probe count) are likewise
+/// core validation, surfaced as named runtime errors: this
+/// surface pre-validates only the flag shapes above, exactly as
+/// the `pac` arm does. Passing `--period`, `--harmonics`,
+/// `--start-frequency`, `--stop-frequency`, `--points`, or
+/// `--input-source` with another analysis that does not consume
+/// the flag leaves it unconsumed, so `require_empty` rejects it
+/// as an unexpected argument. A stored-schematic PXF run is built
+/// through `SimulationRequest::pxf(...)` chained with the same
+/// setters as driven `pss`; the `--param` flattened and
+/// `--netlist` paths thread `Analysis::Pxf` through the unified
+/// netlist entry at the same hardcoded `Moderate` accuracy every
+/// CLI branch uses. `--adaptive` with `pxf` is rejected by the
+/// existing tran-only guard (`adaptive is only supported for tran
+/// analysis`) before any run. There is no accuracy knob on this
+/// surface: the core defaults apply, its `pxf` summary block
+/// rides the shared summary JSON exactly like `pac` (summary-only
+/// readout, no extra line), and a persisted PXF run's manifest is
+/// `analysis == "pxf"`, with the full per-probe sideband contract
+/// persisted as `<probe>|<node>|sb{k:+}|mag|` signals (one signal
+/// per probe, non-ground node, and sideband offset over the
+/// input-frequency axis; the unit is `V` for a voltage-source
+/// probe and `V/A` for a current-source probe, per probe).
+/// Bounded scope is inherited from HB/PAC unchanged: the
+/// sine-only LO rule, the core block cap, the DC-crossing
+/// rejection within relative tolerance `1e-9`, and the sideband
+/// tail ratios reported, not gated. Unlike pac, pxf has NO
+/// default probe: there is no first-independent-source fallback,
+/// so `--input-source` omission is a usage error, never a run.
+/// The `experiment` arms gain NO pxf flags in this slice: PXF
+/// measure experiments are deferred (no measure surface reads a
+/// multi-probe column).
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1559,6 +1632,61 @@ fn simulate_command(
                 points,
             }
         }
+        "pxf" => {
+            // PXF: the `pac` flag shapes literally (`--period` /
+            // `--harmonics` via the shared hb helpers, positive
+            // start/stop frequencies, `--points` via the shared
+            // `required_usize`), with `--input-source` repeatable
+            // instead of pac's single optional occurrence.
+            // Occurrences accumulate in argv order through
+            // `take_all_options` (the `--param`/`--verilog-a`
+            // precedent on this command, with `take_option`'s
+            // valueless-flag error) and at least one occurrence is
+            // required: core PXF has no default probe. Each typed
+            // name resolves against the loaded source circuit
+            // exactly as pac's one `--input-source` does
+            // (schematic instance or flattened/netlisted name;
+            // unknown names name the available independent
+            // sources) and the resolved bound names pass through
+            // in order -- duplicates included, which the core
+            // validation refuses by name at run time (see the
+            // command docs). Ordering, the probe/points/work caps,
+            // and DC-crossing checks stay in core validation.
+            let period = required_positive_number(args, "--period")?;
+            let harmonics = required_harmonics(args, "--harmonics")?;
+            let start_frequency = required_positive_number(args, "--start-frequency")?;
+            let stop_frequency = required_positive_number(args, "--stop-frequency")?;
+            let points = required_usize(args, "--points")?;
+            let requested_sources = take_all_options(args, "--input-source")?;
+            if requested_sources.is_empty() {
+                return Err(usage(
+                    "simulate --analysis pxf requires at least one --input-source NAME",
+                ));
+            }
+            let circuit = source_circuit(
+                &path,
+                schematic.as_deref(),
+                netlist_path.as_deref(),
+                netlist_arg.as_deref(),
+                &package,
+                &device_package_binding,
+                &devices,
+                &param_overrides,
+                &verilog_a_modules,
+            )?;
+            let mut input_sources = Vec::with_capacity(requested_sources.len());
+            for requested in &requested_sources {
+                input_sources.push(resolve_independent_source(&circuit, requested)?.0);
+            }
+            icstudio_spice::Analysis::Pxf {
+                period,
+                harmonics,
+                input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+            }
+        }
         "ac" => icstudio_spice::Analysis::Ac {
             start_frequency: required_number(args, "--start-frequency")?,
             stop_frequency: required_number(args, "--stop-frequency")?,
@@ -1593,7 +1721,7 @@ fn simulate_command(
         }
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', or 'pac'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', 'pac', or 'pxf'"
             )));
         }
     };
@@ -1646,8 +1774,9 @@ fn simulate_command(
         (Some(name), None, None) => {
             // PSS goes through the `SimulationRequest::pss` builder,
             // PSS-AUTO through `SimulationRequest::pss_autonomous`,
-            // HB through `SimulationRequest::hb`, and PAC through
-            // `SimulationRequest::pac`, each
+            // HB through `SimulationRequest::hb`, PAC through
+            // `SimulationRequest::pac`, and PXF through
+            // `SimulationRequest::pxf`, each
             // with the same chaining setters applied afterwards (the
             // builders' defaults are overwritten by every field the
             // struct-literal arm sets, so the request -- and its run id
@@ -1701,6 +1830,28 @@ fn simulate_command(
                     period,
                     harmonics,
                     input_source,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                )
+                .with_device_package(device_package_binding.clone())
+                .with_model_package(package)
+                .with_persist(persist)
+                .with_solver(solver)
+                .with_adaptive(adaptive)
+                .with_temperature_k(temperature_k),
+                icstudio_spice::Analysis::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                } => icstudio_spice::SimulationRequest::pxf(
+                    name.clone(),
+                    period,
+                    harmonics,
+                    input_sources,
                     start_frequency,
                     stop_frequency,
                     points,
@@ -18837,11 +18988,12 @@ mod tests {
         }
         // The simulate entry documents its analyses, DC source and transfer curve.
         for text in [
-            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac",
+            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf",
             "pss: --period S --time-step S",
             "pss-auto: --period S --time-step S",
             "hb: --period S --harmonics N",
             "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME]",
+            "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -22221,6 +22373,79 @@ mod tests {
         directory
     }
 
+    /// The two-probe PXF RC fixture: the `pac_rc_project` network
+    /// with a distinct zero-valued voltage-source probe `VPROBE`
+    /// added in series between the LO node `in` and the resistor,
+    /// so the circuit carries both probe kinds at zero stored
+    /// value beside the 1 kHz sine LO `V1`: `VPROBE in->in2` (0 V),
+    /// `R1 in2->out` (1 k), `C1 out->0` (1 uF), `IPROBE out->0`
+    /// (0 A). Both probes are present in every run, so a PXF run
+    /// and an independent single-probe PAC run linearize about the
+    /// identical circuit.
+    fn pxf_rc_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pxf-rc-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pxf-rc-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rcpxf")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "VPROBE",
+                    DeviceKind::VoltageSource,
+                    nets(&["in", "in2"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in2", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "IPROBE",
+                    DeviceKind::CurrentSource,
+                    nets(&["out", "0"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
     #[test]
     fn simulate_pac_rc_probe_matches_ac_analytic_and_zero_sidebands() {
         // LTI RC fixture with a distinct current probe: the PAC
@@ -22858,6 +23083,814 @@ mod tests {
             &replaced("--points", "0"),
             "at least one point",
             "zero points",
+        );
+
+        // No rejected invocation started a run: nothing was persisted.
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pxf_two_probe_rc_matches_analytic_per_probe() {
+        // LTI two-probe RC fixture: each PXF probe column's k = 0
+        // block must reproduce the plain AC response to that
+        // probe's unit phasor, and every k != 0 sideband must
+        // vanish per probe (a linear circuit has no frequency
+        // conversion). Persisted signals are per probe:
+        // `<probe>|<node>|sb{k:+}|mag|`, with unit `V` for the
+        // voltage probe `V_VPROBE` and `V/A` for the current probe
+        // `I_IPROBE`.
+        //
+        // Small-signal topology at an input frequency: the LO
+        // `V1` is an ideal voltage source, so `in` is AC ground.
+        // `VPROBE` is an ideal voltage source in series, so:
+        // - V-probe (unit phasor across `VPROBE`): `in2` is driven
+        //   to unit magnitude and `out` is the R1/C1 divider,
+        //   `|V(out)| = 1 / sqrt(1 + (w*R*C)^2)` (and
+        //   `|V(in2)| = 1` exactly at the driven node).
+        // - I-probe (1 A phasor into `out`): `in2` is AC ground
+        //   through the ideal `VPROBE`/`V1` chain, so `out` sees
+        //   R1 in parallel with C1 to ground and
+        //   `|V(out)| = 1 / |1/R + j*w*C|`.
+        // Band derivation (as in the pac RC test): the persisted
+        // values are exact f64 from a direct LU solve of a linear
+        // block system (the HB trajectory cannot enter: a linear
+        // circuit's conversion terms vanish identically), so the
+        // only error sources are the engine GMIN shunt (~1e-12 S
+        // against |Y| ~ 1e-3 S here, ~1e-9 relative) and LU
+        // rounding (~1e-13 relative at this condition number): a
+        // 1e-7 relative band has ~100x margin over that derived
+        // budget. Measured errors are printed.
+        let root = pxf_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpxf",
+            "--analysis",
+            "pxf",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "VPROBE",
+            "--input-source",
+            "IPROBE",
+            // Input frequencies 1200/1800 Hz: clear of the DC
+            // crossings at f0 = 1000 (k = -1) and 2*f0 (k = -2).
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pxf")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert!(run_id.starts_with("rcpxf-pxf-"), "{run_id}");
+        assert_eq!(
+            parsed
+                .get("accuracy")
+                .and_then(|value| value.get("mode"))
+                .and_then(|value| value.as_str()),
+            Some("moderate")
+        );
+        // The PXF-only summary block rides the shared summary JSON
+        // (no extra readout line): resolved probes in argv order
+        // (schematic instance names `VPROBE`/`IPROBE` resolved like
+        // pac's input source), `samplesPerPeriod` the core-derived
+        // `3 * (2H + 1) = 15`, gated residual ratios at most one,
+        // tail ratios reported finites.
+        let pxf = parsed.get("pxf").expect("pxf block");
+        assert_eq!(
+            pxf.get("harmonics").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            pxf.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(15)
+        );
+        let input_sources: Vec<&str> = pxf
+            .get("inputSources")
+            .and_then(|value| value.as_array())
+            .expect("pxf inputSources")
+            .iter()
+            .map(|value| value.as_str().expect("input source name"))
+            .collect();
+        assert_eq!(input_sources, ["V_VPROBE", "I_IPROBE"]);
+        let period = pxf
+            .get("period")
+            .and_then(|value| value.as_f64())
+            .expect("pxf period");
+        assert!((period - 1e-3).abs() <= 1e-9, "period {period}");
+        for field in ["residualRatio", "hbResidualRatio"] {
+            let ratio = pxf
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            assert!((0.0..=1.0 + 1e-6).contains(&ratio), "{field} {ratio}");
+        }
+        for field in ["tailRatio", "hbTailRatio"] {
+            let ratio = pxf
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            assert!(
+                ratio.is_finite() && ratio >= 0.0,
+                "{field} {ratio} (reported, not gated)"
+            );
+        }
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            parsed.get("persistedRun").and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        // Summary surface: the first probe's k = 0 preview only
+        // (`<node>|mag|` signals, the pac preview contract) -- no
+        // sideband signals ride the printed summary.
+        assert!(
+            parsed
+                .get("signals")
+                .and_then(|value| value.as_array())
+                .expect("signals")
+                .iter()
+                .all(|signal| {
+                    let name = signal
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    !name.contains("|sb")
+                }),
+            "summary carries the first-probe k = 0 preview only, no sideband signals"
+        );
+
+        const PERSISTED_BAND_REL: f64 = 1.0e-7;
+        let analytic_voltage_probe = |frequency: f64| {
+            let omega_rc = 2.0 * std::f64::consts::PI * frequency * 1.0e3 * 1.0e-6;
+            1.0 / (1.0 + omega_rc * omega_rc).sqrt()
+        };
+        let analytic_current_probe = |frequency: f64| {
+            let susceptance = 2.0 * std::f64::consts::PI * frequency * 1.0e-6;
+            1.0 / (1.0e-3_f64.powi(2) + susceptance * susceptance).sqrt()
+        };
+        let check_magnitudes = |values: &[f64], analytic: &dyn Fn(f64) -> f64, surface: &str| {
+            assert_eq!(values.len(), 2, "{surface} values {values:?}");
+            for (frequency, value) in [1200.0, 1800.0].into_iter().zip(values.iter()) {
+                let expected = analytic(frequency);
+                let relative = (value - expected).abs() / expected;
+                println!(
+                    "pxf rc {surface} f={frequency}: |V|={value} analytic={expected} rel={relative:e}"
+                );
+                assert!(
+                    relative <= PERSISTED_BAND_REL,
+                    "{surface} f={frequency}: {value} vs analytic {expected} (rel {relative:e})"
+                );
+            }
+        };
+
+        // Summary preview surface: the first probe (`VPROBE`) k = 0
+        // `out|mag|` preview against the voltage-probe analytic.
+        // The preview rounds to six significant digits (worst-case
+        // relative rounding 5e-6), so it takes a 1e-5 band -- 2x the
+        // hard rounding bound, as in the pac RC test.
+        let out_preview: Vec<f64> = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out|mag|"))
+            .expect("summary out|mag| signal")
+            .get("preview")
+            .and_then(|value| value.as_array())
+            .expect("out preview")
+            .iter()
+            .map(|point| {
+                let pair = point.as_array().expect("preview point");
+                pair[1].as_f64().expect("preview value")
+            })
+            .collect();
+        assert_eq!(out_preview.len(), 2, "summary preview {out_preview:?}");
+        for (frequency, value) in [1200.0, 1800.0].into_iter().zip(out_preview.iter()) {
+            let expected = analytic_voltage_probe(frequency);
+            let relative = (value - expected).abs() / expected;
+            println!(
+                "pxf rc summary first-probe k=0 f={frequency}: |V|={value} analytic={expected} rel={relative:e}"
+            );
+            assert!(
+                relative <= 1.0e-5,
+                "summary preview f={frequency}: {value} vs analytic {expected} (rel {relative:e})"
+            );
+        }
+
+        // Persisted surface: manifest `pxf`, per-probe sideband
+        // contract, per-probe units, k = 0 analytic per probe,
+        // k != 0 vanishing per probe (decoupled blocks with zero
+        // right-hand sides solve to ~exact zero; the 1e-9 absolute
+        // allowance is LU rounding against |x| ~ 1e2).
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pxf manifest");
+        assert_eq!(stored.manifest().analysis, "pxf");
+        assert_eq!(stored.manifest().run_id, run_id);
+        for (probe, unit) in [("V_VPROBE", "V"), ("I_IPROBE", "V/A")] {
+            for node in ["in", "in2", "out"] {
+                for k in -2..=2 {
+                    let name = format!("{probe}|{node}|sb{k:+}|mag|");
+                    let signal = stored
+                        .signals()
+                        .get(&name)
+                        .unwrap_or_else(|| panic!("persisted signal '{name}'"));
+                    assert_eq!(signal.unit, unit, "{name} unit");
+                    assert_eq!(signal.axis, [1200.0, 1800.0], "{name} axis");
+                    assert_eq!(signal.values.len(), 2, "{name} values");
+                    assert!(
+                        signal.values.iter().all(|value| value.is_finite()),
+                        "{name} finite"
+                    );
+                    if k == 0 && node == "out" && probe == "V_VPROBE" {
+                        check_magnitudes(
+                            &signal.values,
+                            &analytic_voltage_probe,
+                            "persisted V-probe k=0 out",
+                        );
+                    } else if k == 0 && node == "out" && probe == "I_IPROBE" {
+                        check_magnitudes(
+                            &signal.values,
+                            &analytic_current_probe,
+                            "persisted I-probe k=0 out",
+                        );
+                    } else if k == 0 && node == "in2" && probe == "V_VPROBE" {
+                        check_magnitudes(
+                            &signal.values,
+                            &|_frequency: f64| 1.0,
+                            "persisted V-probe k=0 in2 (driven node)",
+                        );
+                    } else if k != 0 {
+                        let worst = signal.values.iter().copied().fold(0.0f64, f64::max);
+                        println!("pxf rc persisted {name}: worst |sb| = {worst:e}");
+                        assert!(
+                            worst <= 1.0e-9,
+                            "{name} LTI sideband must vanish, got {worst:e}"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pxf_diode_detector_netlist_finite_sidebands() {
+        // PXF through the netlist path with a diode `.model` card
+        // and both probe kinds: a zero-valued voltage probe
+        // `VPROBE` in series between the LO node `in` and the
+        // detector input `in2`, plus the distinct zero-valued
+        // current probe `IPROBE` at the diode node `out`. The
+        // fixture is the `simulate_pac_diode_detector_netlist`
+        // shape (1.4 V bias, 50 mV drive) at the same `H = 10`
+        // that fixture needs to pass the Moderate HB tail gate
+        // the CLI hardcodes. The nonlinear diode converts probe
+        // energy into genuine k != 0 sidebands in each column:
+        // at least one must be measurably nonzero beside the
+        // finite k = 0 response, per probe.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = root.join("diode_pxf.spice");
+        std::fs::write(
+            &file,
+            "pxf diode detector\n\
+             .model dmod D (IS=1e-14 N=1)\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=sine:1.4,0.05,1k,0,0\n\
+             VPROBE in in2 0\n\
+             R1 in2 out 1k\n\
+             D1 out 0 dmod\n\
+             R2 out 0 1k\n\
+             IPROBE out 0 0\n\
+             .ends top\n",
+        )
+        .expect("write pxf deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "pxf",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "10",
+            "--input-source",
+            "VPROBE",
+            "--input-source",
+            "IPROBE",
+            // 1250/1750 Hz: at least 250 Hz clear of every DC
+            // crossing at k*f0 for |k| <= 10 (multiples of 1000 Hz).
+            "--start-frequency",
+            "1250",
+            "--stop-frequency",
+            "1750",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pxf")
+        );
+        let pxf = parsed.get("pxf").expect("pxf block");
+        assert_eq!(
+            pxf.get("harmonics").and_then(|value| value.as_i64()),
+            Some(10)
+        );
+        assert_eq!(
+            pxf.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(63)
+        );
+        // Netlist element names are verbatim (no flattening
+        // prefix), in argv order.
+        let input_sources: Vec<&str> = pxf
+            .get("inputSources")
+            .and_then(|value| value.as_array())
+            .expect("pxf inputSources")
+            .iter()
+            .map(|value| value.as_str().expect("input source name"))
+            .collect();
+        assert_eq!(input_sources, ["VPROBE", "IPROBE"]);
+        for field in ["residualRatio", "hbResidualRatio"] {
+            let ratio = pxf
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            println!("pxf diode {field} = {ratio:e}");
+            assert!((0.0..=1.0 + 1e-6).contains(&ratio), "{field} {ratio}");
+        }
+        for field in ["tailRatio", "hbTailRatio"] {
+            let ratio = pxf
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            println!("pxf diode {field} (reported) = {ratio:e}");
+            assert!(ratio.is_finite() && ratio >= 0.0, "{field} {ratio}");
+        }
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert_eq!(
+            parsed.get("persistedRun").and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+
+        // Persisted sidebands per probe: every offset present and
+        // finite at the diode node, the k = 0 response nonzero,
+        // and genuine conversion visible -- the IPROBE column
+        // mirrors the pac diode derivation (diode conductance
+        // modulated at the percent level by the LO swing, so the
+        // largest k != 0 sideband sits at the percent level of
+        // k = 0; the asserted floor is 0.1% of k = 0, an order
+        // below that estimate). The VPROBE column's conversion is
+        // measured and printed beside a strict positivity floor.
+        // Measured values are printed.
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pxf manifest");
+        assert_eq!(stored.manifest().analysis, "pxf");
+        for (probe, unit) in [("VPROBE", "V"), ("IPROBE", "V/A")] {
+            let mut k0_worst = 0.0f64;
+            let mut converted_worst = 0.0f64;
+            for k in -10..=10 {
+                let name = format!("{probe}|out|sb{k:+}|mag|");
+                let signal = stored
+                    .signals()
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("persisted signal '{name}'"));
+                assert_eq!(signal.unit, unit, "{name} unit");
+                assert_eq!(signal.axis, [1250.0, 1750.0], "{name} axis");
+                assert!(
+                    signal.values.iter().all(|value| value.is_finite()),
+                    "{name} finite: {:?}",
+                    signal.values
+                );
+                let worst = signal.values.iter().copied().fold(0.0f64, f64::max);
+                println!("pxf diode persisted {name}: worst = {worst:e}");
+                if k == 0 {
+                    k0_worst = worst;
+                } else {
+                    converted_worst = converted_worst.max(worst);
+                }
+            }
+            assert!(k0_worst > 0.0, "{probe}: k=0 response must be nonzero");
+            if probe == "IPROBE" {
+                assert!(
+                    converted_worst >= 1.0e-3 * k0_worst,
+                    "IPROBE conversion sideband {converted_worst:e} below 0.1% of k=0 {k0_worst:e}"
+                );
+            } else {
+                println!(
+                    "pxf diode VPROBE conversion ratio = {:e} of k=0",
+                    converted_worst / k0_worst
+                );
+                assert!(
+                    converted_worst > 0.0,
+                    "VPROBE conversion sidebands must be nonzero"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pxf_single_probe_matches_pac_values() {
+        // One-probe PXF is the pac computation under a second
+        // analysis identity: on the same two-probe fixture (the
+        // other probe present at zero in both runs), the
+        // single-probe pxf column for `IPROBE` must reproduce the
+        // pac run's sideband magnitudes value-for-value. The run
+        // ids differ (analysis identity is folded in) -- values
+        // are compared, not run ids. Both paths solve the same
+        // matrices/RHS with the same deterministic LU, so the
+        // agreement is exact up to rounding; the 1e-9 relative
+        // band has orders of margin over the machine-zero landing
+        // (the core X1 gate bands the same comparison at 1e-12).
+        let root = pxf_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let common: [&str; 10] = [
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpxf",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "IPROBE",
+        ];
+        let mut pac_args = vec!["simulate", "--analysis", "pac"];
+        pac_args.extend(common.iter().copied());
+        pac_args.extend([
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        let (status, pac_out, err) = run_capture(&pac_args);
+        assert_eq!(status, 0, "pac: {err}");
+        let mut pxf_args = vec!["simulate", "--analysis", "pxf"];
+        pxf_args.extend(common.iter().copied());
+        pxf_args.extend([
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        let (status, pxf_out, err) = run_capture(&pxf_args);
+        assert_eq!(status, 0, "pxf: {err}");
+        let pac_parsed = summary(&pac_out);
+        let pxf_parsed = summary(&pxf_out);
+        assert_eq!(
+            pac_parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pac")
+        );
+        assert_eq!(
+            pxf_parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pxf")
+        );
+        let pac_run = pac_parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("pac run id")
+            .to_string();
+        let pxf_run = pxf_parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("pxf run id")
+            .to_string();
+        assert_ne!(pac_run, pxf_run, "analysis identity folds into the run id");
+        let pac_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pac_run))
+                .expect("persisted pac manifest");
+        let pxf_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pxf_run))
+                .expect("persisted pxf manifest");
+        let mut worst_rel = 0.0f64;
+        for node in ["in", "in2", "out"] {
+            for k in -2..=2 {
+                let pac_name = format!("{node}|sb{k:+}|mag|");
+                let pxf_name = format!("I_IPROBE|{node}|sb{k:+}|mag|");
+                let pac_signal = pac_stored
+                    .signals()
+                    .get(&pac_name)
+                    .unwrap_or_else(|| panic!("pac signal '{pac_name}'"));
+                let pxf_signal = pxf_stored
+                    .signals()
+                    .get(&pxf_name)
+                    .unwrap_or_else(|| panic!("pxf signal '{pxf_name}'"));
+                assert_eq!(pxf_signal.unit, pac_signal.unit, "{pxf_name} unit");
+                assert_eq!(pxf_signal.axis, pac_signal.axis, "{pxf_name} axis");
+                for (pxf_value, pac_value) in pxf_signal
+                    .values
+                    .iter()
+                    .copied()
+                    .zip(pac_signal.values.iter().copied())
+                {
+                    let scale = pac_value.abs().max(pxf_value.abs());
+                    let relative = if scale > 0.0 {
+                        (pxf_value - pac_value).abs() / scale
+                    } else {
+                        (pxf_value - pac_value).abs()
+                    };
+                    worst_rel = worst_rel.max(relative);
+                }
+            }
+        }
+        println!("pxf-vs-pac single-probe worst relative difference = {worst_rel:e}");
+        assert!(
+            worst_rel <= 1.0e-9,
+            "single-probe pxf values must equal pac values (worst rel {worst_rel:e})"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pxf_rejects_missing_invalid_and_core_refusals_before_any_run() {
+        let root = pxf_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let valid: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpxf",
+            "--analysis",
+            "pxf",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "VPROBE",
+            "--input-source",
+            "IPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ];
+        // `arguments` with every occurrence of one flag (and its
+        // value) removed, or with every occurrence's value
+        // replaced.
+        let without = |flag: &str| -> Vec<&str> {
+            let mut out: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            for token in &valid {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if *token == flag {
+                    skip_next = true;
+                    continue;
+                }
+                out.push(token);
+            }
+            out
+        };
+        let replaced = |flag: &str, value: &'static str| -> Vec<&str> {
+            valid
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, token)| {
+                    if index > 0 && valid[index - 1] == flag {
+                        value
+                    } else {
+                        token
+                    }
+                })
+                .collect()
+        };
+        // One flag's value in an already-built argument list.
+        fn set_value<'a>(
+            mut arguments: Vec<&'a str>,
+            flag: &str,
+            value: &'static str,
+        ) -> Vec<&'a str> {
+            let at = arguments
+                .iter()
+                .position(|token| *token == flag)
+                .unwrap_or_else(|| panic!("flag {flag}"));
+            arguments[at + 1] = value;
+            arguments
+        }
+        let expect_usage = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+        let expect_runtime = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            // A core refusal surfaces as a named runtime failure, not
+            // a CLI usage error (no usage text is printed).
+            assert!(!err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+
+        // Missing flags name the missing flag (period first, as pac).
+        for flag in [
+            "--period",
+            "--harmonics",
+            "--start-frequency",
+            "--stop-frequency",
+            "--points",
+        ] {
+            expect_usage(
+                &without(flag),
+                &format!("simulate requires {flag}"),
+                &format!("missing {flag}"),
+            );
+        }
+
+        // Zero --input-source occurrences: pxf has no default probe
+        // (unlike pac), so omission is a named usage error.
+        expect_usage(
+            &without("--input-source"),
+            "simulate --analysis pxf requires at least one --input-source",
+            "zero --input-source occurrences",
+        );
+
+        // A valueless trailing --input-source is the shared
+        // take_option error, through the repeatable accumulation.
+        let mut arguments = without("--input-source");
+        arguments.push("--input-source");
+        expect_usage(
+            &arguments,
+            "--input-source requires a value",
+            "valueless --input-source",
+        );
+
+        // Present-but-invalid positive numbers echo the flag and the
+        // input (the shared required_positive_number wording).
+        for (flag, values) in [
+            ("--period", ["0", "-1", "abc", "inf"]),
+            ("--start-frequency", ["0", "-100", "abc", "inf"]),
+            ("--stop-frequency", ["0", "-100", "abc", "inf"]),
+        ] {
+            for value in values {
+                let (status, out, err) = run_capture(&replaced(flag, value));
+                assert_eq!(status, 1, "{flag}={value}");
+                assert!(out.is_empty(), "{flag}={value}");
+                assert!(err.contains(flag), "{flag}={value}: {err}");
+                assert!(err.contains(&format!("'{value}'")), "{flag}={value}: {err}");
+                assert!(err.contains("Usage: icstudio"), "{flag}={value}: {err}");
+            }
+        }
+
+        // Harmonics: the shared hb bounded-integer wording.
+        for value in ["0", "11", "abc", "1.5"] {
+            expect_usage(
+                &replaced("--harmonics", value),
+                &format!("--harmonics requires an integer between 1 and 10, found '{value}'"),
+                &format!("harmonics={value}"),
+            );
+        }
+
+        // Points: the shared ac-arm parser wording.
+        for value in ["abc", "-1", "1.5"] {
+            expect_usage(
+                &replaced("--points", value),
+                &format!("--points requires a non-negative integer, found '{value}'"),
+                &format!("points={value}"),
+            );
+        }
+
+        // Unknown input source: named against the loaded circuit's
+        // available independent sources (pac-arm resolution).
+        expect_usage(
+            &replaced("--input-source", "NOPE"),
+            "unknown independent source 'NOPE'",
+            "unknown input-source",
+        );
+        let (status, out, err) = run_capture(&replaced("--input-source", "NOPE"));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("V_VPROBE"), "{err}");
+        assert!(err.contains("I_IPROBE"), "{err}");
+
+        // `--adaptive` keeps its tran-only rejection for `pxf`.
+        let mut arguments = valid.clone();
+        arguments.push("--adaptive");
+        expect_usage(
+            &arguments,
+            "adaptive is only supported for tran",
+            "adaptive+pxf",
+        );
+
+        // `--input-source` with an analysis that does not consume it
+        // mirrors the tran-only-flag precedent: unexpected argument.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpxf",
+            "--analysis",
+            "op",
+            "--input-source",
+            "VPROBE",
+            "--input-source",
+            "IPROBE",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments"), "{err}");
+        assert!(err.contains("--input-source"), "{err}");
+
+        // Core refusals surface named at run time: the points cap
+        // (65 > 64), a DC-crossing input frequency (`f_in = f0`
+        // puts the `k = -1` sideband exactly at DC), a reversed
+        // sweep, zero points, and a duplicate probe (the CLI
+        // passes resolved duplicates through; the core validation
+        // refuses them by name).
+        expect_runtime(
+            &replaced("--points", "65"),
+            "PXF input point count 65 exceeds the cap 64",
+            "points cap",
+        );
+        // Single point at f0: start == stop == 1000, points == 1.
+        let arguments = set_value(
+            set_value(
+                replaced("--start-frequency", "1000"),
+                "--stop-frequency",
+                "1000",
+            ),
+            "--points",
+            "1",
+        );
+        expect_runtime(&arguments, "crosses DC at sideband k = -1", "dc crossing");
+        let arguments = set_value(
+            replaced("--start-frequency", "1800"),
+            "--stop-frequency",
+            "1200",
+        );
+        expect_runtime(&arguments, "0 < start <= stop", "reversed sweep");
+        expect_runtime(
+            &replaced("--points", "0"),
+            "at least one point",
+            "zero points",
+        );
+        expect_runtime(
+            &replaced("--input-source", "IPROBE"),
+            "duplicate probe 'I_IPROBE'",
+            "duplicate probe",
+        );
+        // Nine --input-source occurrences: the CLI passes every
+        // resolved name through and the core probe-count cap
+        // refuses by name at run time (checked before the
+        // duplicate rule in core validation).
+        let mut arguments = replaced("--input-source", "IPROBE");
+        for _ in 0..7 {
+            arguments.push("--input-source");
+            arguments.push("IPROBE");
+        }
+        expect_runtime(
+            &arguments,
+            "PXF probe count 9 exceeds the cap 8",
+            "probe count cap",
         );
 
         // No rejected invocation started a run: nothing was persisted.
