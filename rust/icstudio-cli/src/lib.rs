@@ -47,9 +47,10 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
+\x20   pss: --period S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1035,7 +1036,7 @@ fn commit_manager_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss ...`
 ///
 /// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
 /// netlist file, for example the PEX back-annotated `backannotated.spice`) is
@@ -1113,9 +1114,42 @@ fn commit_manager_mutation(
 ///
 /// Analysis parameters: `--source/--start/--stop/--step` (dc; `--source`
 /// accepts either the schematic instance name or the netlisted name),
-/// `--stop-time/--time-step` (tran), `--start-frequency/--stop-frequency/
+/// `--stop-time/--time-step` (tran), `--period/--time-step` (pss),
+/// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
+///
+/// PSS (`--analysis pss`) is bounded driven periodic steady state: the
+/// shared spice shooting solver (fixed-step backward-Euler period map,
+/// residual-verified, no adaptive stepping) solves for the discrete
+/// periodic solution over the supplied `--period`/`--time-step`, which are
+/// required iff the analysis is `pss` and are validated here (finite and
+/// positive, named usage errors echoing the input) before any schematic
+/// is loaded or any run starts. Passing `--period` (or `--time-step`) with
+/// any other analysis instead leaves the flag unconsumed, so it is
+/// rejected as an unexpected argument by the same `require_empty` check
+/// that rejects tran-only flags (for example `--time-step`) with `op`
+/// today -- the flag is not validated for an analysis that does not use
+/// it. A stored-schematic PSS run is built through
+/// `SimulationRequest::pss(...)` chained with the same
+/// device-package/model-package/persist/solver/adaptive/temperature
+/// setters the other branches thread, then run through
+/// `run_simulation_with_device_package` exactly like tran; the `--param`
+/// flattened and `--netlist` paths thread `Analysis::Pss` through the
+/// unified netlist entry at the same hardcoded `Moderate` accuracy every
+/// CLI branch uses, which `run_bound` passes into every inner PSS Newton
+/// solve. `--adaptive` with `pss` is rejected by the existing tran-only
+/// guard below (`adaptive is only supported for tran analysis`, the same
+/// wording the spice request validation uses) before any run. There is
+/// no harmonics (or shooting-budget) knob on this surface: the spice
+/// layer's defaults apply, its `pss` summary block is emitted only for
+/// PSS runs, and a persisted PSS run's manifest is `analysis == "pss"`.
+/// Autonomous circuits (no periodic source, needing a period plus a phase
+/// condition), PWL and damped-sine sources, single-shot pulses, and
+/// Verilog-A elements are not reinterpreted here -- the spice period
+/// detection rejects each by name at run time, as does a `--period` that
+/// is not an integer multiple of a source fundamental or of
+/// `--time-step`.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1281,6 +1315,10 @@ fn simulate_command(
             stop_time: required_number(args, "--stop-time")?,
             time_step: required_number(args, "--time-step")?,
         },
+        "pss" => icstudio_spice::Analysis::Pss {
+            period: required_positive_number(args, "--period")?,
+            time_step: required_positive_number(args, "--time-step")?,
+        },
         "ac" => icstudio_spice::Analysis::Ac {
             start_frequency: required_number(args, "--start-frequency")?,
             stop_frequency: required_number(args, "--stop-frequency")?,
@@ -1315,7 +1353,7 @@ fn simulate_command(
         }
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', or 'noise'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', or 'pss'"
             )));
         }
     };
@@ -1366,17 +1404,36 @@ fn simulate_command(
             )
         }
         (Some(name), None, None) => {
-            let request = icstudio_spice::SimulationRequest {
-                schematic_name: name.clone(),
-                analysis,
-                device_package: device_package_binding.clone(),
-                model_package: package,
-                persist,
-                solver,
-                adaptive,
-                temperature_k: None,
-            }
-            .with_temperature_k(temperature_k);
+            // PSS goes through the `SimulationRequest::pss` builder with
+            // the same chaining setters applied afterwards (the builder's
+            // defaults are overwritten by every field the struct-literal
+            // arm sets, so the request -- and its run id -- is the one the
+            // literal would build); every other analysis keeps the literal
+            // byte-identically. `run_simulation_with_device_package`
+            // below hardcodes `Moderate` exactly as the tran arm does, and
+            // `run_bound` threads that accuracy into every PSS inner solve.
+            let request = match analysis {
+                icstudio_spice::Analysis::Pss { period, time_step } => {
+                    icstudio_spice::SimulationRequest::pss(name.clone(), period, time_step)
+                        .with_device_package(device_package_binding.clone())
+                        .with_model_package(package)
+                        .with_persist(persist)
+                        .with_solver(solver)
+                        .with_adaptive(adaptive)
+                        .with_temperature_k(temperature_k)
+                }
+                other => icstudio_spice::SimulationRequest {
+                    schematic_name: name.clone(),
+                    analysis: other,
+                    device_package: device_package_binding.clone(),
+                    model_package: package,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k: None,
+                }
+                .with_temperature_k(temperature_k),
+            };
             // The request's named structural package still selects the
             // binding package inside spice (the selected scaffold, or
             // the default scaffold for a pack-sourced selection);
@@ -13216,6 +13273,29 @@ fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> 
     Ok(value)
 }
 
+/// A finite, strictly positive numeric option value (PSS `--period` /
+/// `--time-step`): the `required_number` wording for a missing, unparseable,
+/// or non-finite value, plus a named usage error echoing the input for a
+/// zero or negative one -- all before any schematic is loaded or run starts.
+fn required_positive_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> {
+    let text =
+        take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| usage(format!("{name} requires a number, found '{text}'")))?;
+    if !value.is_finite() {
+        return Err(usage(format!(
+            "{name} requires a finite number, found '{text}'"
+        )));
+    }
+    if value <= 0.0 {
+        return Err(usage(format!(
+            "{name} must be finite and positive (seconds), found '{text}'"
+        )));
+    }
+    Ok(value)
+}
+
 /// A non-negative integer option value.
 fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
     let text =
@@ -13417,7 +13497,8 @@ mod tests {
         }
         // The simulate entry documents its analyses, DC source and transfer curve.
         for text in [
-            "--analysis op|dc|tran|ac|noise",
+            "--analysis op|dc|tran|ac|noise|pss",
+            "pss: --period S --time-step S",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -14484,6 +14565,56 @@ mod tests {
         directory
     }
 
+    /// A project root holding a stored sine-driven RC low-pass (the
+    /// `icstudio-spice` PSS fixture shape): a unit 1 kHz sine source
+    /// through 1 k into 1 uF (tau = 1 ms = the 1 ms stimulus period), so
+    /// the continuous steady state is known in closed form (see the PSS
+    /// test below). The sine rides the `waveform` parameter the stored
+    /// schematic surface already supports.
+    fn pss_rc_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pss-rc-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pss-rc-demo",
+            icstudio_project::ObjectId::new(0x6666_7777_8888_9999, 0xaaaa_bbbb_cccc_dddd),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rcsine")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
     /// The `last` value of one named sweep signal in a summary.
     fn signal_last(parsed: &icstudio_platform::json::JsonValue, name: &str) -> f64 {
         parsed
@@ -15074,6 +15205,260 @@ mod tests {
                 .expect("persisted transient manifest");
         assert_eq!(stored.manifest().analysis, "tran");
         assert_eq!(stored.manifest().run_id, run);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_prints_the_pss_block_and_matches_the_analytic_steady_state() {
+        let root = pss_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "pss",
+            "--period",
+            "1e-3",
+            "--time-step",
+            "5e-6",
+        ];
+        let (status, out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pss")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert!(run_id.starts_with("rcsine-pss-"), "{run_id}");
+        // The CLI hardcodes `Moderate` on every branch (exactly as tran);
+        // the PSS inner Newton solves run under it.
+        assert_eq!(
+            parsed
+                .get("accuracy")
+                .and_then(|value| value.get("mode"))
+                .and_then(|value| value.as_str()),
+            Some("moderate")
+        );
+        // The PSS-only summary block: present, and only here (legacy
+        // analyses carry no `pss` member -- the spice tests pin that).
+        let pss = parsed.get("pss").expect("pss block");
+        let period = pss
+            .get("period")
+            .and_then(|value| value.as_f64())
+            .expect("pss period");
+        assert!((period - 1e-3).abs() <= 1e-9, "period {period}");
+        let shooting = pss
+            .get("shootingIterations")
+            .and_then(|value| value.as_i64())
+            .expect("shootingIterations");
+        assert!(shooting >= 0, "shootingIterations {shooting}");
+        let evaluations = pss
+            .get("periodEvaluations")
+            .and_then(|value| value.as_i64())
+            .expect("periodEvaluations");
+        assert!(
+            evaluations > 0 && evaluations <= 1_000,
+            "periodEvaluations {evaluations}"
+        );
+        let residual = pss
+            .get("residualRatio")
+            .and_then(|value| value.as_f64())
+            .expect("residualRatio");
+        assert!(
+            (0.0..=1.0 + 1e-6).contains(&residual),
+            "residualRatio {residual}"
+        );
+        // 200 fixed steps over the period, plus the phase-time sample.
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(201)
+        );
+
+        // Analytic steady state: unit sine at f = 1 kHz into R = 1 k,
+        // C = 1 uF (tau = 1 ms), so omega*tau = 2*pi and the continuous
+        // output amplitude is 1/sqrt(1 + (omega*tau)^2). Tolerance
+        // derivation: backward Euler is first order with h/tau = 5e-3,
+        // so the discrete periodic solution sits O(h/tau) of the unit
+        // swing from the continuous one (the spice PSS tests assert the
+        // same 1e-2 band for their analytic fixtures); the shooting
+        // residual and the six-significant-digit summary JSON contribute
+        // only ~1e-6. The asserted 1e-2 band is that BE bound.
+        let expected_amplitude =
+            1.0 / (1.0 + (2.0 * std::f64::consts::PI * 1e3 * 1e-3).powi(2)).sqrt();
+        let out_signal = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("out signal");
+        let maximum = out_signal
+            .get("max")
+            .and_then(|value| value.as_f64())
+            .expect("out max");
+        let minimum = out_signal
+            .get("min")
+            .and_then(|value| value.as_f64())
+            .expect("out min");
+        assert!(
+            (maximum - expected_amplitude).abs() <= 1e-2,
+            "out max {maximum} vs analytic {expected_amplitude}"
+        );
+        assert!(
+            (minimum + expected_amplitude).abs() <= 1e-2,
+            "out min {minimum} vs analytic {}",
+            -expected_amplitude
+        );
+        // Endpoint periodicity of the converged discrete solution.
+        let first = out_signal
+            .get("first")
+            .and_then(|value| value.as_f64())
+            .expect("out first");
+        let last = out_signal
+            .get("last")
+            .and_then(|value| value.as_f64())
+            .expect("out last");
+        assert!(
+            (last - first).abs() <= 1e-3,
+            "periodicity first {first} last {last}"
+        );
+
+        // Identical configuration, identical id and text.
+        let (status, again, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again, out);
+
+        // Persistence stores the result set with manifest analysis `pss`.
+        let mut persist_args: Vec<&str> = base.to_vec();
+        persist_args.push("--persist");
+        let (status, out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        assert_eq!(
+            persisted
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pss manifest");
+        assert_eq!(stored.manifest().analysis, "pss");
+        assert_eq!(stored.manifest().run_id, run_id);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_rejects_missing_invalid_and_adaptive_before_any_run() {
+        let root = pss_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "pss",
+        ];
+
+        // Missing `--period` names the missing flag; with `--period`
+        // given, a missing `--time-step` names that flag instead.
+        let (status, out, err) = run_capture(&base);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --period"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --time-step"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Present-but-invalid `--period` values (zero, negative,
+        // unparseable, non-finite) are named usage errors echoing the
+        // value, before loading or running.
+        for value in ["0", "-1", "abc", "inf"] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--period", value, "--time-step", "5e-6"]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--period"), "{value}: {err}");
+            assert!(err.contains(&format!("'{value}'")), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // The same validation applies to `--time-step`.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3", "--time-step", "0"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--time-step"), "{err}");
+        assert!(err.contains("'0'"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Validation precedes loading: an invalid `--period` with an
+        // unknown schematic still reports the period, not the schematic.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "missing",
+            "--analysis",
+            "pss",
+            "--period",
+            "0",
+            "--time-step",
+            "5e-6",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--period"), "{err}");
+        assert!(!err.contains("cannot read schematic"), "{err}");
+
+        // `--adaptive` keeps its tran-only rejection for `pss`.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3", "--time-step", "5e-6", "--adaptive"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("adaptive is only supported for tran"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // `--period` with another analysis mirrors the tran-only-flag
+        // precedent: left unconsumed, it is an unexpected argument.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "op",
+            "--period",
+            "1e-3",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments"), "{err}");
+        assert!(err.contains("--period"), "{err}");
+
+        // No rejected invocation started a run: nothing was persisted.
+        assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
