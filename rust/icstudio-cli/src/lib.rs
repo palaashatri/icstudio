@@ -11217,13 +11217,18 @@ fn required_expected_revision(args: &mut Vec<String>, command: &str) -> Result<u
 /// Parameter-definition enforcement: after the patch applies (on both
 /// the commit and the `--dry-run` paths) the patched schematic's
 /// subcircuit instances are validated against the project schematic
-/// library (see [`validate_patched_instance_parameters`]) before
-/// anything is saved, so an instance value violating a master's
-/// parameter definitions is a named patch error and the stored file
-/// is untouched. Masters absent from the library are skipped: a
-/// single-schematic patch without library context for a master keeps
-/// the historical behaviour (the netlister still reports a missing
-/// master at flatten/dry-run time).
+/// library and its primitive instances against the shared structural
+/// device package (see [`validate_patched_instance_parameters`])
+/// before anything is saved, so an instance value violating a
+/// master's or a device's parameter definitions is a named patch
+/// error and the stored file is untouched. Masters absent from the
+/// library are skipped: a single-schematic patch without library
+/// context for a master keeps the historical behaviour (the
+/// netlister still reports a missing master at flatten/dry-run
+/// time). The structural selection is the shared default resolved
+/// through [`default_structural_device_package`] -- exactly the
+/// selection every simulate path uses; there is no patch flag for
+/// it.
 fn schematic_patch_command(
     root: &Path,
     path: &Path,
@@ -11252,9 +11257,12 @@ fn schematic_patch_command(
         ))
     })?;
     // CDF enforcement, before any save (and before the dry-run flatten
-    // below): the stored project library supplies the masters.
+    // below): the stored project library supplies the masters and the
+    // shared structural default (see `default_structural_device_package`)
+    // supplies the primitive devices.
     let library = icstudio_spice::schematic_library(path)?;
-    validate_patched_instance_parameters(&patched, &library).map_err(|message| {
+    let devices = default_structural_device_package()?;
+    validate_patched_instance_parameters(&patched, &library, &devices).map_err(|message| {
         CliError::Failure(format!(
             "invalid operations '{ops}': invalid patch for schematic '{name}': {message}"
         ))
@@ -11284,25 +11292,55 @@ fn schematic_patch_command(
     Ok(())
 }
 
-/// Validates a patched schematic's subcircuit-instance parameters
-/// against the parameter definitions of their masters in `library`
-/// (the stored project schematics, via
-/// [`icstudio_spice::schematic_library`]).
+/// Validates a patched schematic's instance parameters pre-save:
+/// subcircuit instances against the parameter definitions of their
+/// masters in `library` (the stored project schematics, via
+/// [`icstudio_spice::schematic_library`]), then primitive instances
+/// against the structural devices in `devices` (the shared default
+/// package; see [`default_structural_device_package`]).
 ///
-/// Only instances whose subcircuit master exists in the library are
-/// checked; a master absent from the library is skipped, preserving
-/// the historical behaviour of a single-schematic patch worked without
-/// library context for that master (documented bound). Parameters
-/// with no definition on the master pass through untouched, exactly
-/// as [`icstudio_schematic::validate_instance_parameters`] specifies,
-/// and primitive instances are never checked (no master definitions
-/// context). The library holds the stored (pre-patch) masters: a
-/// patch to this schematic cannot change another schematic's
-/// definitions, and a patch to a master itself is checked against
-/// the stored masters of *its* instances.
+/// Subcircuit pass: only instances whose master exists in the
+/// library are checked; a master absent from the library is skipped,
+/// preserving the historical behaviour of a single-schematic patch
+/// worked without library context for that master (documented
+/// bound). Parameters with no definition on the master pass through
+/// untouched, exactly as
+/// [`icstudio_schematic::validate_instance_parameters`] specifies.
+/// The library holds the stored (pre-patch) masters: a patch to this
+/// schematic cannot change another schematic's definitions, and a
+/// patch to a master itself is checked against the stored masters of
+/// *its* instances.
+///
+/// Primitive pass: each primitive instance's `model_or_value` is
+/// first resolved (exact-name substitution from the patched
+/// schematic's declared parameters, mirroring the netlister's
+/// `resolve_parameter` -- see [`resolve_patched_parameter`]) and
+/// looked up by device name in `devices`. A lookup miss passes
+/// through untouched (documented bound: resistor/capacitor value
+/// tokens such as `1k`/`1p`, voltage/current sources, unknown
+/// devices), as does a device whose kind is incompatible with the
+/// instance's primitive kind (the netlister's device resolution
+/// only selects kind-compatible devices; see
+/// [`icstudio_schematic::validate_instance_against_device`]). On a
+/// hit, a resolved copy of the instance -- parameter values
+/// substituted the same way, so the values actually emitted are
+/// checked, not a bare `{name}`/`name` reference -- is validated
+/// with [`icstudio_schematic::validate_instance_against_device`];
+/// parameters with no definition on the device pass through
+/// untouched, exactly as that helper specifies. A reference cycle
+/// in either substitution is the netlister's named cycle error; a
+/// value naming no declared parameter is left as written and then
+/// checked as that literal (so `w=<undefined name>` on an `nmos`
+/// is a non-number rejection, not a passthrough). Reachability
+/// bound: the CLI threads only the hardcoded `sky130_style`
+/// scaffold here, whose MOSFET `w`/`l` definitions are unbounded
+/// `number`s, so through this surface only the *type* clause can
+/// fire; min/max bounds fire in this helper whenever a bounded
+/// package is threaded in (pinned by a direct unit test).
 fn validate_patched_instance_parameters(
     patched: &icstudio_schematic::Schematic,
     library: &std::collections::BTreeMap<String, icstudio_schematic::Schematic>,
+    devices: &icstudio_schematic::DevicePackage,
 ) -> Result<(), String> {
     for instance in patched.instances().values() {
         let icstudio_schematic::Master::Subcircuit(master_name) = instance.master() else {
@@ -11314,7 +11352,72 @@ fn validate_patched_instance_parameters(
         icstudio_schematic::validate_instance_parameters(instance, master)
             .map_err(|error| error.0)?;
     }
+    for instance in patched.instances().values() {
+        let icstudio_schematic::Master::Primitive(kind) = instance.master() else {
+            continue;
+        };
+        let model_or_value =
+            resolve_patched_parameter(instance.model_or_value(), patched.parameters())?;
+        let Some(device) = devices.device(&model_or_value) else {
+            continue;
+        };
+        if icstudio_schematic::schematic_kind_for_primitive_device(device.kind) != Some(*kind) {
+            continue;
+        }
+        let mut resolved_parameters = std::collections::BTreeMap::new();
+        for (key, value) in instance.parameters() {
+            resolved_parameters.insert(
+                key.clone(),
+                resolve_patched_parameter(value, patched.parameters())?,
+            );
+        }
+        let resolved = icstudio_schematic::Instance::from_parts(
+            instance.name().to_string(),
+            instance.master().clone(),
+            instance.terminals().to_vec(),
+            model_or_value,
+            resolved_parameters,
+        )
+        .map_err(|error| error.0)?;
+        icstudio_schematic::validate_instance_against_device(&resolved, device)
+            .map_err(|error| error.0)?;
+    }
     Ok(())
+}
+
+/// Resolves a value that is exactly a declared schematic parameter
+/// name, recursively -- a minimal replica of the netlister's
+/// private `resolve_parameter` (not publicly reachable): a value
+/// naming no declared parameter is returned unchanged, and a
+/// reference cycle is the netlister's
+/// `parameter reference cycle: a -> b -> a` error. `parameters` is
+/// the patched schematic's declared parameters, so a patch that
+/// sets a parameter and references it in the same operations
+/// validates against the new value.
+fn resolve_patched_parameter(
+    value: &str,
+    parameters: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    resolve_patched_parameter_inner(value, parameters, &mut Vec::new())
+}
+
+fn resolve_patched_parameter_inner(
+    value: &str,
+    parameters: &std::collections::BTreeMap<String, String>,
+    stack: &mut Vec<String>,
+) -> Result<String, String> {
+    let Some(next) = parameters.get(value) else {
+        return Ok(value.to_string());
+    };
+    if let Some(position) = stack.iter().position(|name| name == value) {
+        let mut chain = stack[position..].to_vec();
+        chain.push(value.to_string());
+        return Err(format!("parameter reference cycle: {}", chain.join(" -> ")));
+    }
+    stack.push(value.to_string());
+    let resolved = resolve_patched_parameter_inner(next, parameters, stack);
+    stack.pop();
+    resolved
 }
 
 /// Bounded structural summary of a flattened netlist, as in the MCP dry run:
@@ -30878,6 +30981,386 @@ END LIBRARY
             Some(3)
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_patch_primitive_parameters_enforced_pre_save() {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        let root = new_commands_project("schempatchprim");
+        let path = root.to_string_lossy().to_string();
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        // `prim` carries an `nmos` primitive (`MN`, `w`/`l` defined by
+        // the structural scaffold as unbounded numbers), a resistor
+        // and a capacitor on value tokens, and a voltage source.
+        // `wv=banana` is the declared schematic parameter `MN`'s
+        // width will be patched to reference; `ca`/`cb` are a
+        // declared reference cycle.
+        let prim = Schematic::new("prim")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_parameter("wv", "banana")
+            .unwrap()
+            .with_parameter("ca", "cb")
+            .unwrap()
+            .with_parameter("cb", "ca")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "1u")
+                .unwrap()
+                .with_parameter("l", "0.15u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1p")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &prim).expect("save prim");
+        let prim_file = root.join(".icstudio/schematics/prim.icsch");
+
+        let patch = |revision: &str, ops_text: &str, label: &str, dry_run: bool| {
+            let ops = write_text_file(&root, label, ops_text);
+            let mut args = vec![
+                "schematic",
+                "patch",
+                "--path",
+                &path,
+                "--name",
+                "prim",
+                "--expected-revision",
+                revision,
+                "--ops",
+                &ops,
+            ];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            run_capture(&args)
+        };
+        let stored_mn =
+            |root: &Path| SchematicStore::open(root, "prim").unwrap().instances()["MN"].clone();
+
+        // A non-numeric `w` on the `nmos` primitive is rejected
+        // pre-save by name on the commit path; the stored file is
+        // byte-identical and the revision does not advance. The
+        // scaffold's `w` definition is an unbounded `number`, so
+        // what fires here is the type clause -- bounds are not
+        // reachable through this surface (see the bounded-package
+        // seam test below).
+        let before = std::fs::read(&prim_file).expect("prim bytes");
+        for dry_run in [false, true] {
+            let (status, out, err) = patch(
+                "1",
+                "[{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"banana\"}]",
+                "primbad.json",
+                dry_run,
+            );
+            assert_eq!(status, 1, "dry_run={dry_run}");
+            assert!(out.is_empty(), "dry_run={dry_run}");
+            assert!(err.contains("invalid patch for schematic 'prim'"), "{err}");
+            assert!(
+                err.contains(
+                    "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'banana'"
+                ),
+                "{err}"
+            );
+            assert_eq!(std::fs::read(&prim_file).unwrap(), before);
+            let stored = SchematicStore::open(&root, "prim").unwrap();
+            assert_eq!(stored.revision(), 1);
+            assert_eq!(
+                stored.instances()["MN"]
+                    .parameters()
+                    .get("w")
+                    .map(String::as_str),
+                Some("1u")
+            );
+        }
+
+        // A numeric width commits.
+        let (status, out, err) = patch(
+            "1",
+            "[{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"2u\"}]",
+            "primgood.json",
+            false,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            stored_mn(&root).parameters().get("w").map(String::as_str),
+            Some("2u")
+        );
+
+        // A schematic-parameter reference in `w` is resolved (exact
+        // name, netlister semantics) before validation: `wv` is
+        // `banana`, so the rejection names the resolved value, not
+        // the written reference, and nothing is saved.
+        let before = std::fs::read(&prim_file).expect("prim bytes");
+        let (status, out, err) = patch(
+            "2",
+            "[{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"wv\"}]",
+            "primrefbad.json",
+            false,
+        );
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid patch for schematic 'prim'"), "{err}");
+        assert!(
+            err.contains(
+                "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'banana'"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("found 'wv'"), "{err}");
+        assert_eq!(std::fs::read(&prim_file).unwrap(), before);
+        assert_eq!(
+            stored_mn(&root).parameters().get("w").map(String::as_str),
+            Some("2u")
+        );
+
+        // A reference cycle in the resolved value is the netlister's
+        // named cycle error through the same patch channel.
+        let (status, out, err) = patch(
+            "2",
+            "[{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"ca\"}]",
+            "primcycle.json",
+            false,
+        );
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid patch for schematic 'prim'"), "{err}");
+        assert!(
+            err.contains("parameter reference cycle: ca -> cb -> ca"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&prim_file).unwrap(), before);
+
+        // A value naming no declared parameter is left as written by
+        // resolution and then checked as that literal: `nosuch` is
+        // not a SPICE number, so this is rejected, not passed
+        // through. (Passthrough applies to parameters with no
+        // device definition and to lookup misses, pinned below.)
+        let (status, out, err) = patch(
+            "2",
+            "[{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"nosuch\"}]",
+            "primundef.json",
+            false,
+        );
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(
+                "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'nosuch'"
+            ),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&prim_file).unwrap(), before);
+
+        // An instance parameter with no definition on the device
+        // (`extra` on `nmos`) passes through untouched and commits,
+        // whatever its value.
+        let (status, out, err) = patch(
+            "2",
+            "[{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"extra\",\"value\":\"banana\"}]",
+            "primextra.json",
+            false,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            stored_mn(&root)
+                .parameters()
+                .get("extra")
+                .map(String::as_str),
+            Some("banana")
+        );
+
+        // Setting the referenced schematic parameter to a numeric
+        // width in the same patch as the reference commits: the
+        // resolved copy validated `2u`, and the stored instance
+        // keeps the written reference `wv`.
+        let (status, out, err) = patch(
+            "3",
+            "[{\"op\":\"set_parameter\",\"name\":\"wv\",\"value\":\"2u\"},\
+              {\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"wv\"}]",
+            "primrefgood.json",
+            false,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        let stored = SchematicStore::open(&root, "prim").unwrap();
+        assert_eq!(
+            stored.parameters().get("wv").map(String::as_str),
+            Some("2u")
+        );
+        assert_eq!(
+            stored.instances()["MN"]
+                .parameters()
+                .get("w")
+                .map(String::as_str),
+            Some("wv")
+        );
+
+        // Value-token / source instances are lookup misses and pass
+        // through untouched: garbage parameter values on the `1k`
+        // resistor, the `1p` capacitor, and the `1.8` voltage source
+        // commit (the `nmos` above resolves to `2u` and passes).
+        let (status, out, err) = patch(
+            "4",
+            "[{\"op\":\"set_instance_parameter\",\"instance\":\"R1\",\"name\":\"w\",\"value\":\"banana\"},\
+              {\"op\":\"set_instance_parameter\",\"instance\":\"C1\",\"name\":\"w\",\"value\":\"banana\"},\
+              {\"op\":\"set_instance_parameter\",\"instance\":\"V1\",\"name\":\"dc\",\"value\":\"banana\"}]",
+            "primrc.json",
+            false,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(5)
+        );
+        let stored = SchematicStore::open(&root, "prim").unwrap();
+        assert_eq!(
+            stored.instances()["R1"]
+                .parameters()
+                .get("w")
+                .map(String::as_str),
+            Some("banana")
+        );
+        assert_eq!(
+            stored.instances()["C1"]
+                .parameters()
+                .get("w")
+                .map(String::as_str),
+            Some("banana")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn patched_primitive_validation_bounds_fire_for_bounded_package() {
+        // Bounds reachability, honestly: neither the CLI nor the MCP
+        // patch surface can select a bounded structural package today
+        // (both thread the hardcoded `sky130_style` scaffold, whose
+        // `w`/`l` definitions are unbounded numbers), so no min/max
+        // clause can fire through a patch command. The validator
+        // itself is package-parameterised, so this direct seam --
+        // a hand-built package cloned from the scaffold with `w`
+        // tightened to `1u..=10u`, no new production flag -- pins
+        // that bounds *do* fire in the helper whenever a bounded
+        // package is threaded in, through the same resolved-copy
+        // path the patch commands use.
+        use icstudio_schematic::{DeviceKind, Instance, Schematic};
+        use std::collections::BTreeMap;
+
+        let scaffold = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+            .expect("default structural scaffold");
+        let mut device = scaffold.device("nmos").expect("nmos scaffold").clone();
+        device.parameter_defs[0].min = Some("1u".to_string());
+        device.parameter_defs[0].max = Some("10u".to_string());
+        let mut bounded = icstudio_schematic::DevicePackage::create(
+            "bounded_test",
+            scaffold.technology().clone(),
+            false,
+        )
+        .expect("bounded package shell");
+        bounded.add_device(device).expect("bounded nmos device");
+
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let prim_with_width = |width: &str, wv: &str| {
+            Schematic::new("prim")
+                .unwrap()
+                .with_port("in")
+                .unwrap()
+                .with_port("out")
+                .unwrap()
+                .with_port("vdd")
+                .unwrap()
+                .with_parameter("wv", wv)
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        "MN",
+                        DeviceKind::Mosfet,
+                        nets(&["out", "in", "vdd", "vdd"]),
+                        "nmos",
+                    )
+                    .unwrap()
+                    .with_parameter("w", width)
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let library: BTreeMap<String, Schematic> = BTreeMap::new();
+
+        // Above the max bound: rejected by name in the helper.
+        let patched = prim_with_width("99u", "2u");
+        let error = validate_patched_instance_parameters(&patched, &library, &bounded)
+            .expect_err("99u exceeds the bounded max");
+        assert!(
+            error.contains(
+                "instance 'MN' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '99u'"
+            ),
+            "{error}"
+        );
+
+        // Below the min bound, via a resolved schematic reference.
+        let patched = prim_with_width("wv", "0.5u");
+        let error = validate_patched_instance_parameters(&patched, &library, &bounded)
+            .expect_err("resolved 0.5u is below the bounded min");
+        assert!(
+            error.contains(
+                "instance 'MN' parameter 'w': expected a number >= '1u' \
+                 (min bound of parameter definition 'w'), found '0.5u'"
+            ),
+            "{error}"
+        );
+
+        // In bounds (literal and resolved alike): passes.
+        for patched in [prim_with_width("5u", "2u"), prim_with_width("wv", "5u")] {
+            validate_patched_instance_parameters(&patched, &library, &bounded)
+                .expect("in-bounds width passes");
+        }
     }
 
     #[test]
