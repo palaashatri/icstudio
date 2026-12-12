@@ -28232,14 +28232,35 @@ impl Workbench {
         }
     }
 
+    /// Height of the palette-hint sub-row under the toolbar: one row
+    /// while no editable schematic session exists, zero in the editable
+    /// state (where the toolbar row is unchanged). [`canvas_origin`] and
+    /// the canvas-size computation in `Render` both subtract/add this so
+    /// the sub-row's height cost lands only in the hint state.
+    fn palette_hint_height(&self) -> f32 {
+        if self
+            .schematic
+            .as_ref()
+            .is_some_and(|canvas| canvas.session.is_some())
+        {
+            space.zero
+        } else {
+            metrics.row_height
+        }
+    }
+
     /// Window-space origin of the centre canvas.
     ///
-    /// The shell is a fixed column (title, menu, toolbar) over a row whose
+    /// The shell is a fixed column (title, menu, toolbar, plus the
+    /// palette-hint sub-row while it is rendered) over a row whose
     /// left edge is the left dock, so the origin is exact token arithmetic.
     fn canvas_origin(&self) -> (f32, f32) {
         (
             self.left_dock_width(),
-            metrics.title_bar_height + metrics.menu_bar_height + metrics.toolbar_height,
+            metrics.title_bar_height
+                + metrics.menu_bar_height
+                + metrics.toolbar_height
+                + self.palette_hint_height(),
         )
     }
 
@@ -34220,6 +34241,7 @@ impl Render for Workbench {
                 - metrics.title_bar_height
                 - metrics.menu_bar_height
                 - metrics.toolbar_height
+                - self.palette_hint_height()
                 - metrics.status_bar_height
                 - self.bottom_dock_height())
             .max(metrics.canvas_height),
@@ -35245,7 +35267,13 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
     // they use the Small size (24px min-width/height, vs Medium's 32px):
     // at Medium the seventh button pushed zoom-fit 36px past the right
     // content edge at `ds::window::EDITOR.0`, while Small keeps every
-    // control inside the editor width with slack to spare.
+    // control inside the editor width with slack to spare. The
+    // non-editable hint does not sit in this row either: measured at
+    // `ds::window::EDITOR.0` its 130px width pushed zoom-fit's right
+    // edge to 1506 vs the 1392 content edge (the editable spacer slack
+    // is only ~14px, so truncating or shortening the hint to fit would
+    // leave at most ~20px of text visible). It renders instead in the
+    // [`palette_hint_row`] sub-row below this bar, only in that state.
     for device in DevicePalette::ALL {
         bar = bar.child(
             Button::new(device.id())
@@ -35265,16 +35293,6 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
                 )),
         );
     }
-    if !editable_schematic {
-        bar = bar.child(
-            Label::new("no editable schematic")
-                .id("palette-hint")
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.faint))
-                .pl(gpui_kit::px(space.xs)),
-        );
-    }
-
     // Right side: zoom and help.
     bar = bar
         .child(div().flex_grow(1.0))
@@ -35329,7 +35347,38 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
                     },
                 )),
         );
-    bar
+    // The hint sub-row stacks under the measured bar only in the
+    // non-editable state; the editable state renders the bar alone,
+    // byte-identical in height to before.
+    let mut shell = div().flex().flex_col().child(bar);
+    if !editable_schematic {
+        shell = shell.child(palette_hint_row());
+    }
+    shell
+}
+
+/// The `no editable schematic` hint, on its own sub-row under the
+/// toolbar. Rendered only while no editable schematic session exists
+/// (see [`Workbench::palette_hint_height`] for the height accounting);
+/// keeping the 130px label out of the toolbar row is what lets
+/// zoom-fit sit flush at the content edge in that state too.
+#[inline(never)]
+fn palette_hint_row() -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height))
+        .px(gpui_kit::px(space.md))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(
+            Label::new("no editable schematic")
+                .id("palette-hint")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint)),
+        )
 }
 
 /// Everything the bottom status bar shows.
@@ -88053,7 +88102,11 @@ mod tests {
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Taller window: the palette-hint sub-row under the toolbar
+        // (layout-only state has no editable schematic) pushes the
+        // hierarchy tree below the standard window's fold; assertions
+        // are height-independent and unchanged.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -97416,7 +97469,10 @@ END LIBRARY
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Taller window: the palette-hint sub-row (layout-only state)
+        // pushes the inspector's remove control below the standard
+        // window's fold; assertions unchanged.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -105220,7 +105276,10 @@ END LIBRARY
         icstudio_results::ResultStore::save(&root.path().join(".icstudio/results/run1"), &results)
             .expect("save results");
 
-        let (window, content) = open_workbench(cx, Workbench::new(None, None));
+        // Taller window: the palette-hint sub-row (empty state has no
+        // editable schematic) pushes the project picker's apply
+        // button below the standard window's fold; assertions unchanged.
+        let (window, content) = open_tall_workbench(cx, Workbench::new(None, None));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -105555,7 +105614,10 @@ END LIBRARY
         let root = view_link_root();
         write_view_link(root.path());
 
-        let (window, _content) = open_workbench(cx, Workbench::new(None, None));
+        // Taller window: the palette-hint sub-row (empty state) pushes
+        // the project picker's apply button below the standard
+        // window's fold; assertions unchanged.
+        let (window, _content) = open_tall_workbench(cx, Workbench::new(None, None));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -112346,12 +112408,15 @@ END LIBRARY
     #[gpui_kit::test]
     fn design_tokens_and_shell_chrome_render_headless(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // Editor height at the WIDE width: the palette-hint sub-row
+        // (empty state) pushes `sidebar-hierarchy-empty` below the
+        // WIDE fold; width and assertions unchanged.
         let (window, _content) = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
-                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::EDITOR.1)),
                     })),
                     ..Default::default()
                 },
@@ -113053,6 +113118,80 @@ END LIBRARY
             let panned = window.find("schematic-instance-M1").bounds();
             assert!(panned.origin.x > zoomed.origin.x);
 
+            window.click("zoom-fit", cx);
+            assert_eq!(window.find("status-zoom").value(), Some(fitted.as_str()));
+        })
+        .unwrap();
+    }
+
+    /// Non-editable schematic at the standard editor width: the
+    /// `no editable schematic` hint sits in its sub-row under the
+    /// toolbar (not in the toolbar row, where its 130px pushed
+    /// zoom-fit past the content edge), palette buttons keep their
+    /// disabled state, and zoom-in / zoom-fit stay visible inside
+    /// the content edge and clickable, with the same fitted-zoom
+    /// round-trip the editable zoom test asserts.
+    #[gpui_kit::test]
+    fn non_editable_toolbar_hint_and_zoom_fit_fit_at_editor_width(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral schematic: canvas present, but no editable session.
+        let workbench = Workbench::new(None, None).with_schematic(stored_fixture());
+        let (window_handle, _content) = open_workbench(cx, workbench);
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Toolbar content edge: editor width minus the bar's right
+            // padding (`space.md`), the same edge the editable layout
+            // budgets against.
+            let content_edge = px(ds::window::EDITOR.0 - space.md);
+            let right_edge = |window: &Window, id: &'static str| {
+                let bounds = window.find(id).bounds();
+                bounds.origin.x + bounds.size.width
+            };
+
+            let hint = window.find("palette-hint");
+            assert!(hint.visible(), "hint is rendered in this state");
+            assert_eq!(hint.value(), Some("no editable schematic"));
+            assert!(
+                right_edge(window, "palette-hint") <= content_edge,
+                "hint fits inside the content edge"
+            );
+            // The hint row sits below the toolbar row (whose zoom-fit
+            // button shares the bar's row height band).
+            assert!(
+                window.find("palette-hint").bounds().origin.y
+                    > window.find("zoom-fit").bounds().origin.y,
+                "hint sub-row is below the toolbar row"
+            );
+
+            // Palette buttons keep today's non-editable semantics:
+            // rendered, inside the edge, and disabled.
+            assert_eq!(window.find("palette-r").disabled(), Some(true));
+            assert_eq!(window.find("palette-subckt").disabled(), Some(true));
+            assert!(right_edge(window, "palette-subckt") <= content_edge);
+
+            let zoom_fit = window.find("zoom-fit");
+            assert!(zoom_fit.visible(), "zoom-fit is visible at 1400px");
+            assert!(
+                right_edge(window, "zoom-fit") <= content_edge,
+                "zoom-fit right edge {} is past the content edge {content_edge:?}",
+                right_edge(window, "zoom-fit")
+            );
+            assert!(right_edge(window, "zoom-in") <= content_edge);
+            assert!(right_edge(window, "zoom-out") <= content_edge);
+
+            // Clickable round-trip, as in the editable zoom test: the
+            // schematic opens fitted, zoom-in raises the figure, and
+            // zoom-fit restores the fitted figure.
+            let fitted = window
+                .find("status-zoom")
+                .value()
+                .expect("zoom figure")
+                .to_string();
+            let initial = zoom_percent(window);
+            window.click("zoom-in", cx);
+            assert!(zoom_percent(window) > initial);
             window.click("zoom-fit", cx);
             assert_eq!(window.find("status-zoom").value(), Some(fitted.as_str()));
         })
