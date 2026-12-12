@@ -41,7 +41,14 @@
 //! through the workbench's GUI workspace session (see the module docs
 //! above): the workbench remembers them in the workspace session file
 //! and reloads each run from the result store on restore, skipping
-//! ids whose run no longer exists. Family rendering is Overlay+Linear
+//! ids whose run no longer exists. Persisted GUI experiment runs
+//! (operating-point corners/Monte Carlo/yield sweeps and the
+//! optimize/sensitivity persisted re-runs) join the family through
+//! this same [`WaveformView::add_family_run`] add — auto-collected by
+//! the workbench when an experiment run persists, with duplicates,
+//! unloadable ids, and runs beyond the cap skipped silently there
+//! (the restore precedent), while the interactive "Add to family"
+//! surfaces those failures as errors. Family rendering is Overlay+Linear
 //! only — with Strips layout, log scale, or the eye, phase, histogram, or
 //! Smith overlays active, the plot falls back to the primary run alone
 //! (see [`WaveformView::in_family_mode`]); cursors and measurements always

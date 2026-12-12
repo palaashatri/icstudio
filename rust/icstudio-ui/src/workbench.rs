@@ -8509,11 +8509,14 @@ pub struct Workbench {
     waveform_expressions: Vec<StoredWaveformExpression>,
     /// Waveform family overlay run ids remembered in the GUI workspace
     /// session (`waveformFamilyRuns`), in collection order: every
-    /// successfully added family run's manifest id, plus any restored
-    /// ids not yet loaded over an open result set. Only ids are
-    /// remembered (the result sets stay in the result store); per-run
-    /// visibility is not persisted. Written on every save and
-    /// persisted on each successful family add/remove.
+    /// successfully added family run's manifest id, every persisted
+    /// experiment run auto-collected into the family (see
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`]),
+    /// plus any restored ids not yet loaded over an open result set.
+    /// Only ids are remembered (the result sets stay in the result
+    /// store); per-run visibility is not persisted. Written on every
+    /// save and persisted on each successful family add/remove and
+    /// each auto-collection that records a new id.
     waveform_family_runs: Vec<String>,
     /// Last successful waveform statistics readout, shown under the
     /// waveform controls. Cleared when new results are opened and when
@@ -11210,7 +11213,10 @@ impl Workbench {
     /// the next stored run, and add it too, ending with an overlay of both
     /// resampled onto the newest primary run's axis. Family runs restored
     /// from the workspace session (ids remembered before any result set
-    /// was open) are reloaded from the result store the same way, in
+    /// was open, including ids auto-collected from persisted
+    /// experiment runs while no view was open — see
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`])
+    /// are reloaded from the result store the same way, in
     /// remembered order and visible; ids whose run no longer exists or
     /// no longer loads, invalid ids, duplicates, and runs beyond the
     /// family cap are skipped silently — a missing family run never
@@ -16784,6 +16790,16 @@ impl Workbench {
     /// `experiment corners --persist`; off stores nothing and the readout
     /// is byte-identical to the legacy one. History recording is
     /// unchanged either way (summary only, never run ids), as in the CLI.
+    /// Auto-collect (GUI only): each successful corner's persisted run
+    /// id is also appended, in corner order, to the waveform family
+    /// through
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`]
+    /// (persist-on only — off collects nothing, since no ids exist),
+    /// so a persisted sweep appears in the viewer/family without
+    /// manual re-collection; manual "Add to family" is unchanged and
+    /// no new console entry is recorded for the collection. CLI/MCP
+    /// are unchanged by design (no family there; the persisted runs
+    /// are already readable through their results surfaces).
     ///
     /// Temperature (the shared Simulate temperature field, degrees
     /// Celsius): parsed by [`parse_simulate_corners_temperature`]
@@ -17014,10 +17030,23 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                // Auto-collect the successful persisted corners, in
+                // order (only `Some` ids exist on persist-on success;
+                // persist-off passes none): a passive consequence of
+                // the persisted runs, recorded in no console entry.
+                let persisted_run_ids: Vec<String> = readout
+                    .persisted_runs
+                    .iter()
+                    .filter_map(|run| run.clone())
+                    .collect();
                 let console_summary = readout.summary_line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_corners = Some(readout);
                 }
+                self.collect_persisted_experiment_runs_into_waveform_family(
+                    &root,
+                    &persisted_run_ids,
+                );
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
@@ -17084,7 +17113,18 @@ impl Workbench {
     /// --persist`; off stores nothing and the readout (16-row display
     /// cap included) is byte-identical to the legacy one. History
     /// recording is unchanged either way (summary only, never run ids),
-    /// as in the CLI.
+    /// as in the CLI. Auto-collect (GUI only): each successful
+    /// sample's persisted run id is also appended, in draw order, to
+    /// the waveform family through
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`]
+    /// (persist-on only — off collects nothing, since no ids exist;
+    /// the view's family cap still bounds what overlays, see that
+    /// helper), so a persisted sweep appears in the viewer/family
+    /// without manual re-collection; manual "Add to family" is
+    /// unchanged and no new console entry is recorded for the
+    /// collection. CLI/MCP are unchanged by design (no family there;
+    /// the persisted runs are already readable through their results
+    /// surfaces).
     ///
     /// Temperature (the shared Simulate temperature field, degrees
     /// Celsius): parsed by [`parse_simulate_corners_temperature`]
@@ -17345,10 +17385,22 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                // Auto-collect the successful persisted samples, in
+                // draw order (see the corners arm): passive, and
+                // recorded in no console entry.
+                let persisted_run_ids: Vec<String> = readout
+                    .persisted_runs
+                    .iter()
+                    .filter_map(|run| run.clone())
+                    .collect();
                 let console_summary = readout.summary_line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_monte_carlo = Some(readout);
                 }
+                self.collect_persisted_experiment_runs_into_waveform_family(
+                    &root,
+                    &persisted_run_ids,
+                );
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
@@ -17422,6 +17474,18 @@ impl Workbench {
     /// [`SimulateYieldReadout::line`]); off stores nothing and the
     /// readout is byte-identical to the legacy one. History recording
     /// is unchanged either way (counts only, never run ids).
+    /// Auto-collect (GUI only): each successful sample's persisted
+    /// run id is also appended, in draw order, to the waveform family
+    /// through
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`]
+    /// (persist-on only — off collects nothing, since no ids exist;
+    /// the view's family cap still bounds what overlays, see that
+    /// helper), so a persisted sweep appears in the viewer/family
+    /// without manual re-collection; manual "Add to family" is
+    /// unchanged and no new console entry is recorded for the
+    /// collection. CLI/MCP are unchanged by design (no family there;
+    /// the persisted runs are already readable through their results
+    /// surfaces).
     ///
     /// Temperature (the shared Simulate temperature field, degrees
     /// Celsius): parsed by [`parse_simulate_corners_temperature`]
@@ -17677,10 +17741,22 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                // Auto-collect the successful persisted samples, in
+                // draw order (see the corners arm): passive, and
+                // recorded in no console entry.
+                let persisted_run_ids: Vec<String> = readout
+                    .persisted_runs
+                    .iter()
+                    .filter_map(|run| run.clone())
+                    .collect();
                 let console_summary = readout.line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_yield = Some(readout);
                 }
+                self.collect_persisted_experiment_runs_into_waveform_family(
+                    &root,
+                    &persisted_run_ids,
+                );
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
@@ -17759,7 +17835,17 @@ impl Workbench {
     /// (objective/iterations/converged only, never run ids), exactly
     /// as corners records only its summary when it persists. Like
     /// the corners toggle this one also rides an optimize save
-    /// (`"persist":true` stored iff on at save time).
+    /// (`"persist":true` stored iff on at save time). Auto-collect
+    /// (GUI only): a successful persisted best-point re-run's id is
+    /// also appended to the waveform family through
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`]
+    /// (persist-on only, and only when `persisted_run` is non-null --
+    /// off, a `NaN` objective, or a failed re-run collects nothing),
+    /// so the best point appears in the viewer/family without manual
+    /// re-collection; manual "Add to family" is unchanged and no new
+    /// console entry is recorded for the collection. CLI/MCP are
+    /// unchanged by design (no family there; persisted runs are
+    /// already readable through their results surfaces).
     ///
     /// Temperature (the shared Simulate temperature field, degrees
     /// Celsius): parsed by [`parse_simulate_corners_temperature`]
@@ -18021,10 +18107,20 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                // Auto-collect the persisted best point when the
+                // re-run succeeded (`persisted_run` non-null; see
+                // the corners arm): passive, and recorded in no
+                // console entry.
+                let persisted_run_ids: Vec<String> =
+                    readout.persisted_run.iter().cloned().collect();
                 let console_summary = readout.line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_optimize = Some(readout);
                 }
+                self.collect_persisted_experiment_runs_into_waveform_family(
+                    &root,
+                    &persisted_run_ids,
+                );
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
@@ -18098,7 +18194,18 @@ impl Workbench {
     /// [`SimulateSensitivityReadout::nominal_line`]). Off stores
     /// nothing and the readout is byte-identical to the legacy one.
     /// History recording is unchanged either way (the nominal output
-    /// only, never run ids).
+    /// only, never run ids). Auto-collect (GUI only): a successful
+    /// persisted nominal re-run's id is also appended to the
+    /// waveform family through
+    /// [`Workbench::collect_persisted_experiment_runs_into_waveform_family`]
+    /// (persist-on only, and only when `persisted_run` is non-null --
+    /// off or a failed re-run collects nothing; the perturbed
+    /// evaluations never persist, so they never collect), so the
+    /// nominal point appears in the viewer/family without manual
+    /// re-collection; manual "Add to family" is unchanged and no new
+    /// console entry is recorded for the collection. CLI/MCP are
+    /// unchanged by design (no family there; persisted runs are
+    /// already readable through their results surfaces).
     ///
     /// Temperature (the shared Simulate temperature field, degrees
     /// Celsius): parsed by [`parse_simulate_corners_temperature`]
@@ -18352,10 +18459,20 @@ impl Workbench {
                         supply.as_ref(),
                     ),
                 );
+                // Auto-collect the persisted nominal point when the
+                // re-run succeeded (`persisted_run` non-null; see
+                // the corners arm): passive, and recorded in no
+                // console entry.
+                let persisted_run_ids: Vec<String> =
+                    readout.persisted_run.iter().cloned().collect();
                 let console_summary = readout.nominal_line();
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_sensitivity = Some(readout);
                 }
+                self.collect_persisted_experiment_runs_into_waveform_family(
+                    &root,
+                    &persisted_run_ids,
+                );
                 self.last_error = recording.err();
                 // Beside the history recording above: exactly one
                 // session-log entry for this completed run.
@@ -23038,7 +23155,12 @@ impl Workbench {
     /// On error (duplicate id, family cap reached) the message is recorded
     /// in `waveform_family_error` — rendered as `error: <message>` under
     /// the Families controls — returned as `Err`, and the family (and
-    /// the persisted list) is left completely unchanged.
+    /// the persisted list) is left completely unchanged. This is the
+    /// interactive manual-collect path ("Add to family"); the passive
+    /// experiment auto-collection below loads through the same
+    /// [`WaveformView::add_family_run`] add but skips failures silently,
+    /// like session restore, so a duplicate or over-cap persisted run
+    /// never surfaces as a family error after a successful experiment.
     pub fn add_waveform_family_run(&mut self, results: ResultSet) -> Result<(), String> {
         let id = results.manifest().run_id.clone();
         let result = match self.waveform.as_mut() {
@@ -23059,6 +23181,78 @@ impl Workbench {
                 Err(message)
             }
         }
+    }
+
+    /// Auto-collects freshly persisted experiment run ids into the
+    /// waveform family, in the order given.
+    ///
+    /// Bound (documented choice): persist-on only, and operating-point
+    /// result sets only. Every experiment runner that calls this is
+    /// operating-point only (see e.g. [`Workbench::run_corners`]), and
+    /// callers pass exactly the readout's successful persisted ids —
+    /// corners/Monte Carlo/yield per-sample `persisted_runs` `Some`
+    /// entries in sweep/draw order, optimize's best-point
+    /// `persisted_run`, sensitivity's nominal `persisted_run` — so a
+    /// persist-off or failed run passes an empty list and collects
+    /// nothing (no ids exist then). Manual "Add to family" collection
+    /// is unchanged.
+    ///
+    /// Mechanism (the existing family mechanism, reused): each new id
+    /// joins the remembered session family list (`waveformFamilyRuns`)
+    /// deduplicated in order — a repeated id (a deterministic re-run
+    /// of the same sweep point) is skipped, never duplicated — and,
+    /// when a waveform view is open, is loaded from the result store
+    /// under `root` onto that view through
+    /// [`load_waveform_family_runs`], i.e. through the same
+    /// [`WaveformView::add_family_run`] add the manual path uses:
+    /// visible by default, deduplicated against runs already on the
+    /// view, and capped at `MAX_FAMILY_RUNS` runs on the view.
+    /// Unlike the interactive manual add above, failures here are
+    /// silent (the session-restore precedent in
+    /// [`load_waveform_family_runs`]): an id that no longer loads, a
+    /// duplicate, or a run beyond the view's cap changes no view
+    /// state and sets no `waveform_family_error`, so a successful
+    /// experiment is never followed by a spurious family error. The
+    /// remembered list itself is not capped at record time — exactly
+    /// as a restored list behaves today, beyond-cap ids stay
+    /// remembered and load on a later open once room frees up.
+    ///
+    /// With no waveform view open (the usual case while an experiment
+    /// runs on the schematic canvas) the ids are still recorded in
+    /// the session family list and persisted through
+    /// [`Workbench::persist_workspace`] when a project root is open,
+    /// so the next [`Workbench::open_results`] loads them under the
+    /// restore semantics already landed there. Only ids are recorded;
+    /// the result sets stay in the result store under `root`.
+    ///
+    /// No console-log entry is recorded for the collection itself:
+    /// each caller's existing `experiment.*` entry already records
+    /// the run's outcome, and family collection is a passive
+    /// consequence of the persisted ids it carries. CLI/MCP are
+    /// unchanged by design: there is no waveform family there, and
+    /// persisted runs are already readable through their results
+    /// surfaces.
+    fn collect_persisted_experiment_runs_into_waveform_family(
+        &mut self,
+        root: &Path,
+        run_ids: &[String],
+    ) {
+        let mut new_ids: Vec<String> = Vec::new();
+        for id in run_ids {
+            if valid_run_id(id) && !self.waveform_family_runs.contains(id) && !new_ids.contains(id)
+            {
+                new_ids.push(id.clone());
+            }
+        }
+        if new_ids.is_empty() {
+            return;
+        }
+        self.waveform_family_runs.extend(new_ids.iter().cloned());
+        if let Some(view) = self.waveform.as_mut() {
+            load_waveform_family_runs(view, root, &new_ids);
+        }
+        self.sync_waveform_session_from_view();
+        self.persist_workspace();
     }
 
     /// Adds the currently open (primary) result set to the waveform
@@ -46322,6 +46516,104 @@ mod tests {
         assert!(!workbench.remove_waveform_family_run("run-a"));
     }
 
+    #[test]
+    fn waveform_family_auto_collect_loads_onto_open_view_and_dedups() {
+        // The persisted experiment runs exist in the result store, as
+        // a persist-on experiment sweep leaves them.
+        let root = TempRoot::new();
+        for run_id in ["run-a", "run-b", "run-c"] {
+            ResultStore::save(
+                &results_directory(root.path()).join(run_id),
+                &family_run_results(run_id, vec![0.0, 1.0, 2.0]),
+            )
+            .expect("store family run");
+        }
+        let mut workbench =
+            Workbench::new(None, Some(root.path().to_path_buf())).with_results(fixture_results());
+
+        // With a view open, auto-collected ids load onto it through
+        // the family add (visible, in order) and join the session list.
+        workbench.collect_persisted_experiment_runs_into_waveform_family(
+            root.path(),
+            &["run-a".to_string(), "run-b".to_string()],
+        );
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        let family_ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        assert_eq!(family_ids, vec!["run-a", "run-b"]);
+        assert!(view.is_family_run_visible("run-a"));
+        assert!(view.is_family_run_visible("run-b"));
+        assert_eq!(
+            workbench.waveform_family_runs,
+            vec!["run-a".to_string(), "run-b".to_string()]
+        );
+        assert_eq!(workbench.waveform_family_error, None);
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(
+            saved.waveform_family_runs,
+            vec!["run-a".to_string(), "run-b".to_string()]
+        );
+
+        // Dedup pin: collecting the same ids again (a deterministic
+        // re-run of the same sweep points) changes nothing and sets
+        // no family error -- the passive auto-collect skip, unlike
+        // the interactive duplicate error above.
+        workbench.collect_persisted_experiment_runs_into_waveform_family(
+            root.path(),
+            &["run-a".to_string(), "run-b".to_string()],
+        );
+        assert_eq!(
+            workbench.waveform_family_runs,
+            vec!["run-a".to_string(), "run-b".to_string()]
+        );
+        assert_eq!(
+            workbench
+                .waveform
+                .as_ref()
+                .expect("view")
+                .family_runs()
+                .len(),
+            2
+        );
+        assert_eq!(workbench.waveform_family_error, None);
+
+        // With no view open the id is still recorded in the session
+        // list (and persisted), so the next open loads it together
+        // with the remembered runs, in order.
+        workbench.waveform = None;
+        workbench.collect_persisted_experiment_runs_into_waveform_family(
+            root.path(),
+            &["run-c".to_string()],
+        );
+        assert!(workbench.waveform.is_none());
+        assert_eq!(
+            workbench.waveform_family_runs,
+            vec![
+                "run-a".to_string(),
+                "run-b".to_string(),
+                "run-c".to_string()
+            ]
+        );
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(saved.waveform_family_runs, workbench.waveform_family_runs);
+
+        workbench.open_results(fixture_results());
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        let family_ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        assert_eq!(family_ids, vec!["run-a", "run-b", "run-c"]);
+    }
+
     #[gpui_kit::test]
     fn waveform_add_to_family_button_collects_the_open_run(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -53652,6 +53944,134 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn experiment_persisted_corners_auto_collect_into_waveform_family(cx: &mut TestAppContext) {
+        // Tall-window rationale: this test uses `corners_workbench`
+        // like every corners test (the corners row and its readout sit
+        // below the Simulate controls, toward the fold at the default
+        // height); the taller window keeps the Persist chip and the
+        // readout in view with no assertion changes. No new render
+        // code is added by this slice, so the default stack suffices.
+        let (root, window, content) = corners_workbench(cx, "simulate-corners-persist-family");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Persist off: the sweep stores nothing and the waveform
+            // family is unchanged (still empty here).
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                content.read(cx).waveform_family_runs.is_empty(),
+                "persist-off corners collect nothing"
+            );
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: both successful corners' persisted ids join
+            // the family list, in corner order. No waveform view is
+            // open on the schematic canvas, so they are recorded in
+            // the session family list for the next open.
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            assert!(
+                workbench.waveform.is_none(),
+                "auto-collect records ids with no waveform view open"
+            );
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two corners persisted: {run_ids:?}");
+            let distinct: std::collections::BTreeSet<&str> =
+                run_ids.iter().map(String::as_str).collect();
+            assert_eq!(distinct.len(), 2, "distinct run ids: {run_ids:?}");
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted corner ids auto-collected in order"
+            );
+
+            // Persist off again: a further sweep collects nothing, so
+            // the family list is unchanged (non-empty pin).
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persist-off corners leave the family unchanged"
+            );
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("corners readout");
+            assert!(
+                readout.persisted_runs.iter().all(Option::is_none),
+                "persist-off readout carries no run ids: {readout:?}"
+            );
+        })
+        .unwrap();
+
+        // The session file's waveformFamilyRuns carries both ids.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+            })
+            .expect("corners readout");
+        let run_ids: Vec<String> = readout.persisted_runs.iter().flatten().cloned().collect();
+        // The last (persist-off) readout carries no ids; the family
+        // list itself is the record of the persist-on sweep.
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        assert_eq!(family_ids.len(), 2, "family ids: {family_ids:?}");
+        assert!(run_ids.is_empty(), "persist-off readout: {run_ids:?}");
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(saved.waveform_family_runs, family_ids);
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+
+        // A fresh workbench restores the session list and reloads both
+        // persisted runs as its waveform family on open.
+        let reopened =
+            Workbench::new(None, Some(root.path().to_path_buf())).with_results(fixture_results());
+        let view = reopened.waveform.as_ref().expect("waveform view");
+        let restored_ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        let expected: Vec<&str> = family_ids.iter().map(String::as_str).collect();
+        assert_eq!(restored_ids, expected);
+    }
+
+    #[gpui_kit::test]
     fn simulate_corners_persist_on_failed_measure_stores_no_run(cx: &mut TestAppContext) {
         let (root, window, content) =
             corners_workbench(cx, "simulate-corners-persist-missing-node");
@@ -54620,6 +55040,98 @@ mod tests {
         assert_eq!(listed, expected_listed);
     }
 
+    #[gpui_kit::test]
+    fn experiment_persisted_montecarlo_auto_collects_into_waveform_family(cx: &mut TestAppContext) {
+        // Tall-window rationale: this test uses `montecarlo_workbench`
+        // like every Monte Carlo test (the Monte Carlo row and its
+        // readout sit below the corners controls, toward the fold at
+        // the default height); the taller window keeps the Persist
+        // chip and the readout in view with no assertion changes. No
+        // new render code is added by this slice.
+        let (root, window, content) =
+            montecarlo_workbench(cx, "simulate-montecarlo-persist-family");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "2",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+
+            // Persist off: nothing stored, family unchanged (empty).
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                content.read(cx).waveform_family_runs.is_empty(),
+                "persist-off Monte Carlo collects nothing"
+            );
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on (small spot-check): both successful samples'
+            // persisted ids join the family list, in draw order, with
+            // no waveform view open (session-list recording).
+            window.click("inspector-simulate-mc-persist-toggle", cx);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            assert!(workbench.waveform.is_none());
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("monte carlo readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per sample"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two samples persisted: {run_ids:?}");
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted sample ids auto-collected in draw order"
+            );
+        })
+        .unwrap();
+
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        assert_eq!(family_ids.len(), 2, "family ids: {family_ids:?}");
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(saved.waveform_family_runs, family_ids);
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+
+        // A fresh workbench reloads both as its waveform family.
+        let reopened =
+            Workbench::new(None, Some(root.path().to_path_buf())).with_results(fixture_results());
+        let view = reopened.waveform.as_ref().expect("waveform view");
+        let restored_ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        let expected: Vec<&str> = family_ids.iter().map(String::as_str).collect();
+        assert_eq!(restored_ids, expected);
+    }
+
     /// Temp project holding the parameterized divider, opened with its
     /// session form created (two frames) in the taller window, for the
     /// yield tests.
@@ -55429,6 +55941,87 @@ mod tests {
                 "history must not carry persisted run id {run_id}: {history}"
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn experiment_persisted_yield_auto_collects_into_waveform_family(cx: &mut TestAppContext) {
+        // Tall-window rationale: this test uses `yield_workbench`
+        // like every yield test (the yield row and its readout sit
+        // below the sensitivity row, toward the fold at the default
+        // height); the taller window keeps the Persist chip and the
+        // readout in view with no assertion changes. No new render
+        // code is added by this slice.
+        let (root, window, content) = yield_workbench(cx, "simulate-yield-persist-family");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "2",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.2:0.6",
+            );
+
+            // Persist off: nothing stored, family unchanged (empty).
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                content.read(cx).waveform_family_runs.is_empty(),
+                "persist-off yield collects nothing"
+            );
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on (small spot-check): both successful samples'
+            // persisted ids join the family list, in draw order, with
+            // no waveform view open (session-list recording).
+            window.click("inspector-simulate-yield-persist-toggle", cx);
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            assert!(workbench.waveform.is_none());
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_yield
+                .clone()
+                .expect("yield readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per sample"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two samples persisted: {run_ids:?}");
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted sample ids auto-collected in draw order"
+            );
+        })
+        .unwrap();
+
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        assert_eq!(family_ids.len(), 2, "family ids: {family_ids:?}");
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(saved.waveform_family_runs, family_ids);
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
     }
 
     #[gpui_kit::test]
@@ -56754,6 +57347,83 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn experiment_persisted_optimize_best_auto_collects_into_waveform_family(
+        cx: &mut TestAppContext,
+    ) {
+        // Tall-window rationale: this test uses `optimize_workbench`
+        // like every optimize test (the optimize row and its readout
+        // sit below the Monte Carlo row, toward the fold at the
+        // default height); the taller window keeps the Persist chip
+        // and the readout in view with no assertion changes. No new
+        // render code is added by this slice.
+        let (root, window, content) = optimize_workbench(cx, "simulate-optimize-persist-family");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000",
+                "0.3333333333333333",
+                "out",
+            );
+
+            // Persist off: nothing stored, family unchanged (empty).
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                content.read(cx).waveform_family_runs.is_empty(),
+                "persist-off optimize collects nothing"
+            );
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: the best point's persisted run id joins the
+            // family list as its one entry, with no waveform view
+            // open (session-list recording).
+            window.click("inspector-simulate-opt-persist-toggle", cx);
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            assert!(workbench.waveform.is_none());
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("optimize readout");
+            let run_id = readout
+                .persisted_run
+                .clone()
+                .expect("persisted run id of the best point");
+            assert_eq!(
+                workbench.waveform_family_runs,
+                vec![run_id.clone()],
+                "persisted best-point id auto-collected"
+            );
+        })
+        .unwrap();
+
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        assert_eq!(family_ids.len(), 1, "family ids: {family_ids:?}");
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(saved.waveform_family_runs, family_ids);
+        assert_eq!(
+            ResultStore::list(&results_dir).expect("list result runs"),
+            family_ids,
+            "the family's one run is the stored best point"
+        );
+    }
+
+    #[gpui_kit::test]
     fn simulate_optimize_persist_on_unknown_measure_stores_no_run(cx: &mut TestAppContext) {
         // Tall window via `optimize_workbench`, as above.
         let (root, window, content) =
@@ -57959,6 +58629,83 @@ mod tests {
         assert!(
             !history.contains(&run_id),
             "history must not carry the persisted run id: {history}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn experiment_persisted_sensitivity_nominal_auto_collects_into_waveform_family(
+        cx: &mut TestAppContext,
+    ) {
+        // Tall-window rationale: this test uses
+        // `sensitivity_workbench` like every sensitivity test (the
+        // sensitivity row sits below the optimize row, toward the
+        // fold at the default height); the taller window keeps the
+        // Persist chip and the nominal line in view with no assertion
+        // changes. No new render code is added by this slice.
+        let (root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-persist-family");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval,r2val",
+                "out",
+            );
+
+            // Persist off: nothing stored, family unchanged (empty).
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                content.read(cx).waveform_family_runs.is_empty(),
+                "persist-off sensitivity collects nothing"
+            );
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: the nominal point's persisted run id joins
+            // the family list as its one entry (never a perturbed
+            // run), with no waveform view open (session-list
+            // recording).
+            window.click("inspector-simulate-sensitivity-persist-toggle", cx);
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            assert!(workbench.waveform.is_none());
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("sensitivity readout");
+            let run_id = readout
+                .persisted_run
+                .clone()
+                .expect("persisted run id of the nominal point");
+            assert_eq!(
+                workbench.waveform_family_runs,
+                vec![run_id.clone()],
+                "persisted nominal id auto-collected"
+            );
+        })
+        .unwrap();
+
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        assert_eq!(family_ids.len(), 1, "family ids: {family_ids:?}");
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(saved.waveform_family_runs, family_ids);
+        assert_eq!(
+            ResultStore::list(&results_dir).expect("list result runs"),
+            family_ids,
+            "the family's one run is the stored nominal point"
         );
     }
 
