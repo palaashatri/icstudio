@@ -1,28 +1,99 @@
-ICStudio native project metadata format, version 1
+ICStudio native project format, version 1
+=========================================
 
-Encoding: UTF-8 text with LF line endings.
-Ordering: project record, then libraries by name, cells by name, views by name.
-Fields: tab separated. Backslash, tab, LF, and CR are escaped as \\, \t, \n, and \r.
-Coordinates: not stored in this metadata slice; future geometry chunks use signed 64-bit DBU.
-Identity: every project, library, cell, and view record stores a stable 128-bit lowercase hexadecimal ID.
-Revision: unsigned 64-bit integer incremented once for each accepted transaction.
+Scope: the project/library/cell/view metadata hierarchy and its durable
+snapshot. Non-scope: schematic, layout, result, and PDK payloads; those are
+separate files (see schematic-v1, layout-v1, results-v1, pdk-v1).
 
-Grammar:
+Encoding
+--------
+UTF-8 text with LF line endings, one record per line, fields separated by TAB.
+Inside a field, backslash, TAB, LF, and CR are escaped as `\\`, `\t`, `\n`, and
+`\r`. The canonical writer ends every record with LF. The reader splits on LF;
+a trailing LF yields a final empty line that is skipped, and empty lines after
+the project record are ignored. Whitespace-only lines are not ignored.
 
+Grammar (canonical writer output)
+---------------------------------
 ICSTUDIO_PROJECT<TAB>1
 project<TAB>ID128<TAB>REVISION<TAB>PROJECT_NAME
 library<TAB>ID128<TAB>LIBRARY_NAME
 cell<TAB>ID128<TAB>LIBRARY_NAME<TAB>CELL_NAME
 view<TAB>ID128<TAB>LIBRARY_NAME<TAB>CELL_NAME<TAB>VIEW_NAME<TAB>VIEW_KIND
 
-Persistence protocol:
+- ID128: exactly 32 hexadecimal characters, case-insensitive on read, always
+  lowercase on write (two unsigned 64-bit words, high then low).
+- REVISION: unsigned 64-bit decimal integer.
+- Names (project, library, cell, view, view kind): 1..=128 bytes of ASCII
+  [A-Za-z0-9_-.] after unescaping. A name outside that set is rejected.
+- The header must be the first line, exactly `ICSTUDIO_PROJECT` + TAB + `1`.
+  The reader hard-codes version 1.
 
-1. Validate the transaction's expected revision and all mutations.
-2. Serialize the complete next snapshot deterministically.
-3. Write and fsync journal/revision-N.tmp.
-4. Rename it to journal/revision-N.ready.
-5. Write and fsync project.icst.tmp.
-6. Replace project.icst with the staged snapshot.
-7. Remove the ready journal record.
+Ordering
+--------
+Canonical writer order: the project record, then for each library (by name)
+its cell records (by name), each cell immediately followed by its view
+records (by name). The reader requires a parent record before its children
+(a cell needs its library, a view needs its library and cell) but otherwise
+accepts any record order and does not re-check ordering or ID uniqueness.
 
-Recovery ignores incomplete .tmp journals and replays only complete .ready snapshots whose revision is newer than the authoritative snapshot.
+Invariants
+----------
+- The file has a header, exactly one project record, and only library, cell,
+  and view records after it.
+- Library names are unique; cell names are unique within a library; view
+  names are unique within a cell.
+- Every cell names an existing library and every view names an existing
+  library and cell.
+- `Project::restore` requires every library map key to equal its library name.
+- The revision is advanced only by an accepted transaction (see Persistence).
+
+Documented reader errors
+------------------------
+- `project file is empty`
+- `unsupported project header '{header}'`
+- `invalid project record`
+- `invalid project record at line {1-based line}`
+- `invalid project record at line {1-based line}: '{record keyword}'`
+- `duplicate library '{name}'`
+- `duplicate cell '{library}/{cell}'`
+- `duplicate view '{library}/{cell}/{view}'`
+- `cell references missing library '{library}'`
+- `view references missing cell '{library}/{cell}'`
+- `unsupported project field escape '\{char}'`
+- `unterminated project field escape`
+- `ObjectId must contain exactly 32 hexadecimal characters`
+- `ObjectId contains non-hexadecimal characters`
+- `Revision must not be blank`
+- `Revision must be an unsigned 64-bit integer`
+- `{kind} name must contain 1 to 128 bytes`
+- `{kind} name '{value}' contains unsupported characters`
+- `library map key must equal library name`
+
+Persistence
+-----------
+Authoritative snapshot: `<root>/.icstudio/project.icst`, staged as
+`project.icst.tmp` (write, flush, fsync), then renamed over the snapshot.
+
+A transaction runs under the exclusive `.icstudio/commit.lock` sentinel
+(created with create_new; 30-second timeout):
+1. Re-open the snapshot and reject a stale expected revision.
+2. Apply the ordered commands (at least one) and increment the revision.
+3. Publish the journal: write and fsync
+   `.icstudio/journal/revision-<20-digit>.tmp`, rename it to
+   `revision-<20-digit>.ready`.
+4. Write and fsync `project.icst.tmp`, rename it over `project.icst`.
+5. Remove the ready journal record.
+
+Recovery also runs under the commit lock: it deletes every `.tmp` journal
+record, decodes every `.ready` record, replays those whose revision is newer
+than the snapshot (in unsigned revision order), and removes all `.ready`
+records afterwards. Branch copies reuse this exact format at
+`.icstudio/branches/<name>/project.icst`.
+
+History: v1, 2026-12-08 - refreshed against the Rust implementation
+(rust/icstudio-project/src/codec.rs, ids.rs, names.rs, store.rs and
+rust/icstudio-command/src/lib.rs): exact journal path and 20-digit revision
+padding, commit lock, and branch storage; removed the speculative
+"future geometry chunks" note (layout geometry is a separate GDSII store,
+see layout-v1).

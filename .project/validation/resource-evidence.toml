@@ -1,0 +1,130 @@
+# ICStudio M6 resource-scaling and cancellation evidence.
+#
+# Local evidence backing ADR-0004 (M6 OpenStack-runner gate documented
+# deviation). No remote or OpenStack runner was used: every number below was
+# observed on the local developer host by the harness named in `test`.
+#
+# Measurements are one observed run each and are host-specific; they are
+# evidence of qualitative behaviour (cancellation containment, monotone
+# growth), not a benchmark. The project-state column is a byte comparison of
+# the whole `.icstudio` tree (snapshot bytes and file set) before and after
+# each case, so it also proves that no journal or temporary residue remains.
+#
+# Regenerate with:
+#   cargo test -p icstudio-parity --test resource -- --nocapture
+
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+adr = "ADR-0004"
+test = "rust/icstudio-parity/tests/resource.rs"
+harness = "rust/icstudio-parity/src/resource.rs (hidden --stress and --field-bench modes)"
+platform = "macOS (Darwin) on the local developer host"
+runner = "none: no OpenStack, cloud, or remote runner was used"
+stress_workload = "icstudio-parity --stress [--project DIR]: 6 rounds of a 3D electrostatic field extraction (29808 mesh nodes, 200 CG iterations per round); bounded, it completes"
+rss_capture = "peak RSS is captured only where /usr/bin/time -l is used (the scaling runs and the bounded full stress run); cancellation runs stop the child before it reports"
+scaling_note = "the 3D mesher refines around the conductors, so mesh nodes are not simply proportional to 1/spacing^2; the recorded sequence is monotone with large gaps"
+
+[[case]]
+name = "sigterm_cancellation"
+command = 'icstudio-parity --stress --project <temp project>; kill -TERM <pid> once the workload started'
+exit = "none"
+signal = "SIGTERM (15)"
+wall_seconds = 0.436
+project_state = "byte-identical .icstudio tree before/after; no journal or temporary residue"
+workload_finished = false
+passed = true
+detail = "the parent survived, reaped the child, and read the unchanged project afterwards"
+
+[[case]]
+name = "sigkill_cancellation"
+command = 'icstudio-parity --stress --project <temp project>; kill -KILL <pid> once the workload started'
+exit = "none"
+signal = "SIGKILL (9)"
+wall_seconds = 0.252
+project_state = "byte-identical .icstudio tree before/after; no journal or temporary residue"
+workload_finished = false
+passed = true
+detail = "uncatchable termination still leaves the parent and project intact"
+
+[[case]]
+name = "cpu_time_limit"
+command = "sh -c 'ulimit -t 1; exec \"$0\" --stress --project \"$1\"' <binary> <temp project>"
+exit = "none"
+signal = "SIGXCPU (24)"
+wall_seconds = 1.167
+project_state = "byte-identical .icstudio tree before/after; no journal or temporary residue"
+workload_finished = false
+passed = true
+detail = "a one-second CPU limit terminates the workload before it finishes while project state survives"
+
+[[case]]
+name = "stress_workload_completes"
+command = "/usr/bin/time -l icstudio-parity --stress"
+exit = "0"
+signal = "none"
+wall_seconds = 12.99
+peak_rss_bytes = 9256960
+project_state = "no project given; no writes"
+workload_finished = true
+passed = true
+detail = "bounded: 6 rounds finish with exit 0 (12.92 s user CPU), so the workload is heavy but terminates"
+
+[[case]]
+name = "scaling_spacing_16"
+command = "/usr/bin/time -l icstudio-parity --field-bench 16"
+exit = "0"
+signal = "none"
+mesh_nodes = 1521
+mesh_cells = 1152
+cg_iterations = 62
+wall_seconds = 0.060
+peak_rss_bytes = 3522560
+project_state = "not applicable (read-only solver run)"
+passed = true
+
+[[case]]
+name = "scaling_spacing_10"
+command = "/usr/bin/time -l icstudio-parity --field-bench 10"
+exit = "0"
+signal = "none"
+mesh_nodes = 5200
+mesh_cells = 4332
+cg_iterations = 113
+wall_seconds = 0.220
+peak_rss_bytes = 4014080
+project_state = "not applicable (read-only solver run)"
+passed = true
+
+[[case]]
+name = "scaling_spacing_6"
+command = "/usr/bin/time -l icstudio-parity --field-bench 6"
+exit = "0"
+signal = "none"
+mesh_nodes = 18259
+mesh_cells = 16200
+cg_iterations = 160
+wall_seconds = 1.080
+peak_rss_bytes = 5095424
+project_state = "not applicable (read-only solver run)"
+passed = true
+
+[[case]]
+name = "scaling_spacing_5"
+command = "/usr/bin/time -l icstudio-parity --field-bench 5"
+exit = "0"
+signal = "none"
+mesh_nodes = 29808
+mesh_cells = 26950
+cg_iterations = 200
+wall_seconds = 2.190
+peak_rss_bytes = 6553600
+project_state = "not applicable (read-only solver run)"
+passed = true
+
+[summary]
+cases = 8
+passed = 8
+failed = 0
+monotone_growth = "mesh nodes 1521 < 5200 < 18259 < 29808; wall time 0.060 s < 0.220 s < 1.080 s < 2.190 s; peak RSS 3522560 < 4014080 < 5095424 < 6553600 bytes"
+not_evidenced = "multi-node/remote-runner behaviour (scheduler queueing, network filesystems, distributed cancellation); no OpenStack runner was available"

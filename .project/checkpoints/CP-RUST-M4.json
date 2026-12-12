@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M4",
+  "created_unix": 1796663633,
+  "git_commit": "0ee625a8629cbadfcf395be001680d2de49d284f",
+  "capabilities_hash": "01f17cc93b19fce3",
+  "truth_hash": "7814701431bdc2a0",
+  "truth_score": 54.00
+}

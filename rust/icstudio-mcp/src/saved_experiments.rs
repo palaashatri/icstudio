@@ -1,0 +1,1167 @@
+//! Saved-experiment tools: `experiment.save`, `experiment.list`,
+//! `experiment.show`, `experiment.delete`, `experiment.run`,
+//! `experiment.history`, and `experiment.check` over the
+//! shared [`icstudio_project::ExperimentStore`] of the active project,
+//! mirroring the CLI `experiment save|list|show|delete|run` semantics and
+//! shapes (the CLI's argv synthesis has its MCP twin here: the stored
+//! per-kind spec is cleaned into the corresponding `experiment.*` tool's
+//! arguments and dispatched to that tool's handler).
+//!
+//! Bounds (the store documentation): setups live at
+//! `.icstudio/experiments/<name>.json`; names are single safe components;
+//! saving is create-only with a canonical (sorted-key, exact-number-text)
+//! re-emission capped at 64 KiB, shallow-validated exactly as a CLI save;
+//! corrupt stored files fail `list`/`show`/`run` wholesale with a named
+//! `invalid experiment '<name>': ...` error. `run` executes through the
+//! one-shot experiment handlers, whose annotations it mirrors: a spec
+//! with `"persist":true` persists exactly as the direct call with
+//! `persist:true` does, and every other run persists nothing.
+
+use icstudio_platform::json::{JsonValue, parse};
+use icstudio_project::{
+    EXPERIMENT_SETUP_KINDS, ExperimentStore, StoredExperiment, experiment_canonical_json,
+    experiment_integer_value, experiment_number_value, experiment_optional_bool,
+    experiment_ordered_json, experiment_required, experiment_spec_array, experiment_spec_integer,
+    experiment_spec_number, experiment_spec_string, experiment_string_value,
+    experiment_validate_spec,
+};
+
+use crate::tools::{
+    json_string, optional_string, optional_usize, reject_unknown_fields, required_string,
+    tool_result,
+};
+use crate::{McpServer, error_response};
+
+impl McpServer {
+    /// `experiment.list`: every saved setup under the active project,
+    /// sorted by name with its kind, in the CLI list shape
+    /// `{"experiments":[{"name":...,"kind":...},...]}`.
+    ///
+    /// With no active project the tool reports `-32003`; a store failure
+    /// (including a corrupt stored file, which fails the whole call) is an
+    /// execution failure (`-32001`). Nothing is written.
+    pub(crate) fn experiment_list_tool(&self, id: &str, _arguments: &JsonValue) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::list(active) {
+            Ok(experiments) => {
+                let entries = experiments
+                    .iter()
+                    .map(|stored| {
+                        format!(
+                            "{{\"name\":{},\"kind\":{}}}",
+                            json_string(&stored.name),
+                            json_string(&stored.kind)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                tool_result(id, &format!("{{\"experiments\":[{}]}}", entries.join(",")))
+            }
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.show`: the stored document `{"kind":..,"spec":..}` of
+    /// the setup `name`, as its canonical JSON (sorted keys, exact number
+    /// text), mirroring the CLI `experiment show`.
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. An unknown name
+    /// is the store's named `unknown experiment '<name>'` execution
+    /// failure (`-32001`), as are an invalid name and a corrupt or
+    /// oversized stored file. Nothing is written.
+    pub(crate) fn experiment_show_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::open(active, &name) {
+            Ok(stored) => tool_result(id, &experiment_canonical_json(&stored.document)),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.save`: store a new setup `name` from the `spec`
+    /// argument, which is the stored document object
+    /// `{"kind":..,"spec":{...}}` using the per-kind argument names of the
+    /// `experiment.*` tools, mirroring the CLI `experiment save`.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in the neighbouring experiment tools): `name` is a
+    /// required string, `spec` is a required object holding a string
+    /// `kind` (one of corners/montecarlo/optimize/sensitivity/yield) and
+    /// an object `spec`, and that inner spec passes the store's shallow
+    /// validation ([`experiment_validate_spec`]: required keys with the
+    /// right JSON types, exactly one distribution per variation, an
+    /// optional boolean `persist` on every kind — a wrong-typed `persist`
+    /// is refused by name as `'persist' must be a boolean` — and the
+    /// paired optional `supplySource`/`supplyVolts` on every kind,
+    /// refused by name when unpaired or wrong-typed).
+    /// With no
+    /// active project the tool reports `-32003`. The store then saves
+    /// create-only: a clobber (`experiment '<name>' already exists`), an
+    /// invalid name, an oversized canonical document, and io failures are
+    /// named `-32001` errors writing nothing. On success the structured
+    /// result is the CLI save shape `{"name":...,"kind":...}`; the stored
+    /// bytes are the canonical re-emission (extra spec keys preserved and
+    /// ignored at run time, except a validated `persist` boolean on any
+    /// kind and the validated supply pair, which `experiment.run`
+    /// threads through).
+    pub(crate) fn experiment_save_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let document = match arguments.get("spec") {
+            Some(document @ JsonValue::Object(_)) => document.clone(),
+            Some(_) => {
+                return error_response(id, -32602, "'spec' must be a JSON object");
+            }
+            None => {
+                return error_response(id, -32602, "missing JSON object field 'spec'");
+            }
+        };
+        let kind = match required_string(&document, "kind") {
+            Ok(kind) => kind,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let spec = match document.get("spec") {
+            Some(spec @ JsonValue::Object(_)) => spec.clone(),
+            Some(_) => {
+                return error_response(id, -32602, "'spec.spec' must be a JSON object");
+            }
+            None => {
+                return error_response(id, -32602, "missing JSON object field 'spec.spec'");
+            }
+        };
+        if !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str()) {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+                     'optimize', 'sensitivity', or 'yield'"
+                ),
+            );
+        }
+        if let Err(reason) = experiment_validate_spec(&kind, &spec) {
+            return error_response(id, -32602, &reason);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::save_new(active, &name, &kind, &spec) {
+            Ok(stored) => tool_result(
+                id,
+                &format!(
+                    "{{\"name\":{},\"kind\":{}}}",
+                    json_string(&stored.name),
+                    json_string(&stored.kind)
+                ),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.delete`: remove the stored setup `name`, mirroring the
+    /// CLI `experiment delete`.
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. An unknown name
+    /// is the store's named `unknown experiment '<name>'` execution
+    /// failure (`-32001`). The stored document is not validated before
+    /// deletion. On success the structured result is
+    /// `{"name":...,"deleted":true}`.
+    pub(crate) fn experiment_delete_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::delete(active, &name) {
+            Ok(checked) => tool_result(
+                id,
+                &format!("{{\"name\":{},\"deleted\":true}}", json_string(&checked)),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.history`: the run-history records of the active
+    /// project in log order, mirroring the CLI `experiment history`
+    /// command and its output shape
+    /// `{"entries":[...],"total":N,"shown":N}`.
+    ///
+    /// Argument discipline (all `-32602`, checked before the
+    /// active-project check, as in the neighbouring experiment tools):
+    /// `schematic` and `kind` are optional strings filtering by exact
+    /// match on the record's fields (an unknown `kind` lists the kinds),
+    /// and `limit` is an optional positive integer showing only the
+    /// last N matching records. With no active project the tool reports
+    /// `-32003`. A missing history file is an empty history
+    /// (`{"entries":[],"total":0,"shown":0}`), not an error; a corrupt
+    /// line fails the whole call with the store's named
+    /// `invalid experiment history line <n> in '<path>': ...` execution
+    /// failure (`-32001`). Entries are the stored records re-emitted in
+    /// their log member order and number text, so a writer-produced log
+    /// round-trips byte-for-byte. Nothing is written.
+    pub(crate) fn experiment_history_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_filter = match optional_string(arguments, "schematic") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let kind_filter = match optional_string(arguments, "kind") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Some(kind) = &kind_filter
+            && !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str())
+        {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+                     'optimize', 'sensitivity', or 'yield'"
+                ),
+            );
+        }
+        let limit_value = match optional_usize(arguments, "limit", 0) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let limit = if arguments.get("limit").is_some() {
+            if limit_value == 0 {
+                return error_response(
+                    id,
+                    -32602,
+                    "experiment.history 'limit' must be a positive integer; got 0",
+                );
+            }
+            Some(limit_value)
+        } else {
+            None
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let records = match ExperimentStore::read_history(active) {
+            Ok(records) => records,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let mut matching: Vec<String> = Vec::new();
+        for record in &records {
+            if let Some(schematic) = &schematic_filter
+                && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
+            {
+                continue;
+            }
+            if let Some(kind) = &kind_filter
+                && record.get("kind").and_then(JsonValue::as_str) != Some(kind.as_str())
+            {
+                continue;
+            }
+            matching.push(experiment_ordered_json(record));
+        }
+        let total = matching.len();
+        let shown_entries: &[String] = match limit {
+            Some(limit) if matching.len() > limit => &matching[matching.len() - limit..],
+            _ => &matching,
+        };
+        tool_result(
+            id,
+            &format!(
+                "{{\"entries\":[{}],\"total\":{total},\"shown\":{}}}",
+                shown_entries.join(","),
+                shown_entries.len()
+            ),
+        )
+    }
+
+    /// `experiment.check`: evaluate the recorded run history of the
+    /// active project against caller-supplied spec bounds, mirroring
+    /// the CLI `experiment check` command exactly (filters, per-kind
+    /// evaluation, reason wordings, and the output shape
+    /// `{"total":N,"evaluated":N,"passed":N,"failed":N,"skipped":N,"entries":[{"seq":..,"kind":..,"schematic":..,"status":"pass"|"fail"|"skipped","reason":...}]}`),
+    /// except for the reason-wording mapping documented at
+    /// [`experiment_check_entry`] and the result status: the CLI
+    /// exits `1` when any evaluated entry fails, but that exit-code
+    /// semantics is CLI-only — this tool's result always succeeds
+    /// (when the history itself is readable) and reports `failed > 0`
+    /// inside the JSON.
+    ///
+    /// Argument discipline (all `-32602`, checked before the
+    /// active-project check, as in the neighbouring experiment tools
+    /// and in `experiment.history`): `schematic` and `kind` are
+    /// optional strings filtering by exact match on the record's
+    /// fields (an unknown `kind` lists the kinds); at least one spec
+    /// bound is required — none names `minYield`, `meanRange`, and
+    /// `maxObjective`, mirroring the CLI's three options — and each
+    /// bound must be finite: `minYield` and `maxObjective` are finite
+    /// numbers and `meanRange` is a `{low, high}` object of finite
+    /// numbers with `low <= high` (`low == high` is allowed). With no
+    /// active project the tool reports `-32003`. A missing history
+    /// file is an empty history (every count zero), not an error; a
+    /// corrupt line fails the whole call with the store's named
+    /// `invalid experiment history line <n> in '<path>': ...`
+    /// execution failure (`-32001`), exactly as `experiment.history`.
+    /// Entries are in `seq` order (the stored records are stably
+    /// sorted by `seq`, as the CLI does, so a hand-edited out-of-order
+    /// log still reports in `seq` order) and every matching entry is
+    /// shown — there is deliberately no cap, so
+    /// `entries.len() == total == evaluated + skipped`. Nothing is
+    /// written.
+    pub(crate) fn experiment_check_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_filter = match optional_string(arguments, "schematic") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let kind_filter = match optional_string(arguments, "kind") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Some(kind) = &kind_filter
+            && !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str())
+        {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+                     'optimize', 'sensitivity', or 'yield'"
+                ),
+            );
+        }
+        if arguments.get("minYield").is_none()
+            && arguments.get("meanRange").is_none()
+            && arguments.get("maxObjective").is_none()
+        {
+            return error_response(
+                id,
+                -32602,
+                "experiment.check requires at least one spec bound: minYield, \
+                 meanRange, or maxObjective",
+            );
+        }
+        let min_yield = match experiment_check_optional_bound(arguments, "minYield") {
+            Ok(bound) => bound,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let mean_range = match experiment_check_mean_range(arguments) {
+            Ok(range) => range,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let max_objective = match experiment_check_optional_bound(arguments, "maxObjective") {
+            Ok(bound) => bound,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let bounds = ExperimentCheckBounds {
+            min_yield,
+            mean_range,
+            max_objective,
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let mut records = match ExperimentStore::read_history(active) {
+            Ok(records) => records,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        // Entries are reported in `seq` order. Writer-produced logs
+        // are already in that order; the stable sort only matters for
+        // a hand-edited log whose lines were renumbered out of order.
+        // This mirrors the CLI `experiment check` sort exactly.
+        records.sort_by_key(experiment_check_seq);
+        let mut entries: Vec<String> = Vec::new();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut skipped = 0usize;
+        for record in &records {
+            if let Some(schematic) = &schematic_filter
+                && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
+            {
+                continue;
+            }
+            if let Some(kind) = &kind_filter
+                && record.get("kind").and_then(JsonValue::as_str) != Some(kind.as_str())
+            {
+                continue;
+            }
+            let kind = record
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let schematic = record
+                .get("schematic")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let (status, reason) = experiment_check_entry(record, kind, &bounds);
+            match status {
+                "pass" => passed += 1,
+                "fail" => failed += 1,
+                _ => skipped += 1,
+            }
+            entries.push(format!(
+                "{{\"seq\":{},\"kind\":{},\"schematic\":{},\"status\":{},\"reason\":{}}}",
+                experiment_check_seq(record),
+                json_string(kind),
+                json_string(schematic),
+                json_string(status),
+                json_string(&reason)
+            ));
+        }
+        let total = entries.len();
+        // The tool result always succeeds here, even when `failed > 0`:
+        // the CLI's exit-1-on-failure semantics are CLI-only (see the
+        // method docs).
+        tool_result(
+            id,
+            &format!(
+                "{{\"total\":{total},\"evaluated\":{},\"passed\":{passed},\"failed\":{failed},\"skipped\":{skipped},\"entries\":[{}]}}",
+                passed + failed,
+                entries.join(",")
+            ),
+        )
+    }
+
+    /// `experiment.run`: load the stored setup `name` and execute it
+    /// through the corresponding one-shot experiment tool
+    /// (`experiment.corners`, `experiment.montecarlo`,
+    /// `experiment.optimize`, `experiment.sensitivity`, or
+    /// `experiment.yield`), returning that tool's structured result
+    /// unchanged, mirroring the CLI `experiment run` (which synthesizes
+    /// the one-shot argv instead). A corners spec's optional
+    /// `temperatureCelsius` passes through when present (absent stays
+    /// absent), so a saved hot run measures and records history exactly
+    /// like the direct hot call; likewise every kind's optional
+    /// `modelPackage` passes through in its stored source text when
+    /// present (absent stays absent), so a saved BSIM4 run measures,
+    /// persists, and records history exactly like the direct BSIM4
+    /// call. A spec's paired `supplySource`/`supplyVolts` likewise
+    /// passes through in its stored source text when present (absent
+    /// stays absent) on every kind, so a saved supply-override run
+    /// measures, persists, and records history exactly like the
+    /// direct call.
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. An unknown name
+    /// and a corrupt or oversized stored file are named `-32001` errors
+    /// from the store. The stored spec is then cleaned into the target
+    /// tool's arguments exactly as the CLI argv synthesis cleans it (known
+    /// fields only, numbers in their stored source text, integer fields
+    /// canonicalized through `u64` so spellings like `42.0` run as `42`)
+    /// and dispatched to that tool's handler, inheriting its semantic
+    /// validation, error codes, and CLI-identical output JSON per kind.
+    /// A spec's boolean `persist` is threaded through unchanged for every
+    /// kind (absent stays absent, `false` stays `false`, so the
+    /// dispatched result gains `persistedRun`/`persistedRuns` and stores
+    /// runs exactly as a direct `persist:true` call); a wrong-typed
+    /// `persist` at synthesis
+    /// is `-32602` naming `'persist'`, mirroring the direct handlers (in
+    /// practice the store's open-time shallow validation reports a
+    /// wrong-typed stored `persist` first, as a corrupt file). The
+    /// dispatched handler appends its one run-history line with
+    /// `setup` set to this setup's name (a direct one-shot call records
+    /// `setup: null`); it never modifies the stored setup or schematic
+    /// (hence the mirrored read-only annotations).
+    pub(crate) fn experiment_run_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let stored = match ExperimentStore::open(active, &name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let run_arguments = match experiment_run_arguments(&stored) {
+            Ok(arguments) => arguments,
+            Err(ExperimentRunArgumentsError::InvalidPersist) => {
+                return error_response(id, -32602, "'persist' must be a boolean");
+            }
+            Err(ExperimentRunArgumentsError::InvalidSpec(reason)) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "invalid experiment '{}': invalid spec for kind '{}': {reason}",
+                        stored.name, stored.kind
+                    ),
+                );
+            }
+        };
+        match stored.kind.as_str() {
+            "corners" => {
+                self.experiment_corners_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "montecarlo" => {
+                self.experiment_montecarlo_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "optimize" => {
+                self.experiment_optimize_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "sensitivity" => {
+                self.experiment_sensitivity_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "yield" => {
+                self.experiment_yield_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            _ => error_response(
+                id,
+                -32001,
+                &format!(
+                    "invalid experiment '{}': unknown kind '{}'",
+                    stored.name, stored.kind
+                ),
+            ),
+        }
+    }
+}
+
+/// One montecarlo/yield variation entry in cleaned tool-argument JSON:
+/// `{parameter, uniform:{low,high}}` or `{parameter, normal:{mean,stddev}}`
+/// with numbers in their exact stored source text, mirroring the CLI's
+/// `--variation` argv synthesis.
+fn experiment_variation_json(entry: &JsonValue) -> Result<String, String> {
+    let parameter = experiment_string_value(
+        experiment_required(entry, "parameter", "variations[].parameter")?,
+        "variations[].parameter",
+    )?;
+    if let Some(uniform) = entry.get("uniform") {
+        let low = experiment_number_value(
+            experiment_required(uniform, "low", "uniform.low")?,
+            "uniform.low",
+        )?;
+        let high = experiment_number_value(
+            experiment_required(uniform, "high", "uniform.high")?,
+            "uniform.high",
+        )?;
+        Ok(format!(
+            "{{\"parameter\":{},\"uniform\":{{\"low\":{low},\"high\":{high}}}}}",
+            json_string(parameter)
+        ))
+    } else if let Some(normal) = entry.get("normal") {
+        let mean = experiment_number_value(
+            experiment_required(normal, "mean", "normal.mean")?,
+            "normal.mean",
+        )?;
+        let stddev = experiment_number_value(
+            experiment_required(normal, "stddev", "normal.stddev")?,
+            "normal.stddev",
+        )?;
+        Ok(format!(
+            "{{\"parameter\":{},\"normal\":{{\"mean\":{mean},\"stddev\":{stddev}}}}}",
+            json_string(parameter)
+        ))
+    } else {
+        Err("'variations[]' must contain exactly one of 'uniform' or 'normal'".to_string())
+    }
+}
+
+/// Why a stored spec could not be cleaned into tool arguments: either the
+/// generic invalid-spec reason (reported `-32001` as a corrupt stored
+/// file, like every neighbouring synthesis failure), or a wrong-typed
+/// `persist` (reported `-32602` naming `'persist'`, mirroring the direct
+/// handlers' boolean discipline).
+enum ExperimentRunArgumentsError {
+    InvalidSpec(String),
+    InvalidPersist,
+}
+
+impl From<String> for ExperimentRunArgumentsError {
+    fn from(reason: String) -> Self {
+        ExperimentRunArgumentsError::InvalidSpec(reason)
+    }
+}
+
+/// The `,"temperatureCelsius":<exact stored source text>` fragment for
+/// a stored spec, when present (absent stays absent); a
+/// wrong-typed/non-finite stored value is an invalid-spec synthesis
+/// failure naming `temperatureCelsius`.
+fn experiment_optional_temperature(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match spec.get("temperatureCelsius") {
+        Some(temperature) => {
+            let value = experiment_number_value(temperature, "temperatureCelsius")?;
+            Ok(Some(format!(",\"temperatureCelsius\":{value}")))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The `,"modelPackage":"<name>"` fragment for a stored spec, when
+/// present (absent stays absent); a wrong-typed or unknown stored
+/// value is an invalid-spec synthesis failure naming `modelPackage`
+/// (in integrated flows the store's open-time shallow validation
+/// reports it first, as a corrupt file).
+fn experiment_optional_model_package(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match spec.get("modelPackage") {
+        Some(value) => {
+            let name = experiment_string_value(value, "modelPackage")?;
+            if icstudio_spice::device_model_package(name).is_none() {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "invalid 'modelPackage': unknown model package '{name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                )));
+            }
+            Ok(Some(format!(",\"modelPackage\":{}", json_string(name))))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The `,"supplySource":"<name>","supplyVolts":<exact stored source
+/// text>` fragment for a stored spec, when the pair is
+/// present (absent stays absent); every kind's synthesis passes
+/// them through. Exactly one present
+/// (a present `null` counts as present) is an invalid-spec synthesis
+/// failure naming the missing partner, checked before either value,
+/// mirroring the validator; when both are present, a wrong-typed or
+/// empty `supplySource` or a wrong-typed/non-finite `supplyVolts` is
+/// likewise an invalid-spec synthesis failure naming the argument
+/// (in integrated flows the store's open-time shallow validation
+/// reports it first, as a corrupt file).
+fn experiment_optional_supply(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match (spec.get("supplySource"), spec.get("supplyVolts")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        )),
+        (None, Some(_)) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        )),
+        (Some(source), Some(volts)) => {
+            let source = experiment_string_value(source, "supplySource")?;
+            if source.is_empty() {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'supplySource' must be a non-empty string".to_string(),
+                ));
+            }
+            let volts = experiment_number_value(volts, "supplyVolts")?;
+            Ok(Some(format!(
+                ",\"supplySource\":{},\"supplyVolts\":{volts}",
+                json_string(source)
+            )))
+        }
+    }
+}
+
+/// Converts a validated stored spec into the argument object of the
+/// corresponding one-shot experiment tool, mirroring the CLI's
+/// `experiment_setup_argv` cleaning exactly: only known fields are kept
+/// (extra keys are ignored, as at CLI run time), numbers keep their stored
+/// source text, and integer fields are canonicalized through `u64`. A
+/// spec's boolean `persist` passes through when present for every kind
+/// (absent stays absent, `false` stays `false`); a wrong-typed `persist`
+/// is the named `-32602` refusal mirroring the direct handlers (in
+/// practice the store's open-time validation reports it first). A
+/// corners/montecarlo/optimize/sensitivity/yield spec's finite-number
+/// `temperatureCelsius` likewise passes through in its stored source
+/// text when present (absent stays absent); a wrong-typed/non-finite
+/// stored value is an invalid-spec synthesis failure, and an
+/// at/below-absolute-zero value is refused by the dispatched handler as
+/// `-32602` naming `temperatureCelsius`. Every kind's optional
+/// `modelPackage` likewise passes through when present (absent stays
+/// absent); a wrong-typed or unknown stored value is an invalid-spec
+/// synthesis failure naming `modelPackage` (in practice the store's
+/// open-time validation reports it first). Every kind's paired
+/// `supplySource`/`supplyVolts` likewise passes through in its exact
+/// stored source text when present (absent stays absent); exactly
+/// one present, or a wrong-typed/empty `supplySource` or
+/// wrong-typed/non-finite `supplyVolts`, is an invalid-spec synthesis
+/// failure (in practice the store's open-time validation reports it
+/// first, as a corrupt stored file).
+fn experiment_run_arguments(
+    stored: &StoredExperiment,
+) -> Result<JsonValue, ExperimentRunArgumentsError> {
+    let spec = &stored.spec;
+    let text = match stored.kind.as_str() {
+        "corners" => {
+            let parameter = experiment_spec_string(spec, "param")?;
+            // The values array is already shallow-validated (strings, no
+            // commas); its canonical form keeps the exact strings.
+            let _ = experiment_spec_array(spec, "values")?;
+            let values = spec.get("values").expect("validated values field");
+            let mut text = format!(
+                "{{\"schematic\":{},\"param\":{},\"values\":{},\"measure\":{}",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(parameter),
+                experiment_canonical_json(values),
+                json_string(experiment_spec_string(spec, "measure")?)
+            );
+            // A stored corners `temperatureCelsius` passes through in its
+            // exact stored source text when present (absent stays absent,
+            // so the dispatched call keeps the legacy byte-identical
+            // shape); the dispatched handler re-validates it (`-32602`
+            // naming `temperatureCelsius`, e.g. at/below absolute zero).
+            // A wrong-typed or non-finite stored value is refused here as
+            // an invalid spec (`-32001`, like every neighbouring synthesis
+            // failure) -- in practice the store's open-time shallow
+            // validation reports it first when it knows the field.
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
+            }
+            // A stored supply pair passes through in its exact
+            // stored source text when present (absent stays absent, so
+            // the dispatched call keeps the legacy byte-identical
+            // shape); the dispatched handler re-validates it (`-32602`
+            // naming the argument or the missing partner).
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
+            }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
+            }
+            text.push('}');
+            text
+        }
+        "montecarlo" | "yield" => {
+            let seed = experiment_spec_integer(spec, "seed")?;
+            let samples = experiment_spec_integer(spec, "samples")?;
+            let variations = experiment_spec_array(spec, "variations")?;
+            let mut variation_texts = Vec::with_capacity(variations.len());
+            for entry in variations {
+                variation_texts.push(experiment_variation_json(entry)?);
+            }
+            let mut text = format!(
+                "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}]",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(experiment_spec_string(spec, "measure")?),
+                variation_texts.join(",")
+            );
+            if stored.kind == "yield" {
+                let yield_spec = experiment_required(spec, "spec", "spec")?;
+                let low = experiment_number_value(
+                    experiment_required(yield_spec, "low", "spec.low")?,
+                    "spec.low",
+                )?;
+                let high = experiment_number_value(
+                    experiment_required(yield_spec, "high", "spec.high")?,
+                    "spec.high",
+                )?;
+                text.push_str(&format!(",\"spec\":{{\"low\":{low},\"high\":{high}}}"));
+            }
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
+            }
+            // A stored supply pair passes through in its exact stored
+            // source text when present (absent stays absent); the
+            // dispatched handler re-validates it (`-32602` naming the
+            // argument or the missing partner).
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
+            }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
+            }
+            text.push('}');
+            text
+        }
+        "optimize" => {
+            let target = experiment_spec_number(spec, "target")?;
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            let mut parameter_texts = Vec::with_capacity(parameters.len());
+            for (index, entry) in parameters.iter().enumerate() {
+                let label = format!("parameters[{index}]");
+                let parameter_name = experiment_string_value(
+                    experiment_required(entry, "name", &format!("{label}.name"))?,
+                    &format!("{label}.name"),
+                )?;
+                let low = experiment_number_value(
+                    experiment_required(entry, "low", &format!("{label}.low"))?,
+                    &format!("{label}.low"),
+                )?;
+                let high = experiment_number_value(
+                    experiment_required(entry, "high", &format!("{label}.high"))?,
+                    &format!("{label}.high"),
+                )?;
+                let mut text = format!(
+                    "{{\"name\":{},\"low\":{low},\"high\":{high}",
+                    json_string(parameter_name)
+                );
+                if let Some(start) = entry.get("start") {
+                    let start = experiment_number_value(start, &format!("{label}.start"))?;
+                    text.push_str(&format!(",\"start\":{start}"));
+                }
+                text.push('}');
+                parameter_texts.push(text);
+            }
+            let mut text = format!(
+                "{{\"schematic\":{},\"measure\":{},\"target\":{target},\"parameters\":[{}]",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(experiment_spec_string(spec, "measure")?),
+                parameter_texts.join(",")
+            );
+            if let Some(max_iterations) = spec.get("maxIterations") {
+                let value = experiment_integer_value(max_iterations, "maxIterations")?;
+                text.push_str(&format!(",\"maxIterations\":{value}"));
+            }
+            if let Some(tolerance) = spec.get("tolerance") {
+                let value = experiment_number_value(tolerance, "tolerance")?;
+                text.push_str(&format!(",\"tolerance\":{value}"));
+            }
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
+            }
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
+            }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
+            }
+            text.push('}');
+            text
+        }
+        "sensitivity" => {
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            let mut parameter_texts = Vec::with_capacity(parameters.len());
+            for (index, value) in parameters.iter().enumerate() {
+                parameter_texts.push(json_string(experiment_string_value(
+                    value,
+                    &format!("parameters[{index}]"),
+                )?));
+            }
+            let mut text = format!(
+                "{{\"schematic\":{},\"measure\":{},\"parameters\":[{}]",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(experiment_spec_string(spec, "measure")?),
+                parameter_texts.join(",")
+            );
+            if let Some(step_scale) = spec.get("stepScale") {
+                let value = experiment_number_value(step_scale, "stepScale")?;
+                text.push_str(&format!(",\"stepScale\":{value}"));
+            }
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
+            }
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
+            }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
+            }
+            text.push('}');
+            text
+        }
+        _ => {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "unknown kind '{}'",
+                stored.kind
+            )));
+        }
+    };
+    parse(&text).map_err(|error| ExperimentRunArgumentsError::InvalidSpec(error.to_string()))
+}
+
+/// The spec bounds of `experiment.check`: at least one must be given
+/// (see [`McpServer::experiment_check_tool`]). The field meanings mirror
+/// the CLI `experiment check` bounds exactly.
+struct ExperimentCheckBounds {
+    /// Minimum recorded `yield` fraction a yield entry must reach.
+    min_yield: Option<f64>,
+    /// Inclusive `[low, high]` range a corners/montecarlo summary mean
+    /// or a sensitivity nominal output must lie in.
+    mean_range: Option<(f64, f64)>,
+    /// Maximum recorded `objective` an optimize entry must not exceed.
+    max_objective: Option<f64>,
+}
+
+/// Evaluates one history `record` of the given `kind` against `bounds`,
+/// returning the entry status (`"pass"`, `"fail"`, or `"skipped"`) and
+/// its reason, mirroring the CLI `experiment check` per-kind evaluation
+/// exactly.
+///
+/// Reason wording mapping (CLI -> MCP): the CLI names its options
+/// `--min-yield`, `--mean-range`, and `--max-objective`; the MCP
+/// equivalents are the argument names `minYield`, `meanRange` (rendered
+/// `low:high` in reasons, as the CLI renders its range), and
+/// `maxObjective`. Every other reason is verbatim from the CLI,
+/// including the null-summary `no successful corners/samples`, the
+/// `no recorded ...` failures, and the unknown-kind skip. Numbers in
+/// reasons are rendered with the CLI's `json_number` rule (see
+/// [`experiment_check_number_text`]), not the six-significant-digit
+/// rendering used elsewhere in this gateway, so a reason naming a
+/// recorded metric or a bound matches the CLI's byte for byte apart
+/// from the option-name mapping above.
+fn experiment_check_entry(
+    record: &JsonValue,
+    kind: &str,
+    bounds: &ExperimentCheckBounds,
+) -> (&'static str, String) {
+    // The recorded per-kind summary object, if the record carries one
+    // at all; a missing/non-object summary simply yields no metric
+    // below, which is a `fail` (when a bound applies), not a crash.
+    let summary = record.get("summary");
+    let metric = |field: &str| experiment_check_number(summary.and_then(|value| value.get(field)));
+    match kind {
+        "yield" => match bounds.min_yield {
+            None => (
+                "skipped",
+                "no minYield bound given for yield entries".to_string(),
+            ),
+            Some(min_yield) => match metric("yield") {
+                Some(value) if value >= min_yield => (
+                    "pass",
+                    format!(
+                        "yield {} >= minYield {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(min_yield)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "yield {} below minYield {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(min_yield)
+                    ),
+                ),
+                None => ("fail", "no recorded yield".to_string()),
+            },
+        },
+        "corners" | "montecarlo" => match bounds.mean_range {
+            None => (
+                "skipped",
+                format!("no meanRange bound given for {kind} entries"),
+            ),
+            Some((low, high)) => {
+                let mean = experiment_check_number(
+                    summary
+                        .and_then(|value| value.get("summary"))
+                        .and_then(|value| value.get("mean")),
+                );
+                match mean {
+                    Some(mean) if (low..=high).contains(&mean) => (
+                        "pass",
+                        format!(
+                            "mean {} within meanRange {}:{}",
+                            experiment_check_number_text(mean),
+                            experiment_check_number_text(low),
+                            experiment_check_number_text(high)
+                        ),
+                    ),
+                    Some(mean) => (
+                        "fail",
+                        format!(
+                            "mean {} outside meanRange {}:{}",
+                            experiment_check_number_text(mean),
+                            experiment_check_number_text(low),
+                            experiment_check_number_text(high)
+                        ),
+                    ),
+                    // A null inner summary (no corner/sample
+                    // succeeded) or a mean-less one: distinctly
+                    // named, never an out-of-range verdict on a
+                    // measurement that does not exist.
+                    None => ("fail", "no successful corners/samples".to_string()),
+                }
+            }
+        },
+        "optimize" => match bounds.max_objective {
+            None => (
+                "skipped",
+                "no maxObjective bound given for optimize entries".to_string(),
+            ),
+            Some(max_objective) => match metric("objective") {
+                Some(value) if value <= max_objective => (
+                    "pass",
+                    format!(
+                        "objective {} <= maxObjective {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(max_objective)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "objective {} above maxObjective {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(max_objective)
+                    ),
+                ),
+                None => ("fail", "no recorded objective".to_string()),
+            },
+        },
+        "sensitivity" => match bounds.mean_range {
+            // The sensitivity `nominal` is a measured output voltage:
+            // the same `meanRange` bound and inclusive-range semantics
+            // as a corners/montecarlo mean (see the CLI command docs).
+            None => (
+                "skipped",
+                "no meanRange bound given for sensitivity entries".to_string(),
+            ),
+            Some((low, high)) => match metric("nominal") {
+                Some(value) if (low..=high).contains(&value) => (
+                    "pass",
+                    format!(
+                        "nominal {} within meanRange {}:{}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(low),
+                        experiment_check_number_text(high)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "nominal {} outside meanRange {}:{}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(low),
+                        experiment_check_number_text(high)
+                    ),
+                ),
+                None => ("fail", "no recorded nominal".to_string()),
+            },
+        },
+        other => (
+            "skipped",
+            format!("unknown kind '{other}'; no spec bound applies to this kind"),
+        ),
+    }
+}
+
+/// The finite `f64` a recorded JSON number denotes, if it is a number
+/// at all and finite (JSON parse already rejects non-finite literal
+/// spellings, but a parsed `1e999` is infinite). Mirrors the CLI
+/// `experiment_check_number`.
+fn experiment_check_number(value: Option<&JsonValue>) -> Option<f64> {
+    value
+        .and_then(JsonValue::as_f64)
+        .filter(|number| number.is_finite())
+}
+
+/// A finite `f64` as number text in a check reason: `0` for zero,
+/// otherwise the full `Display` text. Mirrors the CLI's `json_number`
+/// (`experiment check` reasons must match the CLI's except for the
+/// option-name mapping documented at [`experiment_check_entry`]), so
+/// this deliberately does not use the gateway's six-significant-digit
+/// number rendering. Callers only pass finite values (recorded metrics
+/// are filtered by [`experiment_check_number`]; bounds are validated
+/// finite), matching the CLI call sites.
+fn experiment_check_number_text(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The positive-integer `seq` of a validated history record (the
+/// store's `read_history` has already rejected any record without one,
+/// so the `0` fallback is unreachable in practice). Mirrors the CLI
+/// `experiment_check_seq` exactly.
+fn experiment_check_seq(record: &JsonValue) -> u64 {
+    match record.get("seq") {
+        Some(JsonValue::Number(raw)) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|seq| *seq > 0)
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|number| {
+                        number.is_finite()
+                            && number.fract() == 0.0
+                            && *number >= 1.0
+                            && *number <= u64::MAX as f64
+                    })
+                    .map(|number| number as u64)
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Reads an optional scalar `experiment.check` bound (`minYield` /
+/// `maxObjective`): absent is `None`; a present value must be a finite
+/// number (a wrong-typed or non-finite value — including a JSON number
+/// such as `1e999` that parses to infinity — is refused naming the
+/// argument, mirroring the CLI's finite-bound parsing). No range
+/// restriction beyond finiteness: an out-of-range bound simply fails
+/// (or passes) every entry it applies to, which the per-entry reasons
+/// then state plainly.
+fn experiment_check_optional_bound(
+    arguments: &JsonValue,
+    key: &str,
+) -> Result<Option<f64>, String> {
+    match arguments.get(key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("experiment.check '{key}' must be a finite number")),
+        None => Ok(None),
+    }
+}
+
+/// Parses the optional `experiment.check` `meanRange` argument:
+/// `{low, high}` finite numbers with `low <= high`, mirroring the CLI
+/// `--mean-range LOW:HIGH` grammar and the `experiment.yield` `spec`
+/// object discipline of this gateway. `low == high` is allowed (an
+/// exact-value range). Absent is `None`; a non-object, unknown fields,
+/// missing bounds, and wrong-typed or non-finite bounds are refused
+/// naming the argument, as is `low > high`.
+fn experiment_check_mean_range(arguments: &JsonValue) -> Result<Option<(f64, f64)>, String> {
+    let Some(range) = arguments.get("meanRange") else {
+        return Ok(None);
+    };
+    if !matches!(range, JsonValue::Object(_)) {
+        return Err("experiment.check 'meanRange' must be an object {low,high}".to_string());
+    }
+    reject_unknown_fields(range, &["low", "high"], "experiment.check 'meanRange'")?;
+    let bound = |key: &str| -> Result<f64, String> {
+        match range.get(key) {
+            Some(value) => value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| {
+                    format!("experiment.check 'meanRange.{key}' must be a finite number")
+                }),
+            None => Err(format!("missing JSON number field 'meanRange.{key}'")),
+        }
+    };
+    let low = bound("low")?;
+    let high = bound("high")?;
+    if low > high {
+        return Err(format!(
+            "experiment.check 'meanRange' bounds must satisfy low <= high \
+             (low > high), got ({low}, {high})"
+        ));
+    }
+    Ok(Some((low, high)))
+}

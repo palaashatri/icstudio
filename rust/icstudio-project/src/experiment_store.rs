@@ -1,0 +1,3244 @@
+//! Stored experiment setups: `.icstudio/experiments/<name>.json`.
+//!
+//! Each setup is the document `{"kind":KIND,"spec":{...}}`, where `spec`
+//! uses the MCP tool argument names per kind:
+//!
+//! - corners: `{schematic, param, values:[strings], measure,
+//!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
+//!   persist?}`
+//! - montecarlo: `{schematic, measure, seed, samples,
+//!   variations:[{parameter, uniform:{low,high}} |
+//!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
+//!   supplySource?, supplyVolts?, persist?}`
+//! - optimize: `{schematic, measure, target,
+//!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
+//!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
+//!   persist?}`
+//! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
+//!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
+//!   persist?}`
+//! - yield: `{schematic, measure, seed, samples, variations:[...],
+//!   spec:{low,high}, temperatureCelsius?, modelPackage?,
+//!   supplySource?, supplyVolts?, persist?}`
+//!   (variations in the montecarlo shape)
+//!
+//! Every kind may carry the optional boolean `persist`: when true, a run
+//! stores its result through the direct one-shot arm's `--persist` /
+//! `persist:true` semantics (corners/montecarlo/yield: one run per
+//! successfully measured corner/sample; optimize: the best point only;
+//! sensitivity: the nominal point only) and reports their ids. A
+//! wrong-typed `persist` is refused at save (and at read) with the named
+//! `'persist' must be a boolean` error rather than stored and silently
+//! dropped at run time.
+//!
+//! A spec of any kind may also carry the optional numeric
+//! `temperatureCelsius`: when present it must be a finite JSON number
+//! greater than -273.15 degrees Celsius (kelvin > 0 after +273.15, the
+//! exclusive bound the spice/CLI/MCP surfaces enforce). A wrong-typed or
+//! non-finite value is refused at save (and at read) with
+//! `'temperatureCelsius' must be a finite number` (the wording of every
+//! other numeric field here); an at/below-absolute-zero value is refused
+//! with the CLI synthesis wording `'temperatureCelsius' must be greater
+//! than -273.15 degrees Celsius (kelvin > 0), found '<text>'`. An absent
+//! key stays valid everywhere (byte-identical legacy specs). The check
+//! applies on every kind (corners, montecarlo, optimize, sensitivity,
+//! and yield), at the same point in each branch's ordering as the
+//! neighbouring `persist` check. The CLI/MCP synthesis still
+//! defensively refuses a bad stored value by name (defence in depth,
+//! unchanged, for a spec that ever reaches synthesis unvalidated),
+//! but in integrated flows the store's save/read refusal above fires
+//! first.
+//!
+//! A spec of any kind may also carry the optional string
+//! `modelPackage`: when present it must be a string naming exactly
+//! `open_demo_level1` or `open_demo_bsim4`. A wrong-typed value
+//! (including a present `null`, boolean, or number) is refused at save
+//! (and at read) with `'modelPackage' must be a string` (the wording of
+//! [`experiment_string_value`], as for every other string field here);
+//! any other string is refused with the spice wording
+//! `unknown model package '<name>'; expected 'open_demo_level1' or
+//! 'open_demo_bsim4'`, kept verbatim because that shape is also this
+//! validator's `unknown kind '<name>'; expected ...` voice, so the same
+//! refusal reads identically at the store boundary and at
+//! synthesis/handler time. An absent key stays valid everywhere
+//! (byte-identical legacy specs). An explicit `open_demo_level1` is
+//! accepted and, by surface design, is equivalent to absent in run
+//! identity and history descriptors (the surfaces fold the default
+//! package in only when it differs). The check applies on every kind
+//! (corners, montecarlo, optimize, sensitivity, and yield), at the same
+//! point in each branch's ordering as the neighbouring
+//! `temperatureCelsius` check: temperature, then `modelPackage`, then
+//! `persist`. The accepted names are the exact set in
+//! [`EXPERIMENT_MODEL_PACKAGES`], mirroring the two names
+//! `icstudio_spice::device_model_package` accepts in its `simulate`
+//! module: this crate cannot depend on `icstudio-spice` to ask it
+//! directly, because `icstudio-spice` already depends on this crate
+//! (adding the reverse edge would create a dependency cycle), so spice
+//! remains the authority enforced at synthesis/handler time and this
+//! mirror is the store-boundary defence in depth in front of it. The
+//! CLI/MCP synthesis likewise still defensively refuses a bad stored
+//! value by name, but in integrated flows the store's save/read refusal
+//! above fires first.
+//!
+//! A spec of any kind may also carry the paired optional keys
+//! `supplySource` and `supplyVolts`: an explicit named-source DC
+//! override, threaded into every measure/persist evaluation by the
+//! surfaces as a circuit-level spice supply entry. The two keys must
+//! be given together: exactly one present is refused at save (and at
+//! read) with `'supplySource' requires 'supplyVolts';
+//! supplySource and supplyVolts must be given together` (or the mirrored
+//! wording naming `supplyVolts` first); that presence pairing is
+//! checked before either value, mirroring the `variations`
+//! exactly-one check. When both are present, `supplySource` must be a
+//! non-empty string (a wrong-typed value is `'supplySource' must be a
+//! string`, the wording of [`experiment_string_value`]; `""` is
+//! `'supplySource' must be a non-empty string`) and `supplyVolts` must
+//! be a finite number of any sign, including 0 and negatives (otherwise
+//! `'supplyVolts' must be a finite number`, the wording of
+//! [`experiment_number_value`]). Both absent stays valid everywhere
+//! (byte-identical legacy specs). The check applies on every kind
+//! (corners, montecarlo, optimize, sensitivity, and yield), at the
+//! same point in each branch's ordering after `modelPackage` and
+//! before `persist`: temperature, then `modelPackage`, then supply,
+//! then `persist`.
+//!
+//! This store mirrors the neighbouring [`crate::TechnologyStore`]
+//! conventions: names are validated with `ProjectNames::component`
+//! (`"experiment"`, 1..=128 bytes of `[A-Za-z0-9_.-]`, never `.` or `..`),
+//! saves are create-only and refuse a clobber with
+//! `experiment '<name>' already exists` (the stored file left unchanged), a
+//! missing setup is the named error `unknown experiment '<name>'`, and
+//! publishing writes and syncs a temporary sibling file and renames it onto
+//! the destination (re-checking for an existing destination immediately
+//! before the rename). The CLI and MCP surfaces share this store, so a
+//! setup saved through one is listed, shown, run, and deleted through the
+//! other identically.
+//!
+//! Save-time validation is shallow by design ([`experiment_validate_spec`]):
+//! the kind must be known, and the required keys must be present with the
+//! right JSON types (strings where strings belong, finite numbers where
+//! numbers belong, unsigned integers for `seed`/`samples`/`maxIterations`,
+//! arrays of the right element type, exactly one of `uniform`/`normal`
+//! per variation, an optional boolean `persist` on every kind, an
+//! optional finite `temperatureCelsius` above absolute zero on every
+//! kind, and an optional string `modelPackage` naming a known model
+//! package on every kind, and a paired optional
+//! `supplySource`/`supplyVolts` on every kind). Full
+//! semantic validation (declared parameters, bounds
+//! ordering, sample ranges, duplicates, finite targets) happens at run
+//! time through the per-kind execution paths, exactly as a direct
+//! invocation would. One encoding constraint is checked at save (and again
+//! at CLI argv conversion): a corners `values` entry must not contain `,`,
+//! because the CLI `--values` grammar is comma-joined.
+//!
+//! The stored bytes are a canonical re-emission of the parsed spec: the
+//! platform JSON reader preserves number source text and member order, and
+//! [`experiment_canonical_json`] re-emits compact JSON with object keys
+//! sorted recursively and number text preserved exactly (full precision, no
+//! rounding). Extra keys in the spec are preserved in the stored document
+//! and ignored at run time, except the validated `persist`,
+//! `temperatureCelsius`, and `modelPackage` handling above (all on
+//! every kind) and the validated paired `supplySource`/`supplyVolts`
+//! handling (also on every kind).
+//!
+//! Both the canonical stored document at save time and the stored file at
+//! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
+//! document is a named error naming it and its size. (Callers that read a
+//! spec from a file apply the same cap to the input file as well.)
+//!
+//! Corrupt stored files are never silently skipped: `list`, `open`
+//! (`show`), and `run` all validate every file they read and fail with
+//! `invalid experiment '<name>': ...` naming the offending setup (a
+//! malformed JSON document, an unknown kind, a missing/non-object `spec`,
+//! or a spec that fails the same shallow validation as a save). `list`
+//! therefore returns nothing when any stored file is corrupt. `delete`,
+//! by contrast, does not validate the document: it removes the named file.
+//!
+//! The same store owns the append-only run-history log
+//! (`.icstudio/experiments/history.jsonl`, deliberately not `.json` so a
+//! listing never mistakes it for a setup): one compact JSON object per
+//! completed experiment arm, `{"seq":N,"kind":..,"schematic":..,
+//! "measure":..,"setup":..|null,"summary":{..},"inputHash":".."}` with no
+//! wall-clock timestamps. [`ExperimentStore::append_history`] allocates
+//! `seq` as `max(non-empty line count, last line's seq) + 1` and
+//! [`ExperimentStore::read_history`] validates every line the CLI history
+//! listing has always validated (parseable object with a positive-integer
+//! `seq` and string `kind`/`schematic`), failing with a named line error.
+//! The per-kind `summary` value and the canonical input descriptor behind
+//! `inputHash` are built by the callers (CLI and MCP share the descriptor
+//! builders below, so both surfaces hash identical inputs identically);
+//! the store only appends and reads raw records.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use icstudio_platform::json::{JsonValue, escape, parse};
+
+use crate::names::ProjectNames;
+use crate::store::STATE_DIRECTORY;
+
+/// Directory under `.icstudio` holding saved experiment setups.
+pub const EXPERIMENTS_DIRECTORY: &str = "experiments";
+/// File extension of a stored experiment setup.
+pub const EXPERIMENT_EXTENSION: &str = "json";
+/// File name of the experiment run-history log inside the saved-setups
+/// directory. The `.jsonl` extension is deliberately not `.json`, so
+/// [`ExperimentStore::list`] never mistakes the log for a saved setup.
+pub const EXPERIMENT_HISTORY_FILE: &str = "history.jsonl";
+
+/// Maximum bytes of a saved experiment setup: the canonical stored
+/// document at save time and the stored file at read time. Specs are small
+/// by construction (the one-shot experiment commands are themselves
+/// bounded), so 64 KiB is generous headroom, not a tight bound.
+pub const MAX_EXPERIMENT_SETUP_BYTES: usize = 64 * 1024;
+
+/// The experiment kinds a saved setup may name: exactly the one-shot
+/// `experiment` subcommands it can be re-run as.
+pub const EXPERIMENT_SETUP_KINDS: [&str; 5] =
+    ["corners", "montecarlo", "optimize", "sensitivity", "yield"];
+
+/// The compact device-model package names an optional saved-spec
+/// `modelPackage` may name: exactly the two names
+/// `icstudio_spice::device_model_package` accepts (`open_demo_level1`,
+/// the default, then `open_demo_bsim4`).
+///
+/// This is a deliberate mirror, not a lookup: `icstudio-project`
+/// depends only on `icstudio-platform`, while `icstudio-spice` already
+/// depends on `icstudio-project`, so depending back on spice to call
+/// `device_model_package(name).is_some()` would create a dependency
+/// cycle. Spice therefore remains the authority, enforced at
+/// synthesis/handler time; this set is the store-boundary check in
+/// front of it and must be kept in step with spice's two names.
+pub const EXPERIMENT_MODEL_PACKAGES: [&str; 2] = ["open_demo_level1", "open_demo_bsim4"];
+
+static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// Error opening, validating, listing, or writing a stored experiment.
+///
+/// This follows the neighbouring [`crate::TechnologyStoreError`]
+/// conventions: io failures, invalid names, and validation failures are
+/// kept distinct, with named variants for a refused clobber and a missing
+/// setup. The `Display` wordings are exactly the ones the CLI surfaces, so
+/// both front ends can map the error through `to_string()` unchanged.
+#[derive(Debug)]
+pub enum ExperimentStoreError {
+    /// A plain io failure with no experiment context (for example a
+    /// directory-entry type failure while listing).
+    Io(io::Error),
+    /// The experiment name is not a valid single file-name component; the
+    /// message is the `ProjectNames` wording verbatim.
+    InvalidName(String),
+    /// An experiment with this name is already stored; storing is
+    /// create-only.
+    AlreadyExists(String),
+    /// No experiment is stored under this name.
+    NotFound(String),
+    /// The stored document is oversized: `stored experiment '<name>'
+    /// exceeds 65536 bytes (got N bytes)`. At save time the size is the
+    /// canonical document that would have been stored.
+    Oversized { name: String, size: usize },
+    /// The stored document `name` is corrupt; the reason follows the
+    /// `invalid experiment '<name>': ` prefix.
+    Invalid { name: String, reason: String },
+    /// The spec failed shallow validation ([`experiment_validate_spec`]);
+    /// the bare validation reason, which callers wrap with their own
+    /// context (a spec file path, for example).
+    InvalidSpec(String),
+    /// Reading the stored experiment failed for a non-missing reason.
+    Read { name: String, source: io::Error },
+    /// Writing the staged temporary experiment file failed.
+    Write { name: String, source: io::Error },
+    /// Creating the experiments directory failed.
+    CreateDirectory { path: PathBuf, source: io::Error },
+    /// Reading the experiments directory (or one of its entries) failed.
+    ReadDirectory { path: PathBuf, source: io::Error },
+    /// Renaming the staged temporary file onto the destination failed.
+    Store { name: String, source: io::Error },
+    /// Removing the stored experiment failed.
+    Delete { name: String, source: io::Error },
+    /// Creating the experiment-history directory failed.
+    CreateHistoryDirectory { path: PathBuf, source: io::Error },
+    /// Reading the experiment-history log failed for a non-missing reason.
+    ReadHistory { path: PathBuf, source: io::Error },
+    /// Opening the experiment-history log for appending failed.
+    OpenHistory { path: PathBuf, source: io::Error },
+    /// Writing (or flushing/syncing) the experiment-history log failed.
+    WriteHistory { path: PathBuf, source: io::Error },
+    /// One history line is corrupt; `line` is the 1-based physical line
+    /// number in the log at `path`.
+    InvalidHistoryLine {
+        line: usize,
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ExperimentStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExperimentStoreError::Io(error) => write!(f, "{error}"),
+            ExperimentStoreError::InvalidName(message) => f.write_str(message),
+            ExperimentStoreError::AlreadyExists(name) => {
+                write!(f, "experiment '{name}' already exists")
+            }
+            ExperimentStoreError::NotFound(name) => {
+                write!(f, "unknown experiment '{name}'")
+            }
+            ExperimentStoreError::Oversized { name, size } => write!(
+                f,
+                "stored experiment '{name}' exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes (got {size} bytes)"
+            ),
+            ExperimentStoreError::Invalid { name, reason } => {
+                write!(f, "invalid experiment '{name}': {reason}")
+            }
+            ExperimentStoreError::InvalidSpec(reason) => f.write_str(reason),
+            ExperimentStoreError::Read { name, source } => {
+                write!(f, "cannot read experiment '{name}': {source}")
+            }
+            ExperimentStoreError::Write { name, source } => {
+                write!(f, "cannot write experiment '{name}': {source}")
+            }
+            ExperimentStoreError::CreateDirectory { path, source } => {
+                write!(
+                    f,
+                    "cannot create experiment directory '{}': {source}",
+                    path.display()
+                )
+            }
+            ExperimentStoreError::ReadDirectory { path, source } => {
+                write!(
+                    f,
+                    "cannot read experiment directory '{}': {source}",
+                    path.display()
+                )
+            }
+            ExperimentStoreError::Store { name, source } => {
+                write!(f, "cannot store experiment '{name}': {source}")
+            }
+            ExperimentStoreError::Delete { name, source } => {
+                write!(f, "cannot delete experiment '{name}': {source}")
+            }
+            ExperimentStoreError::CreateHistoryDirectory { path, source } => write!(
+                f,
+                "cannot create experiment history directory '{}': {source}",
+                path.display()
+            ),
+            ExperimentStoreError::ReadHistory { path, source } => write!(
+                f,
+                "cannot read experiment history '{}': {source}",
+                path.display()
+            ),
+            ExperimentStoreError::OpenHistory { path, source } => write!(
+                f,
+                "cannot open experiment history '{}' for appending: {source}",
+                path.display()
+            ),
+            ExperimentStoreError::WriteHistory { path, source } => write!(
+                f,
+                "cannot write experiment history '{}': {source}",
+                path.display()
+            ),
+            ExperimentStoreError::InvalidHistoryLine { line, path, reason } => write!(
+                f,
+                "invalid experiment history line {line} in '{}': {reason}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExperimentStoreError {}
+
+impl From<io::Error> for ExperimentStoreError {
+    fn from(error: io::Error) -> Self {
+        ExperimentStoreError::Io(error)
+    }
+}
+
+/// One stored experiment setup: its validated name, its kind, the parsed
+/// per-kind `spec` value, and the whole stored document value
+/// (`{"kind":..,"spec":..}`) as read from disk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredExperiment {
+    pub name: String,
+    pub kind: String,
+    pub spec: JsonValue,
+    pub document: JsonValue,
+}
+
+/// One run-history record without its allocated `seq`: everything
+/// [`ExperimentStore::append_history`] writes besides `seq`. `summary` is
+/// the kind-specific outcome object copied from the arm's printed output
+/// (corners/montecarlo: `{"failed":N,"summary":{...}|null}`; optimize:
+/// `{"objective":number|null,"iterations":N,"converged":bool}`;
+/// sensitivity: `{"nominal":NUMBER}`; yield:
+/// `{"passing":N,"samples":N,"yield":FRACTION,"failedMeasures":N}`), and
+/// `input_hash` is [`experiment_history_input_hash`] of the arm's
+/// canonical input descriptor (see the descriptor builders below).
+/// `setup` is the saved setup's name for a run through `experiment run`
+/// and `None` (recorded as `null`) for a direct one-shot arm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExperimentHistoryRecord {
+    pub kind: String,
+    pub schematic: String,
+    pub measure: String,
+    pub setup: Option<String>,
+    pub summary: JsonValue,
+    pub input_hash: String,
+}
+
+/// Durable store of saved experiment setups under a project root.
+pub struct ExperimentStore;
+
+impl ExperimentStore {
+    /// `<project>/.icstudio/experiments`.
+    pub fn root(project: &Path) -> PathBuf {
+        project.join(STATE_DIRECTORY).join(EXPERIMENTS_DIRECTORY)
+    }
+
+    /// Validated saved-experiment name, mirroring the technology store's
+    /// `checked_name`: `ProjectNames` component rules plus the `.`/`..`
+    /// file-name refusal, with the same message wordings.
+    pub fn checked_name(name: &str) -> Result<String, ExperimentStoreError> {
+        let checked = ProjectNames::component("experiment", name.to_string())
+            .map_err(|error| ExperimentStoreError::InvalidName(error.to_string()))?;
+        if checked == "." || checked == ".." {
+            return Err(ExperimentStoreError::InvalidName(format!(
+                "experiment name '{checked}' is not a file name"
+            )));
+        }
+        Ok(checked)
+    }
+
+    /// Path of the stored setup `name`, validating the name first.
+    pub fn path(project: &Path, name: &str) -> Result<PathBuf, ExperimentStoreError> {
+        let checked = Self::checked_name(name)?;
+        Ok(Self::root(project).join(format!("{checked}.{EXPERIMENT_EXTENSION}")))
+    }
+
+    /// Stores `spec` as a new setup `name` of `kind`; returns the stored
+    /// setup (with the canonical document parsed back).
+    ///
+    /// The name is validated and the spec shallow-validated
+    /// ([`experiment_validate_spec`]) before anything is written, and the
+    /// canonical document (`{"kind":..,"spec":..}` with sorted keys and
+    /// preserved number text) is capped at [`MAX_EXPERIMENT_SETUP_BYTES`].
+    /// If a setup with this name already exists, the save is refused with
+    /// `experiment '<name>' already exists` and the stored file is left
+    /// unchanged. Publishing writes and syncs a temporary sibling file and
+    /// renames it onto the destination, re-checking for an existing
+    /// destination immediately before the rename.
+    pub fn save_new(
+        project: &Path,
+        name: &str,
+        kind: &str,
+        spec: &JsonValue,
+    ) -> Result<StoredExperiment, ExperimentStoreError> {
+        let checked = Self::checked_name(name)?;
+        experiment_validate_spec(kind, spec).map_err(ExperimentStoreError::InvalidSpec)?;
+        // Canonical re-emission: `kind` sorts before `spec`, and the spec
+        // is re-emitted by `experiment_canonical_json` (sorted keys, exact
+        // number text).
+        let document_text = format!(
+            "{{\"kind\":{},\"spec\":{}}}",
+            json_string(kind),
+            experiment_canonical_json(spec)
+        );
+        if document_text.len() > MAX_EXPERIMENT_SETUP_BYTES {
+            return Err(ExperimentStoreError::Oversized {
+                name: checked,
+                size: document_text.len(),
+            });
+        }
+        let document = parse(&document_text).map_err(|error| ExperimentStoreError::Invalid {
+            name: checked.clone(),
+            reason: error.to_string(),
+        })?;
+        let destination = Self::path(project, &checked)?;
+        if destination.exists() {
+            return Err(ExperimentStoreError::AlreadyExists(checked));
+        }
+        let directory = Self::root(project);
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            ExperimentStoreError::CreateDirectory {
+                path: directory.clone(),
+                source: error,
+            }
+        })?;
+        let temporary = temporary_sibling(&destination);
+        let staged = (|| -> Result<(), ExperimentStoreError> {
+            write_synced(&temporary, document_text.as_bytes(), &checked)?;
+            // Re-check at publish time so a clobber is refused rather than
+            // silently renamed over.
+            if destination.exists() {
+                return Err(ExperimentStoreError::AlreadyExists(checked.clone()));
+            }
+            std::fs::rename(&temporary, &destination).map_err(|error| {
+                ExperimentStoreError::Store {
+                    name: checked.clone(),
+                    source: error,
+                }
+            })?;
+            Ok(())
+        })();
+        if staged.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        staged?;
+        Ok(StoredExperiment {
+            name: checked,
+            kind: kind.to_string(),
+            spec: spec.clone(),
+            document,
+        })
+    }
+
+    /// Reads, caps, parses, and shallow-validates the stored setup `name`.
+    ///
+    /// A name with nothing stored under it is the named error
+    /// `unknown experiment '<name>'`; an oversized file and every corrupt
+    /// shape (not UTF-8, malformed JSON, a non-object document, a
+    /// missing/non-string/unknown `kind`, a missing `spec`, or a spec
+    /// failing shallow validation) are named errors as documented at the
+    /// module level.
+    pub fn open(project: &Path, name: &str) -> Result<StoredExperiment, ExperimentStoreError> {
+        let checked = Self::checked_name(name)?;
+        let destination = Self::path(project, &checked)?;
+        let bytes = match std::fs::read(&destination) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(ExperimentStoreError::NotFound(checked));
+            }
+            Err(error) => {
+                return Err(ExperimentStoreError::Read {
+                    name: checked,
+                    source: error,
+                });
+            }
+        };
+        if bytes.len() > MAX_EXPERIMENT_SETUP_BYTES {
+            return Err(ExperimentStoreError::Oversized {
+                name: checked,
+                size: bytes.len(),
+            });
+        }
+        let text = String::from_utf8(bytes).map_err(|error| ExperimentStoreError::Invalid {
+            name: checked.clone(),
+            reason: format!("stored file is not valid UTF-8: {error}"),
+        })?;
+        let document = parse(&text).map_err(|error| ExperimentStoreError::Invalid {
+            name: checked.clone(),
+            reason: error.to_string(),
+        })?;
+        let invalid = |reason: String| ExperimentStoreError::Invalid {
+            name: checked.clone(),
+            reason,
+        };
+        if !matches!(document, JsonValue::Object(_)) {
+            return Err(invalid(
+                "expected a JSON object with 'kind' and 'spec'".to_string(),
+            ));
+        }
+        let kind_value = document
+            .get("kind")
+            .ok_or_else(|| invalid("missing required field 'kind'".to_string()))?;
+        let kind = kind_value
+            .as_str()
+            .ok_or_else(|| invalid("'kind' must be a string".to_string()))?;
+        if !EXPERIMENT_SETUP_KINDS.contains(&kind) {
+            return Err(invalid(format!(
+                "unknown kind '{kind}'; expected 'corners', 'montecarlo', 'optimize', 'sensitivity', or 'yield'"
+            )));
+        }
+        let spec = document
+            .get("spec")
+            .ok_or_else(|| invalid("missing required field 'spec'".to_string()))?;
+        experiment_validate_spec(kind, spec)
+            .map_err(|reason| invalid(format!("invalid spec for kind '{kind}': {reason}")))?;
+        Ok(StoredExperiment {
+            name: checked,
+            kind: kind.to_string(),
+            spec: spec.clone(),
+            document,
+        })
+    }
+
+    /// Every stored setup, sorted by name (each read and validated exactly
+    /// as [`ExperimentStore::open`]); a missing directory is empty. A
+    /// corrupt stored file fails the whole list with its named error.
+    ///
+    /// Only regular files with the `.json` suffix count (its suffix
+    /// stripped); entries with any other suffix, and directories, are
+    /// ignored.
+    pub fn list(project: &Path) -> Result<Vec<StoredExperiment>, ExperimentStoreError> {
+        let directory = Self::root(project);
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ExperimentStoreError::ReadDirectory {
+                    path: directory,
+                    source: error,
+                });
+            }
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| ExperimentStoreError::ReadDirectory {
+                path: directory.clone(),
+                source: error,
+            })?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let entry_path = entry.path();
+            if entry_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                != Some(EXPERIMENT_EXTENSION)
+            {
+                continue;
+            }
+            if let Some(stem) = entry_path.file_stem().and_then(|stem| stem.to_str()) {
+                names.push(stem.to_string());
+            }
+        }
+        names.sort();
+        let mut stored = Vec::with_capacity(names.len());
+        for name in &names {
+            stored.push(Self::open(project, name)?);
+        }
+        Ok(stored)
+    }
+
+    /// Removes the stored setup `name` and returns its validated name.
+    ///
+    /// A name with nothing stored under it is the named error
+    /// `unknown experiment '<name>'`. The stored document is not read or
+    /// validated, so a corrupt setup can still be deleted.
+    pub fn delete(project: &Path, name: &str) -> Result<String, ExperimentStoreError> {
+        let checked = Self::checked_name(name)?;
+        let destination = Self::path(project, &checked)?;
+        if !destination.exists() {
+            return Err(ExperimentStoreError::NotFound(checked));
+        }
+        std::fs::remove_file(&destination).map_err(|error| ExperimentStoreError::Delete {
+            name: checked.clone(),
+            source: error,
+        })?;
+        Ok(checked)
+    }
+
+    /// Path of the run-history log under `project`:
+    /// `<project>/.icstudio/experiments/history.jsonl`.
+    pub fn history_path(project: &Path) -> PathBuf {
+        Self::root(project).join(EXPERIMENT_HISTORY_FILE)
+    }
+
+    /// Appends exactly one run-history line for `record`, allocating its
+    /// `seq` from the existing log, and returns the allocated `seq`.
+    ///
+    /// `seq` allocation reads the existing log and takes
+    /// `max(non-empty line count, the last non-empty line's seq when it
+    /// parses) + 1` (1 for a missing or empty log). Under the append-only
+    /// writer invariant the lines are numbered 1, 2, ... contiguously, so
+    /// the line count and the last seq agree and the next seq is exactly
+    /// last + 1; taking the max of the two also stays ahead of a log whose
+    /// lines were renumbered by hand, and a corrupt last line falls back
+    /// to the line count. A pre-existing log without a trailing newline
+    /// (never produced by this writer, but possible by hand) gets a
+    /// separator newline first, or the new record would merge into the
+    /// last line. The appended line is flushed and synced.
+    ///
+    /// Honest race bound: the count/read and the append are not atomic
+    /// and no locking is taken — the surfaces are single-writer by
+    /// convention, and two writers appending concurrently may read the
+    /// same count and duplicate a `seq` (the lines themselves still land
+    /// intact via one append-mode write each). Building locking for that
+    /// case is deliberately out of scope.
+    pub fn append_history(
+        project: &Path,
+        record: &ExperimentHistoryRecord,
+    ) -> Result<u64, ExperimentStoreError> {
+        let directory = Self::root(project);
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            ExperimentStoreError::CreateHistoryDirectory {
+                path: directory.clone(),
+                source: error,
+            }
+        })?;
+        let path = Self::history_path(project);
+        let mut line_count: u64 = 0;
+        let mut last_seq: u64 = 0;
+        // A pre-existing log without a trailing newline (never produced
+        // by this writer, but possible by hand) needs one before the
+        // append, or the new record would merge into the last line.
+        let mut needs_separator_newline = false;
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                needs_separator_newline = !content.is_empty() && !content.ends_with('\n');
+                let mut last_nonempty: Option<&str> = None;
+                for line in content.lines() {
+                    if !line.trim().is_empty() {
+                        line_count += 1;
+                        last_nonempty = Some(line);
+                    }
+                }
+                if let Some(line) = last_nonempty
+                    && let Ok(value) = parse(line.trim())
+                    && let Some(seq) = experiment_history_seq(&value)
+                {
+                    last_seq = seq;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ExperimentStoreError::ReadHistory {
+                    path: path.clone(),
+                    source: error,
+                });
+            }
+        }
+        let seq = line_count.max(last_seq) + 1;
+        let setup_json = match &record.setup {
+            Some(name) => json_string(name),
+            None => "null".to_string(),
+        };
+        let line = format!(
+            "{{\"seq\":{seq},\"kind\":{},\"schematic\":{},\"measure\":{},\"setup\":{setup_json},\"summary\":{},\"inputHash\":{}}}",
+            json_string(&record.kind),
+            json_string(&record.schematic),
+            json_string(&record.measure),
+            experiment_ordered_json(&record.summary),
+            json_string(&record.input_hash)
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| ExperimentStoreError::OpenHistory {
+                path: path.clone(),
+                source: error,
+            })?;
+        let write_failed = |error: io::Error| ExperimentStoreError::WriteHistory {
+            path: path.clone(),
+            source: error,
+        };
+        if needs_separator_newline {
+            file.write_all(b"\n").map_err(write_failed)?;
+        }
+        file.write_all(line.as_bytes()).map_err(write_failed)?;
+        file.write_all(b"\n").map_err(write_failed)?;
+        file.flush().map_err(write_failed)?;
+        file.sync_all().map_err(write_failed)?;
+        Ok(seq)
+    }
+
+    /// Every record of the run-history log under `project`, in log order;
+    /// a missing log is an empty history, not an error. Blank lines are
+    /// ignored. Any other line that is not a valid history record
+    /// (unparseable JSON, a non-object, a missing/invalid `seq`, or a
+    /// missing/non-string `kind`/`schematic`) is corrupt: the whole read
+    /// fails with `invalid experiment history line <n> in '<path>': ...`
+    /// naming the physical line number. A log path that exists but
+    /// cannot be read (for example it is a directory) is likewise a
+    /// named failure. Filtering (schematic/kind/limit) is the caller's.
+    pub fn read_history(project: &Path) -> Result<Vec<JsonValue>, ExperimentStoreError> {
+        let path = Self::history_path(project);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ExperimentStoreError::ReadHistory {
+                    path,
+                    source: error,
+                });
+            }
+        };
+        let mut records = Vec::new();
+        for (index, line) in content.lines().enumerate() {
+            let line_number = index + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let corrupt = |reason: String| ExperimentStoreError::InvalidHistoryLine {
+                line: line_number,
+                path: path.clone(),
+                reason,
+            };
+            let record = parse(line).map_err(|error| corrupt(error.to_string()))?;
+            if !matches!(record, JsonValue::Object(_)) {
+                return Err(corrupt("expected a JSON object".to_string()));
+            }
+            if experiment_history_seq(&record).is_none() {
+                return Err(corrupt("'seq' must be a positive integer".to_string()));
+            }
+            if record.get("kind").and_then(JsonValue::as_str).is_none() {
+                return Err(corrupt("'kind' must be a string".to_string()));
+            }
+            if record
+                .get("schematic")
+                .and_then(JsonValue::as_str)
+                .is_none()
+            {
+                return Err(corrupt("'schematic' must be a string".to_string()));
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+}
+
+/// JSON string literal for `value` (the canonical writer's string form).
+fn json_string(value: &str) -> String {
+    format!("\"{}\"", escape(value))
+}
+
+/// Compact canonical JSON: object keys sorted recursively, number source
+/// text preserved exactly as parsed.
+pub fn experiment_canonical_json(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(flag) => flag.to_string(),
+        JsonValue::Number(raw) => raw.clone(),
+        JsonValue::String(text) => json_string(text),
+        JsonValue::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(experiment_canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        JsonValue::Object(object) => {
+            let mut members: Vec<(&str, &JsonValue)> = object.iter().collect();
+            members.sort_by(|left, right| left.0.cmp(right.0));
+            format!(
+                "{{{}}}",
+                members
+                    .iter()
+                    .map(|(key, member)| format!(
+                        "{}:{}",
+                        json_string(key),
+                        experiment_canonical_json(member)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+    }
+}
+
+/// Compact JSON in stored member order, number source text preserved
+/// exactly as parsed. Unlike [`experiment_canonical_json`] (which sorts
+/// keys for stored setups), this is the run-history fidelity form: a
+/// history record read back with [`ExperimentStore::read_history`]
+/// re-emits to its log line, and a caller-built summary object keeps the
+/// member order it was built in.
+pub fn experiment_ordered_json(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(flag) => flag.to_string(),
+        JsonValue::Number(raw) => raw.clone(),
+        JsonValue::String(text) => json_string(text),
+        JsonValue::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(experiment_ordered_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        JsonValue::Object(object) => format!(
+            "{{{}}}",
+            object
+                .iter()
+                .map(|(key, member)| format!(
+                    "{}:{}",
+                    json_string(key),
+                    experiment_ordered_json(member)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+/// The positive integer `seq` of a parsed history record, if it carries a
+/// valid one (`seq` must be a positive integer number).
+fn experiment_history_seq(value: &JsonValue) -> Option<u64> {
+    match value.get("seq") {
+        Some(JsonValue::Number(raw)) => {
+            raw.parse::<u64>().ok().filter(|seq| *seq > 0).or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|number| {
+                        number.is_finite()
+                            && number.fract() == 0.0
+                            && *number >= 1.0
+                            && *number <= u64::MAX as f64
+                    })
+                    .map(|number| number as u64)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A finite `f64` in the shared history-descriptor number spelling: `0`
+/// for zero, otherwise the full `Display` text — exactly the spelling
+/// the CLI and MCP experiment outputs use for their numbers, so a
+/// descriptor depends on the parsed values rather than on input text.
+pub fn experiment_history_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The `inputHash` of a history record: the platform FNV-1a 64-bit hash
+/// (16 lowercase hex digits, as
+/// [`icstudio_platform::evidence::fnv1a64`]) of the arm's canonical input
+/// descriptor (see the `experiment_history_*_descriptor` builders).
+pub fn experiment_history_input_hash(descriptor: &str) -> String {
+    icstudio_platform::evidence::fnv1a64(descriptor.as_bytes())
+}
+
+/// One montecarlo/yield variation in the primitive form the history
+/// descriptor builders consume, so the CLI and MCP surfaces (which parse
+/// their inputs into `icstudio_experiment::Variation`) share one
+/// descriptor spelling without this store depending on that crate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExperimentHistoryVariation {
+    /// `{parameter, normal:{mean,stddev}}` in absolute base units.
+    Normal {
+        parameter: String,
+        mean: f64,
+        stddev: f64,
+    },
+    /// `{parameter, uniform:{low,high}}` in absolute base units.
+    Uniform {
+        parameter: String,
+        low: f64,
+        high: f64,
+    },
+}
+
+/// The variations array of a montecarlo/yield history descriptor as
+/// comma-joined JSON entries: each variation in input order, its
+/// distribution numbers in [`experiment_history_number`] spelling.
+pub fn experiment_history_variations_json(variations: &[ExperimentHistoryVariation]) -> String {
+    variations
+        .iter()
+        .map(|variation| match variation {
+            ExperimentHistoryVariation::Normal {
+                parameter,
+                mean,
+                stddev,
+            } => format!(
+                "{{\"parameter\":{},\"normal\":{{\"mean\":{},\"stddev\":{}}}}}",
+                json_string(parameter),
+                experiment_history_number(*mean),
+                experiment_history_number(*stddev)
+            ),
+            ExperimentHistoryVariation::Uniform {
+                parameter,
+                low,
+                high,
+            } => format!(
+                "{{\"parameter\":{},\"uniform\":{{\"low\":{},\"high\":{}}}}}",
+                json_string(parameter),
+                experiment_history_number(*low),
+                experiment_history_number(*high)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Canonical input descriptor of an `experiment corners` run, for
+/// [`experiment_history_input_hash`]: a compact JSON object in fixed
+/// field order naming every input the arm ran with.
+pub fn experiment_history_corners_descriptor(
+    schematic: &str,
+    param: &str,
+    values: &[String],
+    measure: &str,
+) -> String {
+    let values_json = values
+        .iter()
+        .map(|value| json_string(value))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"kind\":\"corners\",\"schematic\":{},\"param\":{},\"values\":[{values_json}],\"measure\":{}}}",
+        json_string(schematic),
+        json_string(param),
+        json_string(measure)
+    )
+}
+
+/// Canonical input descriptor of an `experiment montecarlo` run.
+pub fn experiment_history_montecarlo_descriptor(
+    schematic: &str,
+    measure: &str,
+    seed: u64,
+    samples: usize,
+    variations: &[ExperimentHistoryVariation],
+) -> String {
+    format!(
+        "{{\"kind\":\"montecarlo\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}]}}",
+        json_string(schematic),
+        json_string(measure),
+        experiment_history_variations_json(variations)
+    )
+}
+
+/// Canonical input descriptor of an `experiment yield` run.
+pub fn experiment_history_yield_descriptor(
+    schematic: &str,
+    measure: &str,
+    seed: u64,
+    samples: usize,
+    variations: &[ExperimentHistoryVariation],
+    spec_low: f64,
+    spec_high: f64,
+) -> String {
+    format!(
+        "{{\"kind\":\"yield\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}],\"spec\":{{\"low\":{},\"high\":{}}}}}",
+        json_string(schematic),
+        json_string(measure),
+        experiment_history_variations_json(variations),
+        experiment_history_number(spec_low),
+        experiment_history_number(spec_high)
+    )
+}
+
+/// Canonical input descriptor of an `experiment optimize` run: the
+/// parameter specs in sorted order (the run itself is order-independent
+/// over the bounded parameters), plus the target and tuning values
+/// actually run. The specs are the caller's own spellings — the CLI's
+/// `--param` texts, the MCP parameters' number texts — exactly as the
+/// CLI has always hashed them.
+pub fn experiment_history_optimize_descriptor(
+    schematic: &str,
+    measure: &str,
+    target: f64,
+    parameter_specs: &[String],
+    max_iterations: usize,
+    tolerance: f64,
+) -> String {
+    let mut sorted = parameter_specs.to_vec();
+    sorted.sort();
+    format!(
+        "{{\"kind\":\"optimize\",\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":[{}],\"maxIterations\":{max_iterations},\"tolerance\":{}}}",
+        json_string(schematic),
+        json_string(measure),
+        experiment_history_number(target),
+        sorted
+            .iter()
+            .map(|spec| json_string(spec))
+            .collect::<Vec<_>>()
+            .join(","),
+        experiment_history_number(tolerance)
+    )
+}
+
+/// Canonical input descriptor of an `experiment sensitivity` run: the
+/// measured parameters (in sorted order) at their nominal values, plus
+/// the step scale actually run.
+pub fn experiment_history_sensitivity_descriptor(
+    schematic: &str,
+    measure: &str,
+    nominal_parameters: &BTreeMap<String, f64>,
+    step_scale: f64,
+) -> String {
+    format!(
+        "{{\"kind\":\"sensitivity\",\"schematic\":{},\"measure\":{},\"parameters\":[{}],\"stepScale\":{}}}",
+        json_string(schematic),
+        json_string(measure),
+        nominal_parameters
+            .iter()
+            .map(|(name, value)| format!(
+                "{{\"parameter\":{},\"nominal\":{}}}",
+                json_string(name),
+                experiment_history_number(*value)
+            ))
+            .collect::<Vec<_>>()
+            .join(","),
+        experiment_history_number(step_scale)
+    )
+}
+
+/// Required object field, in saved-spec shallow-validation messages.
+pub fn experiment_required<'a>(
+    object: &'a JsonValue,
+    field: &str,
+    label: &str,
+) -> Result<&'a JsonValue, String> {
+    object
+        .get(field)
+        .ok_or_else(|| format!("missing required field '{label}'"))
+}
+
+pub fn experiment_string_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| format!("'{label}' must be a string"))
+}
+
+pub fn experiment_bool_value(value: &JsonValue, label: &str) -> Result<bool, String> {
+    match value {
+        JsonValue::Bool(flag) => Ok(*flag),
+        _ => Err(format!("'{label}' must be a boolean")),
+    }
+}
+
+/// Optional boolean spec field (`persist`, accepted on every kind): absent
+/// is `None`, a boolean is its value, and any other JSON type is the named
+/// `'persist' must be a boolean` error (mirroring the other spec fields'
+/// wording in this validator).
+pub fn experiment_optional_bool(spec: &JsonValue, field: &str) -> Result<Option<bool>, String> {
+    match spec.get(field) {
+        Some(value) => experiment_bool_value(value, field).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Optional `temperatureCelsius` on every kind: absent is valid (the
+/// legacy default temperature); a present value must be a finite JSON
+/// number ([`experiment_number_value`]'s `'temperatureCelsius' must be
+/// a finite number`, the wording of every other numeric field here --
+/// a present `null`, boolean, or string is wrong-typed, and a number
+/// text such as `1e999` is non-finite) greater than -273.15 degrees
+/// Celsius (kelvin > 0 after +273.15, the exclusive bound the
+/// spice/CLI/MCP discipline enforces), refused with the CLI synthesis
+/// wording naming the stored text. Every kind branch calls this, at
+/// the same point in its ordering as the neighbouring `persist` check
+/// (just before it, as on corners).
+fn experiment_validate_optional_temperature_celsius(spec: &JsonValue) -> Result<(), String> {
+    if let Some(value) = spec.get("temperatureCelsius") {
+        let text = experiment_number_value(value, "temperatureCelsius")?;
+        // `experiment_number_value` already proved the text is a finite
+        // number; the kelvin bound is the same one the CLI synthesis
+        // (`experiment_setup_argv`) and the direct
+        // `--temperature-celsius` parser enforce.
+        let celsius = text.parse::<f64>().unwrap_or(f64::NAN);
+        if !celsius.is_finite() || celsius + 273.15 <= 0.0 {
+            return Err(format!(
+                "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                 (kelvin > 0), found '{text}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Optional `modelPackage` on every kind: absent is valid (the legacy
+/// default package, also the meaning of an explicit
+/// `open_demo_level1` in run identity and history descriptors by
+/// surface design); a present value must be a string
+/// ([`experiment_string_value`]'s `'modelPackage' must be a string`,
+/// the wording of every other string field here -- a present `null`,
+/// boolean, or number is wrong-typed) naming exactly one of
+/// [`EXPERIMENT_MODEL_PACKAGES`]. An unknown name is refused with the
+/// spice wording `unknown model package '<name>'; expected
+/// 'open_demo_level1' or 'open_demo_bsim4'` verbatim: that shape is
+/// also this validator's `unknown kind ...; expected ...` voice, so
+/// the refusal reads identically here and at synthesis/handler time.
+/// [`EXPERIMENT_MODEL_PACKAGES`] mirrors the names
+/// `icstudio_spice::device_model_package` accepts; this crate cannot
+/// depend on spice to ask directly because spice already depends on
+/// this crate (the reverse edge would cycle), so spice remains the
+/// authority enforced at synthesis/handler time. Every kind branch
+/// calls this, at the same point in its ordering as the neighbouring
+/// `temperatureCelsius` and `persist` checks: temperature, then
+/// `modelPackage`, then `persist`.
+fn experiment_validate_optional_model_package(spec: &JsonValue) -> Result<(), String> {
+    if let Some(value) = spec.get("modelPackage") {
+        let name = experiment_string_value(value, "modelPackage")?;
+        if !EXPERIMENT_MODEL_PACKAGES.contains(&name) {
+            return Err(format!(
+                "unknown model package '{name}'; expected '{}' or '{}'",
+                EXPERIMENT_MODEL_PACKAGES[0], EXPERIMENT_MODEL_PACKAGES[1]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Paired optional `supplySource`/`supplyVolts` on every kind: both
+/// absent is valid (the legacy default supply, byte-identical specs);
+/// exactly one present is refused by name before either value is
+/// examined -- `'supplySource' requires 'supplyVolts'; supplySource and
+/// supplyVolts must be given together`, or the mirrored wording --
+/// mirroring the structural exactly-one presence check `variations`
+/// makes before its inner fields. When both are present,
+/// `supplySource` must be a string ([`experiment_string_value`]'s
+/// `'supplySource' must be a string`) and non-empty
+/// (`'supplySource' must be a non-empty string`), and `supplyVolts`
+/// must be a finite number of any sign, including 0 and negatives
+/// ([`experiment_number_value`]'s `'supplyVolts' must be a finite
+/// number`). A present `null` counts as present for the pairing and is
+/// then wrong-typed. Every kind branch calls this after
+/// `modelPackage` and before `persist`.
+fn experiment_validate_optional_supply_pair(spec: &JsonValue) -> Result<(), String> {
+    match (spec.get("supplySource"), spec.get("supplyVolts")) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(source), Some(volts)) => {
+            let name = experiment_string_value(source, "supplySource")?;
+            if name.is_empty() {
+                return Err("'supplySource' must be a non-empty string".to_string());
+            }
+            experiment_number_value(volts, "supplyVolts")?;
+            Ok(())
+        }
+    }
+}
+
+/// Finite JSON number, returned as its exact source text (full precision).
+pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
+    match value {
+        JsonValue::Number(raw) if raw.parse::<f64>().is_ok_and(|number| number.is_finite()) => {
+            Ok(raw)
+        }
+        _ => Err(format!("'{label}' must be a finite number")),
+    }
+}
+
+pub fn experiment_array_value<'a>(
+    value: &'a JsonValue,
+    label: &str,
+) -> Result<&'a [JsonValue], String> {
+    value
+        .as_array()
+        .ok_or_else(|| format!("'{label}' must be an array"))
+}
+
+/// Unsigned-integer JSON number (`seed`, `samples`, `maxIterations`): an
+/// integer-valued number, canonicalized to its `u64` value so spellings
+/// like `42.0` run identically to `42`.
+pub fn experiment_integer_value(value: &JsonValue, label: &str) -> Result<u64, String> {
+    let invalid = || format!("'{label}' must be an unsigned 64-bit integer");
+    let JsonValue::Number(raw) = value else {
+        return Err(invalid());
+    };
+    if let Ok(integer) = raw.parse::<u64>() {
+        return Ok(integer);
+    }
+    match raw.parse::<f64>() {
+        Ok(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && (0.0..=u64::MAX as f64).contains(&number) =>
+        {
+            Ok(number as u64)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+pub fn experiment_spec_string<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a str, String> {
+    experiment_string_value(experiment_required(spec, field, field)?, field)
+}
+
+pub fn experiment_spec_number<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a str, String> {
+    experiment_number_value(experiment_required(spec, field, field)?, field)
+}
+
+pub fn experiment_spec_integer(spec: &JsonValue, field: &str) -> Result<u64, String> {
+    experiment_integer_value(experiment_required(spec, field, field)?, field)
+}
+
+pub fn experiment_spec_array<'a>(
+    spec: &'a JsonValue,
+    field: &str,
+) -> Result<&'a [JsonValue], String> {
+    experiment_array_value(experiment_required(spec, field, field)?, field)
+}
+
+/// Shallow validation of one montecarlo/yield `variations` array: each
+/// entry is an object with a string `parameter` and exactly one
+/// distribution object holding its two finite numbers.
+fn experiment_validate_variations(spec: &JsonValue) -> Result<(), String> {
+    let variations = experiment_spec_array(spec, "variations")?;
+    for (index, entry) in variations.iter().enumerate() {
+        let label = format!("variations[{index}]");
+        if !matches!(entry, JsonValue::Object(_)) {
+            return Err(format!("'{label}' must be an object"));
+        }
+        let parameter_label = format!("{label}.parameter");
+        experiment_string_value(
+            experiment_required(entry, "parameter", &parameter_label)?,
+            &parameter_label,
+        )?;
+        let distribution_fields =
+            |distribution: &JsonValue, fields: [&str; 2], kind_label: &str| -> Result<(), String> {
+                if !matches!(distribution, JsonValue::Object(_)) {
+                    return Err(format!("'{kind_label}' must be an object"));
+                }
+                for field in fields {
+                    let field_label = format!("{kind_label}.{field}");
+                    experiment_number_value(
+                        experiment_required(distribution, field, &field_label)?,
+                        &field_label,
+                    )?;
+                }
+                Ok(())
+            };
+        match (entry.get("uniform"), entry.get("normal")) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "'{label}' must contain exactly one of 'uniform' or 'normal', found both"
+                ));
+            }
+            (None, None) => {
+                return Err(format!(
+                    "'{label}' must contain exactly one of 'uniform' or 'normal', found neither"
+                ));
+            }
+            (Some(distribution), None) => {
+                distribution_fields(distribution, ["low", "high"], &format!("{label}.uniform"))?;
+            }
+            (None, Some(distribution)) => {
+                distribution_fields(distribution, ["mean", "stddev"], &format!("{label}.normal"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shallow validation of a saved spec for `kind`: required keys present
+/// with the right JSON types. Returns the bare reason; callers add the
+/// file/experiment context.
+pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), String> {
+    if !matches!(spec, JsonValue::Object(_)) {
+        return Err("'spec' must be a JSON object".to_string());
+    }
+    match kind {
+        "corners" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "param")?;
+            let values = experiment_spec_array(spec, "values")?;
+            for (index, value) in values.iter().enumerate() {
+                let label = format!("values[{index}]");
+                let text = experiment_string_value(value, &label)?;
+                if text.contains(',') {
+                    return Err(format!(
+                        "'{label}' must not contain ','; corner values are joined with ',' for --values"
+                    ));
+                }
+            }
+            experiment_spec_string(spec, "measure")?;
+            experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
+            experiment_validate_optional_supply_pair(spec)?;
+            experiment_optional_bool(spec, "persist")?;
+            Ok(())
+        }
+        "montecarlo" | "yield" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "measure")?;
+            experiment_spec_integer(spec, "seed")?;
+            experiment_spec_integer(spec, "samples")?;
+            experiment_validate_variations(spec)?;
+            experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
+            experiment_validate_optional_supply_pair(spec)?;
+            experiment_optional_bool(spec, "persist")?;
+            if kind == "yield" {
+                let yield_spec = experiment_required(spec, "spec", "spec")?;
+                if !matches!(yield_spec, JsonValue::Object(_)) {
+                    return Err("'spec' must be an object".to_string());
+                }
+                experiment_number_value(
+                    experiment_required(yield_spec, "low", "spec.low")?,
+                    "spec.low",
+                )?;
+                experiment_number_value(
+                    experiment_required(yield_spec, "high", "spec.high")?,
+                    "spec.high",
+                )?;
+            }
+            Ok(())
+        }
+        "optimize" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "measure")?;
+            experiment_spec_number(spec, "target")?;
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            for (index, entry) in parameters.iter().enumerate() {
+                let label = format!("parameters[{index}]");
+                if !matches!(entry, JsonValue::Object(_)) {
+                    return Err(format!("'{label}' must be an object"));
+                }
+                let field_label = format!("{label}.name");
+                experiment_string_value(
+                    experiment_required(entry, "name", &field_label)?,
+                    &field_label,
+                )?;
+                for field in ["low", "high"] {
+                    let field_label = format!("{label}.{field}");
+                    experiment_number_value(
+                        experiment_required(entry, field, &field_label)?,
+                        &field_label,
+                    )?;
+                }
+                if let Some(start) = entry.get("start") {
+                    let field_label = format!("{label}.start");
+                    experiment_number_value(start, &field_label)?;
+                }
+            }
+            if let Some(max_iterations) = spec.get("maxIterations") {
+                experiment_integer_value(max_iterations, "maxIterations")?;
+            }
+            if let Some(tolerance) = spec.get("tolerance") {
+                experiment_number_value(tolerance, "tolerance")?;
+            }
+            experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
+            experiment_validate_optional_supply_pair(spec)?;
+            experiment_optional_bool(spec, "persist")?;
+            Ok(())
+        }
+        "sensitivity" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "measure")?;
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            for (index, value) in parameters.iter().enumerate() {
+                experiment_string_value(value, &format!("parameters[{index}]"))?;
+            }
+            if let Some(step_scale) = spec.get("stepScale") {
+                experiment_number_value(step_scale, "stepScale")?;
+            }
+            experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
+            experiment_validate_optional_supply_pair(spec)?;
+            experiment_optional_bool(spec, "persist")?;
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown kind '{other}'; expected 'corners', 'montecarlo', \
+             'optimize', 'sensitivity', or 'yield'"
+        )),
+    }
+}
+
+/// Unique sibling temporary path for a saved-setup atomic publish.
+fn temporary_sibling(destination: &Path) -> PathBuf {
+    let sequence = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("experiment");
+    destination.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        sequence
+    ))
+}
+
+/// Writes and fsyncs one staged saved-setup file.
+fn write_synced(path: &Path, bytes: &[u8], name: &str) -> Result<(), ExperimentStoreError> {
+    let mut file = std::fs::File::create(path).map_err(|error| ExperimentStoreError::Write {
+        name: name.to_string(),
+        source: error,
+    })?;
+    file.write_all(bytes)
+        .map_err(|error| ExperimentStoreError::Write {
+            name: name.to_string(),
+            source: error,
+        })?;
+    file.flush().map_err(|error| ExperimentStoreError::Write {
+        name: name.to_string(),
+        source: error,
+    })?;
+    file.sync_all()
+        .map_err(|error| ExperimentStoreError::Write {
+            name: name.to_string(),
+            source: error,
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temporary(label: &str) -> PathBuf {
+        static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-experiment-store-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn corners_spec() -> JsonValue {
+        parse(r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#)
+            .unwrap()
+    }
+
+    #[test]
+    fn save_open_list_round_trip_with_canonical_bytes() {
+        let root = temporary("round-trip");
+        assert_eq!(ExperimentStore::list(&root).unwrap(), Vec::new());
+        // Keys deliberately out of order, with number spellings whose raw
+        // text must survive the canonical re-emission exactly.
+        let spec = parse(
+            r#"{"measure":"out","seed":42.0,"samples":4,"schematic":"divider","variations":[{"uniform":{"high":3000.50,"low":1000},"parameter":"rval"}]}"#,
+        )
+        .unwrap();
+        let stored = ExperimentStore::save_new(&root, "mc-setup", "montecarlo", &spec).unwrap();
+        assert_eq!(stored.name, "mc-setup");
+        assert_eq!(stored.kind, "montecarlo");
+        assert_eq!(stored.spec, spec);
+        let destination = ExperimentStore::path(&root, "mc-setup").unwrap();
+        assert_eq!(
+            destination,
+            root.join(".icstudio")
+                .join("experiments")
+                .join("mc-setup.json")
+        );
+        // Stored bytes: sorted keys recursively, number text preserved.
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            r#"{"kind":"montecarlo","spec":{"measure":"out","samples":4,"schematic":"divider","seed":42.0,"variations":[{"parameter":"rval","uniform":{"high":3000.50,"low":1000}}]}}"#
+        );
+        let opened = ExperimentStore::open(&root, "mc-setup").unwrap();
+        assert_eq!(opened.name, stored.name);
+        assert_eq!(opened.kind, stored.kind);
+        // The opened spec is the canonical member order read back from
+        // disk; it is canonically equal to the saved spec and its document
+        // is exactly the stored document.
+        assert_eq!(
+            experiment_canonical_json(&opened.spec),
+            experiment_canonical_json(&spec)
+        );
+        assert_eq!(opened.document, stored.document);
+
+        ExperimentStore::save_new(&root, "aaa", "corners", &corners_spec()).unwrap();
+        let listed = ExperimentStore::list(&root).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.kind.as_str()))
+                .collect::<Vec<_>>(),
+            [("aaa", "corners"), ("mc-setup", "montecarlo")]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_preserves_number_text() {
+        let value = parse(r#"{"b":[2e3,{"d":1.50,"a":null}],"a":true}"#).unwrap();
+        assert_eq!(
+            experiment_canonical_json(&value),
+            r#"{"a":true,"b":[2e3,{"a":null,"d":1.50}]}"#
+        );
+    }
+
+    #[test]
+    fn save_new_refuses_to_clobber_and_leaves_the_file_unchanged() {
+        let root = temporary("clobber");
+        ExperimentStore::save_new(&root, "setup1", "corners", &corners_spec()).unwrap();
+        let destination = ExperimentStore::path(&root, "setup1").unwrap();
+        let before = std::fs::read(&destination).unwrap();
+        let other =
+            parse(r#"{"schematic":"divider","param":"rval","values":["7k"],"measure":"out"}"#)
+                .unwrap();
+        let error = ExperimentStore::save_new(&root, "setup1", "corners", &other).unwrap_err();
+        assert_eq!(error.to_string(), "experiment 'setup1' already exists");
+        assert_eq!(std::fs::read(&destination).unwrap(), before);
+        assert_eq!(ExperimentStore::list(&root).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_must_be_single_safe_components() {
+        let root = Path::new("/tmp/project");
+        for name in ["", ".", "..", "a/b", "a\\b", "a b"] {
+            assert!(
+                ExperimentStore::path(root, name).is_err(),
+                "name '{name}' must be rejected"
+            );
+        }
+        let too_long = "a".repeat(129);
+        assert!(ExperimentStore::path(root, &too_long).is_err());
+        assert!(ExperimentStore::path(root, "setup-1_v2").is_ok());
+        assert_eq!(
+            ExperimentStore::path(root, "setup1").unwrap(),
+            Path::new("/tmp/project/.icstudio/experiments/setup1.json")
+        );
+        assert_eq!(
+            ExperimentStore::checked_name(".").unwrap_err().to_string(),
+            "experiment name '.' is not a file name"
+        );
+        assert!(
+            ExperimentStore::checked_name("../evil")
+                .unwrap_err()
+                .to_string()
+                .contains("experiment name '../evil' contains unsupported characters")
+        );
+
+        // A rejected name stores nothing (not even the directory).
+        let directory = temporary("invalid-name");
+        for name in ["", ".", "..", "a/b", "a\\b", "a b"] {
+            assert!(
+                ExperimentStore::save_new(&directory, name, "corners", &corners_spec()).is_err()
+            );
+            assert!(ExperimentStore::open(&directory, name).is_err());
+            assert!(ExperimentStore::delete(&directory, name).is_err());
+        }
+        assert!(!ExperimentStore::root(&directory).exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn open_and_delete_of_a_missing_setup_are_named_errors() {
+        let root = temporary("missing");
+        assert_eq!(
+            ExperimentStore::open(&root, "missing")
+                .unwrap_err()
+                .to_string(),
+            "unknown experiment 'missing'"
+        );
+        assert_eq!(
+            ExperimentStore::delete(&root, "missing")
+                .unwrap_err()
+                .to_string(),
+            "unknown experiment 'missing'"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_removes_the_setup_without_validating_it() {
+        let root = temporary("delete");
+        ExperimentStore::save_new(&root, "setup1", "corners", &corners_spec()).unwrap();
+        assert_eq!(ExperimentStore::delete(&root, "setup1").unwrap(), "setup1");
+        assert!(!ExperimentStore::path(&root, "setup1").unwrap().exists());
+        assert_eq!(ExperimentStore::list(&root).unwrap(), Vec::new());
+
+        // Even a corrupt stored file can be deleted (delete never reads it).
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        std::fs::write(ExperimentStore::root(&root).join("broken.json"), "not json").unwrap();
+        assert_eq!(ExperimentStore::delete(&root, "broken").unwrap(), "broken");
+        assert!(!ExperimentStore::root(&root).join("broken.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_ignores_non_json_entries() {
+        let root = temporary("list");
+        ExperimentStore::save_new(&root, "beta", "corners", &corners_spec()).unwrap();
+        ExperimentStore::save_new(&root, "alpha", "corners", &corners_spec()).unwrap();
+        let directory = ExperimentStore::root(&root);
+        std::fs::write(directory.join("notes.txt"), "not a setup").unwrap();
+        std::fs::write(directory.join("no-extension"), "not a setup").unwrap();
+        std::fs::create_dir_all(directory.join("subdir.json")).unwrap();
+        let names: Vec<String> = ExperimentStore::list(&root)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_stored_files_are_named_errors_and_fail_the_whole_list() {
+        let root = temporary("corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                text,
+            )
+            .unwrap();
+        };
+
+        write("corrupt", "not json");
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid experiment 'corrupt':"),
+            "{error}"
+        );
+        assert!(ExperimentStore::list(&root).is_err());
+
+        write("corrupt", r#"{"kind":"bogus","spec":{}}"#);
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(
+            error.to_string().contains("unknown kind 'bogus'"),
+            "{error}"
+        );
+
+        write("corrupt", r#"{"spec":{}}"#);
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(
+            error.to_string().contains("missing required field 'kind'"),
+            "{error}"
+        );
+
+        write("corrupt", r#"{"kind":"corners"}"#);
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(
+            error.to_string().contains("missing required field 'spec'"),
+            "{error}"
+        );
+
+        write("corrupt", "[1,2]");
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(
+            error.to_string().contains("expected a JSON object"),
+            "{error}"
+        );
+
+        // A shallow-invalid spec names the kind and the bare reason.
+        write(
+            "corrupt",
+            r#"{"kind":"corners","spec":{"schematic":"divider"}}"#,
+        );
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid spec for kind 'corners': missing required field 'param'"),
+            "{error}"
+        );
+
+        // Non-UTF-8 stored bytes are likewise a named corrupt-file error.
+        std::fs::write(
+            ExperimentStore::root(&root).join("corrupt.json"),
+            [0xff, 0xfe],
+        )
+        .unwrap();
+        let error = ExperimentStore::open(&root, "corrupt").unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_stored_file_is_a_named_error() {
+        let root = temporary("oversized");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        let text = format!("{{}} {}", " ".repeat(MAX_EXPERIMENT_SETUP_BYTES));
+        std::fs::write(ExperimentStore::root(&root).join("big.json"), &text).unwrap();
+        let error = ExperimentStore::open(&root, "big").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes")),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_canonical_document_is_refused_at_save_and_stores_nothing() {
+        let root = temporary("oversized-save");
+        let blob = "a".repeat(MAX_EXPERIMENT_SETUP_BYTES);
+        let spec = parse(&format!(
+            r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","blob":"{blob}"}}"#
+        ))
+        .unwrap();
+        let error = ExperimentStore::save_new(&root, "big", "corners", &spec).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes")),
+            "{error}"
+        );
+        assert!(!ExperimentStore::path(&root, "big").unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shallow_validation_reasons_match_the_cli_wordings() {
+        let root = Path::new("/tmp/project");
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "bogus",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+                "unknown kind 'bogus'; expected 'corners', 'montecarlo', 'optimize', 'sensitivity', or 'yield'",
+            ),
+            (
+                "corners",
+                r#"{"schematic":"divider"}"#,
+                "missing required field 'param'",
+            ),
+            (
+                "corners",
+                r#"{"schematic":"divider","param":3,"values":["1k"],"measure":"out"}"#,
+                "'param' must be a string",
+            ),
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":"1k","measure":"out"}"#,
+                "'values' must be an array",
+            ),
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1,k"],"measure":"out"}"#,
+                "'values[0]' must not contain ','; corner values are joined with ',' for --values",
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":"42","samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "'seed' must be an unsigned 64-bit integer",
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","normal":{"mean":1000}}]}"#,
+                "missing required field 'variations[0].normal.stddev'",
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000},"normal":{"mean":2000,"stddev":100}}]}"#,
+                "'variations[0]' must contain exactly one of 'uniform' or 'normal', found both",
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "missing required field 'spec'",
+            ),
+        ];
+        for (kind, text, needle) in cases {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec(kind, &spec).unwrap_err(),
+                *needle,
+                "{kind} {text}"
+            );
+            // The same reason surfaces through save_new, storing nothing.
+            let directory = temporary("validate-save");
+            let error = ExperimentStore::save_new(&directory, "setup", kind, &spec).unwrap_err();
+            assert_eq!(error.to_string(), *needle, "{kind}");
+            assert!(!ExperimentStore::root(&directory).exists());
+            let _ = root;
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+        // A non-object spec is its own reason.
+        assert_eq!(
+            experiment_validate_spec("corners", &parse("[1]").unwrap()).unwrap_err(),
+            "'spec' must be a JSON object"
+        );
+        // Integer spellings like `42.0` are accepted and canonicalized.
+        assert_eq!(
+            experiment_spec_integer(&parse(r#"{"seed":42.0}"#).unwrap(), "seed").unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn persist_is_accepted_on_all_kinds_and_wrong_type_refused() {
+        // Every kind accepts a boolean `persist` (true or false) and
+        // the canonical stored bytes carry it like any other key.
+        let root = temporary("persist-ok");
+        let corners = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","persist":true}"#,
+        )
+        .unwrap();
+        assert!(experiment_validate_spec("corners", &corners).is_ok());
+        ExperimentStore::save_new(&root, "p-corners", "corners", &corners).unwrap();
+        let text =
+            std::fs::read_to_string(ExperimentStore::path(&root, "p-corners").unwrap()).unwrap();
+        assert!(text.contains("\"persist\":true"), "{text}");
+        assert_eq!(
+            experiment_canonical_json(&ExperimentStore::open(&root, "p-corners").unwrap().spec),
+            experiment_canonical_json(&corners)
+        );
+
+        let montecarlo = parse(
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":false}"#,
+        )
+        .unwrap();
+        assert!(experiment_validate_spec("montecarlo", &montecarlo).is_ok());
+        ExperimentStore::save_new(&root, "p-mc", "montecarlo", &montecarlo).unwrap();
+        assert!(ExperimentStore::open(&root, "p-mc").is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // A wrong-typed `persist` is the named boolean error at save.
+        let wrong = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","persist":"yes"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &wrong).unwrap_err(),
+            "'persist' must be a boolean"
+        );
+        let directory = temporary("persist-wrong-type");
+        let error = ExperimentStore::save_new(&directory, "bad", "corners", &wrong).unwrap_err();
+        assert_eq!(error.to_string(), "'persist' must be a boolean");
+        assert!(!ExperimentStore::root(&directory).exists());
+        std::fs::remove_dir_all(directory).unwrap();
+
+        // optimize/sensitivity/yield likewise accept a boolean `persist`
+        // (true or false) and round-trip it through save/open.
+        let root = temporary("persist-ok-all");
+        for (kind, text) in [
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":false}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert!(experiment_validate_spec(kind, &spec).is_ok(), "{kind}");
+            let name = format!("p-{kind}");
+            let stored = ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+            assert_eq!(stored.kind, kind);
+            let opened = ExperimentStore::open(&root, &name).unwrap();
+            assert_eq!(opened.kind, kind);
+            assert_eq!(
+                experiment_canonical_json(&opened.spec),
+                experiment_canonical_json(&spec),
+                "{kind}"
+            );
+            assert!(
+                experiment_canonical_json(&opened.spec).contains("\"persist\":"),
+                "{kind}: {}",
+                experiment_canonical_json(&opened.spec)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // A wrong-typed `persist` on optimize/sensitivity/yield is the
+        // same named boolean error at save, and stores nothing.
+        for (kind, text) in [
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":"yes"}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":1}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":"yes"}"#,
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec(kind, &spec).unwrap_err(),
+                "'persist' must be a boolean",
+                "{kind}"
+            );
+            let directory = temporary("persist-wrong-type-all");
+            let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+            assert_eq!(error.to_string(), "'persist' must be a boolean", "{kind}");
+            assert!(!ExperimentStore::root(&directory).exists());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // A hand-written stored optimize spec carrying a boolean
+        // `persist` opens through the same validator; a wrong-typed one
+        // is a named corrupt-file error at open.
+        let root = temporary("persist-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        std::fs::write(
+            ExperimentStore::root(&root).join("good.json"),
+            r#"{"kind":"optimize","spec":{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}}"#,
+        )
+        .unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
+        std::fs::write(
+            ExperimentStore::root(&root).join("bad.json"),
+            r#"{"kind":"optimize","spec":{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":"yes"}}"#,
+        )
+        .unwrap();
+        let error = ExperimentStore::open(&root, "bad").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid spec for kind 'optimize': 'persist' must be a boolean"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corners_temperature_celsius_is_validated_at_save_and_open() {
+        // Valid numeric values round-trip save/open with their exact
+        // stored text, including the boundary-adjacent -273.14
+        // (kelvin 0.01 > 0) and 125.
+        let root = temporary("temperature-ok");
+        for (name, value) in [("hot", "125"), ("near-zero", "-273.14"), ("room", "27")] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}"#
+            ))
+            .unwrap();
+            assert!(
+                experiment_validate_spec("corners", &spec).is_ok(),
+                "{value}"
+            );
+            ExperimentStore::save_new(&root, name, "corners", &spec).unwrap();
+            let text =
+                std::fs::read_to_string(ExperimentStore::path(&root, name).unwrap()).unwrap();
+            assert!(
+                text.contains(&format!("\"temperatureCelsius\":{value}")),
+                "{text}"
+            );
+            let opened = ExperimentStore::open(&root, name).unwrap();
+            assert_eq!(
+                experiment_canonical_json(&opened.spec),
+                experiment_canonical_json(&spec),
+                "{value}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // An absent key stays valid (byte-identical legacy specs; the
+        // pre-existing corners tests exercise this throughout).
+        assert!(experiment_validate_spec("corners", &corners_spec()).is_ok());
+
+        // Wrong-typed (string, boolean, present null) and non-finite
+        // (`1e999` parses as raw number text, then to a non-finite
+        // f64) values are the named finite-number error at validation
+        // and at save_new, storing nothing.
+        for value in ["\"hot\"", "true", "null", "1e999"] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                "'temperatureCelsius' must be a finite number",
+                "{value}"
+            );
+            let directory = temporary("temperature-wrong-type");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "'temperatureCelsius' must be a finite number",
+                "{value}"
+            );
+            assert!(!ExperimentStore::root(&directory).exists(), "{value}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // At/below absolute zero is the named kelvin-bound error (the
+        // CLI synthesis wording, found text included) at validation
+        // and at save_new, storing nothing. -273.15 is exclusive:
+        // kelvin exactly 0 refuses.
+        for value in ["-273.15", "-300"] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}"#
+            ))
+            .unwrap();
+            let needle = format!(
+                "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                 (kelvin > 0), found '{value}'"
+            );
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                needle,
+                "{value}"
+            );
+            let directory = temporary("temperature-out-of-range");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{value}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{value}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // The same refusals fire at open of a hand-written stored file,
+        // named as a corrupt setup; a valid hand-written value opens.
+        let root = temporary("temperature-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        std::fs::write(
+            ExperimentStore::root(&root).join("good.json"),
+            r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":125}}"#,
+        )
+        .unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
+        for (name, value, needle) in [
+            (
+                "badtype",
+                "\"hot\"",
+                "'temperatureCelsius' must be a finite number",
+            ),
+            (
+                "badnull",
+                "null",
+                "'temperatureCelsius' must be a finite number",
+            ),
+            (
+                "badfinite",
+                "1e999",
+                "'temperatureCelsius' must be a finite number",
+            ),
+            (
+                "badrange",
+                "-300",
+                "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                 (kelvin > 0), found '-300'",
+            ),
+        ] {
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(
+                    r#"{{"kind":"corners","spec":{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}}}"#
+                ),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // The same check now applies on montecarlo too (formerly
+        // tolerated there as an unknown key, even wrong-typed): a
+        // wrong-typed value is refused by name at validation and at
+        // save, storing nothing. The dedicated per-kind test below
+        // covers every other kind the same way.
+        let montecarlo = parse(
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":"hot"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("montecarlo", &montecarlo).unwrap_err(),
+            "'temperatureCelsius' must be a finite number"
+        );
+        let root = temporary("temperature-other-kind");
+        let error = ExperimentStore::save_new(&root, "mc", "montecarlo", &montecarlo).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "'temperatureCelsius' must be a finite number"
+        );
+        assert!(!ExperimentStore::root(&root).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn temperature_celsius_is_validated_on_montecarlo_optimize_sensitivity_and_yield() {
+        // One valid-per-kind spec template per kind, with the
+        // `temperatureCelsius` value as a replaceable placeholder.
+        let templates: &[(&str, &str)] = &[
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":__VALUE__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"temperatureCelsius":__VALUE__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"temperatureCelsius":__VALUE__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"temperatureCelsius":__VALUE__}"#,
+            ),
+        ];
+
+        // Valid values round-trip save/open on every kind with their
+        // exact stored text, including 125 and the boundary-adjacent
+        // -273.14 (kelvin 0.01 > 0).
+        let root = temporary("temperature-other-kinds-ok");
+        for (kind, template) in templates {
+            for (suffix, value) in [("hot", "125"), ("near-zero", "-273.14")] {
+                let spec = parse(&template.replace("__VALUE__", value)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {value}"
+                );
+                let name = format!("{kind}-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                assert!(
+                    text.contains(&format!("\"temperatureCelsius\":{value}")),
+                    "{kind} {text}"
+                );
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {value}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {value}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Wrong-typed (string, boolean, present null) and non-finite
+        // (`1e999`) values are the named finite-number error on every
+        // kind, at validation and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for value in ["\"hot\"", "true", "null", "1e999"] {
+                let spec = parse(&template.replace("__VALUE__", value)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    "'temperatureCelsius' must be a finite number",
+                    "{kind} {value}"
+                );
+                let directory = temporary("temperature-other-kinds-wrong-type");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "'temperatureCelsius' must be a finite number",
+                    "{kind} {value}"
+                );
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {value}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // At/below absolute zero is the named kelvin-bound error on
+        // every kind, at validation and at save_new, storing nothing.
+        // -273.15 is exclusive: kelvin exactly 0 refuses.
+        for (kind, template) in templates {
+            for value in ["-273.15", "-300"] {
+                let spec = parse(&template.replace("__VALUE__", value)).unwrap();
+                let needle = format!(
+                    "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                     (kelvin > 0), found '{value}'"
+                );
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {value}"
+                );
+                let directory = temporary("temperature-other-kinds-out-of-range");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {value}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {value}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind, named as a corrupt setup; a valid
+        // hand-written value opens.
+        let root = temporary("temperature-other-kinds-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            let good_text = template.replace("__VALUE__", "125");
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("good-{kind}.json")),
+                format!(r#"{{"kind":"{kind}","spec":{good_text}}}"#),
+            )
+            .unwrap();
+            assert!(
+                ExperimentStore::open(&root, &format!("good-{kind}")).is_ok(),
+                "{kind}"
+            );
+            for (case, value, needle) in [
+                (
+                    "badtype",
+                    "\"hot\"",
+                    "'temperatureCelsius' must be a finite number",
+                ),
+                (
+                    "badnull",
+                    "null",
+                    "'temperatureCelsius' must be a finite number",
+                ),
+                (
+                    "badfinite",
+                    "1e999",
+                    "'temperatureCelsius' must be a finite number",
+                ),
+                (
+                    "badkelvinzero",
+                    "-273.15",
+                    "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                     (kelvin > 0), found '-273.15'",
+                ),
+                (
+                    "badkelvinbelow",
+                    "-300",
+                    "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                     (kelvin > 0), found '-300'",
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__VALUE__", value);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_package_is_validated_on_every_kind() {
+        // The mirrored accepted set is exactly spice's two names, in
+        // spice's order (the default first).
+        assert_eq!(
+            EXPERIMENT_MODEL_PACKAGES,
+            ["open_demo_level1", "open_demo_bsim4"]
+        );
+
+        // One valid-per-kind spec template per kind, with the
+        // `modelPackage` value as a replaceable placeholder (the
+        // leading comma is part of the replaced segment, so the
+        // absent-key form is the template minus that segment).
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":__VALUE__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"modelPackage":__VALUE__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"modelPackage":__VALUE__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"modelPackage":__VALUE__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"modelPackage":__VALUE__}"#,
+            ),
+        ];
+
+        // Both accepted names (including the explicit default
+        // `open_demo_level1`) round-trip save/open on every kind with
+        // their exact stored text.
+        let root = temporary("model-package-ok");
+        for (kind, template) in templates {
+            for package in ["open_demo_level1", "open_demo_bsim4"] {
+                let spec =
+                    parse(&template.replace("__VALUE__", &format!("\"{package}\""))).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {package}"
+                );
+                let name = format!("{kind}-{package}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                assert!(
+                    text.contains(&format!("\"modelPackage\":\"{package}\"")),
+                    "{kind} {text}"
+                );
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {package}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {package}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // An absent key stays valid on every kind (byte-identical
+        // legacy specs; the pre-existing tests exercise this
+        // throughout).
+        for (kind, template) in templates {
+            let spec = parse(&template.replace(",\"modelPackage\":__VALUE__", "")).unwrap();
+            assert!(
+                experiment_validate_spec(kind, &spec).is_ok(),
+                "{kind} absent"
+            );
+        }
+
+        // Wrong-typed values (present null, boolean, and number) are
+        // the named string error on every kind, at validation and at
+        // save_new, storing nothing.
+        for (kind, template) in templates {
+            for value in ["null", "true", "42"] {
+                let spec = parse(&template.replace("__VALUE__", value)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    "'modelPackage' must be a string",
+                    "{kind} {value}"
+                );
+                let directory = temporary("model-package-wrong-type");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "'modelPackage' must be a string",
+                    "{kind} {value}"
+                );
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {value}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Unknown names -- a near-miss, the empty string, and case
+        // variants (matching is exact) -- are the named
+        // unknown-package error echoing the name and the expected
+        // set, on every kind, at validation and at save_new, storing
+        // nothing.
+        for (kind, template) in templates {
+            for package in ["open_demo_bsim5", "", "Open_demo_bsim4", "OPEN_DEMO_LEVEL1"] {
+                let spec =
+                    parse(&template.replace("__VALUE__", &format!("\"{package}\""))).unwrap();
+                let needle = format!(
+                    "unknown model package '{package}'; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                );
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {package}"
+                );
+                let directory = temporary("model-package-unknown");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {package}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {package}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind, named as a corrupt setup; a valid
+        // hand-written value opens.
+        let root = temporary("model-package-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            let good_text = template.replace("__VALUE__", "\"open_demo_bsim4\"");
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("good-{kind}.json")),
+                format!(r#"{{"kind":"{kind}","spec":{good_text}}}"#),
+            )
+            .unwrap();
+            assert!(
+                ExperimentStore::open(&root, &format!("good-{kind}")).is_ok(),
+                "{kind}"
+            );
+            for (case, value, needle) in [
+                (
+                    "badnull",
+                    "null",
+                    "'modelPackage' must be a string".to_string(),
+                ),
+                (
+                    "badbool",
+                    "true",
+                    "'modelPackage' must be a string".to_string(),
+                ),
+                (
+                    "badnumber",
+                    "42",
+                    "'modelPackage' must be a string".to_string(),
+                ),
+                (
+                    "badnear",
+                    "\"open_demo_bsim5\"",
+                    "unknown model package 'open_demo_bsim5'; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                        .to_string(),
+                ),
+                (
+                    "badempty",
+                    "\"\"",
+                    "unknown model package ''; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                        .to_string(),
+                ),
+                (
+                    "badcase",
+                    "\"OPEN_DEMO_LEVEL1\"",
+                    "unknown model package 'OPEN_DEMO_LEVEL1'; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                        .to_string(),
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__VALUE__", value);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corners_supply_pair_round_trips_and_unpaired_is_refused() {
+        // Valid pairs round-trip save/open with their exact stored text:
+        // a nominal volts, a negative volts, and an explicit 0.0.
+        let root = temporary("supply-ok");
+        for (name, source, volts) in [
+            ("nominal", "vdd", "3.3"),
+            ("negative", "vss_neg", "-1.8"),
+            ("zero", "vdd", "0.0"),
+        ] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"{source}","supplyVolts":{volts}}}"#
+            ))
+            .unwrap();
+            assert!(
+                experiment_validate_spec("corners", &spec).is_ok(),
+                "{source} {volts}"
+            );
+            ExperimentStore::save_new(&root, name, "corners", &spec).unwrap();
+            let text =
+                std::fs::read_to_string(ExperimentStore::path(&root, name).unwrap()).unwrap();
+            assert!(
+                text.contains(&format!(r#""supplySource":"{source}""#)),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(r#""supplyVolts":{volts}"#)),
+                "{text}"
+            );
+            let opened = ExperimentStore::open(&root, name).unwrap();
+            assert_eq!(
+                experiment_canonical_json(&opened.spec),
+                experiment_canonical_json(&spec),
+                "{volts}"
+            );
+        }
+        // The exact stored bytes of the nominal case: sorted keys
+        // recursively, number text preserved.
+        assert_eq!(
+            std::fs::read_to_string(ExperimentStore::path(&root, "nominal").unwrap()).unwrap(),
+            r#"{"kind":"corners","spec":{"measure":"out","param":"rval","schematic":"divider","supplySource":"vdd","supplyVolts":3.3,"values":["1k"]}}"#
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Both absent stays valid (byte-identical legacy specs; the
+        // pre-existing corners tests exercise this throughout).
+        assert!(experiment_validate_spec("corners", &corners_spec()).is_ok());
+
+        // Exactly one present is the named pairing refusal, at
+        // validation and at save_new, storing nothing.
+        for (text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd"}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":3.3}"#,
+                "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                needle,
+                "{text}"
+            );
+            let directory = temporary("supply-unpaired");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{text}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{text}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // The pairing is a presence check before either value (as the
+        // `variations` exactly-one check is): a lone wrong-typed key is
+        // still the pairing refusal, not the type refusal.
+        let lone_wrong = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":"3.3"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &lone_wrong).unwrap_err(),
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+        );
+
+        // The same pairing refusals fire at open of a hand-written
+        // stored file, named as a corrupt setup.
+        let root = temporary("supply-unpaired-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (name, document, needle) in [
+            (
+                "only-source",
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd"}}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                "only-volts",
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":3.3}}"#,
+                "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+        ] {
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                document,
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corners_supply_pair_wrong_types_and_empty_source_are_refused() {
+        // Wrong-typed values (source number/present null, volts
+        // string/present null/non-finite `1e999`) and the empty source
+        // string are the named refusals, at validation and at
+        // save_new, storing nothing. Each case carries the other key
+        // correctly, so the pairing itself is satisfied.
+        for (text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":42,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":null,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":"3.3"}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":null}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":1e999}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"","supplyVolts":3.3}"#,
+                "'supplySource' must be a non-empty string",
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                needle,
+                "{text}"
+            );
+            let directory = temporary("supply-wrong-type");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{text}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{text}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // The same refusals fire at open of hand-written stored files,
+        // named as corrupt setups; a valid hand-written pair opens.
+        let root = temporary("supply-wrong-type-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        std::fs::write(
+            ExperimentStore::root(&root).join("good.json"),
+            r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":3.3}}"#,
+        )
+        .unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
+        for (index, (text, needle)) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":42,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":null,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":"3.3"}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":null}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":1e999}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"","supplyVolts":3.3}"#,
+                "'supplySource' must be a non-empty string",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("bad-{index}");
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"corners","spec":{text}}}"#),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, &name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supply_pair_is_validated_on_non_corners_kinds() {
+        // One valid-per-kind spec template per non-corners kind, with
+        // the supply segment as a replaceable placeholder (empty is
+        // the absent form).
+        let templates: &[(&str, &str)] = &[
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+
+        // Absent stays valid on every non-corners kind (byte-identical
+        // legacy specs).
+        for (kind, template) in templates {
+            let spec = parse(&template.replace("__EXTRA__", "")).unwrap();
+            assert!(
+                experiment_validate_spec(kind, &spec).is_ok(),
+                "{kind} absent"
+            );
+        }
+
+        // Valid pairs round-trip save/open on every non-corners kind
+        // with their exact stored text: a nominal volts, a negative
+        // volts, and an explicit 0.0.
+        let root = temporary("supply-non-corners-ok");
+        for (kind, template) in templates {
+            for (suffix, source, volts) in [
+                ("nominal", "vdd", "3.3"),
+                ("negative", "vss_neg", "-1.8"),
+                ("zero", "vdd", "0.0"),
+            ] {
+                let extra = format!(r#","supplySource":"{source}","supplyVolts":{volts}"#);
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {source} {volts}"
+                );
+                let name = format!("{kind}-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                assert!(
+                    text.contains(&format!(r#""supplySource":"{source}""#)),
+                    "{kind} {text}"
+                );
+                assert!(
+                    text.contains(&format!(r#""supplyVolts":{volts}"#)),
+                    "{kind} {text}"
+                );
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {volts}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {volts}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Exactly one present is the named pairing refusal on every
+        // non-corners kind, at validation and at save_new, storing
+        // nothing. The pairing is a presence check before either
+        // value: a lone wrong-typed `supplyVolts` string and a lone
+        // present-`null` `supplySource` are still the pairing
+        // refusal, not the type refusal.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","supplySource":"vdd""#,
+                    "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                     given together",
+                ),
+                (
+                    r#","supplyVolts":3.3"#,
+                    "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                     given together",
+                ),
+                (
+                    r#","supplyVolts":"3.3""#,
+                    "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                     given together",
+                ),
+                (
+                    r#","supplySource":null"#,
+                    "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                     given together",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("supply-non-corners-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Wrong-typed values (source number/present null, volts
+        // string/present null/non-finite `1e999`) and the empty source
+        // string are the named refusals on every non-corners kind, at
+        // validation and at save_new, storing nothing. Each case
+        // carries the other key correctly, so the pairing itself is
+        // satisfied.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","supplySource":42,"supplyVolts":3.3"#,
+                    "'supplySource' must be a string",
+                ),
+                (
+                    r#","supplySource":null,"supplyVolts":3.3"#,
+                    "'supplySource' must be a string",
+                ),
+                (
+                    r#","supplySource":"vdd","supplyVolts":"3.3""#,
+                    "'supplyVolts' must be a finite number",
+                ),
+                (
+                    r#","supplySource":"vdd","supplyVolts":null"#,
+                    "'supplyVolts' must be a finite number",
+                ),
+                (
+                    r#","supplySource":"vdd","supplyVolts":1e999"#,
+                    "'supplyVolts' must be a finite number",
+                ),
+                (
+                    r#","supplySource":"","supplyVolts":3.3"#,
+                    "'supplySource' must be a non-empty string",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("supply-non-corners-wrong-type");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The same rules fire at open of hand-written stored files on
+        // every non-corners kind, named as corrupt setups; an
+        // absent-key hand-written spec and a valid-pair hand-written
+        // spec (exact text preserved) open.
+        let root = temporary("supply-non-corners-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-{kind}"), "".to_string()),
+                (
+                    format!("good-{kind}"),
+                    r#","supplySource":"vss_neg","supplyVolts":-1.8"#.to_string(),
+                ),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "only-source",
+                    r#","supplySource":"vdd""#,
+                    "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                     given together",
+                ),
+                (
+                    "only-volts",
+                    r#","supplyVolts":3.3"#,
+                    "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                     given together",
+                ),
+                (
+                    "bad-volts-string",
+                    r#","supplySource":"vdd","supplyVolts":"3.3""#,
+                    "'supplyVolts' must be a finite number",
+                ),
+                (
+                    "bad-source-null",
+                    r#","supplySource":null,"supplyVolts":3.3"#,
+                    "'supplySource' must be a string",
+                ),
+                (
+                    "bad-source-empty",
+                    r#","supplySource":"","supplyVolts":3.3"#,
+                    "'supplySource' must be a non-empty string",
+                ),
+                (
+                    "bad-volts-finite",
+                    r#","supplySource":"vdd","supplyVolts":1e999"#,
+                    "'supplyVolts' must be a finite number",
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn history_record(kind: &str) -> ExperimentHistoryRecord {
+        ExperimentHistoryRecord {
+            kind: kind.to_string(),
+            schematic: "divider".to_string(),
+            measure: "out".to_string(),
+            setup: None,
+            summary: parse(r#"{"failed":0,"summary":null}"#).unwrap(),
+            input_hash: "0123456789abcdef".to_string(),
+        }
+    }
+
+    #[test]
+    fn history_append_allocates_seq_and_read_round_trips() {
+        let root = temporary("history-append");
+        assert_eq!(
+            ExperimentStore::history_path(&root),
+            ExperimentStore::root(&root).join("history.jsonl")
+        );
+        // A missing log reads empty and is not created by reading.
+        assert_eq!(ExperimentStore::read_history(&root).unwrap(), Vec::new());
+        assert!(!ExperimentStore::history_path(&root).exists());
+
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            1
+        );
+        let mut second = history_record("yield");
+        second.setup = Some("saved-setup".to_string());
+        assert_eq!(ExperimentStore::append_history(&root, &second).unwrap(), 2);
+
+        // The log bytes: one compact line per record, in the documented
+        // field order, summary member order preserved.
+        assert_eq!(
+            std::fs::read_to_string(ExperimentStore::history_path(&root)).unwrap(),
+            concat!(
+                "{\"seq\":1,\"kind\":\"corners\",\"schematic\":\"divider\",\"measure\":\"out\",",
+                "\"setup\":null,\"summary\":{\"failed\":0,\"summary\":null},",
+                "\"inputHash\":\"0123456789abcdef\"}\n",
+                "{\"seq\":2,\"kind\":\"yield\",\"schematic\":\"divider\",\"measure\":\"out\",",
+                "\"setup\":\"saved-setup\",\"summary\":{\"failed\":0,\"summary\":null},",
+                "\"inputHash\":\"0123456789abcdef\"}\n",
+            )
+        );
+        let records = ExperimentStore::read_history(&root).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[1].get("setup").and_then(JsonValue::as_str),
+            Some("saved-setup")
+        );
+        // Ordered re-emission reproduces a writer-produced line exactly.
+        assert_eq!(
+            experiment_ordered_json(&records[0]),
+            "{\"seq\":1,\"kind\":\"corners\",\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"setup\":null,\"summary\":{\"failed\":0,\"summary\":null},\
+             \"inputHash\":\"0123456789abcdef\"}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_seq_allocation_stays_ahead_of_hand_renumbered_and_corrupt_logs() {
+        let root = temporary("history-seq");
+        let path = ExperimentStore::history_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let seed_record = |seq: u64| {
+            format!(
+                "{{\"seq\":{seq},\"kind\":\"corners\",\"schematic\":\"divider\",\
+                 \"measure\":\"out\",\"setup\":null,\"summary\":{{}},\"inputHash\":\"00\"}}"
+            )
+        };
+
+        // One hand-renumbered line at seq 7: next is max(1 line, 7) + 1.
+        std::fs::write(&path, format!("{}\n", seed_record(7))).unwrap();
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            8
+        );
+
+        // A corrupt last line falls back to the non-empty line count:
+        // two lines (one valid, one garbage) -> next seq 3.
+        std::fs::write(&path, format!("{}\ngarbage\n", seed_record(5))).unwrap();
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            3
+        );
+
+        // A log without a trailing newline gains a separator newline, so
+        // the new record does not merge into the last line.
+        std::fs::write(&path, seed_record(1)).unwrap();
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            2
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], seed_record(1));
+        assert!(lines[1].contains("\"seq\":2"), "{}", lines[1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_read_names_corrupt_lines_with_the_physical_line_number() {
+        let root = temporary("history-corrupt");
+        let path = ExperimentStore::history_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let valid = "{\"seq\":1,\"kind\":\"corners\",\"schematic\":\"divider\",\"measure\":\"out\",\
+                     \"setup\":null,\"summary\":{},\"inputHash\":\"00\"}";
+
+        // Blank lines are ignored, not corrupt.
+        std::fs::write(&path, format!("\n{valid}\n\n")).unwrap();
+        assert_eq!(ExperimentStore::read_history(&root).unwrap().len(), 1);
+
+        for (body, needle) in [
+            (
+                format!("{valid}\nnot json\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n[1,2]\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n{{\"seq\":0,\"kind\":\"corners\",\"schematic\":\"divider\"}}\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n{{\"seq\":2,\"schematic\":\"divider\"}}\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n{{\"seq\":2,\"kind\":\"corners\"}}\n"),
+                "invalid experiment history line 2",
+            ),
+        ] {
+            std::fs::write(&path, &body).unwrap();
+            let error = ExperimentStore::read_history(&root).unwrap_err();
+            assert!(error.to_string().contains(needle), "{error}");
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "{error}"
+            );
+        }
+
+        // The specific reasons ride along after the named prefix.
+        std::fs::write(&path, format!("{valid}\n[1,2]\n")).unwrap();
+        assert!(
+            ExperimentStore::read_history(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("expected a JSON object")
+        );
+        std::fs::write(
+            &path,
+            format!("{valid}\n{{\"seq\":0,\"kind\":\"corners\",\"schematic\":\"divider\"}}\n"),
+        )
+        .unwrap();
+        assert!(
+            ExperimentStore::read_history(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("'seq' must be a positive integer")
+        );
+
+        // A history path that is a directory is a named read failure, and
+        // appending onto it fails the same way (never silently).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let error = ExperimentStore::read_history(&root).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot read experiment history '"),
+            "{error}"
+        );
+        let error = ExperimentStore::append_history(&root, &history_record("corners")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot read experiment history '"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_descriptors_match_the_cli_spellings() {
+        // Corners: values verbatim in input order.
+        assert_eq!(
+            experiment_history_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out"
+            ),
+            r#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#
+        );
+        // Variations: input order, shared number spelling (0, not 0.0).
+        let variations = vec![
+            ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            },
+            ExperimentHistoryVariation::Normal {
+                parameter: "r2val".to_string(),
+                mean: 2000.0,
+                stddev: 0.0,
+            },
+        ];
+        assert_eq!(
+            experiment_history_variations_json(&variations),
+            r#"{"parameter":"rval","uniform":{"low":1000,"high":3000}},{"parameter":"r2val","normal":{"mean":2000,"stddev":0}}"#
+        );
+        assert_eq!(
+            experiment_history_montecarlo_descriptor("divider", "out", 42, 4, &variations),
+            r#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}},{"parameter":"r2val","normal":{"mean":2000,"stddev":0}}]}"#
+        );
+        assert_eq!(
+            experiment_history_yield_descriptor("divider", "out", 42, 4, &variations, 0.4, 0.6),
+            r#"{"kind":"yield","schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}},{"parameter":"r2val","normal":{"mean":2000,"stddev":0}}],"spec":{"low":0.4,"high":0.6}}"#
+        );
+        // Optimize specs are sorted before hashing.
+        assert_eq!(
+            experiment_history_optimize_descriptor(
+                "divider",
+                "out",
+                0.5,
+                &[
+                    "r2val=500:2000:1000".to_string(),
+                    "rval=500:2000:1000".to_string()
+                ],
+                1000,
+                1e-8,
+            ),
+            r#"{"kind":"optimize","schematic":"divider","measure":"out","target":0.5,"parameters":["r2val=500:2000:1000","rval=500:2000:1000"],"maxIterations":1000,"tolerance":0.00000001}"#
+        );
+        // Sensitivity parameters come from the sorted nominal map.
+        let nominal: BTreeMap<String, f64> = BTreeMap::from([("rval".to_string(), 1000.0)]);
+        assert_eq!(
+            experiment_history_sensitivity_descriptor("divider", "out", &nominal, 1.0),
+            r#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"rval","nominal":1000}],"stepScale":1}"#
+        );
+        assert_eq!(experiment_history_number(0.0), "0");
+        assert_eq!(experiment_history_number(2.5), "2.5");
+        // The hash is the platform FNV-1a-64 of the descriptor bytes.
+        assert_eq!(
+            experiment_history_input_hash(""),
+            icstudio_platform::evidence::fnv1a64(b"")
+        );
+    }
+}

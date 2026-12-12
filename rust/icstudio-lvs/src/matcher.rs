@@ -1,0 +1,689 @@
+//! Graph matching between the extracted layout graph and the netlist graph.
+//!
+//! The algorithm is the classical LVS shape, bounded for small graphs:
+//!
+//! 1. **Anchors.** Extracted nets carry names from labels; every extracted
+//!    labelled net is paired with the netlist net of the same name.
+//! 2. **Signature refinement.** Each net is coloured by the multiset of
+//!    incident device descriptors (kind plus the colours of the other
+//!    terminals). A signature that occurs exactly once on both sides pairs the
+//!    two nets; repeat until no new pair is found.
+//! 3. **Backtracking.** Extracted devices are paired with netlist devices of
+//!    the same kind, scored by agreement with the anchored/refined net map and
+//!    by W/L closeness, with a bounded search budget. The best pairing wins.
+//! 4. **Net resolution.** Terminal votes of the best pairing become the final
+//!    net correspondence; a vote that contradicts an anchor or would merge two
+//!    extracted nets into one netlist net is reported as a mismatch.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use icstudio_netlist::DeviceKind;
+
+use crate::extract::{ExtractedDevice, Extraction};
+use crate::netlist::{ExpectedDevice, ExpectedGraph};
+use crate::report::{Mismatch, MismatchKind};
+
+/// Relative tolerance for extracted W/L and R/C values against the netlist
+/// parameters: two values match when they differ by at most 5% of the larger
+/// magnitude.
+pub const PARAMETER_TOLERANCE: f64 = 0.05;
+
+const MAX_REFINEMENT_ROUNDS: usize = 8;
+const MAX_SEARCH_STATES: usize = 200_000;
+/// Upper bound on the score one device pairing can contribute.
+const PAIR_SCORE_BOUND: i64 = 12;
+
+/// Result of comparing one extraction with one netlist graph.
+pub(crate) struct MatchOutcome {
+    pub(crate) matched: bool,
+    pub(crate) matched_devices: usize,
+    pub(crate) net_correspondence: BTreeMap<String, String>,
+    pub(crate) device_correspondence: BTreeMap<String, String>,
+    pub(crate) mismatches: Vec<Mismatch>,
+}
+
+/// A bijective partial net correspondence.
+#[derive(Clone)]
+struct NetMap {
+    e_to_x: Vec<Option<usize>>,
+    x_to_e: Vec<Option<usize>>,
+}
+
+impl NetMap {
+    fn new(extracted: usize, expected: usize) -> Self {
+        NetMap {
+            e_to_x: vec![None; extracted],
+            x_to_e: vec![None; expected],
+        }
+    }
+
+    /// Pairs two free nets; returns false when either is already mapped.
+    fn map(&mut self, extracted: usize, expected: usize) -> bool {
+        if self.e_to_x[extracted].is_some() || self.x_to_e[expected].is_some() {
+            return false;
+        }
+        self.e_to_x[extracted] = Some(expected);
+        self.x_to_e[expected] = Some(extracted);
+        true
+    }
+}
+
+/// Collector that keeps mismatch order but drops exact duplicates.
+#[derive(Default)]
+struct Mismatches {
+    entries: Vec<Mismatch>,
+    seen: BTreeSet<(MismatchKind, String)>,
+}
+
+impl Mismatches {
+    fn push(&mut self, mismatch: Mismatch) {
+        if self.seen.insert((mismatch.kind, mismatch.detail.clone())) {
+            self.entries.push(mismatch);
+        }
+    }
+}
+
+pub(crate) fn match_graphs(
+    extraction: &Extraction,
+    expected: &ExpectedGraph,
+    dbu_in_meters: f64,
+) -> MatchOutcome {
+    let e_nets = &extraction.nets;
+    let x_nets = &expected.nets;
+    let e_devices = &extraction.devices;
+    let x_devices = &expected.devices;
+
+    let x_index: BTreeMap<&str, usize> = x_nets
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
+    let mut mismatches = Mismatches::default();
+    let mut map = NetMap::new(e_nets.len(), x_nets.len());
+
+    // 1. Anchors from labels.
+    for (e, net) in e_nets.iter().enumerate() {
+        if !net.labelled {
+            continue;
+        }
+        match x_index.get(net.name.as_str()) {
+            Some(&x) => {
+                if !map.map(e, x) {
+                    let other = map.x_to_e[x].map(|other| e_nets[other].name.as_str());
+                    mismatches.push(Mismatch::new(
+                        MismatchKind::LabelConflict,
+                        format!(
+                            "label '{}' names more than one extracted net (already net '{}')",
+                            net.name,
+                            other.unwrap_or("?")
+                        ),
+                        Some(format!("{{\"net\":\"{}\"}}", escape(&net.name))),
+                        Some(format!("{{\"net\":\"{}\"}}", escape(&net.name))),
+                    ));
+                }
+            }
+            None => mismatches.push(Mismatch::new(
+                MismatchKind::NetMismatch,
+                format!(
+                    "extracted net '{}' has no netlist net of that name",
+                    net.name
+                ),
+                Some(format!("{{\"net\":\"{}\"}}", escape(&net.name))),
+                None,
+            )),
+        }
+    }
+
+    // 2. Signature refinement.
+    for _ in 0..MAX_REFINEMENT_ROUNDS {
+        let e_signatures = net_signatures(extraction, expected, &map);
+        let x_signatures = expected_signatures(expected, &map);
+        let mut added = false;
+        let mut e_unique: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (net, signature) in &e_signatures {
+            if !signature.is_empty() {
+                e_unique.entry(signature.as_str()).or_default().push(*net);
+            }
+        }
+        let mut x_unique: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (net, signature) in &x_signatures {
+            if !signature.is_empty() {
+                x_unique.entry(signature.as_str()).or_default().push(*net);
+            }
+        }
+        for (signature, e_nets) in &e_unique {
+            if e_nets.len() != 1 {
+                continue;
+            }
+            let Some(x_nets) = x_unique.get(signature) else {
+                continue;
+            };
+            if x_nets.len() != 1 {
+                continue;
+            }
+            if map.e_to_x[e_nets[0]].is_none() && map.x_to_e[x_nets[0]].is_none() {
+                map.map(e_nets[0], x_nets[0]);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // 3. Backtracking over device pairings.
+    let mut order: Vec<usize> = (0..e_devices.len()).collect();
+    order.sort_by_key(|&e| {
+        let candidates = x_devices
+            .iter()
+            .filter(|x| x.kind == e_devices[e].kind)
+            .count();
+        (candidates, e_devices[e].id.clone())
+    });
+    let mut used = vec![false; x_devices.len()];
+    let mut pairing = vec![None; e_devices.len()];
+    let mut best: Option<(Vec<Option<usize>>, i64)> = None;
+    let mut budget = MAX_SEARCH_STATES;
+    search(
+        e_devices,
+        x_devices,
+        &x_index,
+        &map,
+        dbu_in_meters,
+        &order,
+        0,
+        &mut used,
+        &mut pairing,
+        0,
+        &mut best,
+        &mut budget,
+    );
+    let (pairing, _) = best.expect("the empty pairing is always found");
+
+    // 4. Net votes and final correspondence.
+    let mut votes: BTreeMap<usize, BTreeMap<usize, i64>> = BTreeMap::new();
+    for (e, x) in pairing.iter().enumerate() {
+        let Some(x) = x else {
+            continue;
+        };
+        let alignment = best_alignment(&e_devices[e], &x_devices[*x], &x_index, &map);
+        for (e_terminal, x_terminal) in alignment {
+            let e_net = e_devices[e].terminals[e_terminal].1;
+            let x_net = *x_index
+                .get(x_devices[*x].terminals[x_terminal].as_str())
+                .expect("terminal net is part of the circuit");
+            *votes.entry(e_net).or_default().entry(x_net).or_default() += 1;
+        }
+    }
+    for (e, counts) in &votes {
+        let mut ranked: Vec<(usize, i64)> = counts.iter().map(|(x, n)| (*x, *n)).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let (x, _) = ranked[0];
+        if let Some(anchored) = map.e_to_x[*e] {
+            if anchored != x {
+                mismatches.push(Mismatch::new(
+                    MismatchKind::NetMismatch,
+                    format!(
+                        "extracted net '{}' is anchored to '{}' but the devices pair it with '{}'",
+                        e_nets[*e].name, x_nets[anchored], x_nets[x]
+                    ),
+                    Some(format!("{{\"net\":\"{}\"}}", escape(&e_nets[*e].name))),
+                    Some(format!("{{\"net\":\"{}\"}}", escape(&x_nets[x]))),
+                ));
+            }
+            continue;
+        }
+        if let Some(other) = map.x_to_e[x] {
+            mismatches.push(Mismatch::new(
+                MismatchKind::NetMismatch,
+                format!(
+                    "extracted nets '{}' and '{}' both correspond to netlist net '{}'",
+                    e_nets[*e].name, e_nets[other].name, x_nets[x]
+                ),
+                Some(format!("{{\"net\":\"{}\"}}", escape(&e_nets[*e].name))),
+                Some(format!("{{\"net\":\"{}\"}}", escape(&x_nets[x]))),
+            ));
+            continue;
+        }
+        map.map(*e, x);
+    }
+
+    // A labelled extracted net paired with a differently-named netlist net is
+    // a mislabelled net, even though the graph shape matches.
+    for (e, x) in map.e_to_x.iter().enumerate() {
+        let Some(x) = x else {
+            continue;
+        };
+        if e_nets[e].labelled && e_nets[e].name != x_nets[*x] {
+            mismatches.push(Mismatch::new(
+                MismatchKind::NetMismatch,
+                format!(
+                    "extracted net '{}' corresponds to netlist net '{}'",
+                    e_nets[e].name, x_nets[*x]
+                ),
+                Some(format!("{{\"net\":\"{}\"}}", escape(&e_nets[e].name))),
+                Some(format!("{{\"net\":\"{}\"}}", escape(&x_nets[*x]))),
+            ));
+        }
+    }
+    for port in &expected.ports {
+        let Some(&x) = x_index.get(port.as_str()) else {
+            continue;
+        };
+        if map.x_to_e[x].is_none() {
+            mismatches.push(Mismatch::new(
+                MismatchKind::NetMismatch,
+                format!("netlist port '{port}' has no corresponding extracted net"),
+                None,
+                Some(format!("{{\"port\":\"{}\"}}", escape(port))),
+            ));
+        }
+    }
+
+    // Device-level diagnosis.
+    let mut matched_devices = 0;
+    for (e, device) in e_devices.iter().enumerate() {
+        match pairing[e] {
+            None => mismatches.push(Mismatch::new(
+                MismatchKind::ExtraDevice,
+                format!(
+                    "extracted device '{}' has no netlist counterpart",
+                    device.id
+                ),
+                Some(device.to_json(e_nets)),
+                None,
+            )),
+            Some(x) => {
+                let expected_device = &x_devices[x];
+                match parameter_mismatch(device, expected_device, dbu_in_meters) {
+                    None => matched_devices += 1,
+                    Some(parameter) => mismatches.push(Mismatch::new(
+                        MismatchKind::ParameterMismatch,
+                        format!(
+                            "device '{}' matches '{}' but {parameter}",
+                            device.id, expected_device.name
+                        ),
+                        Some(device.to_json(e_nets)),
+                        Some(expected_device.to_json()),
+                    )),
+                }
+            }
+        }
+    }
+    for (x, device) in x_devices.iter().enumerate() {
+        if !pairing.iter().flatten().any(|paired| *paired == x) {
+            mismatches.push(Mismatch::new(
+                MismatchKind::MissingDevice,
+                format!(
+                    "netlist device '{}' has no extracted counterpart",
+                    device.name
+                ),
+                None,
+                Some(device.to_json()),
+            ));
+        }
+    }
+
+    let all_paired = pairing.iter().all(Option::is_some)
+        && x_devices
+            .iter()
+            .enumerate()
+            .all(|(x, _)| pairing.iter().flatten().any(|paired| *paired == x));
+    let matched = all_paired && mismatches.entries.is_empty();
+
+    let net_correspondence = map
+        .e_to_x
+        .iter()
+        .enumerate()
+        .filter_map(|(e, x)| x.map(|x| (e_nets[e].name.clone(), x_nets[x].clone())))
+        .collect();
+    let device_correspondence = pairing
+        .iter()
+        .enumerate()
+        .filter_map(|(e, x)| x.map(|x| (e_devices[e].id.clone(), x_devices[x].name.clone())))
+        .collect();
+
+    MatchOutcome {
+        matched,
+        matched_devices,
+        net_correspondence,
+        device_correspondence,
+        mismatches: mismatches.entries,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search(
+    e_devices: &[ExtractedDevice],
+    x_devices: &[ExpectedDevice],
+    x_index: &BTreeMap<&str, usize>,
+    map: &NetMap,
+    dbu_in_meters: f64,
+    order: &[usize],
+    depth: usize,
+    used: &mut [bool],
+    pairing: &mut [Option<usize>],
+    score: i64,
+    best: &mut Option<(Vec<Option<usize>>, i64)>,
+    budget: &mut usize,
+) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    if depth == order.len() {
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_score)| score > *best_score)
+        {
+            *best = Some((pairing.to_vec(), score));
+        }
+        return;
+    }
+    let remaining = (order.len() - depth) as i64;
+    if let Some((_, best_score)) = best
+        && score + remaining * PAIR_SCORE_BOUND <= *best_score
+    {
+        return;
+    }
+    let e = order[depth];
+    for (x, candidate) in x_devices.iter().enumerate() {
+        if used[x] || candidate.kind != e_devices[e].kind {
+            continue;
+        }
+        let pair = pair_score(&e_devices[e], candidate, x_index, map, dbu_in_meters);
+        used[x] = true;
+        pairing[e] = Some(x);
+        search(
+            e_devices,
+            x_devices,
+            x_index,
+            map,
+            dbu_in_meters,
+            order,
+            depth + 1,
+            used,
+            pairing,
+            score + pair,
+            best,
+            budget,
+        );
+        pairing[e] = None;
+        used[x] = false;
+        if *budget == 0 {
+            return;
+        }
+    }
+    // Leave the device unpaired; it may be an extra device.
+    search(
+        e_devices,
+        x_devices,
+        x_index,
+        map,
+        dbu_in_meters,
+        order,
+        depth + 1,
+        used,
+        pairing,
+        score,
+        best,
+        budget,
+    );
+}
+
+/// The best terminal alignment of a pair and its score against `map`.
+fn pair_score(
+    extracted: &ExtractedDevice,
+    expected: &ExpectedDevice,
+    x_index: &BTreeMap<&str, usize>,
+    map: &NetMap,
+    dbu_in_meters: f64,
+) -> i64 {
+    let mut best = i64::MIN;
+    for alignment in alignments(extracted, expected) {
+        let mut score = 0;
+        for (e_terminal, x_terminal) in &alignment {
+            let e_net = extracted.terminals[*e_terminal].1;
+            let x_net = *x_index
+                .get(expected.terminals[*x_terminal].as_str())
+                .expect("terminal net is part of the circuit");
+            match map.e_to_x[e_net] {
+                Some(mapped) if mapped == x_net => score += 3,
+                Some(_) => score -= 3,
+                None if map.x_to_e[x_net].is_some() => score -= 3,
+                None => {}
+            }
+        }
+        if let (Some(width), Some(expected_width)) =
+            (extracted_width(extracted, dbu_in_meters), expected.width)
+        {
+            score += if close(width, expected_width) { 2 } else { -4 };
+        }
+        if let (Some(length), Some(expected_length)) =
+            (extracted_length(extracted, dbu_in_meters), expected.length)
+        {
+            score += if close(length, expected_length) {
+                2
+            } else {
+                -4
+            };
+        }
+        if let (Some(value), Some(expected_value)) = (extracted.value, expected.value) {
+            score += if close(value, expected_value) { 2 } else { -4 };
+        }
+        best = best.max(score);
+    }
+    best
+}
+
+/// The alignment with the highest score; the first one on ties.
+fn best_alignment(
+    extracted: &ExtractedDevice,
+    expected: &ExpectedDevice,
+    x_index: &BTreeMap<&str, usize>,
+    map: &NetMap,
+) -> Vec<(usize, usize)> {
+    let mut best = Vec::new();
+    let mut best_score = i64::MIN;
+    for alignment in alignments(extracted, expected) {
+        let mut score = 0;
+        for (e_terminal, x_terminal) in &alignment {
+            let e_net = extracted.terminals[*e_terminal].1;
+            let x_net = *x_index
+                .get(expected.terminals[*x_terminal].as_str())
+                .expect("terminal net is part of the circuit");
+            match map.e_to_x[e_net] {
+                Some(mapped) if mapped == x_net => score += 3,
+                Some(_) => score -= 3,
+                None if map.x_to_e[x_net].is_some() => score -= 3,
+                None => {}
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best = alignment;
+        }
+    }
+    best
+}
+
+/// Terminal index pairs for both symmetric orientations of a device.
+fn alignments(extracted: &ExtractedDevice, expected: &ExpectedDevice) -> Vec<Vec<(usize, usize)>> {
+    match extracted.kind {
+        DeviceKind::Mosfet => {
+            // Extracted order: drain, gate, source. Netlist order: drain, gate,
+            // source, bulk. Bulk is unconstrained (not extracted).
+            vec![vec![(0, 0), (1, 1), (2, 2)], vec![(0, 2), (1, 1), (2, 0)]]
+        }
+        DeviceKind::Resistor | DeviceKind::Capacitor => {
+            vec![vec![(0, 0), (1, 1)], vec![(0, 1), (1, 0)]]
+        }
+        _ => {
+            let count = extracted.terminals.len().min(expected.terminals.len());
+            vec![(0..count).map(|index| (index, index)).collect()]
+        }
+    }
+}
+
+/// The first parameter both sides declare that is outside
+/// [`PARAMETER_TOLERANCE`]: `W/L` for MOSFETs, `value` for R/C.
+fn parameter_mismatch(
+    extracted: &ExtractedDevice,
+    expected: &ExpectedDevice,
+    dbu_in_meters: f64,
+) -> Option<String> {
+    let width = compare(
+        extracted_width(extracted, dbu_in_meters),
+        expected.width,
+        expected.width_unparseable,
+        "W",
+    );
+    let length = compare(
+        extracted_length(extracted, dbu_in_meters),
+        expected.length,
+        expected.length_unparseable,
+        "L",
+    );
+    let is_two_terminal = matches!(expected.kind, DeviceKind::Resistor | DeviceKind::Capacitor);
+    let value = compare(extracted.value, expected.value, is_two_terminal, "value");
+    let problems: Vec<String> = [width, length, value].into_iter().flatten().collect();
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// Compares one parameter pair.
+///
+/// A parameter the netlist declares but the extraction cannot produce is a
+/// mismatch, and so is an unparseable netlist value (`require_expected`). A
+/// parameter the netlist simply omits is not compared: the reference
+/// schematic may legitimately not carry W/L, and the report has no warnings
+/// channel to record it.
+fn compare(
+    extracted: Option<f64>,
+    expected: Option<f64>,
+    require_expected: bool,
+    name: &str,
+) -> Option<String> {
+    let label = if name == "W" || name == "L" {
+        format!("W/L {name}")
+    } else {
+        name.to_string()
+    };
+    match (extracted, expected) {
+        (Some(actual), Some(wanted)) => (!close(actual, wanted)).then(|| {
+            format!(
+                "{label} {actual:e} vs {wanted:e} is outside the {:.0}% tolerance",
+                PARAMETER_TOLERANCE * 100.0
+            )
+        }),
+        (None, Some(_)) => Some(format!("{label} could not be extracted")),
+        (Some(_), None) if require_expected => {
+            Some(format!("{label} is unparseable in the netlist"))
+        }
+        _ => None,
+    }
+}
+
+fn extracted_width(device: &ExtractedDevice, dbu_in_meters: f64) -> Option<f64> {
+    device
+        .width_dbu
+        .and_then(|value| some_positive(value, dbu_in_meters))
+}
+
+fn extracted_length(device: &ExtractedDevice, dbu_in_meters: f64) -> Option<f64> {
+    device
+        .length_dbu
+        .and_then(|value| some_positive(value, dbu_in_meters))
+}
+
+fn some_positive(value: i64, dbu_in_meters: f64) -> Option<f64> {
+    (value > 0).then_some(value as f64 * dbu_in_meters)
+}
+
+fn close(actual: f64, expected: f64) -> bool {
+    let scale = actual.abs().max(expected.abs());
+    if scale == 0.0 {
+        return true;
+    }
+    (actual - expected).abs() <= PARAMETER_TOLERANCE * scale
+}
+
+fn escape(value: &str) -> String {
+    crate::report::escape(value)
+}
+
+/// Structural signature of an extracted net: sorted incident descriptors.
+fn net_signatures(
+    extraction: &Extraction,
+    expected: &ExpectedGraph,
+    map: &NetMap,
+) -> BTreeMap<usize, String> {
+    let mut signatures = BTreeMap::new();
+    for net in 0..extraction.nets.len() {
+        let mut descriptors = Vec::new();
+        for device in &extraction.devices {
+            if !device.terminals.iter().any(|(_, n)| *n == net) {
+                continue;
+            }
+            let others: BTreeSet<String> = device
+                .terminals
+                .iter()
+                .filter(|(_, n)| *n != net)
+                .map(|(_, n)| match map.e_to_x[*n] {
+                    Some(x) => format!("M:{}", expected.nets[x]),
+                    None => "?".to_string(),
+                })
+                .collect();
+            descriptors.push(format!(
+                "{}|{}",
+                device.kind.canonical_name(),
+                others.into_iter().collect::<Vec<_>>().join(",")
+            ));
+        }
+        descriptors.sort();
+        signatures.insert(net, descriptors.join(";"));
+    }
+    signatures
+}
+
+/// Structural signature of a netlist net: sorted incident descriptors.
+fn expected_signatures(expected: &ExpectedGraph, map: &NetMap) -> BTreeMap<usize, String> {
+    let x_index: BTreeMap<&str, usize> = expected
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
+    let mut signatures = BTreeMap::new();
+    for net in 0..expected.nets.len() {
+        let mut descriptors = Vec::new();
+        for device in &expected.devices {
+            let terminal_indices: Vec<usize> = device
+                .terminals
+                .iter()
+                .filter_map(|name| x_index.get(name.as_str()).copied())
+                .collect();
+            if !terminal_indices.contains(&net) {
+                continue;
+            }
+            let others: BTreeSet<String> = terminal_indices
+                .iter()
+                .filter(|index| **index != net)
+                .map(|index| {
+                    if map.x_to_e[*index].is_some() {
+                        format!("M:{}", expected.nets[*index])
+                    } else {
+                        "?".to_string()
+                    }
+                })
+                .collect();
+            descriptors.push(format!(
+                "{}|{}",
+                device.kind.canonical_name(),
+                others.into_iter().collect::<Vec<_>>().join(",")
+            ));
+        }
+        descriptors.sort();
+        signatures.insert(net, descriptors.join(";"));
+    }
+    signatures
+}

@@ -1,0 +1,244 @@
+# ICStudio MCP compatibility, authorization, and injection audit (M7)
+# Generated deterministically by icstudio-parity; do not edit by hand.
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+scope = "MCP compatibility, authorization, injection resistance, and transcript replay"
+[summary]
+cases = 44
+passed = 44
+failed = 0
+
+[permission_model]
+active_project = "Every tool that reads or writes project state requires ICSTUDIO_ACTIVE_PROJECT; without it the gateway returns -32003."
+revision_guard = "schematic.patch and layout.patch require an explicit expectedRevision and commit through the revision-checked stores: stale -32004, missing -32602."
+other_mutators = "agent.recipe commits a patch guarded by the revision it just inspected; branch.create and review.package validate single-component names and write only under <project>/.icstudio; job.cancel only changes a job status record."
+derived_writes = "persist options of simulate, drc.run, lvs.run, pex.run, thermal.solve, emir.solve, reliability.solve, photonics.solve, pex.field, and em3d.solve write derived artifacts under <project>/.icstudio/<kind>/ and never project state."
+names = "No tool accepts a filesystem path. Every name is validated as one safe component by the store it addresses (schematic, layout, branch, review id, job id, result run id)."
+read_only = "capability.report, project.inspect, schematic.inspect, layout.inspect, branch.list, branch.compare, job.status, and the solver tools do not modify project state."
+
+[independent_host]
+second_host_installed = false
+driver = "raw newline-delimited JSON-RPC 2.0 over stdio through McpServer::serve; requests are built as text by hand and responses are read only with icstudio_platform::json::parse"
+transcript = "rust/oracle/mcp/requests.jsonl"
+statement = "No second MCP host binary is installed in this environment, so cross-host interoperability is not claimed; the driver is host-agnostic and replays the locked transcript."
+
+[[case]]
+name = "locked_revision_matches_toolchain_lock"
+passed = true
+detail = "toolchains/mcp.lock holds '2025-11-25'; the gateway constant is '2025-11-25'"
+
+[[case]]
+name = "initialize_accepts_locked_revision"
+passed = true
+detail = "negotiated revision Some(\"2025-11-25\")"
+
+[[case]]
+name = "initialize_rejects_other_revision"
+passed = true
+detail = "unsupported revision answered code Some(-32602): unsupported MCP protocol revision 1900-01-01; locked revision is 2025-11-25"
+
+[[case]]
+name = "initialize_requires_protocol_version"
+passed = true
+detail = "missing revision answered code Some(-32602)"
+
+[[case]]
+name = "ping_answers"
+passed = true
+detail = "ping returned a result object"
+
+[[case]]
+name = "resources_list_answers"
+passed = true
+detail = "resources/list lists icstudio://status"
+
+[[case]]
+name = "resources_read_answers"
+passed = true
+detail = "icstudio://status returns a JSON body with capabilities and truth"
+
+[[case]]
+name = "tools_list_answers"
+passed = true
+detail = "81 tools listed, first Some(\"capability.report\")"
+
+[[case]]
+name = "tools_call_answers"
+passed = true
+detail = "capability.report structuredContent.maximumScore Some(100)"
+
+[[case]]
+name = "prompts_list_answers"
+passed = true
+detail = "3 prompts listed"
+
+[[case]]
+name = "prompts_get_answers"
+passed = true
+detail = "1 prompt messages returned"
+
+[[case]]
+name = "notification_produces_no_response"
+passed = true
+detail = "1 response line for one notification plus one request"
+
+[[case]]
+name = "duplicate_top_level_field_is_rejected"
+passed = true
+detail = "code Some(-32600): duplicate JSON field 'id'"
+
+[[case]]
+name = "unknown_top_level_field_is_rejected"
+passed = true
+detail = "code Some(-32600)"
+
+[[case]]
+name = "invalid_id_fraction_is_rejected"
+passed = true
+detail = "code Some(-32600)"
+
+[[case]]
+name = "invalid_id_null_is_rejected"
+passed = true
+detail = "code Some(-32600)"
+
+[[case]]
+name = "unknown_method_is_rejected"
+passed = true
+detail = "code Some(-32601)"
+
+[[case]]
+name = "crlf_line_is_accepted"
+passed = true
+detail = "a CRLF-terminated request answered normally"
+
+[[case]]
+name = "blank_lines_are_ignored"
+passed = true
+detail = "1 response line for two blank lines and one request"
+
+[[case]]
+name = "oversized_line_is_rejected_without_panic"
+passed = true
+detail = "1048576-byte unterminated line answered code Some(-32600)"
+
+[[case]]
+name = "oversized_valid_line_is_answered"
+passed = true
+detail = "a 1048576-byte valid ping is answered"
+
+[[case]]
+name = "mutating_tools_require_active_project"
+passed = true
+detail = "schematic.patch, layout.patch, branch.create, and job.cancel return -32003 without ICSTUDIO_ACTIVE_PROJECT"
+
+[[case]]
+name = "schematic_patch_requires_expected_revision"
+passed = true
+detail = "missing expectedRevision answered code Some(-32602)"
+
+[[case]]
+name = "layout_patch_requires_expected_revision"
+passed = true
+detail = "missing expectedRevision answered code Some(-32602)"
+
+[[case]]
+name = "schematic_patch_rejects_stale_revision"
+passed = true
+detail = "stale expectedRevision answered code Some(-32004)"
+
+[[case]]
+name = "layout_patch_rejects_stale_revision"
+passed = true
+detail = "stale expectedRevision answered code Some(-32004)"
+
+[[case]]
+name = "schematic_patch_commits_at_the_explicit_revision"
+passed = true
+detail = "commit returned revision Some(2)"
+
+[[case]]
+name = "hostile_schematic_names_are_rejected"
+passed = true
+detail = "path traversal, absolute path, NUL, and 10000-byte names are rejected"
+
+[[case]]
+name = "hostile_layout_names_are_rejected"
+passed = true
+detail = "path traversal, absolute path, NUL, and 10000-byte names are rejected"
+
+[[case]]
+name = "hostile_branch_job_and_review_names_are_rejected"
+passed = true
+detail = "branch Some(-32602), job Some(-32602), review Some(-32602)"
+
+[[case]]
+name = "result_uri_traversal_is_rejected"
+passed = true
+detail = "code Some(-32002)"
+
+[[case]]
+name = "project_reads_are_served_from_the_active_project"
+passed = true
+detail = "icstudio://project and project.inspect answer from the active project"
+
+[[case]]
+name = "project_reads_without_active_project_are_rejected"
+passed = true
+detail = "resource Some(-32003), tool Some(-32003)"
+
+[[case]]
+name = "mutating_tool_inventory_matches_permission_model"
+passed = true
+detail = "tools with readOnlyHint=false: [\"agent.recipe\", \"branch.create\", \"experiment.delete\", \"experiment.save\", \"job.cancel\", \"layout.attachTechnology\", \"layout.create\", \"layout.detachTechnology\", \"layout.export\", \"layout.import\", \"layout.patch\", \"layout.route\", \"lef.emit\", \"library.attachTechnology\", \"library.detachTechnology\", \"pdk.importSymbols\", \"project.copyCell\", \"project.copyLibrary\", \"project.copyView\", \"project.deleteCell\", \"project.deleteLibrary\", \"project.deleteView\", \"project.renameCell\", \"project.renameLibrary\", \"project.renameView\", \"review.package\", \"schematic.create\", \"schematic.export\", \"schematic.import\", \"schematic.patch\", \"symbol.generate\", \"technology.attach\", \"technology.detach\", \"technology.export\", \"technology.import\", \"technology.update\"]"
+
+[[case]]
+name = "no_read_escapes_the_active_project_root"
+passed = true
+detail = "no entry was created beside the active project"
+
+[[case]]
+name = "responses_are_strict_json"
+passed = true
+detail = "4/4 response lines parsed with the strict reader"
+
+[[case]]
+name = "hostile_strings_round_trip_exactly"
+passed = true
+detail = "inspect exact model value and name: true; patch dry-run: true; simulate run id prefix: true"
+
+[[case]]
+name = "hostile_result_uri_is_rejected"
+passed = true
+detail = "a result URI carrying a shell payload is not a valid run id"
+
+[[case]]
+name = "no_tool_output_is_executed"
+passed = true
+detail = "the marker path embedded in the fixture does not exist, so nothing interpreted the strings"
+
+[[case]]
+name = "transcript_response_count_matches"
+passed = true
+detail = "27 request lines, 1 notifications, 26 responses"
+
+[[case]]
+name = "transcript_responses_are_well_formed_jsonrpc"
+passed = true
+detail = "26/26 responses are JSON-RPC 2.0 with one outcome"
+
+[[case]]
+name = "transcript_negotiates_the_locked_revision"
+passed = true
+detail = "first response negotiated Some(\"2025-11-25\")"
+
+[[case]]
+name = "transcript_preserves_string_and_nested_ping_ids"
+passed = true
+detail = "ping response ids [\"77\", \"\\\"abc\\\"\"]"
+
+[[case]]
+name = "second_independent_host_is_not_installed"
+passed = true
+detail = "No second MCP host binary is installed in this environment; the driver is host-agnostic raw JSON-RPC over stdio, so this audit replays the locked transcript but does not claim cross-host interoperability."

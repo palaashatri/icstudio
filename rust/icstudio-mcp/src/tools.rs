@@ -1,0 +1,8127 @@
+//! M2 write-surface tools: durable schematic inspection, semantic patches,
+//! and native SPICE simulation.
+//!
+//! Every response is bounded: lists are capped at [`MAX_ENTRIES`] entries and
+//! voltages are rendered with six significant digits.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
+use icstudio_platform::json::{JsonValue, Members, escape, parse};
+use icstudio_project::{
+    ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore,
+    experiment_history_corners_descriptor, experiment_history_input_hash,
+    experiment_history_montecarlo_descriptor, experiment_history_number,
+    experiment_history_optimize_descriptor, experiment_history_sensitivity_descriptor,
+    experiment_history_yield_descriptor,
+};
+use icstudio_results::{
+    DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst,
+    read_vcd, write_csv, write_fst, write_png, write_vcd,
+};
+use icstudio_schematic::{
+    DevicePackage, Instance, Master, ParameterDef, ParameterType, PatchOp, Schematic,
+    SchematicPatch, SchematicStore, SymbolStore, generate_symbol, netlist, netlist_with_package,
+    schematic_kind_for_primitive_device, validate_instance_against_device,
+    validate_instance_parameters,
+};
+use icstudio_spice::{
+    AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
+    DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
+    SimulationErrorKind, SimulationRequest, SolverKind, Sparams, VerilogAModule,
+    device_model_package, device_package, load_circuit, mosfet_model, parse_spice_value,
+    parse_verilog_a, run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    run_simulation_with_accuracy_and_device_package, schematic_library, significant,
+};
+
+use crate::{McpServer, error_response, success};
+
+/// Maximum number of ports, instances, parameters, or nodes in one response.
+const MAX_ENTRIES: usize = 64;
+/// Maximum number of flattened instances in a dry-run netlist summary.
+const MAX_SUMMARY_INSTANCES: usize = 32;
+/// Maximum number of frequencies one `rf.sparams` call simulates.
+const MAX_RF_POINTS: usize = 512;
+/// Maximum number of frequency samples rendered by one `rf.sparams` summary.
+const MAX_RF_SAMPLES: usize = 16;
+/// Default S-parameter reference impedance (ohm).
+const DEFAULT_RF_Z0: f64 = 50.0;
+/// Default S-parameter sweep start (Hz).
+const DEFAULT_RF_START: f64 = 1.0e6;
+/// Default S-parameter sweep stop (Hz).
+const DEFAULT_RF_STOP: f64 = 1.0e9;
+/// Default number of S-parameter sweep points.
+const DEFAULT_RF_POINTS: usize = 11;
+/// Maximum number of nets described by one `digital.simulate` summary.
+const MAX_DIGITAL_NETS: usize = 16;
+/// Maximum number of transitions described per net by `digital.simulate`.
+const MAX_DIGITAL_TRANSITIONS: usize = 32;
+/// Default width in pixels of a `waveform.export` PNG.
+const DEFAULT_EXPORT_PNG_WIDTH: usize = 800;
+/// Default height in pixels of a `waveform.export` PNG.
+const DEFAULT_EXPORT_PNG_HEIGHT: usize = 600;
+/// Maximum width/height in pixels of a `waveform.export` PNG.
+const MAX_EXPORT_PNG_DIMENSION: usize = 4096;
+/// Maximum values swept by one `experiment.corners` call (the CLI bound).
+const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
+/// Maximum samples drawn by one `experiment.montecarlo` call (the CLI bound).
+const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
+/// Maximum objective-history entries shown by one `experiment.optimize`
+/// call (the CLI bound); the exact length is reported separately.
+const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
+/// Maximum parameters measured by one `experiment.sensitivity` call.
+const MAX_EXPERIMENT_SENSITIVITY_PARAMETERS: usize = 64;
+
+impl McpServer {
+    /// `schematic.create`: persist a new empty schematic at revision 1,
+    /// mirroring the CLI `schematic create` semantics.
+    ///
+    /// Like the CLI, the name is used verbatim (never trimmed): the CLI
+    /// passes `--name` straight to [`Schematic::new`], which rejects empty
+    /// names and names containing whitespace or control characters, so a
+    /// name such as `" amp "` is invalid here rather than silently trimmed.
+    /// Missing or mistyped `name` is an invalid parameter (`-32602`); an
+    /// invalid schematic, an already-existing schematic name, and store
+    /// failures are execution failures (`-32001`). Nothing is written when
+    /// the name is taken. On success the response is the same bounded
+    /// summary `schematic.inspect` returns for the created schematic.
+    pub(crate) fn schematic_create_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let schematic = match Schematic::new(name.clone()) {
+            Ok(schematic) => schematic,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("invalid schematic '{name}': {}", error.0),
+                );
+            }
+        };
+        // Validate here so an invalid schematic is a named execution error
+        // before anything is written.
+        if let Err(error) = schematic.validate() {
+            return error_response(
+                id,
+                -32001,
+                &format!("invalid schematic '{name}': {}", error.0),
+            );
+        }
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if available.contains(&name) {
+            return error_response(id, -32001, &format!("schematic '{name}' already exists"));
+        }
+        match SchematicStore::save(active, 0, &schematic) {
+            Ok(saved) => tool_result(id, &schematic_summary(&saved)),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
+    pub(crate) fn schematic_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match SchematicStore::open(active, &name) {
+            Ok(schematic) => tool_result(id, &schematic_summary(&schematic)),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
+    /// `schematic.import`: read a project-relative CDL or Spectre netlist,
+    /// convert every circuit to a stored schematic, and save each at
+    /// revision 1, mirroring the CLI `schematic import` semantics.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `path`/`format` fields and an
+    /// unknown format (only `"cdl"` and `"spectre"` are accepted). With no
+    /// active project the tool reports `-32003`. A missing file
+    /// (`cannot read input '<path>': ...`), a malformed netlist
+    /// (`invalid <format> netlist '<path>': ...`), a circuit that cannot be
+    /// converted or validated, an existing schematic of any destination
+    /// name, and store failures are execution failures (`-32001`). Every
+    /// circuit is converted and validated and every destination name is
+    /// checked against the store before anything is written, so those
+    /// failures leave the store untouched. On success the response is one
+    /// bounded JSON object `{"schematics":[{"name":...,"revision":1},...]}`
+    /// (the CLI `schematic import` shape), at most [`MAX_ENTRIES`] entries;
+    /// every imported schematic is stored at revision 1.
+    pub(crate) fn schematic_import_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let format_text = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let import_format = match SchematicImportFormat::parse(&format_text) {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_schematic_import_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) => {
+                return error_response(id, -32001, &format!("cannot read input '{path}': {error}"));
+            }
+        };
+        let netlist = match import_format.parse_netlist(&text) {
+            Ok(netlist) => netlist,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "invalid {} netlist '{path}': {}",
+                        import_format.as_str(),
+                        error.0
+                    ),
+                );
+            }
+        };
+        // Convert and validate EVERY circuit, and check EVERY destination
+        // name against the store, before writing anything: a parse,
+        // conversion, validation, or name-clash failure therefore leaves
+        // the store untouched (atomicity for those failures; the saves
+        // below are the first writes).
+        let mut schematics = Vec::new();
+        for circuit in netlist.circuits().values() {
+            let schematic = match circuit_to_schematic(circuit) {
+                Ok(schematic) => schematic,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "cannot import {} circuit '{}' from '{path}': {}",
+                            import_format.as_str(),
+                            circuit.name(),
+                            error.0
+                        ),
+                    );
+                }
+            };
+            schematics.push(schematic);
+        }
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        for schematic in &schematics {
+            if available
+                .iter()
+                .any(|candidate| candidate == schematic.name())
+            {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "schematic '{}' already exists; available: {}",
+                        schematic.name(),
+                        bounded_names(&available)
+                    ),
+                );
+            }
+        }
+        // Success output: one bounded JSON object
+        // {"schematics":[{"name":...,"revision":1},...]} (the CLI
+        // `schematic import` shape), at most MAX_ENTRIES entries; every
+        // imported schematic is stored at revision 1.
+        let mut created = Vec::new();
+        for schematic in &schematics {
+            match SchematicStore::save(active, 0, schematic) {
+                Ok(saved) => created.push(format!(
+                    "{{\"name\":{},\"revision\":{}}}",
+                    json_string(saved.name()),
+                    saved.revision()
+                )),
+                Err(error) => return error_response(id, -32001, &error.0),
+            }
+        }
+        let shown = created
+            .iter()
+            .take(MAX_ENTRIES)
+            .cloned()
+            .collect::<Vec<_>>();
+        tool_result(id, &format!("{{\"schematics\":[{}]}}", shown.join(",")))
+    }
+
+    /// `schematic.export`: serialize a stored schematic to a
+    /// project-relative CDL or Spectre netlist file, mirroring the CLI
+    /// `schematic export` semantics.
+    ///
+    /// Missing or mistyped `name`/`format`/`path` fields, an unknown
+    /// format (only `"cdl"` and `"spectre"` are accepted; the error names
+    /// `cdl|spectre`), and absolute paths or any `..` component are
+    /// invalid parameters (`-32602`). With no active project the tool
+    /// reports `-32003`. An unknown schematic is a named execution
+    /// failure (`-32001`, listing what exists, as the CLI `schematic
+    /// show`/`export` error does) and writes nothing; flattening,
+    /// serialization, and write failures are likewise `-32001`.
+    ///
+    /// Flattened bounds (the CLI export contract): the library is built
+    /// with the same shared [`schematic_library`] helper the CLI
+    /// simulate/LVS/PEX/export paths use (every stored schematic keyed by
+    /// name), and the hierarchy is flattened via
+    /// [`netlist`](icstudio_schematic::netlist) before serialization, so
+    /// subcircuit boundaries are lost, the netlister's substitution of
+    /// every schematic parameter into the generated device text means no
+    /// `.param`/`*.PARAM`/`parameters` survive from the schematic
+    /// scopes, and no graphical data (positions, wires, labels) is
+    /// carried into the netlist file. Serialization uses the canonical
+    /// CDL/Spectre writers. Parent directories are created when needed
+    /// and an existing destination is truncated and replaced via
+    /// `std::fs::write` (the documented CLI `schematic export` /
+    /// `layout export` overwrite policy); the stored schematic is not
+    /// modified. The structured result is
+    /// `{name, format, path, bytes, top, devices}`: the CLI summary
+    /// fields with `path` (the MCP argument name, echoed as given)
+    /// instead of the CLI's `output`, where `bytes` is the exported text
+    /// length, `top` is the flattened netlist's top circuit name, and
+    /// `devices` is the total instance count across the flattened
+    /// circuits (the single top circuit, so its device count).
+    pub(crate) fn schematic_export_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let format_text = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let export_format = match SchematicExportFormat::parse(&format_text) {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_schematic_export_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // Same named error as the CLI `schematic export` (via
+        // `schematic show`): name the missing schematic and list what
+        // exists; nothing is written on that path.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let schematic = match SchematicStore::open(active, &name) {
+            Ok(schematic) => schematic,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // The same library construction the CLI export (and the
+        // simulate/LVS/PEX paths) use: every stored schematic in the
+        // project, keyed by name.
+        let library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let flattened = match netlist(&schematic, &library) {
+            Ok(flattened) => flattened,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let text = match export_format.write(&flattened) {
+            Ok(text) => text,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "cannot export schematic '{name}' as {}: {}",
+                        export_format.as_str(),
+                        error.0
+                    ),
+                );
+            }
+        };
+        // Overwrite policy: like the CLI `schematic export` and
+        // `layout.export`, the destination is written with
+        // `std::fs::write`, which truncates and replaces any existing
+        // file; parent directories are created first. There is no
+        // existence check, so re-exporting replaces the old file.
+        let destination = active.join(Path::new(&path));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "cannot write {} schematic '{path}': {error}",
+                    export_format.as_str()
+                ),
+            );
+        }
+        if let Err(error) = std::fs::write(&destination, &text) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "cannot write {} schematic '{path}': {error}",
+                    export_format.as_str()
+                ),
+            );
+        }
+        let devices: usize = flattened
+            .circuits()
+            .values()
+            .map(|circuit| circuit.instances().len())
+            .sum();
+        tool_result(
+            id,
+            &format!(
+                "{{\"name\":{},\"format\":{},\"path\":{},\"bytes\":{},\"top\":{},\"devices\":{devices}}}",
+                json_string(schematic.name()),
+                json_string(export_format.as_str()),
+                json_string(&path),
+                text.len(),
+                json_string(flattened.top())
+            ),
+        )
+    }
+
+    /// `schematic.patch`: apply semantic operations to a stored
+    /// schematic all-or-nothing, mirroring the CLI `schematic patch`
+    /// semantics, including the `set_parameter_def` /
+    /// `remove_parameter_def` operations (fields `name`, `type`
+    /// — `paramType`/`param_type` accepted as aliases — optional
+    /// `values`, `min`, `max`, `visible`).
+    ///
+    /// Missing or mistyped arguments and operations, unknown fields,
+    /// and a patch that does not apply are invalid parameters
+    /// (`-32602`); a missing active project is `-32003`, store
+    /// failures `-32001`, and a stale commit revision `-32004`.
+    ///
+    /// Parameter-definition enforcement: after the patch applies (on
+    /// both the commit and dry-run paths), the patched schematic's
+    /// subcircuit instances are validated against the stored project
+    /// library's masters and its primitive instances against the
+    /// shared structural device package (see
+    /// [`validate_patched_instance_parameters`]); a violation is a
+    /// named `-32602` patch error before anything is saved, on the
+    /// dry-run path too. Masters absent from the library are
+    /// skipped — a patch worked without library context for a master
+    /// keeps the historical behaviour (the netlister still reports
+    /// a missing master at flatten/dry-run time). The structural
+    /// selection is the shared default resolved through
+    /// [`device_package`] with [`DEFAULT_DEVICE_PACKAGE`] -- exactly
+    /// the selection every simulate path uses; no patch argument
+    /// selects it.
+    pub(crate) fn schematic_patch_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match required_u64(arguments, "expectedRevision") {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let dry_run = match optional_bool(arguments, "dryRun") {
+            Ok(dry_run) => dry_run,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let patch = match patch_operations(arguments) {
+            Ok(patch) => patch,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let schematic = match SchematicStore::open(active, &name) {
+            Ok(schematic) => schematic,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let patched = match patch.apply(&schematic) {
+            Ok(patched) => patched,
+            Err(error) => return error_response(id, -32602, &error.0),
+        };
+        // CDF enforcement, before any save (and before the dry-run
+        // flatten below): the stored project library supplies the
+        // masters and the shared structural default supplies the
+        // primitive devices, exactly as on the CLI patch path (and
+        // as the simulate arms resolve them).
+        let library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        if let Err(message) = validate_patched_instance_parameters(&patched, &library, &devices) {
+            return error_response(id, -32602, &message);
+        }
+        // A dry run previews the patch against the current revision. The
+        // expected revision is enforced only on commit, by the store.
+        if dry_run {
+            let flattened = match netlist(&patched, &library) {
+                Ok(flattened) => flattened,
+                Err(error) => return error_response(id, -32001, &error.0),
+            };
+            return tool_result(
+                id,
+                &format!(
+                    "{{\"dryRun\":true,\"describe\":{},\"revision\":{},\"nextRevision\":{},\"netlist\":{}}}",
+                    json_string(&patch.describe()),
+                    schematic.revision(),
+                    schematic.revision() + 1,
+                    netlist_summary(&flattened)
+                ),
+            );
+        }
+        match SchematicStore::save(active, expected_revision, &patched) {
+            Ok(saved) => tool_result(
+                id,
+                &format!(
+                    "{{\"dryRun\":false,\"describe\":{},\"revision\":{}}}",
+                    json_string(&patch.describe()),
+                    saved.revision()
+                ),
+            ),
+            Err(error) if error.0.starts_with("revision conflict") => {
+                error_response(id, -32004, &error.0)
+            }
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
+    /// `symbol.generate`: generate a symbol for a stored schematic from
+    /// its ports (via [`generate_symbol`]) and store it as a symbol
+    /// artifact under the active project (`.icstudio/symbols/<name>.icsym`
+    /// through [`SymbolStore`]), mirroring the CLI `symbol generate`
+    /// semantics. Artifact only: no view link is created or changed and
+    /// the stored schematic is unchanged.
+    ///
+    /// Arguments are validated before the active-project check: a missing
+    /// or mistyped `schematic` string, a non-boolean `overwrite`, or an
+    /// `expectedRevision` that is not a non-negative integer are invalid
+    /// parameters (`-32602`), checked before `-32003`. An unknown
+    /// schematic surfaces the schematic store's wording verbatim
+    /// (`-32001`, from [`SchematicStore::open`]), as do generation errors
+    /// (for example a schematic with no ports: `schematic '<name>' has no
+    /// ports`, verbatim from [`generate_symbol`]). The schematic is
+    /// opened and the symbol generated before the collision check, so a
+    /// generation error precedes an already-exists refusal.
+    ///
+    /// Collision and revision semantics follow the [`SymbolStore`]
+    /// contract precisely (a save commits at `expected + 1` only when the
+    /// stored revision -- 0 when no symbol file exists -- equals the
+    /// expectation, otherwise `revision conflict: expected N, current M`
+    /// verbatim, `-32001`):
+    ///
+    /// * A symbol of the same name already exists and `overwrite` is
+    ///   false or absent: refused with `symbol '<name>' already exists`
+    ///   (`-32001`) and nothing is written. No CLI `symbol generate`
+    ///   precedent has landed in this tree yet (neither `icstudio-cli`
+    ///   nor `icstudio-ui` has a generate path), so this wording mirrors
+    ///   the store/GUI style of `schematic.create` (`schematic '<name>'
+    ///   already exists`) and the technology store.
+    /// * `overwrite: true` with a given `expectedRevision`: that value is
+    ///   passed to the store unchanged, so a stale expectation -- including
+    ///   `0` against an existing symbol -- is the store's revision-conflict
+    ///   message verbatim and writes nothing.
+    /// * `overwrite: true` with `expectedRevision` omitted: the current
+    ///   stored revision is read and used as the expectation (the CLI
+    ///   `--overwrite` read-then-save shape). The bound on that race is
+    ///   the store lock: a concurrent writer who commits between the read
+    ///   and the save makes the save conflict verbatim instead of
+    ///   clobbering.
+    /// * No existing symbol: omitted `expectedRevision` means create at
+    ///   expectation 0 (stored at revision 1), an explicit `0` is the same
+    ///   create, and any other value conflicts against the absent
+    ///   revision 0 through the store.
+    ///
+    /// On success the structured result is
+    /// `{name, revision, pins:[{name, direction}]}`: `revision` is the
+    /// newly stored revision, pins are in generated (port declaration)
+    /// order, and `direction` is [`PinDirection::text`](icstudio_schematic::PinDirection::text)
+    /// -- the lowercase codec encoding also used for the schematic
+    /// codec's `portdir` records (`schematic.inspect` carries port names
+    /// only and has no direction field to mirror).
+    pub(crate) fn symbol_generate_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let overwrite = match optional_bool(arguments, "overwrite") {
+            Ok(overwrite) => overwrite,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match optional_u64(arguments, "expectedRevision") {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let schematic = match SchematicStore::open(active, &schematic_name) {
+            Ok(schematic) => schematic,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let generated = match generate_symbol(&schematic) {
+            Ok(symbol) => symbol,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let name = generated.name().to_string();
+        let available = match SymbolStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let exists = available.iter().any(|candidate| candidate == &name);
+        if exists && !overwrite {
+            return error_response(id, -32001, &format!("symbol '{name}' already exists"));
+        }
+        let expected = match expected_revision {
+            Some(revision) => revision,
+            None if exists => match SymbolStore::open(active, &name) {
+                Ok(current) => current.revision(),
+                Err(error) => return error_response(id, -32001, &error.0),
+            },
+            None => 0,
+        };
+        let saved = match SymbolStore::save(active, expected, &generated) {
+            Ok(saved) => saved,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let pins = saved
+            .pins()
+            .iter()
+            .map(|pin| {
+                format!(
+                    "{{\"name\":{},\"direction\":{}}}",
+                    json_string(pin.name()),
+                    json_string(pin.direction().text())
+                )
+            })
+            .collect::<Vec<_>>();
+        tool_result(
+            id,
+            &format!(
+                "{{\"name\":{},\"revision\":{},\"pins\":[{}]}}",
+                json_string(saved.name()),
+                saved.revision(),
+                pins.join(",")
+            ),
+        )
+    }
+
+    /// `simulate`: run a stored schematic (`name`) or a SPICE netlist file
+    /// (`netlist`, mutually exclusive) through the shared native SPICE entry
+    /// points, so run identity, summaries, and persistence match the CLI.
+    ///
+    /// The optional `temperatureCelsius` argument (degrees Celsius) is
+    /// converted to kelvin (+273.15) and threaded to every execution
+    /// branch: schematic mode via the `temperature_k` field of
+    /// [`SimulationRequest`] (its `with_temperature_k` hook), and netlist
+    /// and parameters-override modes via
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`. A present value must be a
+    /// finite number converting to a positive kelvin temperature; anything
+    /// else (wrong type including `null`, non-finite such as `1e999`, or
+    /// at/below absolute zero) is `-32602` naming `temperatureCelsius` and
+    /// the offending value, checked before the active-project `-32003`.
+    /// Absent is `temperature_k = None`: the spice hook's historical
+    /// behaviour and run ids are preserved byte-identically, including
+    /// through the parameters branch (whose absent/empty form already
+    /// reproduces the schematic-mode run). The summary shape is unchanged:
+    /// `SimulationSummary` carries no temperature field on any surface, so
+    /// no new output field is added this slice; a present temperature is
+    /// visible only through the changed values and the changed run id (the
+    /// spice identity folds `Some(temperature)` in and adds nothing for
+    /// `None`).
+    ///
+    /// The optional `parameters` object (parameter name to string value)
+    /// overrides schematic parameters for this run only, mirroring the CLI
+    /// `simulate --param` discipline: it is a named `-32602` refusal with
+    /// `netlist`, and with `name` the stored schematic is loaded, copied via
+    /// [`Schematic::with_overridden_parameters`], flattened over the project
+    /// library, and run through `run_netlist_simulation_with_supply_verilog_a_and_device_package`
+    /// under this tool's own `accuracy`/`solver`/`adaptive`/`persist`
+    /// arguments (the CLI's overridden runs hard-code moderate accuracy
+    /// because the CLI has no accuracy option; MCP honours the caller's).
+    /// The stored schematic is never modified. Absent or empty
+    /// `parameters` takes the existing schematic-mode path unchanged.
+    ///
+    /// The optional `verilogA` array of file-path strings supplies
+    /// companion Verilog-A module files (one module per file, bounded
+    /// subset -- see the `icstudio-spice` `veriloga` module docs), bound
+    /// through the spice binder's X-spelling registry: a netlist instance
+    /// `X1 <node>... <module-name>` whose model name matches a loaded
+    /// module binds as that module (no instance parameter overrides in
+    /// v1; declared defaults apply). This mirrors the CLI `--verilog-a`
+    /// discipline exactly: it is a named `-32602` refusal for a plain
+    /// stored-schematic run (`name` without `parameters`), and it is
+    /// threaded into both netlist-based executions -- the `netlist`
+    /// branch and the `parameters`-override branch, which flattens to a
+    /// netlist -- via `run_netlist_simulation_with_supply_verilog_a_and_device_package`;
+    /// MCP resolves no sources separately (the wrapper's bound circuit
+    /// resolves DC/noise sources), so no other bind needs the registry.
+    /// A wrong-typed `verilogA` (non-array, or a non-string entry) and an
+    /// escaping or absolute companion path are `-32602` naming
+    /// `verilogA`, checked before the active-project `-32003`; each file
+    /// is read and parsed (missing/unreadable, parse error verbatim, or
+    /// a duplicate module name across files) as a named `-32001` before
+    /// any simulation, so nothing is persisted on failure. Absent or
+    /// empty `verilogA` is an empty registry and keeps the legacy
+    /// wrapper call (and run identity) byte-identically.
+    ///
+    /// Structural `DevicePackage` selection and threading: the
+    /// resolved structural package is threaded as `Some(package)` into
+    /// the package-aware spice entries on every branch -- schematic
+    /// mode's `run_simulation_with_accuracy_and_device_package`, and
+    /// the `netlist`/`parameters` branches'
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`
+    /// (the `parameters` branch also flattens via
+    /// `netlist_with_package`) -- so primitive parameter validation
+    /// fires from MCP with the shared validator's verbatim message.
+    /// A validation failure is a runtime failure (`-32001`, naming
+    /// the instance, parameter, and expected form) before any
+    /// binding, and nothing is persisted. The package is
+    /// validation-only in spice and is not folded into the run
+    /// identity, so every passing design keeps byte-identical run ids
+    /// and summaries. The `experiment.*` arms are out of scope for
+    /// this selection: they keep threading their existing default
+    /// structural package the same way through their flatten and
+    /// measure/persist runs (per-arm error routing unchanged:
+    /// per-corner/sample slots, optimize objective failure, or the
+    /// sensitivity whole-call `-32001`); measure-first persistence is
+    /// preserved, so a validation failure stores no run.
+    ///
+    /// Selection: neither new argument resolves the structural package
+    /// through the legacy `package` argument (default `sky130_style`,
+    /// validated against the spice resolver), exactly as before.
+    /// `devicePackage` alone resolves through the same spice resolver
+    /// ([`device_package`]); an unknown scaffold name is `-32602`
+    /// (`invalid 'devicePackage': unknown device package '<name>';
+    /// expected 'sky130_style' or 'gf180_style'`, mirroring
+    /// `modelPackage`'s wording) and it also names the binding package
+    /// of the schematic request, superseding `package` for this call.
+    /// `pdkRegistry` together with `devicePackage` instead discovers
+    /// the registry directory (a path relative to the active project,
+    /// validated like `netlist` before the `-32003`) with
+    /// [`icstudio_pdk::PdkPackRegistry::discover`], opens the named
+    /// pack, and converts it with
+    /// [`icstudio_pdk::PdkPack::to_device_package`] as the structural
+    /// package, superseding both scaffold selections for validation
+    /// while binding still resolves through the `package` scaffold (a
+    /// pack name is not a built-in binding name). `pdkRegistry`
+    /// without `devicePackage` is `-32602` naming the missing partner
+    /// (the `pdk.importSymbols` both-or-neither rule); a missing or
+    /// unreadable registry and an unknown pack are `-32001` with the
+    /// pack crate's wording verbatim, before any simulation. This
+    /// makes min/max *bounds* enforcement reachable via MCP: the
+    /// `sky130_style`/`gf180_style` scaffolds define unbounded `w`/`l`
+    /// numbers, but a pack may bound them.
+    pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match optional_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let netlist_arg = match optional_string(arguments, "netlist") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match (&name, &netlist_arg) {
+            (Some(_), Some(_)) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "simulate accepts either 'name' or 'netlist', not both",
+                );
+            }
+            (None, None) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "simulate requires either 'name' (stored schematic) or 'netlist' \
+                     (SPICE netlist path relative to the active project)",
+                );
+            }
+            _ => {}
+        }
+        if let Some(path) = &netlist_arg
+            && let Err(message) = validate_netlist_path(path)
+        {
+            return error_response(id, -32602, &message);
+        }
+        // The structural selection arguments, validated here -- before
+        // the active-project `-32003`, like `netlist` -- mirroring the
+        // `pdk.importSymbols` discipline: wrong-typed values name the
+        // argument, `pdkRegistry` must be a project-relative directory
+        // path, and the pair is both-or-neither in the registry
+        // direction (`pdkRegistry` requires `devicePackage`; a
+        // `devicePackage` alone is the scaffold selection below). A
+        // scaffold name given without a registry is also resolved here,
+        // so an unknown name is `-32602` naming `devicePackage` in the
+        // `modelPackage` wording; with a registry the name is a pack
+        // name and is only checked against the registry after the
+        // active-project check.
+        let device_package_arg = match optional_string(arguments, "devicePackage") {
+            Ok(name) => name,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'devicePackage': {message}; expected a string"),
+                );
+            }
+        };
+        if device_package_arg.as_deref() == Some("") {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'devicePackage': 'devicePackage' must not be empty",
+            );
+        }
+        let pdk_registry_arg = match optional_string(arguments, "pdkRegistry") {
+            Ok(path) => path,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'pdkRegistry': {message}; expected a string"),
+                );
+            }
+        };
+        if let Some(path) = &pdk_registry_arg
+            && let Err(message) = validate_pdk_registry_path(path)
+        {
+            return error_response(id, -32602, &message);
+        }
+        match (&pdk_registry_arg, &device_package_arg) {
+            (Some(_), None) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "invalid 'pdkRegistry': 'pdkRegistry' requires devicePackage",
+                );
+            }
+            (None, Some(name)) if device_package(name).is_none() => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "invalid 'devicePackage': unknown device package '{name}'; \
+                         expected 'sky130_style' or 'gf180_style'"
+                    ),
+                );
+            }
+            _ => {}
+        }
+        let verilog_a_paths = match optional_string_array(arguments, "verilogA") {
+            Ok(paths) => paths,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "invalid 'verilogA': {message}; expected an array of file \
+                         path strings"
+                    ),
+                );
+            }
+        };
+        for path in &verilog_a_paths {
+            if let Err(message) = validate_verilog_a_path(path) {
+                return error_response(id, -32602, &message);
+            }
+        }
+        let parameters = match optional_string_map(arguments, "parameters") {
+            Ok(parameters) => parameters,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "invalid 'parameters': {message}; expected an object mapping \
+                         parameter names to string values"
+                    ),
+                );
+            }
+        };
+        if !parameters.is_empty() && netlist_arg.is_some() {
+            return error_response(
+                id,
+                -32602,
+                "simulate 'parameters' requires 'name' (stored schematic); \
+                 it cannot be used with 'netlist'",
+            );
+        }
+        // Mirrors the CLI `--verilog-a` refusal exactly: a plain
+        // stored-schematic run has no netlist binder to thread a
+        // Verilog-A registry through, while the `parameters`-override
+        // path flattens to a netlist and shares the binder. An empty
+        // array counts as absent, as on the CLI.
+        if !verilog_a_paths.is_empty() && name.is_some() && parameters.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "simulate 'verilogA' cannot be used with 'name' alone; \
+                 use 'netlist' (or 'name' with 'parameters')",
+            );
+        }
+        let analysis = match required_string(arguments, "analysis") {
+            Ok(analysis) => analysis,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let package_name = match optional_string(arguments, "package") {
+            Ok(Some(package)) => package,
+            Ok(None) => "sky130_style".to_string(),
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if device_package(&package_name).is_none() {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown device package '{package_name}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        }
+        // The scaffold the schematic request binds through: a
+        // `devicePackage` scaffold name supersedes `package` when no
+        // registry is involved; with a registry the pack validates but
+        // binding still resolves through `package` (a pack name is not
+        // a built-in binding name). The scaffold structural package
+        // itself is resolved now except in the registry case, which is
+        // deferred until after the active-project check below (it needs
+        // the active root); `None` marks exactly that deferred case.
+        let binding_package_name = match (&pdk_registry_arg, &device_package_arg) {
+            (Some(_), Some(_)) => package_name.clone(),
+            (_, Some(name)) => name.clone(),
+            _ => package_name.clone(),
+        };
+        let scaffold_structural_package = if pdk_registry_arg.is_some() {
+            None
+        } else if let Some(name) = &device_package_arg {
+            device_package(name)
+        } else {
+            device_package(&package_name)
+        };
+        let model_package_name = match optional_string(arguments, "modelPackage") {
+            Ok(Some(package)) => package,
+            Ok(None) => "open_demo_level1".to_string(),
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if device_model_package(&model_package_name).is_none() {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        }
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let accuracy = match optional_string(arguments, "accuracy") {
+            Ok(Some(name)) => match AccuracyMode::parse(&name) {
+                Some(mode) => mode,
+                None => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "unknown accuracy mode '{name}'; expected 'liberal', 'moderate', or 'conservative'"
+                        ),
+                    );
+                }
+            },
+            Ok(None) => AccuracyMode::Moderate,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let solver = match optional_string(arguments, "solver") {
+            Ok(Some(name)) => match SolverKind::parse(&name) {
+                Some(kind) => kind,
+                None => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!("unknown solver '{name}'; expected 'dense' or 'sparse'"),
+                    );
+                }
+            },
+            Ok(None) => SolverKind::Dense,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let adaptive = match optional_bool(arguments, "adaptive") {
+            Ok(adaptive) => adaptive,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analysis = match analysis.as_str() {
+            "op" => Analysis::Op,
+            "dc" => {
+                let source = match required_string(arguments, "source") {
+                    Ok(source) => source,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let start = match required_number(arguments, "start") {
+                    Ok(start) => start,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop = match required_number(arguments, "stop") {
+                    Ok(stop) => stop,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let step = match required_number(arguments, "step") {
+                    Ok(step) => step,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                }
+            }
+            "tran" => {
+                let time_step = match required_number(arguments, "timeStep") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop_time = match required_number(arguments, "stopTime") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Tran {
+                    time_step,
+                    stop_time,
+                }
+            }
+            "ac" => {
+                let start_frequency = match required_number(arguments, "startFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop_frequency = match required_number(arguments, "stopFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Ac {
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                }
+            }
+            "noise" => {
+                let start_frequency = match required_number(arguments, "startFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop_frequency = match required_number(arguments, "stopFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let output_node = match optional_string(arguments, "outputNode") {
+                    Ok(node) => node,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let input_source = match optional_string(arguments, "inputSource") {
+                    Ok(source) => source,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Noise {
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                    output_node,
+                    input_source,
+                }
+            }
+            other => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', or 'noise'"
+                    ),
+                );
+            }
+        };
+        if adaptive && analysis.name() != "tran" {
+            return error_response(id, -32602, "adaptive is only supported for tran analysis");
+        }
+        let temperature_k = match optional_temperature_k(arguments) {
+            Ok(temperature_k) => temperature_k,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The final structural package (see the selection docs above):
+        // the scaffold resolved before the active-project check, or --
+        // in the deferred registry case -- the named pack under the
+        // project-relative registry directory, converted through
+        // `to_device_package`. Registry failures are `-32001` with the
+        // pack crate's wording verbatim, raised before any simulation
+        // (and before the companion files below are read), so nothing
+        // is persisted on failure.
+        let structural_package = if let Some(package) = scaffold_structural_package {
+            package
+        } else if let (Some(path), Some(name)) = (&pdk_registry_arg, &device_package_arg) {
+            let registry_root = active.join(Path::new(path));
+            let registry = match icstudio_pdk::PdkPackRegistry::discover(&registry_root) {
+                Ok(registry) => registry,
+                Err(error) => return error_response(id, -32001, &error.to_string()),
+            };
+            let pack = match registry.open(name) {
+                Ok(pack) => pack,
+                Err(error) => return error_response(id, -32001, &error.to_string()),
+            };
+            match pack.to_device_package() {
+                Ok(package) => package,
+                Err(error) => return error_response(id, -32001, &error.to_string()),
+            }
+        } else {
+            // Unreachable by construction: the scaffold selections
+            // above are all validated `Some`, and the only `None` case
+            // is the registry pair, which the branch above handles.
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{package_name}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        // Companion files are read, parsed, and duplicate-checked before
+        // any simulation (and before either netlist branch reads its
+        // target), so a bad `verilogA` file never starts a run and
+        // persists nothing. Empty when `verilogA` is absent or empty:
+        // both branches below then thread the empty registry (which
+        // folds nothing into the run identity) through the
+        // package-aware entry.
+        let verilog_a_registry = match load_verilog_a_registry(active, &verilog_a_paths) {
+            Ok(registry) => registry,
+            Err(message) => return error_response(id, -32001, &message),
+        };
+        if let Some(path) = &netlist_arg {
+            let file = active.join(Path::new(path));
+            let text = match std::fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("cannot read netlist '{path}': {error}"),
+                    );
+                }
+            };
+            let netlist = match parse_netlist_text(&text) {
+                Ok(netlist) => netlist,
+                Err(message) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("invalid netlist '{path}': {message}"),
+                    );
+                }
+            };
+            let Some(models) = device_model_package(&model_package_name) else {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    ),
+                );
+            };
+            let top = netlist.top().to_string();
+            return match run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                active,
+                &netlist,
+                &top,
+                &models,
+                &analysis,
+                accuracy,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+                None,
+                0.0,
+                &verilog_a_registry,
+                Some(&structural_package),
+            ) {
+                Ok(summary) => tool_result(id, &summary.to_json()),
+                Err(error) => error_response(
+                    id,
+                    match error.kind() {
+                        SimulationErrorKind::Request => -32602,
+                        SimulationErrorKind::Runtime => -32001,
+                    },
+                    error.message(),
+                ),
+            };
+        }
+        let Some(name) = name else {
+            return error_response(
+                id,
+                -32602,
+                "simulate requires either 'name' (stored schematic) or 'netlist' \
+                 (SPICE netlist path relative to the active project)",
+            );
+        };
+        if !parameters.is_empty() {
+            // Stored schematic with run-only `parameters` overrides: load
+            // it, apply the overrides to an in-memory copy (the stored
+            // schematic is never modified), flatten over the project
+            // library with the overridden schematic replacing the stored
+            // one, and run the shared netlist entry point. Unlike the CLI
+            // overridden path, which hard-codes moderate accuracy, this
+            // honours the tool's explicit `accuracy` (and `solver`,
+            // `adaptive`, and `persist`) arguments exactly as the
+            // schematic-mode path below does.
+            let stored = match SchematicStore::open(active, &name) {
+                Ok(stored) => stored,
+                Err(error) => return error_response(id, -32001, &error.0),
+            };
+            let overridden = match stored.with_overridden_parameters(&parameters) {
+                Ok(overridden) => overridden,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!("invalid 'parameters' for schematic '{name}': {}", error.0),
+                    );
+                }
+            };
+            let mut library = match schematic_library(active) {
+                Ok(library) => library,
+                Err(error) => return error_response(id, -32001, &error.0),
+            };
+            library.insert(overridden.name().to_string(), overridden.clone());
+            let flattened =
+                match netlist_with_package(&overridden, &library, Some(&structural_package)) {
+                    Ok(flattened) => flattened,
+                    Err(error) => return error_response(id, -32001, &error.0),
+                };
+            // The netlist entry point binds only against the model
+            // package, so check the flattened MOSFET models against the
+            // resolved structural package too (a scaffold or the
+            // registry pack), with the same messages the schematic-mode
+            // binding reports.
+            let Some(models) = device_model_package(&model_package_name) else {
+                return error_response(
+                    id,
+                    -32602,
+                    "unknown model or device package for overridden simulation",
+                );
+            };
+            let devices = &structural_package;
+            let Some(top_circuit) = flattened.circuits().get(flattened.top()) else {
+                return error_response(id, -32001, "netlist top circuit is missing");
+            };
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(devices, &instance.model_or_value).is_none() {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            devices.name()
+                        ),
+                    );
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, models.name
+                        ),
+                    );
+                }
+            }
+            return match run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                active,
+                &flattened,
+                &name,
+                &models,
+                &analysis,
+                accuracy,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+                None,
+                0.0,
+                &verilog_a_registry,
+                Some(&structural_package),
+            ) {
+                Ok(summary) => tool_result(id, &summary.to_json()),
+                Err(error) => error_response(
+                    id,
+                    match error.kind() {
+                        SimulationErrorKind::Request => -32602,
+                        SimulationErrorKind::Runtime => -32001,
+                    },
+                    error.message(),
+                ),
+            };
+        }
+        let request = SimulationRequest {
+            schematic_name: name,
+            analysis,
+            device_package: binding_package_name,
+            model_package: model_package_name,
+            persist,
+            solver,
+            adaptive,
+            temperature_k,
+        };
+        match run_simulation_with_accuracy_and_device_package(
+            active,
+            &request,
+            accuracy,
+            Some(&structural_package),
+        ) {
+            Ok(summary) => tool_result(id, &summary.to_json()),
+            Err(error) => error_response(
+                id,
+                match error.kind() {
+                    SimulationErrorKind::Request => -32602,
+                    SimulationErrorKind::Runtime => -32001,
+                },
+                error.message(),
+            ),
+        }
+    }
+
+    /// `experiment.corners`: sweep one declared schematic parameter over
+    /// literal values and summarise the measured node voltage, mirroring
+    /// the CLI `experiment corners` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `simulate` and its neighbours): `schematic`, `param`,
+    /// and `measure` are required non-empty strings, `values` is a
+    /// required array of 1 to [`MAX_EXPERIMENT_CORNER_VALUES`] non-empty
+    /// strings, `persist` is an optional boolean (default `false`; a
+    /// wrong-typed value is a `-32602`), and `temperatureCelsius` is an
+    /// optional number in degrees Celsius, converted to kelvin (+273.15)
+    /// exactly as `simulate` converts it ([`optional_temperature_celsius_k`]):
+    /// a present value (including `null`) must be finite and convert to a
+    /// positive kelvin temperature, otherwise `-32602` naming
+    /// `temperatureCelsius`, before the active-project check.
+    /// `modelPackage` is an optional string naming `open_demo_level1`
+    /// (the default) or `open_demo_bsim4`, validated exactly like
+    /// `simulate`'s `modelPackage` ([`optional_model_package`]): a
+    /// wrong-typed or unknown value is `-32602` naming `modelPackage`
+    /// (unknown echoing the expected set), before the active-project
+    /// check. `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument. With no
+    /// active project the tool reports `-32003`. An unknown schematic is a
+    /// named `-32001` (`unknown schematic '<name>'; available: ...`, the
+    /// CLI `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared `param` is a `-32602` naming the parameter, the schematic,
+    /// and the declared parameters, as the CLI does.
+    ///
+    /// Each corner is an [`icstudio_experiment::Corner`] named
+    /// `format!("{param}={value}")`, in input order. Its
+    /// `temperature_celsius` is the caller's `temperatureCelsius` when
+    /// present and the documented carried default 27.0 when absent;
+    /// its `supply_source`/`supply_volts` are the caller's paired
+    /// `supplySource`/`supplyVolts` when present and `None`/0.0 when
+    /// absent (the legacy corner), and `model_overrides` is empty.
+    /// A present pair overrides the named voltage source's DC value
+    /// in every measure and persisted re-run through the spice supply
+    /// entry point; the supplied name addresses a schematic instance
+    /// and is resolved to its flattened bound name before the call
+    /// ([`resolve_bound_supply_source`]), with unresolved names
+    /// passed through so the spice refusal surfaces as-is. Absent,
+    /// every run is byte-identical legacy. Per value, the
+    /// measure closure mirrors the CLI exactly: overridden copy via
+    /// [`Schematic::with_overridden_parameters`], flattened over the
+    /// project library with the named schematic replaced by its overridden
+    /// copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
+    /// [`AccuracyMode::Moderate`] with the dense solver and this call's
+    /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
+    /// `None` when absent -- `None` is exactly the legacy
+    /// `run_netlist_simulation_with_solver` behaviour and run identity,
+    /// byte-identical output included), and node-voltage extraction with
+    /// per-corner errors naming the measure node and the available nodes.
+    /// A present temperature is electrically real only for models that
+    /// consume one (BSIM4-subset cards, Verilog-A); with the default
+    /// `open_demo_level1` model package, whose card has no temperature
+    /// coefficient, a present temperature changes the corner's carried
+    /// value, the history descriptor (below), and the persisted run
+    /// identity, but not Level-1 measured values, while the optional
+    /// `modelPackage` argument selects `open_demo_bsim4`, for which
+    /// both the package and the temperature are electrically real
+    /// (absent/explicit level1 is byte-identical legacy).
+    /// Corners are measured with
+    /// [`icstudio_experiment::run_corners_checked`], so a failing corner is
+    /// reported in its own slot and does not abort the sweep. The measure
+    /// is taken from a first non-persisted run; only when `persist` is
+    /// true and the measure succeeded is the identical operating point
+    /// re-run through the same entry point with `persist=true` (the
+    /// `simulate --persist` path, no separate store writer here), so a
+    /// failing corner stores no run and nothing is stored without the
+    /// flag. The stored schematic is never modified. Run identity is the
+    /// `icstudio-spice` one (`run_bound` hashes the canonical text of the
+    /// flattened netlist plus model package, accuracy, solver, adaptive
+    /// flag, analysis parameters, and the temperature when `Some`), so
+    /// distinct referenced corner values store distinct runs while
+    /// duplicates or an unreferenced parameter share one id and one
+    /// identical result set, exactly as `simulate --param` and the CLI
+    /// do. A persistence failure on an otherwise measured corner fails
+    /// that corner (its `error` carries the persistence error and its
+    /// `persistedRuns` entry is `null`) rather than reporting an unstored
+    /// value.
+    ///
+    /// On success (including total per-corner failure, the CLI's exit-0
+    /// choice) the structured result has the CLI-identical keys
+    /// `{schematic,parameter,measure,corners,summary,failed}`: each corner
+    /// is `{name,value,error}` with exactly one of `value`/`error` null,
+    /// `summary` is the [`icstudio_experiment::Summary`] over the
+    /// successful values only and `null` when none succeed, and `failed`
+    /// counts the failed corners. Only when `persist` is true the result
+    /// gains `persistedRuns:[runId|null,...]` after `failed`, one entry
+    /// per corner in input order (`null` where the corner failed);
+    /// absent or false, the key is absent and the output is byte-identical
+    /// to the legacy shape. Exactly one run-history line is then appended
+    /// through the shared store (including the all-failed result), with
+    /// `setup` null for a direct call; history recording is unchanged by
+    /// `persist` (it still records only the experiment summary, never the
+    /// persisted run ids — the persisted runs are ordinary result-store
+    /// runs under `.icstudio/results`, readable like any other run). The
+    /// history `inputHash` descriptor is the shared store's legacy
+    /// corners descriptor byte-for-byte when `temperatureCelsius` is
+    /// absent; when present, the descriptor is extended with one trailing
+    /// field after `measure`,
+    /// `,"temperatureCelsius":<value>` with the value in the shared
+    /// [`experiment_history_number`] spelling, so exactly the
+    /// temperature-bearing inputs hash differently and legacy hashes are
+    /// untouched. A non-default `modelPackage` appends
+    /// `,"modelPackage":"<name>"` after the temperature field
+    /// when present (see [`with_optional_model_package`]);
+    /// absent/explicit `open_demo_level1` leaves the descriptor
+    /// byte-identical. A present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical. A recording failure is silent best-effort and never
+    /// fails the call (this gateway has no stderr-warning convention, so
+    /// — unlike the CLI — nothing is surfaced and the output shape is
+    /// unchanged).
+    pub(crate) fn experiment_corners_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_corners_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_corners_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let parameter = match required_string(arguments, "param") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let values = match string_array(arguments, "values") {
+            Ok(values) => values,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional corner temperature: degrees Celsius converted to
+        // kelvin, validated exactly like `simulate`'s `temperatureCelsius`
+        // (`-32602` naming the argument, before the active-project check).
+        // Absent keeps both the carried 27.0 C default and a `None` measure
+        // temperature, so the legacy output, run identity, and history
+        // descriptor are byte-identical.
+        let temperature = match optional_temperature_celsius_k(arguments) {
+            Ok(temperature) => temperature,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (temperature_celsius_argument, temperature_k) = match temperature {
+            Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
+            None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners requires a non-empty 'schematic' value",
+            );
+        }
+        if parameter.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners requires a non-empty 'param' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners requires a non-empty 'measure' value",
+            );
+        }
+        if values.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners 'values' requires at least one value",
+            );
+        }
+        if values.iter().any(|value| value.is_empty()) {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'values'; every value must be a non-empty string",
+            );
+        }
+        if values.len() > MAX_EXPERIMENT_CORNER_VALUES {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.corners 'values' accepts at most {MAX_EXPERIMENT_CORNER_VALUES} values; got {}",
+                    values.len()
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !stored.parameters().contains_key(&parameter) {
+            let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.corners 'param' '{parameter}' is not declared on schematic \
+                     '{schematic_name}'; declared parameters: {}",
+                    bounded_names(&declared)
+                ),
+            );
+        }
+        // One corner per value, in input order. A present
+        // `temperatureCelsius` is the corner's carried
+        // `temperature_celsius`; absent carries the documented 27.0 C
+        // default. A present supply pair is the corner's
+        // `supply_source`/`supply_volts`; absent carries `None`/0.0,
+        // the legacy corner with no supply override. The swept
+        // variable is the named schematic parameter, so there are no
+        // model overrides either.
+        let corners: Vec<icstudio_experiment::Corner> = values
+            .iter()
+            .map(|value| icstudio_experiment::Corner {
+                name: format!("{parameter}={value}"),
+                temperature_celsius: temperature_celsius_argument.unwrap_or(27.0),
+                supply_source: supply.as_ref().map(|(source, _)| source.clone()),
+                supply_volts: supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                model_overrides: BTreeMap::new(),
+            })
+            .collect();
+        let Some(models) = device_model_package(&model_package_name) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Persisted run id per corner, in corner order (`None` for a failed
+        // corner), collected beside the checked results `run_corners_checked`
+        // returns. The closure pushes exactly one entry per corner, including
+        // on early failures, so the two lists stay aligned position by
+        // position. Only read (and only printed) when `persist` is true.
+        let persisted_runs = std::cell::RefCell::new(Vec::with_capacity(corners.len()));
+        let results = icstudio_experiment::run_corners_checked(&corners, |corner| {
+            let outcome: Result<(f64, Option<String>), String> = (|| {
+                let prefix = format!("{parameter}=");
+                let value = corner
+                    .name
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
+                // The overridden copy, flattened over the project library with
+                // the named schematic replaced by its overridden copy (only the
+                // swept parameter changes), mirroring the CLI measure closure.
+                let overrides = BTreeMap::from([(parameter.clone(), value.to_string())]);
+                let top = stored
+                    .with_overridden_parameters(&overrides)
+                    .map_err(|error| error.to_string())?;
+                let mut library = base_library.clone();
+                library.insert(top.name().to_string(), top.clone());
+                let flattened = netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
+                let top_circuit = flattened
+                    .circuits()
+                    .get(flattened.top())
+                    .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                // The caller's supply name addresses a schematic
+                // instance; resolve it to the flattened bound element
+                // name the spice entry point matches on (see
+                // `resolve_bound_supply_source`). Unresolved names pass
+                // through verbatim so spice's named refusal surfaces.
+                let bound_supply_source: Option<String> =
+                    corner.supply_source.as_ref().map(|source| {
+                        resolve_bound_supply_source(top_circuit.instances().keys(), source)
+                    });
+                for instance in top_circuit.instances().values() {
+                    if instance.kind != DeviceKind::Mosfet {
+                        continue;
+                    }
+                    if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            devices.name()
+                        ));
+                    }
+                    if models.device(&instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, models.name
+                        ));
+                    }
+                }
+                // The same netlist entry point as `simulate` with parameters,
+                // at Moderate accuracy with the dense solver, threaded with
+                // this call's temperature: `Some(kelvin)` when
+                // `temperatureCelsius` was present, `None` (the legacy
+                // `run_netlist_simulation_with_solver` behaviour and run
+                // identity, byte-identical) when absent; and threaded with
+                // this corner's supply pair through the spice supply entry
+                // point (`None`/0.0 when absent -- exactly the legacy
+                // behaviour and run identity). A named-source refusal from
+                // spice (unknown, non-voltage-source, or waveform source)
+                // surfaces as-is in this corner's error slot, before any
+                // persist re-run, so a failing corner stores no run. This
+                // first run never persists: it reproduces the legacy measure
+                // exactly in the absent case, and only a successful measure
+                // is persisted below, so a failing corner stores no run.
+                let measured = (|| {
+                    let run_summary =
+                        run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            false,
+                            SolverKind::Dense,
+                            false,
+                            temperature_k,
+                            bound_supply_source.as_deref(),
+                            corner.supply_volts,
+                            &BTreeMap::new(),
+                            Some(&devices),
+                        )
+                        .map_err(|error| error.message().to_string())?;
+                    match run_summary
+                        .node_voltages()
+                        .iter()
+                        .find(|(node, _)| node == &measure)
+                    {
+                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                        Some((_, voltage)) => Err(format!(
+                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                             '{schematic_name}'"
+                        )),
+                        None => Err(format!(
+                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                            bounded_names(
+                                &run_summary
+                                    .node_voltages()
+                                    .iter()
+                                    .map(|(node, _)| node.clone())
+                                    .collect::<Vec<_>>()
+                            )
+                        )),
+                    }
+                })();
+                match measured {
+                    Ok(voltage) if persist => {
+                        // The same entry point with `persist=true` — the path
+                        // `simulate --persist` uses, including this corner's
+                        // supply pair. The run id is derived
+                        // inside `icstudio-spice` from the canonical text of
+                        // this overridden flattened netlist (see the method
+                        // docs), so distinct referenced overrides store
+                        // distinct runs. A persistence failure fails this
+                        // corner rather than reporting an unstored value.
+                        let persisted =
+                            run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                                active,
+                                &flattened,
+                                &schematic_name,
+                                &models,
+                                &Analysis::Op,
+                                AccuracyMode::Moderate,
+                                true,
+                                SolverKind::Dense,
+                                false,
+                                temperature_k,
+                                bound_supply_source.as_deref(),
+                                corner.supply_volts,
+                                &BTreeMap::new(),
+                                Some(&devices),
+                            )
+                            .map_err(|error| error.message().to_string())?;
+                        let run_id = persisted
+                            .persisted_run()
+                            .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                            .to_string();
+                        Ok((voltage, Some(run_id)))
+                    }
+                    Ok(voltage) => Ok((voltage, None)),
+                    Err(error) => Err(error),
+                }
+            })();
+            persisted_runs.borrow_mut().push(match &outcome {
+                Ok((_, run_id)) => run_id.clone(),
+                Err(_) => None,
+            });
+            outcome.map(|(voltage, _)| voltage)
+        });
+        let successful: Vec<f64> = results
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok().copied())
+            .collect();
+        let failed = results.iter().filter(|(_, result)| result.is_err()).count();
+        // Summary over the successful corners only; null when none succeed.
+        // The tool still succeeds (see the method docs): the per-corner
+        // errors in the JSON carry what failed.
+        let summary = if successful.is_empty() {
+            None
+        } else {
+            match icstudio_experiment::Summary::from_measurements(&successful) {
+                Ok(summary) => Some(summary),
+                Err(error) => return error_response(id, -32001, &error),
+            }
+        };
+        let persisted_runs = persisted_runs.borrow();
+        let body = experiment_corners_json(
+            &schematic_name,
+            &parameter,
+            &measure,
+            &results,
+            summary.as_ref(),
+            failed,
+            persist.then_some(persisted_runs.as_slice()),
+        );
+        // Record exactly one history line after the structured result
+        // (including the all-failed one), mirroring the CLI; recording
+        // is silent best-effort here (see `record_experiment_history`).
+        // Descriptor format extension: the shared legacy corners
+        // descriptor is byte-identical when `temperatureCelsius` is
+        // absent; when present, one trailing field is appended after
+        // `measure`, `,"temperatureCelsius":<value>` in the shared
+        // history number spelling, before the closing brace.
+        let corners_descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_corners_descriptor(
+                        &schematic_name,
+                        &parameter,
+                        &values,
+                        &measure,
+                    ),
+                    temperature_celsius_argument,
+                ),
+                &model_package_name,
+            ),
+            supply.as_ref(),
+        );
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "corners".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"failed\":{failed},\"summary\":{}}}",
+                    experiment_summary_json(summary.as_ref())
+                )),
+                input_hash: experiment_history_input_hash(&corners_descriptor),
+            },
+        );
+        tool_result(id, &body)
+    }
+
+    /// `experiment.montecarlo`: draw deterministic Monte Carlo samples for
+    /// one stored schematic and summarise the measured node voltage,
+    /// mirroring the CLI `experiment montecarlo` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners` and `simulate`): `schematic` and
+    /// `measure` are required non-empty strings, `seed` is a required
+    /// unsigned 64-bit integer, `samples` is a required integer between 1
+    /// and [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`], `variations` is a
+    /// required non-empty array of variation objects, `persist` is an
+    /// optional boolean (default `false`; a wrong-typed value is a
+    /// `-32602`), and `temperatureCelsius` is an optional number in
+    /// degrees Celsius converted to kelvin (+273.15) exactly as
+    /// `simulate`/`experiment.corners` convert it
+    /// ([`optional_temperature_celsius_k`]): a present value (including
+    /// `null`) must be finite and convert to a positive kelvin
+    /// temperature, otherwise `-32602` naming `temperatureCelsius`,
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
+    /// Each variation is exactly
+    /// `{parameter, uniform:{low,high}}`
+    /// or `{parameter, normal:{mean,stddev}}` — one distribution object
+    /// with finite numbers and no other fields — and a parameter may be
+    /// varied only once (see [`montecarlo_variations`]). With no active
+    /// project the tool reports `-32003`. An unknown schematic is a named
+    /// `-32001` (`unknown schematic '<name>'; available: ...`, the CLI
+    /// `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared varied parameter is a `-32602` naming the parameter, the
+    /// schematic, and the declared parameters, as the CLI does.
+    ///
+    /// Draws come from [`icstudio_experiment::MonteCarlo::samples`] (seed,
+    /// count, and variations in order). Per sample, the measure closure
+    /// mirrors the CLI exactly: overridden copy via
+    /// [`Schematic::with_overridden_parameters`] with each drawn `f64`
+    /// formatted by `Display` in ABSOLUTE base units (no suffix scaling,
+    /// so `uniform` 1000..3000 for a resistor draws ohms), flattened over
+    /// the project library with the named schematic replaced by its
+    /// overridden copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
+    /// [`AccuracyMode::Moderate`] with the dense solver and this call's
+    /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
+    /// `None` when absent -- `None` is exactly the legacy
+    /// `run_netlist_simulation_with_solver` behaviour and run identity,
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction with
+    /// per-sample errors naming the measure node and the available
+    /// nodes. A present temperature is electrically real only for models
+    /// that consume one (BSIM4-subset cards, Verilog-A); with the
+    /// default `open_demo_level1` model package, whose card has no
+    /// temperature coefficient, a present temperature changes the
+    /// history descriptor (below) and the persisted run identity, but
+    /// not Level-1 measured values, while the optional `modelPackage`
+    /// argument selects `open_demo_bsim4`, for which both the package
+    /// and the temperature are electrically real (absent/explicit
+    /// level1 is byte-identical legacy). A present supply pair overrides
+    /// the named voltage source's DC value in every measure and
+    /// persisted re-run; an unknown, non-voltage-source, or waveform
+    /// source surfaces the spice refusal as-is in each sample's error
+    /// slot before any persist re-run for that sample, so a failing
+    /// sample stores no run. The measure
+    /// is taken from a first non-persisted run; only when `persist` is
+    /// true and the measure succeeded is the identical operating point
+    /// re-run through the same entry point with `persist=true` (the
+    /// `simulate --persist` path, no separate store writer here), so a
+    /// failing sample stores no run and nothing is stored without the
+    /// flag. The stored schematic is never modified. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// with this sample's drawn overrides, plus the temperature when
+    /// `Some`, is hashed), so distinct draws
+    /// of a referenced parameter store distinct runs while repeated draws
+    /// or an unreferenced varied parameter share one id and one identical
+    /// result set, exactly as `simulate --param` and the CLI do. A
+    /// persistence failure on an otherwise measured sample fails that
+    /// sample (its `error` carries the persistence error and its
+    /// `persistedRuns` entry is `null`) rather than reporting an unstored
+    /// value. Samples are iterated manually over the draws rather than
+    /// through synthesized corners: a Monte Carlo sample carries no
+    /// temperature/supply corner state, and iterating the draws directly
+    /// keeps each draw beside its `Result` for the output. Every sample
+    /// is attempted, in order; a failing sample is reported in its own
+    /// slot and does not abort the run.
+    ///
+    /// On success (including total per-sample failure, the CLI's exit-0
+    /// choice) the structured result has the CLI-identical keys
+    /// `{schematic,measure,seed,algorithm,samples,summary,failed}`: each
+    /// sample is `{index,parameters,value,error}` with exactly one of
+    /// `value`/`error` null and `parameters` its drawn values as numbers,
+    /// `algorithm` is
+    /// [`icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION`], `summary`
+    /// is the [`icstudio_experiment::Summary`] over the successful values
+    /// only and `null` when none succeed, and `failed` counts the failed
+    /// samples. Only when `persist` is true the result gains
+    /// `persistedRuns:[runId|null,...]` after `failed`, one entry per
+    /// sample in draw order (`null` where the sample failed); absent or
+    /// false, the key is absent and the output is byte-identical to the
+    /// legacy shape. History recording is likewise unchanged by `persist`
+    /// (it still records only the experiment summary, never the persisted
+    /// run ids — the persisted runs are ordinary result-store runs under
+    /// `.icstudio/results`, readable like any other run). The history
+    /// `inputHash` descriptor is the shared store's legacy montecarlo
+    /// descriptor byte-for-byte when `temperatureCelsius` is absent;
+    /// when present, `,"temperatureCelsius":<value>` is appended last
+    /// (see [`with_optional_temperature_celsius`]). A non-default
+    /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
+    /// the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
+    pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_montecarlo_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_montecarlo_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let seed = match required_seed(arguments, "seed") {
+            Ok(seed) => seed,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let samples_count = match required_usize(arguments, "samples") {
+            Ok(samples) => samples,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let variations = match montecarlo_variations(arguments) {
+            Ok(variations) => variations,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional temperature: degrees Celsius converted to kelvin,
+        // validated exactly like `simulate`'s `temperatureCelsius`
+        // (`-32602` naming the argument, before the active-project check).
+        // Absent keeps a `None` measure temperature, so the legacy output,
+        // run identity, and history descriptor are byte-identical.
+        let temperature = match optional_temperature_celsius_k(arguments) {
+            Ok(temperature) => temperature,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (temperature_celsius_argument, temperature_k) = match temperature {
+            Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
+            None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.montecarlo requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.montecarlo requires a non-empty 'measure' value",
+            );
+        }
+        if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.montecarlo 'samples' must be between 1 and \
+                     {MAX_EXPERIMENT_MONTECARLO_SAMPLES}; got {samples_count}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for variation in &variations {
+            if !stored.parameters().contains_key(&variation.parameter) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.montecarlo variation '{}' is not declared on schematic \
+                         '{schematic_name}'; declared parameters: {}",
+                        variation.parameter,
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        // Canonical descriptor for the history `inputHash`, built
+        // before the variations move into the Monte Carlo run.
+        let descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_montecarlo_descriptor(
+                        &schematic_name,
+                        &measure,
+                        seed,
+                        samples_count,
+                        &experiment_history_variations(&variations),
+                    ),
+                    temperature_celsius_argument,
+                ),
+                &model_package_name,
+            ),
+            supply.as_ref(),
+        );
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed,
+            samples: samples_count,
+            variations,
+        };
+        let draws = experiment.samples();
+        let Some(models) = device_model_package(&model_package_name) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Measure one sample, mirroring the per-corner closure of
+        // `experiment_corners_tool` exactly (see the CLI
+        // `experiment_montecarlo_command`): the overridden copy, flattened
+        // over the project library with the named schematic replaced by
+        // its overridden copy, at an operating point (Moderate accuracy,
+        // dense solver), with the measure node's voltage read from the
+        // summary. Alongside the voltage it returns the persisted run id
+        // when `persist` stored this sample (`None` without the flag).
+        let measure_sample =
+            |overrides: &BTreeMap<String, String>| -> Result<(f64, Option<String>), String> {
+                let top = stored
+                    .with_overridden_parameters(overrides)
+                    .map_err(|error| error.to_string())?;
+                let mut library = base_library.clone();
+                library.insert(top.name().to_string(), top.clone());
+                let flattened = netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
+                let top_circuit = flattened
+                    .circuits()
+                    .get(flattened.top())
+                    .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                // The caller's supply name addresses a schematic
+                // instance; resolve it to the flattened bound element
+                // name the spice entry point matches on (see
+                // `resolve_bound_supply_source`). Unresolved names pass
+                // through verbatim so spice's named refusal surfaces.
+                let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                    resolve_bound_supply_source(top_circuit.instances().keys(), source)
+                });
+                for instance in top_circuit.instances().values() {
+                    if instance.kind != DeviceKind::Mosfet {
+                        continue;
+                    }
+                    if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            devices.name()
+                        ));
+                    }
+                    if models.device(&instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, models.name
+                        ));
+                    }
+                }
+                // First run never persists: it reproduces the legacy measure
+                // exactly in the absent-temperature/absent-supply case, and
+                // only a successful measure is persisted below, so a failing
+                // sample stores no run (see the method docs).
+                let measured = (|| {
+                    let run_summary =
+                        run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            false,
+                            SolverKind::Dense,
+                            false,
+                            temperature_k,
+                            bound_supply_source.as_deref(),
+                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                            &BTreeMap::new(),
+                            Some(&devices),
+                        )
+                        .map_err(|error| error.message().to_string())?;
+                    match run_summary
+                        .node_voltages()
+                        .iter()
+                        .find(|(node, _)| node == &measure)
+                    {
+                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                        Some((_, voltage)) => Err(format!(
+                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                         '{schematic_name}'"
+                        )),
+                        None => Err(format!(
+                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                            bounded_names(
+                                &run_summary
+                                    .node_voltages()
+                                    .iter()
+                                    .map(|(node, _)| node.clone())
+                                    .collect::<Vec<_>>()
+                            )
+                        )),
+                    }
+                })();
+                match measured {
+                    Ok(voltage) if persist => {
+                        // The same entry point with `persist=true` — the path
+                        // `simulate --persist` uses, including this call's
+                        // supply pair. A persistence failure
+                        // fails this sample rather than reporting an unstored
+                        // value.
+                        let persisted =
+                            run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                                active,
+                                &flattened,
+                                &schematic_name,
+                                &models,
+                                &Analysis::Op,
+                                AccuracyMode::Moderate,
+                                true,
+                                SolverKind::Dense,
+                                false,
+                                temperature_k,
+                                bound_supply_source.as_deref(),
+                                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                                &BTreeMap::new(),
+                                Some(&devices),
+                            )
+                            .map_err(|error| error.message().to_string())?;
+                        let run_id = persisted
+                            .persisted_run()
+                            .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                            .to_string();
+                        Ok((voltage, Some(run_id)))
+                    }
+                    Ok(voltage) => Ok((voltage, None)),
+                    Err(error) => Err(error),
+                }
+            };
+        // Manual checked iteration (see the method docs): every sample is
+        // attempted in draw order; a per-sample failure is kept in its
+        // slot and does not abort the run.
+        let mut results: Vec<MonteCarloSampleOutcome> = Vec::with_capacity(draws.len());
+        for draw in &draws {
+            // Drawn values are absolute base units: the `{}` Display text
+            // is the override string (no suffix scaling).
+            let overrides: BTreeMap<String, String> = draw
+                .iter()
+                .map(|(name, value)| (name.clone(), format!("{value}")))
+                .collect();
+            let (result, persisted_run) = match measure_sample(&overrides) {
+                Ok((value, run_id)) => (Ok(value), run_id),
+                Err(error) => (Err(error), None),
+            };
+            results.push(MonteCarloSampleOutcome {
+                parameters: draw.clone(),
+                result,
+                persisted_run,
+            });
+        }
+        let successful: Vec<f64> = results
+            .iter()
+            .filter_map(|sample| sample.result.as_ref().ok().copied())
+            .collect();
+        let failed = results
+            .iter()
+            .filter(|sample| sample.result.is_err())
+            .count();
+        // Summary over the successful samples only; null when none succeed.
+        // The tool still succeeds (see the method docs): the per-sample
+        // errors in the JSON carry what failed.
+        let summary = if successful.is_empty() {
+            None
+        } else {
+            match icstudio_experiment::Summary::from_measurements(&successful) {
+                Ok(summary) => Some(summary),
+                Err(error) => return error_response(id, -32001, &error),
+            }
+        };
+        let persisted_runs: Vec<Option<String>> = results
+            .iter()
+            .map(|sample| sample.persisted_run.clone())
+            .collect();
+        let body = experiment_montecarlo_json(
+            &schematic_name,
+            &measure,
+            seed,
+            &results,
+            summary.as_ref(),
+            failed,
+            persist.then_some(persisted_runs.as_slice()),
+        );
+        // Record exactly one history line after the structured result
+        // (including the all-failed one), mirroring the CLI; silent
+        // best-effort on failure (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "montecarlo".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"failed\":{failed},\"summary\":{}}}",
+                    experiment_summary_json(summary.as_ref())
+                )),
+                input_hash: experiment_history_input_hash(&descriptor),
+            },
+        );
+        tool_result(id, &body)
+    }
+
+    /// `experiment.yield`: estimate the yield of one stored schematic
+    /// over deterministic Monte Carlo samples against an inclusive
+    /// measured-voltage spec, mirroring the CLI `experiment yield`
+    /// command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners`/`experiment.montecarlo` and
+    /// `simulate`): `schematic` and `measure` are required non-empty
+    /// strings, `seed` is a required unsigned 64-bit integer (parsed from
+    /// the raw JSON number, as in `experiment.montecarlo`), `samples` is
+    /// a required integer between 1 and
+    /// [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`], `variations` is a required
+    /// non-empty array of variation objects (exactly
+    /// `{parameter, uniform:{low,high}}` or
+    /// `{parameter, normal:{mean,stddev}}`, parsed by the same
+    /// [`montecarlo_variations_for`] as `experiment.montecarlo`), `spec`
+    /// is a required `{low, high}` object of finite numbers with
+    /// `low <= high` (see [`experiment_yield_spec`]), `persist` is an
+    /// optional boolean (default `false`; a wrong-typed value is a
+    /// `-32602`), and `temperatureCelsius` is an optional number in
+    /// degrees Celsius converted to kelvin (+273.15) exactly as
+    /// `simulate`/`experiment.corners` convert it
+    /// ([`optional_temperature_celsius_k`]): a present value (including
+    /// `null`) must be finite and convert to a positive kelvin
+    /// temperature, otherwise `-32602` naming `temperatureCelsius`,
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
+    /// `low == high` is allowed and
+    /// means an exact-value pass.
+    /// With no active project the
+    /// tool reports `-32003`. An unknown schematic is a named `-32001`
+    /// (`unknown schematic '<name>'; available: ...`, the CLI
+    /// `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared varied parameter is a `-32602` naming the parameter,
+    /// the schematic, and the declared parameters, as the CLI does.
+    ///
+    /// # Spec and adaptation of the library yield estimate
+    ///
+    /// Draws come from [`icstudio_experiment::MonteCarlo::samples`]
+    /// (seed, count, and variations in order). Per draw, the measure
+    /// closure mirrors the CLI/`experiment.montecarlo` exactly: the
+    /// overridden copy via [`Schematic::with_overridden_parameters`] with
+    /// each drawn `f64` formatted by `Display` in ABSOLUTE base units (no
+    /// suffix scaling, so `uniform` 1000..3000 for a resistor draws ohms),
+    /// flattened over the project library with the named schematic
+    /// replaced by its overridden copy, MOSFET model checks against the
+    /// default device package and the selected model package,
+    /// operating point via
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
+    /// [`AccuracyMode::Moderate`] with the dense solver and this call's
+    /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
+    /// `None` when absent -- `None` is exactly the legacy
+    /// `run_netlist_simulation_with_solver` behaviour and run identity,
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction with
+    /// per-draw errors naming the measure node and the available nodes.
+    /// A present supply pair overrides the named voltage source's DC
+    /// value in every measure and persisted re-run; an unknown,
+    /// non-voltage-source, or waveform source surfaces the spice
+    /// refusal as-is as that draw's failed measure (counted in
+    /// `failedMeasures`, not passing, `persistedRuns` entry `null`)
+    /// before any persist re-run for that draw, so it stores no run.
+    /// A present temperature is electrically real only for models that
+    /// consume one (BSIM4-subset cards, Verilog-A); with the default
+    /// `open_demo_level1` model package, whose card has no temperature
+    /// coefficient, a present temperature changes the history
+    /// descriptor (below) and the persisted run identity, but not
+    /// Level-1 measured values, while the optional `modelPackage`
+    /// argument selects `open_demo_bsim4`, for which both the package
+    /// and the temperature are electrically real (absent/explicit
+    /// level1 is byte-identical legacy). The
+    /// measure is taken from a first non-persisted run; only when
+    /// `persist` is true and the measure succeeded is the identical
+    /// operating point re-run through the same entry point with
+    /// `persist=true` (the `simulate --persist` path, no separate store
+    /// writer here), capturing its persisted run id, so a failing
+    /// measure stores no run and nothing is stored without the flag.
+    /// The stored schematic is never modified. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// with this draw's overrides, plus the temperature when `Some`, is
+    /// hashed), so distinct draws of a
+    /// referenced parameter store distinct runs while repeated draws
+    /// share one id and one identical result set, exactly as
+    /// `simulate --param` and the CLI do. A persistence failure on an
+    /// otherwise measured sample fails that measure (it counts in
+    /// `failedMeasures`, is not passing, and its `persistedRuns` entry
+    /// is `null`) rather than reporting an unstored value — the
+    /// `experiment.montecarlo` choice.
+    ///
+    /// In the library, [`icstudio_experiment::yield_estimate`] applies its
+    /// spec predicate to the parameter DRAWS of a Monte Carlo run. This
+    /// tool adapts that draw-predicate to a measured-output predicate:
+    /// the spec bounds are on the simulated `measure` voltage, which is
+    /// an outcome of a draw rather than a draw itself, so counting is
+    /// computed over the measured outcomes (mirroring the CLI
+    /// `experiment yield` and the manual per-sample iteration of
+    /// `experiment.montecarlo`), not by calling `yield_estimate` with a
+    /// predicate over the draws. The Wilson 95% interval and the yield
+    /// fraction are nevertheless computed exactly as the library's
+    /// [`icstudio_experiment::YieldResult`] computes them over
+    /// `(passing, samples)`: [`experiment_yield_outcome`] mirrors the
+    /// library formula (including the `samples == 0` degenerate `NaN`
+    /// fraction with a `(0, 1)` interval, which the `1..=256` `samples`
+    /// range makes unreachable here, and the exact pinning of the lower
+    /// bound to `0.0` when nothing passes and the upper bound to `1.0`
+    /// when everything passes). The tests cross-check this mirror against
+    /// `yield_estimate` itself on a synthetic analytic predicate.
+    ///
+    /// A failed measure (an unknown or non-finite `measure` node, or any
+    /// other per-draw operating-point failure) counts as NOT passing and
+    /// is counted in `failedMeasures`; the denominator is always the
+    /// total number of draws (`samples`), never the number of successful
+    /// measures. Passing is inclusive: a measured value in
+    /// `[low, high]` passes.
+    ///
+    /// On success (including no sample passing or every measure failing,
+    /// the CLI's exit-0 structured-partial choice) the structured result
+    /// has the CLI-identical keys
+    /// `{schematic,measure,spec,seed,samples,passing,failedMeasures,yield,confidenceInterval95}`:
+    /// `spec` echoes `{low, high}`, `yield` is `passing / samples`, and
+    /// `confidenceInterval95` is the Wilson interval above. Only when
+    /// `persist` is true the result gains `persistedRuns:[runId|null,...]`
+    /// after `confidenceInterval95` — the last legacy key, mirroring
+    /// `experiment.corners`/`experiment.montecarlo`, where
+    /// `persistedRuns` follows `failed`, the last legacy key there — one
+    /// entry per sample in draw order (`null` where the measure failed);
+    /// absent or false, the key is absent and the output is
+    /// byte-identical to the legacy shape. History recording is
+    /// unchanged by `persist` (it still records only the experiment
+    /// summary, never the persisted run ids — the persisted runs are
+    /// ordinary result-store runs under `.icstudio/results`, readable
+    /// like any other run). The history `inputHash` descriptor is the
+    /// shared store's legacy yield descriptor byte-for-byte when
+    /// `temperatureCelsius` is absent; when present,
+    /// `,"temperatureCelsius":<value>` is appended last (after `spec`;
+    /// see [`with_optional_temperature_celsius`]). A non-default
+    /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
+    /// the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
+    /// Numbers are rendered
+    /// exactly as `experiment.corners` renders them
+    /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
+    /// `Display` text; a non-finite value becomes `null`).
+    pub(crate) fn experiment_yield_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_yield_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_yield_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let seed = match required_seed(arguments, "seed") {
+            Ok(seed) => seed,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let samples_count = match required_usize(arguments, "samples") {
+            Ok(samples) => samples,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let variations = match montecarlo_variations_for(arguments, "experiment.yield") {
+            Ok(variations) => variations,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (spec_low, spec_high) = match experiment_yield_spec(arguments) {
+            Ok(spec) => spec,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional temperature: degrees Celsius converted to kelvin,
+        // validated exactly like `simulate`'s `temperatureCelsius`
+        // (`-32602` naming the argument, before the active-project check).
+        // Absent keeps a `None` measure temperature, so the legacy output,
+        // run identity, and history descriptor are byte-identical.
+        let temperature = match optional_temperature_celsius_k(arguments) {
+            Ok(temperature) => temperature,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (temperature_celsius_argument, temperature_k) = match temperature {
+            Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
+            None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.yield requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.yield requires a non-empty 'measure' value",
+            );
+        }
+        if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.yield 'samples' must be between 1 and \
+                     {MAX_EXPERIMENT_MONTECARLO_SAMPLES}; got {samples_count}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for variation in &variations {
+            if !stored.parameters().contains_key(&variation.parameter) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.yield variation '{}' is not declared on schematic \
+                         '{schematic_name}'; declared parameters: {}",
+                        variation.parameter,
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        // Canonical descriptor for the history `inputHash`, built
+        // before the variations move into the Monte Carlo run.
+        let descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_yield_descriptor(
+                        &schematic_name,
+                        &measure,
+                        seed,
+                        samples_count,
+                        &experiment_history_variations(&variations),
+                        spec_low,
+                        spec_high,
+                    ),
+                    temperature_celsius_argument,
+                ),
+                &model_package_name,
+            ),
+            supply.as_ref(),
+        );
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed,
+            samples: samples_count,
+            variations,
+        };
+        let draws = experiment.samples();
+        let Some(models) = device_model_package(&model_package_name) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Measure one sample, mirroring the per-sample closure of
+        // `experiment_montecarlo_tool` exactly (see the CLI
+        // `experiment_yield_command`): the overridden copy, flattened
+        // over the project library with the named schematic replaced by
+        // its overridden copy, at an operating point (Moderate accuracy,
+        // dense solver), with the measure node's voltage read from the
+        // summary. Alongside the voltage it returns the persisted run id
+        // when `persist` stored this sample (`None` without the flag).
+        let measure_sample =
+            |overrides: &BTreeMap<String, String>| -> Result<(f64, Option<String>), String> {
+                let top = stored
+                    .with_overridden_parameters(overrides)
+                    .map_err(|error| error.to_string())?;
+                let mut library = base_library.clone();
+                library.insert(top.name().to_string(), top.clone());
+                let flattened = netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
+                let top_circuit = flattened
+                    .circuits()
+                    .get(flattened.top())
+                    .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                // The caller's supply name addresses a schematic
+                // instance; resolve it to the flattened bound element
+                // name the spice entry point matches on (see
+                // `resolve_bound_supply_source`). Unresolved names pass
+                // through verbatim so spice's named refusal surfaces.
+                let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                    resolve_bound_supply_source(top_circuit.instances().keys(), source)
+                });
+                for instance in top_circuit.instances().values() {
+                    if instance.kind != DeviceKind::Mosfet {
+                        continue;
+                    }
+                    if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            devices.name()
+                        ));
+                    }
+                    if models.device(&instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, models.name
+                        ));
+                    }
+                }
+                // First run never persists: it reproduces the legacy measure
+                // exactly in the absent-temperature/absent-supply case, and
+                // only a successful measure is persisted below, so a failing
+                // measure stores no run (see the method docs).
+                let measured = (|| {
+                    let run_summary =
+                        run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            false,
+                            SolverKind::Dense,
+                            false,
+                            temperature_k,
+                            bound_supply_source.as_deref(),
+                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                            &BTreeMap::new(),
+                            Some(&devices),
+                        )
+                        .map_err(|error| error.message().to_string())?;
+                    match run_summary
+                        .node_voltages()
+                        .iter()
+                        .find(|(node, _)| node == &measure)
+                    {
+                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                        Some((_, voltage)) => Err(format!(
+                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                        )),
+                        None => Err(format!(
+                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                            bounded_names(
+                                &run_summary
+                                    .node_voltages()
+                                    .iter()
+                                    .map(|(node, _)| node.clone())
+                                    .collect::<Vec<_>>()
+                            )
+                        )),
+                    }
+                })();
+                match measured {
+                    Ok(voltage) if persist => {
+                        // The same entry point with `persist=true` — the path
+                        // `simulate --persist` uses, including this call's
+                        // supply pair. A persistence failure
+                        // fails this measure rather than reporting an unstored
+                        // value.
+                        let persisted =
+                            run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                                active,
+                                &flattened,
+                                &schematic_name,
+                                &models,
+                                &Analysis::Op,
+                                AccuracyMode::Moderate,
+                                true,
+                                SolverKind::Dense,
+                                false,
+                                temperature_k,
+                                bound_supply_source.as_deref(),
+                                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                                &BTreeMap::new(),
+                                Some(&devices),
+                            )
+                            .map_err(|error| error.message().to_string())?;
+                        let run_id = persisted
+                            .persisted_run()
+                            .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                            .to_string();
+                        Ok((voltage, Some(run_id)))
+                    }
+                    Ok(voltage) => Ok((voltage, None)),
+                    Err(error) => Err(error),
+                }
+            };
+        // Count over measured outcomes (see the method docs): a finite
+        // measured voltage inside the inclusive spec passes; a finite
+        // voltage outside it does not; every failed measure counts as
+        // not passing and is tallied in `failedMeasures`, with the total
+        // number of draws as the denominator. The persisted run id per
+        // sample (one entry per draw, in draw order) is collected beside
+        // the counts and only printed when `persist` is true.
+        let mut passing = 0usize;
+        let mut failed_measures = 0usize;
+        let mut persisted_runs: Vec<Option<String>> = Vec::with_capacity(draws.len());
+        for draw in &draws {
+            // Drawn values are absolute base units: the `{}` Display text
+            // is the override string (no suffix scaling).
+            let overrides: BTreeMap<String, String> = draw
+                .iter()
+                .map(|(name, value)| (name.clone(), format!("{value}")))
+                .collect();
+            match measure_sample(&overrides) {
+                Ok((value, run_id)) => {
+                    persisted_runs.push(run_id);
+                    if value.is_finite() && (spec_low..=spec_high).contains(&value) {
+                        passing += 1;
+                    } else if !value.is_finite() {
+                        failed_measures += 1;
+                    }
+                }
+                Err(_) => {
+                    persisted_runs.push(None);
+                    failed_measures += 1;
+                }
+            }
+        }
+        let outcome = experiment_yield_outcome(passing, draws.len());
+        let body = experiment_yield_json(
+            &schematic_name,
+            &measure,
+            (spec_low, spec_high),
+            seed,
+            &outcome,
+            failed_measures,
+            persist.then_some(persisted_runs.as_slice()),
+        );
+        // Record exactly one history line after the structured result
+        // (including zero passing), mirroring the CLI; silent
+        // best-effort on failure (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "yield".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"passing\":{},\"samples\":{},\"yield\":{},\"failedMeasures\":{failed_measures}}}",
+                    outcome.passing,
+                    outcome.samples,
+                    experiment_corner_number(outcome.yield_fraction)
+                )),
+                input_hash: experiment_history_input_hash(&descriptor),
+            },
+        );
+        tool_result(id, &body)
+    }
+
+    /// `experiment.optimize`: minimize the squared error between the
+    /// operating-point voltage of a measure node and a target over
+    /// bounded schematic parameters, mirroring the CLI
+    /// `experiment optimize` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners`/`experiment.montecarlo` and
+    /// `simulate`): `schematic` and `measure` are required non-empty
+    /// strings, `target` is a required finite number, `parameters` is a
+    /// required non-empty array of `{name, low, high, start?}` objects
+    /// (see [`experiment_optimize_parameters`]), `maxIterations` is an
+    /// optional positive integer, `tolerance` is an optional positive
+    /// finite number, `persist` is an optional boolean (default
+    /// `false`; a wrong-typed value is a `-32602`), and
+    /// `temperatureCelsius` is an optional number in degrees Celsius
+    /// converted to kelvin (+273.15) exactly as
+    /// `simulate`/`experiment.corners` convert it
+    /// ([`optional_temperature_celsius_k`]): a present value (including
+    /// `null`) must be finite and convert to a positive kelvin
+    /// temperature, otherwise `-32602` naming `temperatureCelsius`,
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
+    /// With no active project
+    /// the tool reports `-32003`.
+    /// An unknown schematic is a named `-32001`
+    /// (`unknown schematic '<name>'; available: ...`, the CLI
+    /// `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared optimized parameter is a `-32602` naming the parameter,
+    /// the schematic, and the declared parameters, as the CLI does.
+    ///
+    /// # Normalized coordinates
+    ///
+    /// The library minimizer ([`icstudio_experiment::minimize`]) takes raw
+    /// `-gradient` descent steps (the Armijo backtracking line search
+    /// starts at step 1.0 and only halves), so its steps are in whatever
+    /// units the parameters carry. In absolute schematic units that
+    /// progress is negligible: for a 1k/1k divider targeting 1/3 at the
+    /// 1000-ohm start, the objective gradient with respect to ohms is
+    /// only about -8.3e-5, so steps are ~1e-4 ohms and even the default
+    /// 1000 iterations move the value by well under an ohm. This tool
+    /// therefore runs the minimizer over normalized unit-box coordinates
+    /// `u = (actual - low) / (high - low)` with bounds `(0.0, 1.0)`,
+    /// converting each candidate back with
+    /// `actual = low + u * (high - low)` for the simulation override, and
+    /// denormalizing the best values for the output.
+    /// [`icstudio_experiment::Parameters::new`] builds the normalized
+    /// vector from the validated actual bounds. `tolerance` consequently
+    /// applies in normalized coordinates (gradient and step sizes over
+    /// the unit box), while the objective, iterations, converged flag,
+    /// and history keep their usual meanings. The finite-difference
+    /// `step_scale` stays at the library default; there is deliberately
+    /// no argument for it in this slice.
+    ///
+    /// The objective closure mirrors the CLI exactly: an in-memory copy
+    /// via [`Schematic::with_overridden_parameters`] with every
+    /// optimized parameter overridden by its current denormalized value
+    /// (formatted with `Display` in ABSOLUTE base units, no suffix
+    /// scaling, so 500 to 3000 for a resistor is ohms), flattened over
+    /// the project library with the named schematic replaced by its
+    /// overridden copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
+    /// [`AccuracyMode::Moderate`] with the dense solver and this call's
+    /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
+    /// `None` when absent -- `None` is exactly the legacy
+    /// `run_netlist_simulation_with_solver` behaviour and run identity,
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction. A present supply pair overrides the
+    /// named voltage source's DC value in every objective evaluation
+    /// and the persisted re-run; an unknown, non-voltage-source, or
+    /// waveform source is an objective `Err` surfaced as-is, so
+    /// `minimize` stops keeping the accepted state (a `null` objective
+    /// when it errors before any value was accepted) and, with no
+    /// finite objective, the persisted re-run stores nothing. A
+    /// present temperature is electrically real only for models that
+    /// consume one (BSIM4-subset cards, Verilog-A); with the default
+    /// `open_demo_level1` model package, whose card has no temperature
+    /// coefficient, a present temperature changes the history
+    /// descriptor (below) and the persisted run identity, but not
+    /// Level-1 measured values, while the optional `modelPackage`
+    /// argument selects `open_demo_bsim4`, for which both the package
+    /// and the temperature are electrically real (absent/explicit
+    /// level1 is byte-identical legacy). The objective
+    /// is `(voltage - target)^2`. A missing or non-finite measure node is
+    /// an `Err` naming the node and the available nodes, so `minimize`
+    /// stops the run keeping the accepted state, exactly as the library
+    /// documents.
+    ///
+    /// # Persistence (`persist`)
+    ///
+    /// Objective evaluations never persist, exactly as in
+    /// `experiment.corners`/`experiment.montecarlo` (the CLI measure-first
+    /// pattern): the measure is taken from non-persisted runs only. Only
+    /// when `persist` is true and minimization completed with a finite
+    /// objective is the identical operating point re-run exactly once
+    /// with the best (denormalized) parameters through the same entry
+    /// point with `persist=true` (the `simulate --persist` path, no
+    /// separate store writer here), capturing its persisted run id. The
+    /// stored schematic is never modified. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// with the best overrides, plus the temperature when `Some`, is
+    /// hashed), so the persisted run is an
+    /// ordinary result-store run under `.icstudio/results`, readable
+    /// like any other run. A null objective (total objective failure)
+    /// stores nothing. A persistence failure on the re-run after a finite
+    /// objective does NOT fail the whole call: the minimization already
+    /// succeeded and its objective/best parameters remain valid, so
+    /// discarding them for a storage failure would lose a good result;
+    /// instead the call succeeds with `persistedRun` null and a
+    /// `persistError` naming the store error (see below).
+    ///
+    /// On success (including total objective failure, the CLI's exit-0
+    /// structured-partial choice) the structured result has the
+    /// CLI-identical keys
+    /// `{schematic,measure,target,parameters,objective,iterations,converged,history,historyLength}`:
+    /// `parameters` are the best accepted values denormalized back to
+    /// absolute base units, `objective` is their squared error or `null`
+    /// when the objective errored before any value was accepted (with
+    /// `converged` false), `history` shows at most the first
+    /// [`MAX_EXPERIMENT_OPTIMIZE_HISTORY`] accepted objective values
+    /// (the initial value, then one per accepted step), and
+    /// `historyLength` is the exact history length. Only when `persist`
+    /// is true the result gains `persistedRun` (the stored run id, or
+    /// `null`) immediately after `historyLength` — mirroring
+    /// `experiment.corners`, where `persistedRuns` follows `failed`, the
+    /// last legacy key; JSON consumers do not depend on key order, but
+    /// this gateway's tests pin this placement. `persistError` (a string
+    /// naming the persistence error) appears after `persistedRun`, and
+    /// only in the one case where the objective was finite but the
+    /// persisted re-run failed; a null objective reports
+    /// `persistedRun` null with no `persistError` and nothing stored.
+    /// Absent or false, both keys are absent and the output is
+    /// byte-identical to the legacy shape. History recording is
+    /// unchanged by `persist` (it still records only the experiment
+    /// summary, never the persisted run id — mirroring the documented
+    /// `experiment.corners` choice). The history `inputHash` descriptor
+    /// is the shared store's legacy optimize descriptor byte-for-byte
+    /// when `temperatureCelsius` is absent; when present,
+    /// `,"temperatureCelsius":<value>` is appended last (see
+    /// [`with_optional_temperature_celsius`]). A non-default
+    /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
+    /// the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
+    pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_optimize_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_optimize_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let target = match required_number(arguments, "target") {
+            Ok(target) => target,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let parameters = match experiment_optimize_parameters(arguments) {
+            Ok(parameters) => parameters,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let defaults = icstudio_experiment::OptimizeOptions::default();
+        let max_iterations =
+            match optional_usize(arguments, "maxIterations", defaults.max_iterations) {
+                Ok(value) => value,
+                Err(message) => return error_response(id, -32602, &message),
+            };
+        let tolerance = match optional_number(arguments, "tolerance", defaults.tolerance) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional temperature: degrees Celsius converted to kelvin,
+        // validated exactly like `simulate`'s `temperatureCelsius`
+        // (`-32602` naming the argument, before the active-project check).
+        // Absent keeps a `None` measure temperature, so the legacy output,
+        // run identity, and history descriptor are byte-identical.
+        let temperature = match optional_temperature_celsius_k(arguments) {
+            Ok(temperature) => temperature,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (temperature_celsius_argument, temperature_k) = match temperature {
+            Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
+            None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.optimize requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.optimize requires a non-empty 'measure' value",
+            );
+        }
+        if !target.is_finite() {
+            return error_response(
+                id,
+                -32602,
+                &format!("experiment.optimize 'target' must be a finite number; got {target}"),
+            );
+        }
+        if max_iterations == 0 {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.optimize 'maxIterations' must be a positive integer; \
+                     got {max_iterations}"
+                ),
+            );
+        }
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.optimize 'tolerance' must be a positive finite number; \
+                     got {tolerance}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let ExperimentOptimizeParameters {
+            normalized: initial,
+            actual_bounds,
+            descriptor_specs,
+        } = parameters;
+        // Canonical descriptor for the history `inputHash`: the
+        // parameter specs (sorted by the shared builder) plus the
+        // target and tuning values actually run.
+        let descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_optimize_descriptor(
+                        &schematic_name,
+                        &measure,
+                        target,
+                        &descriptor_specs,
+                        max_iterations,
+                        tolerance,
+                    ),
+                    temperature_celsius_argument,
+                ),
+                &model_package_name,
+            ),
+            supply.as_ref(),
+        );
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for name in actual_bounds.keys() {
+            if !stored.parameters().contains_key(name) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.optimize parameter '{name}' is not declared on schematic \
+                         '{schematic_name}'; declared parameters: {}",
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        let Some(models) = device_model_package(&model_package_name) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // The measure: override every optimized parameter on an
+        // in-memory copy, flatten over the project library with the
+        // named schematic replaced by its overridden copy, run one
+        // operating point (Moderate accuracy, dense solver), read the
+        // measure node's voltage, and square its error against the
+        // target. It returns the objective beside the persisted run id
+        // when this call persisted (`None` without persistence, exactly
+        // the flag the caller passes). Minimization only ever calls it
+        // with `persist_run=false` (evaluations never persist, see the
+        // method docs); the single persisted re-run of the best
+        // parameters after minimization calls it with `true`. A missing
+        // or non-finite node is an `Err`, so `minimize` stops the run
+        // keeping the accepted state, exactly as the library documents.
+        let measure_candidate = |candidate: &icstudio_experiment::Parameters,
+                                 persist_run: bool|
+         -> Result<(f64, Option<String>), String> {
+            // Both the objective evaluations (`persist_run=false`) and
+            // the single persisted re-run (`persist_run=true`) thread
+            // this call's supply pair below.
+            // The minimizer works in normalized unit-box coordinates
+            // (see the method docs): denormalize each coordinate
+            // back to the parameter's absolute base units, whose `{}`
+            // Display text is the override string (no suffix scaling).
+            let overrides: BTreeMap<String, String> = candidate
+                .values
+                .iter()
+                .map(|(name, u)| {
+                    let (low, high) = actual_bounds[name];
+                    let actual = low + u * (high - low);
+                    (name.clone(), format!("{actual}"))
+                })
+                .collect();
+            let top = stored
+                .with_overridden_parameters(&overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist_with_package(&top, &library, Some(&devices))
+                .map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            // The caller's supply name addresses a schematic
+            // instance; resolve it to the flattened bound element
+            // name the spice entry point matches on (see
+            // `resolve_bound_supply_source`). Unresolved names pass
+            // through verbatim so spice's named refusal surfaces.
+            let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                resolve_bound_supply_source(top_circuit.instances().keys(), source)
+            });
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                persist_run,
+                SolverKind::Dense,
+                false,
+                temperature_k,
+                bound_supply_source.as_deref(),
+                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                &BTreeMap::new(),
+                Some(&devices),
+            )
+            .map_err(|error| error.message().to_string())?;
+            let voltage = match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => *voltage,
+                Some((_, voltage)) => {
+                    return Err(format!(
+                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                             '{schematic_name}'"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                             available: {}",
+                        bounded_names(
+                            &run_summary
+                                .node_voltages()
+                                .iter()
+                                .map(|(node, _)| node.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    ));
+                }
+            };
+            let error = voltage - target;
+            // Only the post-minimization re-run passes `persist_run=true`;
+            // minimization evaluations return no run id here. A persisted
+            // run that produced no id is a persistence failure, exactly as
+            // in `experiment_corners_tool`.
+            let persisted_run_id = if persist_run {
+                Some(
+                    run_summary
+                        .persisted_run()
+                        .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            Ok((error * error, persisted_run_id))
+        };
+        // The objective seen by the minimizer: the identical measure with
+        // persistence always off, so no evaluation ever stores a run.
+        let objective = |candidate: &icstudio_experiment::Parameters| {
+            measure_candidate(candidate, false).map(|(value, _)| value)
+        };
+        // `initial` is the normalized unit-box vector built by the
+        // parser; the library minimizes over it unchanged.
+        let result = icstudio_experiment::minimize(
+            objective,
+            initial,
+            icstudio_experiment::OptimizeOptions {
+                max_iterations,
+                tolerance,
+                // `step_scale` stays at the library default; see the
+                // method docs above.
+                step_scale: defaults.step_scale,
+            },
+        );
+        // A failed run reports a `NaN` objective and still succeeds as a
+        // structured result (see the method docs): the JSON carries the
+        // outcome.
+        //
+        // With `persist=true`, re-run the identical operating point once
+        // with the best (already normalized, so denormalizing inside the
+        // measure reproduces the best absolute parameters) vector and
+        // persistence on — the corners/montecarlo measure-first pattern:
+        // evaluations above never persisted, and only this successful
+        // finite-objective re-run stores a run. A null objective stores
+        // nothing and reports `persistedRun` null with no `persistError`.
+        // A re-run failure after a finite objective still succeeds (see
+        // the method docs for why): `persistedRun` null plus a
+        // `persistError` naming the store error, with the objective and
+        // best parameters still reported.
+        let persisted = if persist {
+            if result.objective.is_finite() {
+                match measure_candidate(&result.parameters, true) {
+                    Ok((_, Some(run_id))) => Some(ExperimentOptimizePersisted {
+                        run_id: Some(run_id),
+                        persist_error: None,
+                    }),
+                    Ok((_, None)) => Some(ExperimentOptimizePersisted {
+                        run_id: None,
+                        persist_error: Some("simulation produced no persisted run".to_string()),
+                    }),
+                    Err(error) => Some(ExperimentOptimizePersisted {
+                        run_id: None,
+                        persist_error: Some(error),
+                    }),
+                }
+            } else {
+                Some(ExperimentOptimizePersisted {
+                    run_id: None,
+                    persist_error: None,
+                })
+            }
+        } else {
+            None
+        };
+        let body = experiment_optimize_json(
+            &schematic_name,
+            &measure,
+            target,
+            &result,
+            &actual_bounds,
+            persisted.as_ref(),
+        );
+        // Record exactly one history line after the structured result
+        // (including the null-objective one), mirroring the CLI; silent
+        // best-effort on failure (see `record_experiment_history`). The
+        // payload is unchanged by `persist` (never the persisted run id,
+        // mirroring `experiment_corners_tool`).
+        let objective_json = if result.objective.is_finite() {
+            experiment_corner_number(result.objective)
+        } else {
+            "null".to_string()
+        };
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "optimize".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
+                    result.iterations, result.converged
+                )),
+                input_hash: experiment_history_input_hash(&descriptor),
+            },
+        );
+        tool_result(id, &body)
+    }
+
+    /// `experiment.sensitivity`: relative sensitivities of the
+    /// operating-point voltage of a measure node with respect to declared
+    /// schematic parameters, at their declared nominal values, mirroring
+    /// the CLI `experiment sensitivity` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners`): `schematic` and `measure` are
+    /// required non-empty strings, `parameters` is a required array of 1 to
+    /// [`MAX_EXPERIMENT_SENSITIVITY_PARAMETERS`] non-empty strings with no
+    /// duplicates, `stepScale` is an optional positive finite number
+    /// (default 1.0), `persist` is an optional boolean (default
+    /// `false`; a wrong-typed value is a `-32602`), and
+    /// `temperatureCelsius` is an optional number in degrees Celsius
+    /// converted to kelvin (+273.15) exactly as
+    /// `simulate`/`experiment.corners` convert it
+    /// ([`optional_temperature_celsius_k`]): a present value (including
+    /// `null`) must be finite and convert to a positive kelvin
+    /// temperature, otherwise `-32602` naming `temperatureCelsius`,
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
+    /// With no active project
+    /// the tool reports `-32003`. An
+    /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
+    /// available: ...`, the CLI `open_stored_schematic` wording) before any
+    /// simulation, and an undeclared parameter is a `-32602` naming the
+    /// parameter, the schematic, and the declared parameters, as the CLI
+    /// does. A declared value that does not parse as a SPICE literal is a
+    /// named `-32001` naming the parameter and its string, before any
+    /// simulation.
+    ///
+    /// Execution mirrors the CLI exactly: the nominal output is measured
+    /// with no overrides, then each parameter's gradient is the central
+    /// finite difference `(f(x+h) - f(x-h)) / (2h)` with
+    /// `h = stepScale * 1e-6 * (1 + |x|)`, perturbed values formatted with
+    /// `Display` in absolute base units and passed verbatim as override
+    /// strings. Every evaluation takes an in-memory copy via
+    /// [`Schematic::with_overridden_parameters`], flattened over the
+    /// project library with the named schematic replaced by its overridden
+    /// copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`
+    /// at [`AccuracyMode::Moderate`] with the dense solver and this
+    /// call's temperature (`Some(kelvin)` when `temperatureCelsius` is
+    /// present, `None` when absent -- `None` is exactly the legacy
+    /// `run_netlist_simulation_with_solver` behaviour and run identity,
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction. A present supply pair overrides the
+    /// named voltage source's DC value in every evaluation (nominal,
+    /// perturbed, and the persisted nominal re-run); an unknown,
+    /// non-voltage-source, or waveform source surfaces the spice
+    /// refusal as-is in the nominal evaluation, failing the whole call
+    /// named `-32001` with nothing persisted. A present temperature is electrically
+    /// real only for models that consume one (BSIM4-subset cards,
+    /// Verilog-A); with the default `open_demo_level1` model package,
+    /// whose card has no temperature coefficient, a present temperature
+    /// changes the history descriptor (below) and the persisted run
+    /// identity, but not Level-1 measured values, while the optional
+    /// `modelPackage` argument selects `open_demo_bsim4`, for which
+    /// both the package and the temperature are electrically real
+    /// (absent/explicit level1 is byte-identical legacy). The
+    /// stored schematic is never modified.
+    /// Any evaluation failure (nominal or perturbed), a non-finite
+    /// perturbed value or step, or a non-finite gradient fails the WHOLE
+    /// call with a named `-32001`: there are deliberately no partial
+    /// sensitivities.
+    ///
+    /// # Persistence (`persist`)
+    ///
+    /// The nominal and perturbed evaluations never persist, exactly as
+    /// in `experiment.corners`/`experiment.montecarlo` (the CLI
+    /// measure-first pattern): every gradient is taken from
+    /// non-persisted runs only, so the perturbations store nothing.
+    /// Only when `persist` is true and every gradient succeeded is the
+    /// identical nominal operating point re-run exactly once with no
+    /// overrides through the same entry point with `persist=true` (the
+    /// `simulate --persist` path, no separate store writer here),
+    /// capturing its persisted run id. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// at the nominal parameters, plus the temperature when `Some`, is
+    /// hashed), so the persisted run is an
+    /// ordinary result-store run under `.icstudio/results`, readable
+    /// like any other run. A persisted re-run failure after successful
+    /// sensitivities does NOT fail the whole call: the sensitivities
+    /// already succeeded and remain valid, so discarding them for a
+    /// storage failure would lose a good result; instead the call
+    /// succeeds with `persistedRun` null and a `persistError` naming
+    /// the store error (see below), mirroring `experiment.optimize`.
+    ///
+    /// On success the structured result has the CLI-identical keys
+    /// `{schematic,measure,nominal,stepScale,sensitivities}`: the
+    /// top-level `nominal` is the nominal output, each entry is
+    /// `{parameter,value,gradient,nominal,nonFinite}` in the library's
+    /// sorted parameter order, `gradient` is the central-difference
+    /// `d(output)/d(parameter)`, each entry's `nominal` is that
+    /// parameter's nominal value, and `value` is the relative sensitivity
+    /// from [`icstudio_experiment::optimize::sensitivity`]. A non-finite
+    /// `value` (a zero nominal output divides by zero in the library) is
+    /// emitted as `null` with `"nonFinite":true`; a finite one as a number
+    /// with `"nonFinite":false`, so no invalid JSON number is ever
+    /// produced. Only when `persist` is true the result gains
+    /// `persistedRun` (the stored run id, or `null`) immediately after
+    /// `sensitivities`, the last legacy key — mirroring
+    /// `experiment.corners`, where `persistedRuns` follows `failed`, the
+    /// last legacy key; JSON consumers do not depend on key order, but
+    /// this gateway's tests pin this placement. `persistError` (a string
+    /// naming the persistence error) appears after `persistedRun`, and
+    /// only when the persisted nominal re-run failed. Absent or false,
+    /// both keys are absent and the output is byte-identical to the
+    /// legacy shape. History recording is unchanged by `persist` (it
+    /// still records only the nominal output, never the persisted run
+    /// id — mirroring the documented `experiment.corners` choice). The
+    /// history `inputHash` descriptor is the shared store's legacy
+    /// sensitivity descriptor byte-for-byte when `temperatureCelsius`
+    /// is absent; when present, `,"temperatureCelsius":<value>` is
+    /// appended last (see [`with_optional_temperature_celsius`]). A
+    /// non-default `modelPackage` appends `,"modelPackage":"<name>"`
+    /// last, after the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
+    /// Numbers are rendered exactly as `experiment.corners` renders
+    /// them ([`experiment_corner_number`]).
+    pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_sensitivity_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_sensitivity_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let parameters = match string_array(arguments, "parameters") {
+            Ok(parameters) => parameters,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let step_scale = match optional_number(arguments, "stepScale", 1.0) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional temperature: degrees Celsius converted to kelvin,
+        // validated exactly like `simulate`'s `temperatureCelsius`
+        // (`-32602` naming the argument, before the active-project check).
+        // Absent keeps a `None` measure temperature, so the legacy output,
+        // run identity, and history descriptor are byte-identical.
+        let temperature = match optional_temperature_celsius_k(arguments) {
+            Ok(temperature) => temperature,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (temperature_celsius_argument, temperature_k) = match temperature {
+            Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
+            None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.sensitivity requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.sensitivity requires a non-empty 'measure' value",
+            );
+        }
+        if parameters.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.sensitivity 'parameters' requires at least one parameter",
+            );
+        }
+        if parameters.iter().any(|parameter| parameter.is_empty()) {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'parameters'; every parameter must be a non-empty string",
+            );
+        }
+        if parameters.len() > MAX_EXPERIMENT_SENSITIVITY_PARAMETERS {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.sensitivity 'parameters' accepts at most \
+                     {MAX_EXPERIMENT_SENSITIVITY_PARAMETERS} parameters; got {}",
+                    parameters.len()
+                ),
+            );
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(parameters.len());
+        for parameter in &parameters {
+            if seen.contains(&parameter.as_str()) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "duplicate 'parameters' entry '{parameter}'; \
+                         each parameter may be measured only once"
+                    ),
+                );
+            }
+            seen.push(parameter.as_str());
+        }
+        if !step_scale.is_finite() || step_scale <= 0.0 {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.sensitivity 'stepScale' must be a positive finite \
+                     number; got {step_scale}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for parameter in &parameters {
+            if !stored.parameters().contains_key(parameter) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.sensitivity parameter '{parameter}' is not declared on \
+                         schematic '{schematic_name}'; declared parameters: {}",
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        // Nominal values: the declared strings, parsed as SPICE literals
+        // so suffixes such as `1k` scale correctly. An unparseable declared
+        // value is a named error before any simulation, because there is
+        // no nominal point to perturb around without silently inventing.
+        let mut nominal_parameters: BTreeMap<String, f64> = BTreeMap::new();
+        for parameter in &parameters {
+            let declared_text = &stored.parameters()[parameter];
+            let value = match parse_spice_value(declared_text) {
+                Ok(value) => value,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "experiment.sensitivity: declared parameter '{parameter}' on \
+                             schematic '{schematic_name}' has unparseable nominal value \
+                             '{declared_text}': {error}"
+                        ),
+                    );
+                }
+            };
+            nominal_parameters.insert(parameter.clone(), value);
+        }
+        let Some(models) = device_model_package(&model_package_name) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Measure one evaluation, mirroring the per-corner closure of
+        // `experiment_corners_tool` exactly (see the CLI
+        // `experiment_sensitivity_command`): the overridden copy,
+        // flattened over the project library with the named schematic
+        // replaced by its overridden copy, at an operating point
+        // (Moderate accuracy, dense solver), with the measure node's
+        // voltage read from the run summary. It returns the voltage
+        // beside the persisted run id when this call persisted
+        // (`None` without persistence, exactly the flag the caller
+        // passes). The nominal and perturbed evaluations always pass
+        // `persist_run=false` (see the method docs); only the single
+        // persisted nominal re-run after every gradient succeeded
+        // passes `true`.
+        let measure_evaluation = |overrides: &BTreeMap<String, String>,
+                                  persist_run: bool|
+         -> Result<(f64, Option<String>), String> {
+            // Both the nominal/perturbed evaluations
+            // (`persist_run=false`) and the single persisted nominal
+            // re-run (`persist_run=true`) thread this call's supply
+            // pair below.
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist_with_package(&top, &library, Some(&devices))
+                .map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            // The caller's supply name addresses a schematic
+            // instance; resolve it to the flattened bound element
+            // name the spice entry point matches on (see
+            // `resolve_bound_supply_source`). Unresolved names pass
+            // through verbatim so spice's named refusal surfaces.
+            let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                resolve_bound_supply_source(top_circuit.instances().keys(), source)
+            });
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                persist_run,
+                SolverKind::Dense,
+                false,
+                temperature_k,
+                bound_supply_source.as_deref(),
+                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                &BTreeMap::new(),
+                Some(&devices),
+            )
+            .map_err(|error| error.message().to_string())?;
+            let voltage = match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => *voltage,
+                Some((_, voltage)) => {
+                    return Err(format!(
+                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                         '{schematic_name}'"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                         available: {}",
+                        bounded_names(
+                            &run_summary
+                                .node_voltages()
+                                .iter()
+                                .map(|(node, _)| node.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    ));
+                }
+            };
+            // Only the post-gradient nominal re-run passes
+            // `persist_run=true`; the nominal probe and the perturbed
+            // evaluations return no run id here. A persisted run that
+            // produced no id is a persistence failure, exactly as in
+            // `experiment_corners_tool`.
+            let persisted_run_id = if persist_run {
+                Some(
+                    run_summary
+                        .persisted_run()
+                        .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            Ok((voltage, persisted_run_id))
+        };
+        // The nominal output first: if the measure node is missing or
+        // non-finite there, the whole call fails named before any
+        // perturbed evaluation is attempted.
+        let nominal_output = match measure_evaluation(&BTreeMap::new(), false) {
+            Ok((output, _)) => output,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "experiment.sensitivity: nominal evaluation failed for schematic \
+                         '{schematic_name}' measuring '{measure}': {error}"
+                    ),
+                );
+            }
+        };
+        // Central-difference gradient per parameter, in the BTreeMap's
+        // sorted order. Any perturbed failure aborts the whole call (see
+        // the method docs): no partial sensitivities are ever returned.
+        let mut gradient: BTreeMap<String, f64> = BTreeMap::new();
+        for (parameter, &nominal) in &nominal_parameters {
+            let h = step_scale * 1e-6 * (1.0 + nominal.abs());
+            if !h.is_finite() || h <= 0.0 {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "experiment.sensitivity: perturbation step for parameter \
+                         '{parameter}' at nominal {nominal} with stepScale {step_scale} \
+                         is not a positive finite number (h = {h})"
+                    ),
+                );
+            }
+            let mut perturbed_values = Vec::with_capacity(2);
+            for perturbed in [nominal + h, nominal - h] {
+                if !perturbed.is_finite() {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "experiment.sensitivity: perturbed value {perturbed} for \
+                             parameter '{parameter}' at nominal {nominal} (h = {h}) is \
+                             not finite"
+                        ),
+                    );
+                }
+                let overrides = BTreeMap::from([(parameter.clone(), format!("{perturbed}"))]);
+                match measure_evaluation(&overrides, false) {
+                    Ok((value, _)) => perturbed_values.push(value),
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            &format!(
+                                "experiment.sensitivity: perturbed evaluation failed for \
+                                 parameter '{parameter}' at {perturbed} (nominal \
+                                 {nominal}, h = {h}) measuring '{measure}' in schematic \
+                                 '{schematic_name}': {error}"
+                            ),
+                        );
+                    }
+                }
+            }
+            let component = (perturbed_values[0] - perturbed_values[1]) / (2.0 * h);
+            if !component.is_finite() {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "experiment.sensitivity: gradient for parameter '{parameter}' at \
+                         nominal {nominal} measuring '{measure}' in schematic \
+                         '{schematic_name}' is non-finite ({component})"
+                    ),
+                );
+            }
+            gradient.insert(parameter.clone(), component);
+        }
+        let sensitivities = icstudio_experiment::optimize::sensitivity(
+            &gradient,
+            &nominal_parameters,
+            nominal_output,
+        );
+        // With `persist=true`, re-run the identical nominal operating
+        // point once with no overrides and persistence on — the
+        // corners/montecarlo measure-first pattern: the nominal probe
+        // and every perturbed evaluation above never persisted, and
+        // only this post-gradient re-run stores a run (the
+        // perturbations never persist). A re-run failure after
+        // successful sensitivities still succeeds (see the method docs
+        // for why): `persistedRun` null plus a `persistError` naming
+        // the store error, with the sensitivities still reported.
+        let persisted = if persist {
+            match measure_evaluation(&BTreeMap::new(), true) {
+                Ok((_, Some(run_id))) => Some(ExperimentSensitivityPersisted {
+                    run_id: Some(run_id),
+                    persist_error: None,
+                }),
+                Ok((_, None)) => Some(ExperimentSensitivityPersisted {
+                    run_id: None,
+                    persist_error: Some("simulation produced no persisted run".to_string()),
+                }),
+                Err(error) => Some(ExperimentSensitivityPersisted {
+                    run_id: None,
+                    persist_error: Some(error),
+                }),
+            }
+        } else {
+            None
+        };
+        let body = experiment_sensitivity_json(
+            &schematic_name,
+            &measure,
+            nominal_output,
+            step_scale,
+            &ExperimentSensitivityValues {
+                nominal_parameters: &nominal_parameters,
+                gradient: &gradient,
+                sensitivities: &sensitivities,
+            },
+            persisted.as_ref(),
+        );
+        // Record exactly one history line after the structured result.
+        // Unlike the other arms there is no structured-partial success:
+        // every failure above returned before this point and records
+        // nothing, exactly as in the CLI. Silent best-effort on failure
+        // (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "sensitivity".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"nominal\":{}}}",
+                    experiment_corner_number(nominal_output)
+                )),
+                input_hash: experiment_history_input_hash(&with_optional_supply_descriptor(
+                    with_optional_model_package(
+                        with_optional_temperature_celsius(
+                            experiment_history_sensitivity_descriptor(
+                                &schematic_name,
+                                &measure,
+                                &nominal_parameters,
+                                step_scale,
+                            ),
+                            temperature_celsius_argument,
+                        ),
+                        &model_package_name,
+                    ),
+                    supply.as_ref(),
+                )),
+            },
+        );
+        tool_result(id, &body)
+    }
+
+    /// `rf.sparams`: bounded two-port S-parameter summary of a stored
+    /// schematic.
+    pub(crate) fn rf_sparams_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let port1 = match port_pair(arguments, "port1") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let port2 = match port_pair(arguments, "port2") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if port1 == port2 {
+            return error_response(id, -32602, "port1 and port2 must be different ports");
+        }
+        let z0 = match optional_number(arguments, "z0", DEFAULT_RF_Z0) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let start = match optional_number(arguments, "start", DEFAULT_RF_START) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let stop = match optional_number(arguments, "stop", DEFAULT_RF_STOP) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let points = match optional_usize(arguments, "points", DEFAULT_RF_POINTS) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if !z0.is_finite() || z0 <= 0.0 {
+            return error_response(id, -32602, "z0 must be a finite positive number");
+        }
+        if !start.is_finite() || !stop.is_finite() || start <= 0.0 || stop < start {
+            return error_response(
+                id,
+                -32602,
+                "start and stop must be finite frequencies with 0 < start <= stop",
+            );
+        }
+        if points == 0 || points > MAX_RF_POINTS {
+            return error_response(
+                id,
+                -32602,
+                &format!("points must be between 1 and {MAX_RF_POINTS}"),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let circuit = match load_circuit(
+            active,
+            &schematic,
+            DEFAULT_DEVICE_PACKAGE,
+            DEFAULT_MODEL_PACKAGE,
+        ) {
+            Ok(circuit) => circuit,
+            Err(error) => return error_response(id, -32001, error.message()),
+        };
+        let port1 = match resolve_port(&circuit, &port1, "port1") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let port2 = match resolve_port(&circuit, &port2, "port2") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match circuit.sparameters(port1, port2, z0, start, stop, points) {
+            Ok(sparams) => tool_result(id, &sparams_json(&schematic, &sparams, z0, start, stop)),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
+    /// `fastspice.report`: bounded partitioning and accuracy report of a
+    /// stored schematic's partitioned operating point.
+    pub(crate) fn fastspice_report_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let accuracy = match optional_string(arguments, "accuracy") {
+            Ok(Some(name)) => match AccuracyMode::parse(&name) {
+                Some(mode) => mode,
+                None => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "unknown accuracy mode '{name}'; expected 'liberal', 'moderate', or 'conservative'"
+                        ),
+                    );
+                }
+            },
+            Ok(None) => AccuracyMode::Moderate,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let circuit = match load_circuit(
+            active,
+            &schematic,
+            DEFAULT_DEVICE_PACKAGE,
+            DEFAULT_MODEL_PACKAGE,
+        ) {
+            Ok(circuit) => circuit,
+            Err(error) => return error_response(id, -32001, error.message()),
+        };
+        match circuit.fastspice_operating_point_with_accuracy(accuracy) {
+            Ok(outcome) => tool_result(id, &outcome.report.to_json()),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
+    /// `digital.simulate`: bounded four-state event summary of an inline gate
+    /// netlist.
+    pub(crate) fn digital_simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let text = match required_string(arguments, "circuit") {
+            Ok(text) => text,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let circuit = match DigitalCircuit::parse(&text) {
+            Ok(circuit) => circuit,
+            Err(error) => return error_response(id, -32602, &error.0),
+        };
+        let inputs = match digital_inputs(arguments) {
+            Ok(inputs) => inputs,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        for net in inputs.keys() {
+            if !circuit.inputs.contains(net) {
+                return error_response(id, -32602, &format!("unknown digital input net '{net}'"));
+            }
+        }
+        let stop_time = match arguments.get("stopTime") {
+            Some(_) => match optional_number(arguments, "stopTime", 0.0) {
+                Ok(value) => value,
+                Err(message) => return error_response(id, -32602, &message),
+            },
+            None => digital_default_stop(&inputs),
+        };
+        if !stop_time.is_finite() || stop_time < 0.0 {
+            return error_response(id, -32602, "stopTime must be a finite non-negative number");
+        }
+        let max_events = match optional_usize(arguments, "maxEvents", DEFAULT_MAX_EVENTS) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if max_events == 0 || max_events > MAX_EVENTS_LIMIT {
+            return error_response(
+                id,
+                -32602,
+                &format!("maxEvents must be between 1 and {MAX_EVENTS_LIMIT}"),
+            );
+        }
+        match circuit.simulate(inputs, stop_time, max_events) {
+            Ok(trace) => tool_result(id, &digital_trace_json(&circuit, stop_time, &trace)),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
+    /// `waveform.import_vcd`: read and parse a bounded VCD file relative to
+    /// the active project and return the same bounded summary shape as a
+    /// result read (at most 16 signals, at most 256 preview points each).
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`); a missing or malformed file is an execution failure
+    /// (`-32001`). With `persist` the exact result set is stored through
+    /// [`ResultStore`] under `<activeProject>/.icstudio/results/<runId>/`
+    /// (the bounded reader's manifest run id, currently `vcd-import`) and
+    /// the summary gains a `persistedRun` member.
+    pub(crate) fn waveform_import_vcd_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_vcd_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) => {
+                return error_response(id, -32001, &format!("cannot read VCD '{path}': {error}"));
+            }
+        };
+        let results = match read_vcd(&text) {
+            Ok(results) => results,
+            Err(error) => {
+                return error_response(id, -32001, &format!("invalid VCD '{path}': {error}"));
+            }
+        };
+        let persisted_run = if persist {
+            let run_id = results.manifest().run_id.clone();
+            if !crate::results::valid_run_id(&run_id) {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("cannot persist VCD '{path}': invalid run id '{run_id}'"),
+                );
+            }
+            let directory = crate::results::results_root(active).join(&run_id);
+            match ResultStore::save(&directory, &results) {
+                Ok(_) => Some(run_id),
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("cannot persist VCD '{path}': {error}"),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        match crate::results::bounded_result_json_with_persisted(&results, persisted_run.as_deref())
+        {
+            Ok(body) => tool_result(id, &body),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `waveform.import_fst`: read and parse a bounded FST file relative to
+    /// the active project and return the same bounded summary shape as a
+    /// result read (at most 16 signals, at most 256 preview points each).
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`); a missing file (`cannot read FST '<path>': ...`) or a
+    /// malformed file (`invalid FST '<path>': ...`) is an execution failure
+    /// (`-32001`). With no active project the tool reports `-32003`. With
+    /// `persist` the exact result set is stored through [`ResultStore`]
+    /// under `<activeProject>/.icstudio/results/<runId>/` (the bounded
+    /// reader's manifest run id, currently `fst-import`) and the summary
+    /// gains a `persistedRun` member.
+    ///
+    /// The FST subset is the bounded subset documented on [`read_fst`]:
+    /// big-endian TLV blocks after a mandatory header block, zlib
+    /// hierarchy/geometry tables, blackout blocks framed and skipped, and
+    /// `FST_BL_VCDATA` / `FST_BL_VCDATA_DYN_ALIAS2` value-change blocks
+    /// (bits arrays, waves/position/time tables; each change stream raw or
+    /// zlib). The header timescale exponent defines the time unit but is
+    /// not applied: axis values stay in the file's timescale units,
+    /// mirroring VCD. Unsupported inputs fail the whole read with a named
+    /// error rather than dropping a signal: `FST_BL_VCDATA_DYN_ALIAS`, the
+    /// LZ4 hierarchy blocks, the whole-file wrapper, unknown block types,
+    /// fastlz/lz4 wave packs, and real/string/sparse-array variable types.
+    /// The same bounds as VCD apply (at most 256 flattened signals and at
+    /// most 1,000,000 changes/samples); values map like VCD (`0`/`1`,
+    /// `x`/`z` and the other IEEE-1164 letters to NaN, a vector as its
+    /// unsigned value or NaN when any bit is not `0`/`1`), and every
+    /// variable is sampled over the union of bits-array begin times and
+    /// all change times, holding its last value. This subset has not yet
+    /// been validated against real GTKWave files.
+    pub(crate) fn waveform_import_fst_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_fst_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return error_response(id, -32001, &format!("cannot read FST '{path}': {error}"));
+            }
+        };
+        let results = match read_fst(&bytes) {
+            Ok(results) => results,
+            Err(error) => {
+                return error_response(id, -32001, &format!("invalid FST '{path}': {error}"));
+            }
+        };
+        let persisted_run = if persist {
+            let run_id = results.manifest().run_id.clone();
+            if !crate::results::valid_run_id(&run_id) {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("cannot persist FST '{path}': invalid run id '{run_id}'"),
+                );
+            }
+            let directory = crate::results::results_root(active).join(&run_id);
+            match ResultStore::save(&directory, &results) {
+                Ok(_) => Some(run_id),
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("cannot persist FST '{path}': {error}"),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        match crate::results::bounded_result_json_with_persisted(&results, persisted_run.as_deref())
+        {
+            Ok(body) => tool_result(id, &body),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `waveform.export_vcd`: digitize one persisted result run to a one-bit
+    /// VCD file at a project-relative output path.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `runId`/`output`/`threshold`
+    /// fields. A run id that names no stored run, or a stored result that
+    /// fails to decode, is an execution failure (`-32001`), as is a failed
+    /// write. With no active project the tool reports `-32003`. Samples
+    /// digitize through [`float_signals_to_vcd_trace`]: `1` at or above the
+    /// threshold (the caller's, or each signal's finite min/max midpoint by
+    /// default), `0` below, `x` for NaN, with axis values as VCD timescale
+    /// units. The structured result is
+    /// `{output, signals, samples, bytes, thresholdUsed}`, where
+    /// `thresholdUsed` is the caller's threshold or `null` when the
+    /// per-signal default applied. Nothing is persisted to the result store.
+    pub(crate) fn waveform_export_vcd_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let output = match required_string(arguments, "output") {
+            Ok(output) => output,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_output_path(&output) {
+            return error_response(id, -32602, &message);
+        }
+        let threshold = match optional_threshold(arguments) {
+            Ok(threshold) => threshold,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let text = write_vcd(&float_signals_to_vcd_trace(&results, threshold));
+        let destination = active.join(Path::new(&output));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(id, -32001, &format!("cannot write VCD '{output}': {error}"));
+        }
+        if let Err(error) = std::fs::write(&destination, &text) {
+            return error_response(id, -32001, &format!("cannot write VCD '{output}': {error}"));
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        let threshold_used = match threshold {
+            Some(value) => format!("{value}"),
+            None => "null".to_string(),
+        };
+        tool_result(
+            id,
+            &format!(
+                "{{\"output\":{},\"signals\":{},\"samples\":{},\"bytes\":{},\"thresholdUsed\":{}}}",
+                json_string(&output),
+                results.signals().len(),
+                samples,
+                text.len(),
+                threshold_used
+            ),
+        )
+    }
+
+    /// `waveform.export_fst`: export one persisted result run to a
+    /// bounded-subset FST file at a project-relative output path,
+    /// mirroring the CLI `results export --format fst` route, either
+    /// threshold-digital (the default) or analog (direct `write_fst`).
+    ///
+    /// Arguments mirror `waveform.export_vcd` (`runId`, `output`,
+    /// optional `threshold`) plus the optional boolean `analog`
+    /// (default `false` via [`optional_bool`]): absolute paths and any
+    /// `..` component are invalid parameters (`-32602`), as are missing
+    /// or mistyped fields, including a wrong-typed `analog`; all of
+    /// these `-32602` argument checks, including the
+    /// `analog`+`threshold` combination check below, run before the
+    /// active-project check (`-32003`) and before any stored-run lookup
+    /// (`-32001`). A run id that names no stored run, or a stored result
+    /// that fails to decode, is an execution failure (`-32001`). With no
+    /// active project the tool reports `-32003`.
+    ///
+    /// Threshold-digital route (`analog` absent or `false`, byte-identical
+    /// to the legacy behaviour): samples digitize through
+    /// [`float_signals_to_vcd_trace`] exactly as the VCD export does:
+    /// `1` at or above the threshold (the caller's, or each signal's
+    /// finite min/max midpoint by default), `0` below, `x` for NaN, with
+    /// axis values as VCD timescale units. The digitized trace is then
+    /// re-materialized via `write_vcd` + `read_vcd` (so the FST signals
+    /// are exactly the signals a VCD export of the same run and
+    /// threshold imports as, `top.` prefix and `logic` unit included)
+    /// and serialized with `write_fst`, whose bound therefore applies:
+    /// at most 256 signals sharing one strictly increasing, finite,
+    /// non-negative, integer-valued axis, with scalar 0.0/1.0/NaN values
+    /// and non-empty dot-component names; anything outside it (for
+    /// example a fractional axis) is refused.
+    ///
+    /// Analog route (`analog: true`): the stored result set is passed
+    /// to `write_fst` DIRECTLY — no digitization, no
+    /// `float_signals_to_vcd_trace`/`write_vcd`/`read_vcd` round trip —
+    /// so stored values are classified scalar/vector/real per signal by
+    /// the writer (fractional and negative values ride as reals) and
+    /// signal names are the stored ones. `threshold` is rejected in
+    /// combination with `analog: true` (`-32602` naming the combination;
+    /// a silent ignore would misreport the export). Writer validation
+    /// failures (a fractional/non-integer or otherwise out-of-subset
+    /// axis, more than 256 signals, an empty axis, differing axes, bad
+    /// signal names) are execution failures (`-32001`,
+    /// `cannot export run '<runId>' as fst: ...`, the same prefix as the
+    /// digital route).
+    ///
+    /// On both routes the FST bytes are fully serialized BEFORE parent
+    /// directories are created or the output is opened, so a refused
+    /// export (`-32001`) writes nothing (no parent directories are
+    /// created either) and leaves any existing destination untouched.
+    /// On success parent directories are created and an existing
+    /// destination is truncated and replaced via `std::fs::write`.
+    ///
+    /// The structured result is
+    /// `{output, format, signals, samples, bytes, thresholdUsed}` on
+    /// both routes (same keys, so consumers keep one shape): the CLI
+    /// `results export --format fst` summary fields (`{output, format,
+    /// signals, samples, bytes}`, with `samples` the total stored
+    /// sample count across signals) adapted with
+    /// `waveform.export_vcd`'s `thresholdUsed` member. Decision for the
+    /// analog route: `format` is `"fst-analog"` (versus `"fst"` for the
+    /// threshold-digital route) and `thresholdUsed` is `null` — no
+    /// threshold was used, which is the same `null` the digital route
+    /// reports for its per-signal default; `format` is what
+    /// distinguishes the two. Digital `thresholdUsed` is the caller's
+    /// threshold, or `null` when the per-signal default applied.
+    /// Nothing is persisted to the result store.
+    pub(crate) fn waveform_export_fst_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let output = match required_string(arguments, "output") {
+            Ok(output) => output,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_output_path(&output) {
+            return error_response(id, -32602, &message);
+        }
+        let threshold = match optional_threshold(arguments) {
+            Ok(threshold) => threshold,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let analog = match optional_bool(arguments, "analog") {
+            Ok(analog) => analog,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if analog && threshold.is_some() {
+            return error_response(
+                id,
+                -32602,
+                "waveform.export_fst 'threshold' cannot be combined with 'analog': true; \
+                 analog export writes stored values directly with no threshold digitization",
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        // Serialize fully before touching the output path, mirroring
+        // the CLI `results_export_fst_bytes` route: a refused export
+        // therefore writes nothing, not even a truncated destination
+        // or its parent directories.
+        let named = |error: icstudio_results::ResultError| {
+            error_response(
+                id,
+                -32001,
+                &format!("cannot export run '{run_id}' as fst: {error}"),
+            )
+        };
+        let bytes = if analog {
+            // Direct write_fst on the stored result set: no threshold
+            // digitization and no VCD round trip, so stored fractional/
+            // negative values ride as writer-classified reals and the
+            // stored signal names survive verbatim.
+            match write_fst(&results) {
+                Ok(bytes) => bytes,
+                Err(error) => return named(error),
+            }
+        } else {
+            let text = write_vcd(&float_signals_to_vcd_trace(&results, threshold));
+            let digital = match read_vcd(&text) {
+                Ok(digital) => digital,
+                Err(error) => return named(error),
+            };
+            match write_fst(&digital) {
+                Ok(bytes) => bytes,
+                Err(error) => return named(error),
+            }
+        };
+        let destination = active.join(Path::new(&output));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(id, -32001, &format!("cannot write FST '{output}': {error}"));
+        }
+        if let Err(error) = std::fs::write(&destination, &bytes) {
+            return error_response(id, -32001, &format!("cannot write FST '{output}': {error}"));
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        // Analog exports always have `threshold == None` here (the
+        // combination is rejected above), so `thresholdUsed` is `null`
+        // and `format: "fst-analog"` is what distinguishes them from a
+        // digital export on its per-signal default threshold.
+        let threshold_used = match threshold {
+            Some(value) => format!("{value}"),
+            None => "null".to_string(),
+        };
+        tool_result(
+            id,
+            &format!(
+                "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{},\"thresholdUsed\":{}}}",
+                json_string(&output),
+                json_string(if analog { "fst-analog" } else { "fst" }),
+                results.signals().len(),
+                samples,
+                bytes.len(),
+                threshold_used
+            ),
+        )
+    }
+
+    /// `waveform.export`: render one persisted result run to a CSV or PNG
+    /// file at a project-relative output path.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `runId`/`output`/`format`/
+    /// `width`/`height` fields and an unknown format (only `"csv"` and
+    /// `"png"` are accepted; `width`/`height` are PNG dimensions, default
+    /// 800x600 and capped at [`MAX_EXPORT_PNG_DIMENSION`] pixels each).
+    /// A run id that names no stored run, or a stored result that fails to
+    /// decode, is an execution failure (`-32001`), as is a failed write.
+    /// With no active project the tool reports `-32003`.
+    ///
+    /// CSV follows [`write_csv`](icstudio_results::write_csv): the first
+    /// signal's axis drives the rows and other signals resample onto it by
+    /// linear interpolation when their axes differ; NaN is an empty field.
+    /// PNG follows [`rasterize_waveform`](icstudio_results::rasterize_waveform)
+    /// in the shared [`DEFAULT_TRACE_COLORS`] palette, encoded by
+    /// [`write_png`](icstudio_results::write_png). The structured result is
+    /// `{output, format, signals, samples, bytes}`, with `samples` the
+    /// total stored sample count across signals (the same definition
+    /// `waveform.export_vcd` reports) and `bytes` the written file size.
+    /// Nothing is persisted to the result store.
+    pub(crate) fn waveform_export_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let output = match required_string(arguments, "output") {
+            Ok(output) => output,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_output_path(&output) {
+            return error_response(id, -32602, &message);
+        }
+        let format = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if format != "csv" && format != "png" {
+            return error_response(
+                id,
+                -32602,
+                &format!("unknown waveform export format '{format}'; expected 'csv' or 'png'"),
+            );
+        }
+        let width = match optional_usize(arguments, "width", DEFAULT_EXPORT_PNG_WIDTH) {
+            Ok(width) => width,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let height = match optional_usize(arguments, "height", DEFAULT_EXPORT_PNG_HEIGHT) {
+            Ok(height) => height,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if width == 0 || width > MAX_EXPORT_PNG_DIMENSION {
+            return error_response(
+                id,
+                -32602,
+                &format!("width must be between 1 and {MAX_EXPORT_PNG_DIMENSION}"),
+            );
+        }
+        if height == 0 || height > MAX_EXPORT_PNG_DIMENSION {
+            return error_response(
+                id,
+                -32602,
+                &format!("height must be between 1 and {MAX_EXPORT_PNG_DIMENSION}"),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let bytes: Vec<u8> = if format == "csv" {
+            write_csv(&results).into_bytes()
+        } else {
+            let image =
+                rasterize_waveform(&results, width as u32, height as u32, &DEFAULT_TRACE_COLORS);
+            write_png(&image)
+        };
+        let destination = active.join(Path::new(&output));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(
+                id,
+                -32001,
+                &format!("cannot write waveform export '{output}': {error}"),
+            );
+        }
+        if let Err(error) = std::fs::write(&destination, &bytes) {
+            return error_response(
+                id,
+                -32001,
+                &format!("cannot write waveform export '{output}': {error}"),
+            );
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        tool_result(
+            id,
+            &format!(
+                "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
+                json_string(&output),
+                json_string(&format),
+                results.signals().len(),
+                samples,
+                bytes.len()
+            ),
+        )
+    }
+
+    /// `waveform.stats`: per-signal statistics of one persisted result run,
+    /// mirroring the CLI `results stats` semantics over the stored values.
+    ///
+    /// A missing or mistyped `runId` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. A run id that
+    /// names no stored run, or a stored result that fails to decode, is an
+    /// execution failure (`-32001`), as is any signal that cannot be
+    /// summarised: every signal is validated before display is bounded
+    /// (a non-finite sample names the signal and its first non-finite
+    /// index, a non-finite computed statistic names the signal and the
+    /// statistic), and nothing is partially returned on failure. On
+    /// success the bounded JSON is
+    /// `{runId, signals:[{name, count, mean, stddev, min, max, p05, p50,
+    /// p95}]}` capped at [`crate::results::MAX_RESULT_SIGNALS`] signals,
+    /// exactly as the CLI `results stats` output. Nothing is persisted.
+    pub(crate) fn waveform_stats_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        match crate::results::bounded_result_stats_json(&results, &run_id) {
+            Ok(body) => tool_result(id, &body),
+            Err(message) => error_response(id, -32001, &message),
+        }
+    }
+}
+
+/// Netlist interchange format selected by `format` for `schematic.import`
+/// (the CDL/Spectre subsets of `icstudio-netlist`), mirroring the CLI
+/// `SchematicImportFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchematicImportFormat {
+    Cdl,
+    Spectre,
+}
+
+impl SchematicImportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicImportFormat::Cdl => "cdl",
+            SchematicImportFormat::Spectre => "spectre",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "cdl" => Ok(SchematicImportFormat::Cdl),
+            "spectre" => Ok(SchematicImportFormat::Spectre),
+            other => Err(format!(
+                "unknown schematic import format '{other}'; expected 'cdl|spectre'"
+            )),
+        }
+    }
+
+    fn parse_netlist(
+        self,
+        text: &str,
+    ) -> Result<icstudio_netlist::Netlist, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicImportFormat::Cdl => icstudio_netlist::cdl::parse(text),
+            SchematicImportFormat::Spectre => icstudio_netlist::spectre::parse(text),
+        }
+    }
+}
+
+/// Netlist interchange format selected by `format` for
+/// `schematic.export` (the CDL/Spectre canonical writers of
+/// `icstudio-netlist`), mirroring the CLI `SchematicExportFormat` and
+/// [`SchematicImportFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchematicExportFormat {
+    Cdl,
+    Spectre,
+}
+
+impl SchematicExportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicExportFormat::Cdl => "cdl",
+            SchematicExportFormat::Spectre => "spectre",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "cdl" => Ok(SchematicExportFormat::Cdl),
+            "spectre" => Ok(SchematicExportFormat::Spectre),
+            other => Err(format!(
+                "unknown schematic export format '{other}'; expected 'cdl|spectre'"
+            )),
+        }
+    }
+
+    fn write(
+        self,
+        netlist: &icstudio_netlist::Netlist,
+    ) -> Result<String, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicExportFormat::Cdl => icstudio_netlist::cdl::CdlWriter::canonical_text(netlist),
+            SchematicExportFormat::Spectre => {
+                icstudio_netlist::spectre::SpectreWriter::canonical_text(netlist)
+            }
+        }
+    }
+}
+
+/// Converts one netlist circuit into a structural schematic: the circuit
+/// name and ordered ports become the schematic name and ports, circuit
+/// parameters become schematic parameters, and every instance keeps its
+/// name, terminals, and parameters. A primitive device kind
+/// (resistor/capacitor/voltage_source/current_source/mosfet) becomes
+/// [`Master::Primitive`] with the netlist model-or-value; a subcircuit
+/// instance becomes [`Master::Subcircuit`] named by its model-or-value
+/// (the subcircuit name, which is then the master, not a stored
+/// model-or-value).
+///
+/// Bounds: subcircuit masters are referenced by name and may name a
+/// schematic that was not itself imported -- resolving them against the
+/// schematic library is the netlister's job at netlist time (see
+/// `icstudio_schematic::netlist`), so import does not require the master
+/// circuit to be present. No graphical data (positions, orientations,
+/// wires, labels) is created: imported schematics are structural only,
+/// and the editor's auto-layout applies when one is opened. The netlist
+/// title and declared globals have no schematic fields and are not
+/// carried over (global nets still appear verbatim as terminals).
+fn circuit_to_schematic(
+    circuit: &icstudio_netlist::Circuit,
+) -> Result<Schematic, icstudio_schematic::SchematicError> {
+    let mut schematic = Schematic::new(circuit.name())?;
+    for port in circuit.ports() {
+        schematic = schematic.with_port(port.clone())?;
+    }
+    for (name, value) in circuit.parameters() {
+        schematic = schematic.with_parameter(name.clone(), value.clone())?;
+    }
+    for instance in circuit.instances().values() {
+        let (master, model_or_value) = match instance.kind {
+            icstudio_netlist::DeviceKind::Subcircuit => (
+                Master::Subcircuit(instance.model_or_value.clone()),
+                String::new(),
+            ),
+            kind => (Master::Primitive(kind), instance.model_or_value.clone()),
+        };
+        let converted = Instance::from_parts(
+            instance.name.clone(),
+            master,
+            instance.terminals.clone(),
+            model_or_value,
+            instance.parameters.clone(),
+        )?;
+        schematic = schematic.with_instance(converted)?;
+    }
+    schematic.validate()?;
+    Ok(schematic)
+}
+
+/// Names kept from a list for an error message, bounded at [`MAX_ENTRIES`].
+fn bounded_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    let mut shown: Vec<&str> = names.iter().take(MAX_ENTRIES).map(String::as_str).collect();
+    if names.len() > shown.len() {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
+/// Bounded schematic summary (`schematic.inspect` and
+/// `schematic.create`): `name`, `revision`, `ports`, `instances`,
+/// `parameters`, and the always-present `parameterDefinitions`
+/// array (empty when the schematic declares no definitions; see
+/// [`parameter_definitions_json`]), mirroring the CLI
+/// `schematic show` shape.
+fn schematic_summary(schematic: &Schematic) -> String {
+    let instances = schematic
+        .instances()
+        .values()
+        .take(MAX_ENTRIES)
+        .map(instance_json)
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"revision\":{},\"ports\":{},\"instances\":[{}],\"parameters\":{},\"parameterDefinitions\":{}}}",
+        json_string(schematic.name()),
+        schematic.revision(),
+        json_array(
+            schematic
+                .ports()
+                .iter()
+                .take(MAX_ENTRIES)
+                .map(|port| json_string(port))
+        ),
+        instances.join(","),
+        parameters_json(schematic.parameters()),
+        parameter_definitions_json(schematic)
+    )
+}
+
+/// Bounded `parameterDefinitions` array: at most [`MAX_ENTRIES`]
+/// definitions in stored order, each `{"name","type","min","max",
+/// "visible","values"}` with `min`/`max` rendered `null` when absent
+/// and `values` bounded the same way (empty for non-enum
+/// definitions, whose stored `values` are always empty). Always
+/// present in the summary, even when empty.
+fn parameter_definitions_json(schematic: &Schematic) -> String {
+    let bound = |value: &Option<String>| -> String {
+        value
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string())
+    };
+    let definitions = schematic
+        .parameter_defs()
+        .iter()
+        .take(MAX_ENTRIES)
+        .map(|def| {
+            let values = def
+                .values
+                .iter()
+                .take(MAX_ENTRIES)
+                .map(|value| json_string(value))
+                .collect::<Vec<_>>();
+            format!(
+                "{{\"name\":{},\"type\":{},\"min\":{},\"max\":{},\"visible\":{},\"values\":[{}]}}",
+                json_string(&def.name),
+                json_string(def.param_type.text()),
+                bound(&def.min),
+                bound(&def.max),
+                def.visible,
+                values.join(",")
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", definitions.join(","))
+}
+
+/// Validates a patched schematic's instance parameters pre-save:
+/// subcircuit instances against the parameter definitions of their
+/// masters in `library` (the stored project schematics, via
+/// [`schematic_library`]), then primitive instances against the
+/// structural devices in `devices` (the shared default package).
+///
+/// Subcircuit pass: only instances whose master exists in the
+/// library are checked; a master absent from the library is skipped,
+/// preserving the historical behaviour of a patch worked without
+/// library context for that master (documented bound). Parameters
+/// with no definition on the master pass through untouched, exactly
+/// as [`validate_instance_parameters`] specifies. The library holds
+/// the stored (pre-patch) masters: a patch to this schematic cannot
+/// change another schematic's definitions, and a patch to a master
+/// itself is checked against the stored masters of *its* instances.
+///
+/// Primitive pass: each primitive instance's `model_or_value` is
+/// first resolved (exact-name substitution from the patched
+/// schematic's declared parameters, mirroring the netlister's
+/// `resolve_parameter` -- see [`resolve_patched_parameter`]) and
+/// looked up by device name in `devices`. A lookup miss passes
+/// through untouched (documented bound: resistor/capacitor value
+/// tokens such as `1k`/`1p`, voltage/current sources, unknown
+/// devices), as does a device whose kind is incompatible with the
+/// instance's primitive kind (the netlister's device resolution
+/// only selects kind-compatible devices; see
+/// [`validate_instance_against_device`]). On a hit, a resolved copy
+/// of the instance -- parameter values substituted the same way, so
+/// the values actually emitted are checked, not a bare reference --
+/// is validated with [`validate_instance_against_device`];
+/// parameters with no definition on the device pass through
+/// untouched. A reference cycle is the netlister's named cycle
+/// error; a value naming no declared parameter is left as written
+/// and then checked as that literal (so `w=<undefined name>` on an
+/// `nmos` is a non-number rejection, not a passthrough).
+/// Reachability bound: this tool threads only the hardcoded
+/// `sky130_style` scaffold here, whose MOSFET `w`/`l` definitions
+/// are unbounded `number`s, so through this surface only the *type*
+/// clause can fire; min/max bounds fire in this helper whenever a
+/// bounded package is threaded in (pinned by a direct unit test).
+/// Mirrors the CLI `schematic patch` helper.
+fn validate_patched_instance_parameters(
+    patched: &Schematic,
+    library: &BTreeMap<String, Schematic>,
+    devices: &DevicePackage,
+) -> Result<(), String> {
+    for instance in patched.instances().values() {
+        let Master::Subcircuit(master_name) = instance.master() else {
+            continue;
+        };
+        let Some(master) = library.get(master_name) else {
+            continue;
+        };
+        validate_instance_parameters(instance, master).map_err(|error| error.0)?;
+    }
+    for instance in patched.instances().values() {
+        let Master::Primitive(kind) = instance.master() else {
+            continue;
+        };
+        let model_or_value =
+            resolve_patched_parameter(instance.model_or_value(), patched.parameters())?;
+        let Some(device) = devices.device(&model_or_value) else {
+            continue;
+        };
+        if schematic_kind_for_primitive_device(device.kind) != Some(*kind) {
+            continue;
+        }
+        let mut resolved_parameters = BTreeMap::new();
+        for (key, value) in instance.parameters() {
+            resolved_parameters.insert(
+                key.clone(),
+                resolve_patched_parameter(value, patched.parameters())?,
+            );
+        }
+        let resolved = Instance::from_parts(
+            instance.name().to_string(),
+            instance.master().clone(),
+            instance.terminals().to_vec(),
+            model_or_value,
+            resolved_parameters,
+        )
+        .map_err(|error| error.0)?;
+        validate_instance_against_device(&resolved, device).map_err(|error| error.0)?;
+    }
+    Ok(())
+}
+
+/// Resolves a value that is exactly a declared schematic parameter
+/// name, recursively -- a minimal replica of the netlister's
+/// private `resolve_parameter` (not publicly reachable): a value
+/// naming no declared parameter is returned unchanged, and a
+/// reference cycle is the netlister's
+/// `parameter reference cycle: a -> b -> a` error. `parameters` is
+/// the patched schematic's declared parameters, so a patch that
+/// sets a parameter and references it in the same operations
+/// validates against the new value. Mirrors the CLI patch helper.
+fn resolve_patched_parameter(
+    value: &str,
+    parameters: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    resolve_patched_parameter_inner(value, parameters, &mut Vec::new())
+}
+
+fn resolve_patched_parameter_inner(
+    value: &str,
+    parameters: &BTreeMap<String, String>,
+    stack: &mut Vec<String>,
+) -> Result<String, String> {
+    let Some(next) = parameters.get(value) else {
+        return Ok(value.to_string());
+    };
+    if let Some(position) = stack.iter().position(|name| name == value) {
+        let mut chain = stack[position..].to_vec();
+        chain.push(value.to_string());
+        return Err(format!("parameter reference cycle: {}", chain.join(" -> ")));
+    }
+    stack.push(value.to_string());
+    let resolved = resolve_patched_parameter_inner(next, parameters, stack);
+    stack.pop();
+    resolved
+}
+
+fn instance_json(instance: &Instance) -> String {
+    format!(
+        "{{\"name\":{},\"master\":{},\"terminals\":{},\"modelOrValue\":{},\"parameters\":{}}}",
+        json_string(instance.name()),
+        json_string(&instance.master().text()),
+        json_array(
+            instance
+                .terminals()
+                .iter()
+                .take(MAX_ENTRIES)
+                .map(|terminal| json_string(terminal))
+        ),
+        json_string(instance.model_or_value()),
+        parameters_json(instance.parameters())
+    )
+}
+
+fn parameters_json(parameters: &BTreeMap<String, String>) -> String {
+    let members = parameters
+        .iter()
+        .take(MAX_ENTRIES)
+        .map(|(name, value)| format!("{}:{}", json_string(name), json_string(value)))
+        .collect::<Vec<_>>();
+    format!("{{{}}}", members.join(","))
+}
+
+/// Bounded structural summary of a flattened netlist.
+fn netlist_summary(netlist: &Netlist) -> String {
+    let mut remaining = MAX_SUMMARY_INSTANCES;
+    let mut truncated = false;
+    let mut circuits = Vec::new();
+    for circuit in netlist.circuits().values() {
+        let mut instances = Vec::new();
+        for instance in circuit.instances().values() {
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            remaining -= 1;
+            instances.push(format!(
+                "{{\"name\":{},\"kind\":{}}}",
+                json_string(&instance.name),
+                json_string(instance.kind.canonical_name())
+            ));
+        }
+        if instances.len() < circuit.instances().len() {
+            truncated = true;
+        }
+        circuits.push(format!(
+            "{{\"name\":{},\"ports\":{},\"instances\":[{}]}}",
+            json_string(circuit.name()),
+            json_array(circuit.ports().iter().map(|port| json_string(port))),
+            instances.join(",")
+        ));
+    }
+    format!(
+        "{{\"top\":{},\"truncated\":{truncated},\"circuits\":[{}]}}",
+        json_string(netlist.top()),
+        circuits.join(",")
+    )
+}
+
+pub(crate) fn tool_result(id: &str, structured: &str) -> String {
+    success(
+        id,
+        &format!(
+            "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"structuredContent\":{structured},\"isError\":false}}",
+            escape(structured)
+        ),
+    )
+}
+
+pub(crate) fn json_string(value: &str) -> String {
+    format!("\"{}\"", escape(value))
+}
+
+pub(crate) fn json_array(items: impl IntoIterator<Item = String>) -> String {
+    format!("[{}]", items.into_iter().collect::<Vec<_>>().join(","))
+}
+
+/// Reads the optional `arguments` object of a `tools/call`, defaulting to `{}`.
+pub(crate) fn tool_arguments(params: &Members) -> Result<JsonValue, String> {
+    match params.get("arguments") {
+        Some(member) => match &member.value {
+            value @ JsonValue::Object(_) => Ok(value.clone()),
+            _ => Err("JSON value is not an object".to_string()),
+        },
+        None => Ok(JsonValue::Object(Default::default())),
+    }
+}
+
+pub(crate) fn required_string(object: &JsonValue, key: &str) -> Result<String, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "JSON value is not a string".to_string()),
+        None => Err(format!("missing JSON string field '{key}'")),
+    }
+}
+
+pub(crate) fn optional_string(object: &JsonValue, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(|text| Some(text.to_string()))
+            .ok_or_else(|| "JSON value is not a string".to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Validates a `simulate` `netlist` argument: a non-empty path relative to
+/// the active project, with no `..` component escaping it.
+fn validate_netlist_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("netlist path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "netlist path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "netlist path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "netlist path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "netlist path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates one `simulate` `verilogA` companion path: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+/// Mirrors [`validate_netlist_path`].
+fn validate_verilog_a_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("verilogA path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "verilogA path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "verilogA path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "verilogA path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "verilogA path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `simulate` `pdkRegistry` argument: a non-empty directory
+/// path relative to the active project, with no `..` component escaping
+/// it. Mirrors [`validate_netlist_path`] (and `validate_pdk_registry_path`
+/// in `pdk.rs`, for `pdk.importSymbols`), naming this argument instead.
+fn validate_pdk_registry_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("pdkRegistry path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "pdkRegistry path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "pdkRegistry path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "pdkRegistry path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "pdkRegistry path '{value}' must name a directory under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Loads every `verilogA` companion file under `active` into the
+/// X-spelling registry the spice binder consumes, keyed by module name.
+/// Mirrors the CLI `load_verilog_a_registry`: a missing/unreadable file,
+/// a parse error (reported verbatim after the path), or a duplicate
+/// module name across files is a named error raised before any
+/// simulation. Absent specs give an empty registry.
+fn load_verilog_a_registry(
+    active: &Path,
+    paths: &[String],
+) -> Result<BTreeMap<String, VerilogAModule>, String> {
+    let mut registry = BTreeMap::new();
+    for path in paths {
+        let text = std::fs::read_to_string(active.join(path))
+            .map_err(|error| format!("cannot read Verilog-A file '{path}': {error}"))?;
+        let module = parse_verilog_a(&text)
+            .map_err(|error| format!("invalid Verilog-A file '{path}': {error}"))?;
+        let name = module.name.clone();
+        if registry.contains_key(&name) {
+            return Err(format!(
+                "duplicate Verilog-A module '{name}' in file '{path}'"
+            ));
+        }
+        registry.insert(name, module);
+    }
+    Ok(registry)
+}
+
+/// Validates a `schematic.import` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+/// Mirrors `validate_layout_path` in `layout.rs`.
+fn validate_schematic_import_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("schematic import path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "schematic import path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "schematic import path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "schematic import path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "schematic import path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `schematic.export` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+/// Mirrors `validate_schematic_import_path` above and
+/// `validate_layout_path` in `layout.rs`.
+fn validate_schematic_export_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("schematic export path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "schematic export path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "schematic export path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "schematic export path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "schematic export path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `waveform.import_vcd` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+fn validate_vcd_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("VCD path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "VCD path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "VCD path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "VCD path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "VCD path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `waveform.import_fst` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+fn validate_fst_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("FST path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "FST path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "FST path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "FST path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "FST path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a waveform export `output` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+fn validate_output_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("output path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "output path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "output path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "output path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "output path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the optional `waveform.export_vcd`/`waveform.export_fst`
+/// `threshold`: absent is `None` (the per-signal midpoint default); a
+/// present value must be a finite number.
+fn optional_threshold(object: &JsonValue) -> Result<Option<f64>, String> {
+    match object.get("threshold") {
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() => Ok(Some(number)),
+            _ => Err("threshold must be a finite number".to_string()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Reads the optional `simulate` `temperatureCelsius` in kelvin: see
+/// [`optional_temperature_celsius_k`].
+fn optional_temperature_k(object: &JsonValue) -> Result<Option<f64>, String> {
+    Ok(optional_temperature_celsius_k(object)?.map(|(_, kelvin)| kelvin))
+}
+
+/// Reads the optional `temperatureCelsius` argument as a
+/// `(celsius, kelvin)` pair, converting degrees Celsius to kelvin
+/// (+273.15) for the spice temperature hook: absent is `None` (the hook's
+/// historical/nominal behaviour, byte-identical legacy run ids); a present
+/// value (including `null`) must be a finite number converting to a
+/// positive kelvin temperature. Every refusal names `temperatureCelsius`
+/// and, where there is a numeric value, that value. The celsius half is
+/// the caller's exact value (not `kelvin - 273.15`), for callers that
+/// carry the corner temperature itself, such as `experiment.corners`.
+/// Appends `,"temperatureCelsius":<value>` (in the shared
+/// [`experiment_history_number`] spelling) as the last field of a
+/// history descriptor when a temperature was present; absent leaves the
+/// legacy descriptor byte-identical.
+fn with_optional_temperature_celsius(descriptor: String, celsius: Option<f64>) -> String {
+    match celsius {
+        Some(celsius) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"temperatureCelsius\":{}}}",
+                experiment_history_number(celsius)
+            ));
+            extended
+        }
+        None => descriptor,
+    }
+}
+
+/// Reads the optional `modelPackage` argument, mirroring `simulate`'s
+/// `modelPackage`: absent is the default `open_demo_level1`; a present
+/// value must be a string naming exactly `open_demo_level1` or
+/// `open_demo_bsim4` (the names [`device_model_package`] accepts). Every
+/// refusal is `-32602` naming `modelPackage`; an unknown name echoes the
+/// expected set in the spice/simulate wording. Callers validate this
+/// before the active-project check, exactly like `simulate`.
+fn optional_model_package(object: &JsonValue) -> Result<String, String> {
+    match optional_string(object, "modelPackage") {
+        Ok(Some(name)) if device_model_package(&name).is_some() => Ok(name),
+        Ok(Some(name)) => Err(format!(
+            "invalid 'modelPackage': unknown model package '{name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        )),
+        Ok(None) => Ok(DEFAULT_MODEL_PACKAGE.to_string()),
+        Err(_) => Err(
+            "'modelPackage' must be a string; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                .to_string(),
+        ),
+    }
+}
+
+/// Appends `,"modelPackage":"<name>"` as the last field of a history
+/// descriptor, but only when `model_package` differs from the default
+/// `open_demo_level1`: absent/explicit level1 leaves the legacy
+/// descriptor byte-identical (the spice run identity always folds the
+/// model package in, so explicit level1 equals absent there too),
+/// unlike `temperatureCelsius` presence-keying. Callers apply this
+/// after [`with_optional_temperature_celsius`], so the field lands
+/// last, after `temperatureCelsius` when present.
+fn with_optional_model_package(descriptor: String, model_package: &str) -> String {
+    if model_package == DEFAULT_MODEL_PACKAGE {
+        return descriptor;
+    }
+    let mut extended = descriptor;
+    debug_assert!(extended.ends_with('}'));
+    extended.pop();
+    extended.push_str(&format!(
+        ",\"modelPackage\":{}}}",
+        json_string(model_package)
+    ));
+    extended
+}
+
+/// Reads the paired optional `supplySource`/`supplyVolts` arguments of
+/// the `experiment.*` tools: an explicit named-voltage-source DC override.
+/// Absent pair is `None` (the legacy corner: `supply_source` `None`,
+/// supply volts 0.0, byte-identical behaviour and run identity).
+/// Exactly one present is refused naming the missing partner, and
+/// that presence pairing is checked before either value -- mirroring
+/// the project validator's wording exactly. When both are present,
+/// `supplySource` must be a non-empty string (`'supplySource' must be
+/// a string` for a wrong-typed value, `'supplySource' must be a
+/// non-empty string` for `""`) and `supplyVolts` must be a finite
+/// number of any sign including 0 and negatives (`'supplyVolts' must
+/// be a finite number` otherwise, including a present `null` or a
+/// non-finite `1e999`). Callers validate this before the
+/// active-project check, exactly like `temperatureCelsius`.
+fn optional_supply(object: &JsonValue) -> Result<Option<(String, f64)>, String> {
+    match (object.get("supplySource"), object.get("supplyVolts")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(source), Some(volts)) => {
+            let source = source
+                .as_str()
+                .filter(|source| !source.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    if source.as_str().is_some() {
+                        "'supplySource' must be a non-empty string".to_string()
+                    } else {
+                        "'supplySource' must be a string".to_string()
+                    }
+                })?;
+            let volts = volts
+                .as_f64()
+                .filter(|volts| volts.is_finite())
+                .ok_or_else(|| "'supplyVolts' must be a finite number".to_string())?;
+            Ok(Some((source, volts)))
+        }
+    }
+}
+
+/// Resolves a caller-supplied `supplySource` to the bound element
+/// name the spice supply entry point matches on. Callers name the
+/// schematic instance (for example `VDD`, or a nested path such as
+/// `X1/VDD`), while a flattened schematic netlist binds primitive
+/// instances as `{designator}_{encoded instance path}` (so that
+/// source is `V_VDD`); a caller may also supply the bound name
+/// directly. Resolution, against the flattened top circuit's
+/// instance names: an exact match wins; otherwise the unique name
+/// equal to `V_<source>` or ending in `_<source>`/`/<source>` is the
+/// bound name. Anything else (no match, or an ambiguous suffix) is
+/// returned unresolved, so the spice entry point's own named refusal
+/// for the supplied name surfaces as-is.
+fn resolve_bound_supply_source<'a>(
+    instance_names: impl Iterator<Item = &'a String>,
+    source: &str,
+) -> String {
+    let prefixed = format!("V_{source}");
+    let suffix_underscore = format!("_{source}");
+    let suffix_slash = format!("/{source}");
+    let mut exact = false;
+    let mut candidates: Vec<&'a String> = Vec::new();
+    for name in instance_names {
+        if name == source {
+            exact = true;
+        }
+        if name == &prefixed || name.ends_with(&suffix_underscore) || name.ends_with(&suffix_slash)
+        {
+            candidates.push(name);
+        }
+    }
+    if exact {
+        return source.to_string();
+    }
+    match candidates.as_slice() {
+        [only] => (*only).clone(),
+        _ => source.to_string(),
+    }
+}
+
+/// Appends `,"supplySource":"<name>","supplyVolts":<value>` as the
+/// last fields of a history descriptor, but only when the supply pair
+/// was present: absent leaves the legacy descriptor byte-identical.
+/// The voltage uses the shared [`experiment_history_number`] spelling.
+/// Callers apply this after [`with_optional_model_package`], so the
+/// pair lands last, after `modelPackage` when present.
+fn with_optional_supply_descriptor(descriptor: String, supply: Option<&(String, f64)>) -> String {
+    match supply {
+        Some((source, volts)) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"supplySource\":{},\"supplyVolts\":{}}}",
+                json_string(source),
+                experiment_history_number(*volts)
+            ));
+            extended
+        }
+        None => descriptor,
+    }
+}
+
+fn optional_temperature_celsius_k(object: &JsonValue) -> Result<Option<(f64, f64)>, String> {
+    match object.get("temperatureCelsius") {
+        Some(value) => match value.as_f64() {
+            Some(celsius) if celsius.is_finite() => {
+                let kelvin = celsius + 273.15;
+                if kelvin <= 0.0 {
+                    Err(format!(
+                        "invalid 'temperatureCelsius' {celsius}: converted temperature {kelvin} kelvin must be > 0"
+                    ))
+                } else {
+                    Ok(Some((celsius, kelvin)))
+                }
+            }
+            Some(celsius) => Err(format!(
+                "invalid 'temperatureCelsius' {celsius}: must be finite (degrees Celsius)"
+            )),
+            None => Err(
+                "invalid 'temperatureCelsius': must be a finite number (degrees Celsius)"
+                    .to_string(),
+            ),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Parses SPICE netlist text, ignoring inline `;` comments.
+///
+/// The canonical text the PEX surface writes (`backannotated.spice`)
+/// annotates every instance with `; kind=...`, which the structural parser
+/// would otherwise reject as a malformed parameter. The parser also takes
+/// the first non-directive line as the netlist title, so canonical text
+/// (whose title is a `*` comment followed by `.subckt`) would lose its first
+/// instance line to the title; when the first meaningful line is a
+/// directive, supply a title line first so every instance is parsed.
+fn parse_netlist_text(text: &str) -> Result<Netlist, String> {
+    let stripped = text
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let needs_title = stripped
+        .iter()
+        .find(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('*')
+        })
+        .is_some_and(|line| line.trim().starts_with('.'));
+    let body = stripped.join("\n");
+    let input = if needs_title {
+        format!("netlist\n{body}")
+    } else {
+        body
+    };
+    SpiceParser::parse(&input).map_err(|error| error.0)
+}
+
+pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String> {
+    match object.get(key) {
+        Some(value) => match value.as_i64() {
+            Some(number) if number >= 0 => Ok(number as u64),
+            Some(_) => Err(format!("field '{key}' must be a non-negative integer")),
+            None => Err("JSON value is not an integer".to_string()),
+        },
+        None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+/// Reads an optional non-negative integer member: absent is `None`; a
+/// present value (including `null`) must be a non-negative integer, with
+/// the same refusals as [`required_u64`].
+fn optional_u64(object: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+    match object.get(key) {
+        Some(value) => match value.as_i64() {
+            Some(number) if number >= 0 => Ok(Some(number as u64)),
+            Some(_) => Err(format!("field '{key}' must be a non-negative integer")),
+            None => Err("JSON value is not an integer".to_string()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Reads a required non-negative integer member.
+fn required_usize(object: &JsonValue, key: &str) -> Result<usize, String> {
+    match required_u64(object, key) {
+        Ok(value) => Ok(value as usize),
+        Err(message) => Err(message),
+    }
+}
+
+fn required_number(object: &JsonValue, key: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "JSON value is not a number".to_string()),
+        None => Err(format!("missing JSON number field '{key}'")),
+    }
+}
+
+pub(crate) fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, String> {
+    match object.get(key) {
+        Some(JsonValue::Bool(value)) => Ok(*value),
+        Some(_) => Err("JSON value is not a boolean".to_string()),
+        None => Ok(false),
+    }
+}
+
+/// Reads an optional number member, falling back to `default`.
+pub(crate) fn optional_number(object: &JsonValue, key: &str, default: f64) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "JSON value is not a number".to_string()),
+        None => Ok(default),
+    }
+}
+
+/// Reads an optional non-negative integer member, falling back to `default`.
+pub(crate) fn optional_usize(
+    object: &JsonValue,
+    key: &str,
+    default: usize,
+) -> Result<usize, String> {
+    match object.get(key) {
+        Some(value) => match value.as_i64() {
+            Some(number) if number >= 0 => Ok(number as usize),
+            Some(_) => Err(format!("field '{key}' must be a non-negative integer")),
+            None => Err("JSON value is not an integer".to_string()),
+        },
+        None => Ok(default),
+    }
+}
+
+/// Reads a two-net port specification such as `["in","0"]`.
+fn port_pair(object: &JsonValue, key: &str) -> Result<(String, String), String> {
+    let member = object
+        .get(key)
+        .ok_or_else(|| format!("missing JSON array field '{key}'"))?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    if items.len() != 2 {
+        return Err(format!(
+            "field '{key}' must be an array of exactly two net names"
+        ));
+    }
+    let net = |value: &JsonValue| {
+        value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "JSON value is not a string".to_string())
+    };
+    let first = net(&items[0])?;
+    let second = net(&items[1])?;
+    if first == second {
+        return Err(format!("field '{key}' must name two different nets"));
+    }
+    Ok((first, second))
+}
+
+/// Resolves a `(net, reference)` pair to circuit node indices.
+fn resolve_port(
+    circuit: &Circuit,
+    port: &(String, String),
+    label: &str,
+) -> Result<(usize, usize), String> {
+    let index = |net: &str| {
+        circuit
+            .node_names()
+            .iter()
+            .position(|name| name == net)
+            .ok_or_else(|| format!("{label}: unknown net '{net}'"))
+    };
+    Ok((index(&port.0)?, index(&port.1)?))
+}
+
+/// Bounded JSON summary of an S-parameter sweep: at most
+/// [`MAX_RF_SAMPLES`] uniformly strided frequency samples (endpoints always
+/// included) plus reciprocity and unitarity worst cases.
+fn sparams_json(schematic: &str, sparams: &Sparams, z0: f64, start: f64, stop: f64) -> String {
+    let indices = crate::results::sample_indices(sparams.points(), MAX_RF_SAMPLES);
+    let samples = indices
+        .iter()
+        .map(|index| {
+            format!(
+                "{{\"frequency\":{},\"s11\":{},\"s21\":{},\"s12\":{},\"s22\":{}}}",
+                json_number(sparams.frequencies[*index]),
+                json_number(sparams.s11[*index].magnitude()),
+                json_number(sparams.s21[*index].magnitude()),
+                json_number(sparams.s12[*index].magnitude()),
+                json_number(sparams.s22[*index].magnitude())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schematic\":{},\"z0\":{},\"start\":{},\"stop\":{},\"points\":{},\"sampled\":{},\
+\"samples\":[{samples}],\"worstCase\":{{\"reciprocity\":{},\"unitarity\":{}}}}}",
+        json_string(schematic),
+        json_number(z0),
+        json_number(start),
+        json_number(stop),
+        sparams.points(),
+        indices.len(),
+        json_number(sparams.reciprocity_error()),
+        json_number(sparams.unitarity_error())
+    )
+}
+
+/// A finite JSON number with six significant digits.
+fn json_number(value: f64) -> String {
+    significant(value, 6).unwrap_or_else(|_| "null".to_string())
+}
+
+/// The `,"persistedRuns":[...]` output member shared by
+/// `experiment.corners`, `experiment.montecarlo`, and `experiment.yield`
+/// with `persist=true`: one entry per corner/sample in input order, the
+/// stored run id for a measured-and-persisted entry and `null` for a
+/// failed one. Absent entirely (empty string) when `persist` was not
+/// given, keeping the legacy output byte-identical. The list length is
+/// bounded by the corner/sample bounds
+/// ([`MAX_EXPERIMENT_CORNER_VALUES`] /
+/// [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`]).
+fn experiment_persisted_runs_json(persisted_runs: Option<&[Option<String>]>) -> String {
+    match persisted_runs {
+        Some(runs) => format!(
+            ",\"persistedRuns\":[{}]",
+            runs.iter()
+                .map(|run| match run {
+                    Some(run_id) => json_string(run_id),
+                    None => "null".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        None => String::new(),
+    }
+}
+
+/// The bounded JSON body of `experiment.corners`, with the CLI-identical
+/// keys `{schematic,parameter,measure,corners,summary,failed}` plus,
+/// only with `persist=true`, `persistedRuns` after `failed` (see the
+/// CLI `experiment corners` output).
+fn experiment_corners_json(
+    schematic_name: &str,
+    parameter: &str,
+    measure: &str,
+    results: &[(String, Result<f64, String>)],
+    summary: Option<&icstudio_experiment::Summary>,
+    failed: usize,
+    persisted_runs: Option<&[Option<String>]>,
+) -> String {
+    let corners = results
+        .iter()
+        .map(|(name, result)| match result {
+            Ok(value) => format!(
+                "{{\"name\":{},\"value\":{},\"error\":null}}",
+                json_string(name),
+                experiment_corner_number(*value)
+            ),
+            Err(error) => format!(
+                "{{\"name\":{},\"value\":null,\"error\":{}}}",
+                json_string(name),
+                json_string(error)
+            ),
+        })
+        .collect::<Vec<_>>();
+    let summary = match summary {
+        Some(summary) => format!(
+            "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+            summary.count,
+            experiment_corner_number(summary.mean),
+            experiment_corner_number(summary.stddev),
+            experiment_corner_number(summary.min),
+            experiment_corner_number(summary.max),
+            experiment_corner_number(summary.p05),
+            experiment_corner_number(summary.p50),
+            experiment_corner_number(summary.p95)
+        ),
+        None => "null".to_string(),
+    };
+    let persisted_runs = experiment_persisted_runs_json(persisted_runs);
+    format!(
+        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}{persisted_runs}}}",
+        json_string(schematic_name),
+        json_string(parameter),
+        json_string(measure),
+        corners.join(",")
+    )
+}
+
+/// A corner number rendered exactly as the CLI renders it (`0` for zero,
+/// otherwise the full `Display` text), so parsed corner values and the
+/// summary equal the direct computation; a non-finite value (unreachable
+/// for successful corners) becomes `null`, as JSON cannot represent it.
+fn experiment_corner_number(value: f64) -> String {
+    if !value.is_finite() {
+        "null".to_string()
+    } else if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// One measured Monte Carlo sample: its drawn parameters beside its
+/// measurement `Result` (the unit of the manual checked iteration in
+/// `experiment_montecarlo_tool`), and the run id stored for it with
+/// `persist=true` (`None` without the flag or when the sample failed).
+struct MonteCarloSampleOutcome {
+    parameters: BTreeMap<String, f64>,
+    result: Result<f64, String>,
+    persisted_run: Option<String>,
+}
+
+/// The bounded JSON body of `experiment.montecarlo`, with the
+/// CLI-identical keys
+/// `{schematic,measure,seed,algorithm,samples,summary,failed}` plus,
+/// only with `persist=true`, `persistedRuns` after `failed` (see the
+/// CLI `experiment montecarlo` output).
+fn experiment_montecarlo_json(
+    schematic_name: &str,
+    measure: &str,
+    seed: u64,
+    results: &[MonteCarloSampleOutcome],
+    summary: Option<&icstudio_experiment::Summary>,
+    failed: usize,
+    persisted_runs: Option<&[Option<String>]>,
+) -> String {
+    let samples = results
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| {
+            let parameters = sample
+                .parameters
+                .iter()
+                .map(|(name, value)| {
+                    format!(
+                        "{}:{}",
+                        json_string(name),
+                        experiment_corner_number(*value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            match &sample.result {
+                Ok(value) => format!(
+                    "{{\"index\":{index},\"parameters\":{{{parameters}}},\"value\":{},\"error\":null}}",
+                    experiment_corner_number(*value)
+                ),
+                Err(error) => format!(
+                    "{{\"index\":{index},\"parameters\":{{{parameters}}},\"value\":null,\"error\":{}}}",
+                    json_string(error)
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
+    let persisted_runs = experiment_persisted_runs_json(persisted_runs);
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"algorithm\":{},\"samples\":[{}],\"summary\":{},\"failed\":{failed}{persisted_runs}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        json_string(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION),
+        samples.join(","),
+        experiment_summary_json(summary)
+    )
+}
+
+/// Two-sided standard normal quantile for a 95% interval; the same
+/// constant [`icstudio_experiment::yield_estimate`] uses (it is not
+/// exported, so the mirror in [`experiment_yield_outcome`] restates it,
+/// exactly as the CLI `experiment yield` mirror does).
+const EXPERIMENT_YIELD_Z_95: f64 = 1.959_963_984_540_054;
+
+/// The yield fraction and Wilson 95% interval for `(passing, samples)`,
+/// mirroring [`icstudio_experiment::yield_estimate`] exactly (see
+/// [`McpServer::experiment_yield_tool`] for why the counting is mirrored
+/// rather than delegated): the same `z`, denominator, center, and
+/// half-width, clamped to `[0, 1]`, with the degenerate ends pinned (a
+/// zero lower bound when `passing == 0`, a unit upper bound when
+/// `passing == samples`) and the `samples == 0` case returning a `NaN`
+/// fraction with a `(0, 1)` interval. The result is returned in the
+/// library's [`icstudio_experiment::YieldResult`] shape.
+fn experiment_yield_outcome(passing: usize, samples: usize) -> icstudio_experiment::YieldResult {
+    if samples == 0 {
+        return icstudio_experiment::YieldResult {
+            samples,
+            passing,
+            yield_fraction: f64::NAN,
+            confidence_interval_95: (0.0, 1.0),
+        };
+    }
+    let n = samples as f64;
+    let p = passing as f64 / n;
+    let z_squared = EXPERIMENT_YIELD_Z_95 * EXPERIMENT_YIELD_Z_95;
+    let denominator = 1.0 + z_squared / n;
+    let center = (p + z_squared / (2.0 * n)) / denominator;
+    let half = EXPERIMENT_YIELD_Z_95 / denominator
+        * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+    let lower = if passing == 0 {
+        0.0
+    } else {
+        (center - half).max(0.0)
+    };
+    let upper = if passing == samples {
+        1.0
+    } else {
+        (center + half).min(1.0)
+    };
+    icstudio_experiment::YieldResult {
+        samples,
+        passing,
+        yield_fraction: p,
+        confidence_interval_95: (lower, upper),
+    }
+}
+
+/// The bounded JSON body of `experiment.yield`, with the CLI-identical
+/// keys
+/// `{schematic,measure,spec,seed,samples,passing,failedMeasures,yield,confidenceInterval95}`
+/// (see the CLI `experiment yield` output), plus — only with
+/// `persist=true` — `persistedRuns` after `confidenceInterval95`, the
+/// last legacy key (the `experiment.corners`/`experiment.montecarlo`
+/// placement analogue: after `failed`, the last legacy key there).
+/// Numbers are rendered exactly as `experiment.corners` renders them
+/// ([`experiment_corner_number`]: `0` for zero, otherwise the full
+/// `Display` text), so parsed values equal the direct computation; a
+/// non-finite yield fraction (only the `samples == 0` degenerate,
+/// unreachable through the `1..=256` samples range) becomes `null`, as
+/// JSON cannot represent it.
+fn experiment_yield_json(
+    schematic_name: &str,
+    measure: &str,
+    spec: (f64, f64),
+    seed: u64,
+    outcome: &icstudio_experiment::YieldResult,
+    failed_measures: usize,
+    persisted_runs: Option<&[Option<String>]>,
+) -> String {
+    let persisted_runs = experiment_persisted_runs_json(persisted_runs);
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"spec\":{{\"low\":{},\"high\":{}}},\"seed\":{seed},\"samples\":{},\"passing\":{},\"failedMeasures\":{failed_measures},\"yield\":{},\"confidenceInterval95\":[{},{}]{persisted_runs}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        experiment_corner_number(spec.0),
+        experiment_corner_number(spec.1),
+        outcome.samples,
+        outcome.passing,
+        experiment_corner_number(outcome.yield_fraction),
+        experiment_corner_number(outcome.confidence_interval_95.0),
+        experiment_corner_number(outcome.confidence_interval_95.1)
+    )
+}
+
+/// The persisted re-run outcome of `experiment.optimize` with
+/// `persist=true`: the stored run id, or `None` when no run was stored
+/// (a null objective stores nothing; a failed re-run stores nothing
+/// either). `persist_error` names the persistence failure and is set
+/// only when the objective was finite but the persisted re-run failed.
+/// Passed to [`experiment_optimize_json`] as an `Option`: the outer
+/// `None` means `persist` was absent or false (no output keys at all).
+struct ExperimentOptimizePersisted {
+    run_id: Option<String>,
+    persist_error: Option<String>,
+}
+
+/// The bounded JSON body of `experiment.optimize`, with the
+/// CLI-identical keys
+/// `{schematic,measure,target,parameters,objective,iterations,converged,history,historyLength}`
+/// (see the CLI `experiment optimize` output), plus — only with
+/// `persist=true` — `persistedRun` immediately after `historyLength`
+/// (mirroring `experiment.corners`, where `persistedRuns` follows
+/// `failed`, the last legacy key; JSON consumers do not depend on key
+/// order, but the tests pin this placement), and a `persistError`
+/// string after it only when a finite objective's persisted re-run
+/// failed. The result's parameters
+/// are the minimizer's normalized unit-box coordinates;
+/// `actual_bounds` denormalizes them back to absolute base units for
+/// the output. Numbers are rendered exactly as `experiment.corners`
+/// renders them ([`experiment_corner_number`]: `0` for zero, otherwise
+/// the full `Display` text), so parsed values equal the direct
+/// computation; a non-finite objective or history entry (the objective
+/// errored before any value was accepted) becomes `null`, as JSON
+/// cannot represent it. `history` shows at most the first
+/// [`MAX_EXPERIMENT_OPTIMIZE_HISTORY`] entries; `historyLength` is the
+/// exact length.
+fn experiment_optimize_json(
+    schematic_name: &str,
+    measure: &str,
+    target: f64,
+    result: &icstudio_experiment::OptimizeResult,
+    actual_bounds: &BTreeMap<String, (f64, f64)>,
+    persisted: Option<&ExperimentOptimizePersisted>,
+) -> String {
+    let parameters = result
+        .parameters
+        .values
+        .iter()
+        .map(|(name, u)| {
+            let (low, high) = actual_bounds[name];
+            let actual = low + u * (high - low);
+            format!("{}:{}", json_string(name), experiment_corner_number(actual))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let objective = if result.objective.is_finite() {
+        experiment_corner_number(result.objective)
+    } else {
+        "null".to_string()
+    };
+    let history = result
+        .history
+        .iter()
+        .take(MAX_EXPERIMENT_OPTIMIZE_HISTORY)
+        .map(|value| experiment_corner_number(*value))
+        .collect::<Vec<_>>()
+        .join(",");
+    // Absent entirely (empty string) when `persist` was not given,
+    // keeping the legacy output byte-identical.
+    let persisted = match persisted {
+        Some(outcome) => {
+            let run_id = match &outcome.run_id {
+                Some(run_id) => json_string(run_id),
+                None => "null".to_string(),
+            };
+            let persist_error = match &outcome.persist_error {
+                Some(error) => format!(",\"persistError\":{}", json_string(error)),
+                None => String::new(),
+            };
+            format!(",\"persistedRun\":{run_id}{persist_error}")
+        }
+        None => String::new(),
+    };
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":{{{parameters}}},\"objective\":{objective},\"iterations\":{},\"converged\":{},\"history\":[{history}],\"historyLength\":{}{persisted}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        experiment_corner_number(target),
+        result.iterations,
+        result.converged,
+        result.history.len()
+    )
+}
+
+/// The persisted nominal re-run outcome of `experiment.sensitivity`
+/// with `persist=true`: the stored run id, or `None` when no run was
+/// stored (a failed re-run stores nothing). `persist_error` names the
+/// persistence failure and is set only when the re-run failed after
+/// every gradient succeeded. Passed to
+/// [`experiment_sensitivity_json`] as an `Option`: the outer `None`
+/// means `persist` was absent or false (no output keys at all).
+struct ExperimentSensitivityPersisted {
+    run_id: Option<String>,
+    persist_error: Option<String>,
+}
+
+/// The computed sensitivity workspace of one `experiment.sensitivity`
+/// call, borrowed into [`experiment_sensitivity_json`]: the nominal
+/// parameter values, the central-difference gradients, and the library's
+/// relative sensitivities, all keyed by parameter name. Every name in
+/// `sensitivities` also appears in the other two maps by construction.
+struct ExperimentSensitivityValues<'a> {
+    nominal_parameters: &'a BTreeMap<String, f64>,
+    gradient: &'a BTreeMap<String, f64>,
+    sensitivities: &'a BTreeMap<String, f64>,
+}
+
+/// The bounded JSON body of `experiment.sensitivity`, with the
+/// CLI-identical keys `{schematic,measure,nominal,stepScale,sensitivities}`
+/// (see the CLI `experiment sensitivity` output), plus — only with
+/// `persist=true` — `persistedRun` immediately after `sensitivities`
+/// (mirroring `experiment.corners`, where `persistedRuns` follows
+/// `failed`, the last legacy key; JSON consumers do not depend on key
+/// order, but the tests pin this placement), and a `persistError`
+/// string after it only when the persisted nominal re-run failed.
+/// `values.sensitivities` iterates in the library's sorted parameter
+/// order; every name it reports also appears in `values.nominal_parameters`
+/// and `values.gradient` by construction. Numbers are rendered exactly
+/// as `experiment.corners` renders them ([`experiment_corner_number`]);
+/// a non-finite sensitivity has no JSON number spelling, so it is
+/// `null` with `"nonFinite":true` instead of ever printing `inf`/`NaN`,
+/// and a finite one carries `"nonFinite":false`.
+fn experiment_sensitivity_json(
+    schematic_name: &str,
+    measure: &str,
+    nominal_output: f64,
+    step_scale: f64,
+    values: &ExperimentSensitivityValues<'_>,
+    persisted: Option<&ExperimentSensitivityPersisted>,
+) -> String {
+    let entries = values
+        .sensitivities
+        .iter()
+        .map(|(parameter, value)| {
+            let (value_json, non_finite) = if value.is_finite() {
+                (experiment_corner_number(*value), false)
+            } else {
+                ("null".to_string(), true)
+            };
+            format!(
+                "{{\"parameter\":{},\"value\":{value_json},\"gradient\":{},\"nominal\":{},\"nonFinite\":{non_finite}}}",
+                json_string(parameter),
+                experiment_corner_number(values.gradient[parameter]),
+                experiment_corner_number(values.nominal_parameters[parameter])
+            )
+        })
+        .collect::<Vec<_>>();
+    // Absent entirely (empty string) when `persist` was not given,
+    // keeping the legacy output byte-identical.
+    let persisted = match persisted {
+        Some(outcome) => {
+            let run_id = match &outcome.run_id {
+                Some(run_id) => json_string(run_id),
+                None => "null".to_string(),
+            };
+            let persist_error = match &outcome.persist_error {
+                Some(error) => format!(",\"persistError\":{}", json_string(error)),
+                None => String::new(),
+            };
+            format!(",\"persistedRun\":{run_id}{persist_error}")
+        }
+        None => String::new(),
+    };
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"nominal\":{},\"stepScale\":{},\"sensitivities\":[{}]{persisted}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        experiment_corner_number(nominal_output),
+        experiment_corner_number(step_scale),
+        entries.join(",")
+    )
+}
+
+/// The `summary` member shared by `experiment.corners` and
+/// `experiment.montecarlo`: the [`icstudio_experiment::Summary`] fields,
+/// or `null` when there are no successful measurements.
+fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> String {
+    match summary {
+        Some(summary) => format!(
+            "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+            summary.count,
+            experiment_corner_number(summary.mean),
+            experiment_corner_number(summary.stddev),
+            experiment_corner_number(summary.min),
+            experiment_corner_number(summary.max),
+            experiment_corner_number(summary.p05),
+            experiment_corner_number(summary.p50),
+            experiment_corner_number(summary.p95)
+        ),
+        None => "null".to_string(),
+    }
+}
+
+/// Appends one experiment run-history line through the shared store,
+/// best-effort: a recording failure (creating the directory, reading
+/// the log to allocate `seq`, opening or writing the append) is
+/// silently ignored and the tool call still succeeds with its normal
+/// result and unchanged output shape.
+///
+/// This is the documented MCP analogue of the CLI's warn-and-succeed
+/// (`warning: cannot record experiment history: ...` on stderr, exit
+/// 0): this gateway has no stderr-warning or warnings-field convention
+/// in any neighbour tool, so the deterministic choice here is silent
+/// best-effort — the experiment outcome is never lost or re-coded
+/// because the history log could not be written.
+fn record_experiment_history(project: &Path, record: ExperimentHistoryRecord) {
+    let _ = ExperimentStore::append_history(project, &record);
+}
+
+/// Parses a summary JSON text built by these handlers (finite numbers
+/// or an explicit `null` throughout, so it always parses) into the
+/// store record's summary value, preserving member order.
+fn history_summary(summary_json: &str) -> JsonValue {
+    parse(summary_json).expect("handler-built summary JSON is valid")
+}
+
+/// The montecarlo/yield variations of one call in the primitive form
+/// the shared history descriptor builders in `icstudio-project`
+/// consume, so MCP and CLI descriptors (and thus `inputHash`es) agree
+/// byte-for-byte on the same parsed inputs.
+fn experiment_history_variations(
+    variations: &[icstudio_experiment::Variation],
+) -> Vec<ExperimentHistoryVariation> {
+    variations
+        .iter()
+        .map(|variation| match variation.distribution {
+            icstudio_experiment::Distribution::Normal { mean, stddev } => {
+                ExperimentHistoryVariation::Normal {
+                    parameter: variation.parameter.clone(),
+                    mean,
+                    stddev,
+                }
+            }
+            icstudio_experiment::Distribution::Uniform { low, high } => {
+                ExperimentHistoryVariation::Uniform {
+                    parameter: variation.parameter.clone(),
+                    low,
+                    high,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Reads a required unsigned 64-bit integer member (the
+/// `experiment.montecarlo` `seed`).
+///
+/// Unlike [`required_u64`], which routes through `i64`, the seed is
+/// parsed from the number's exact source text as a `u64`, so the full
+/// unsigned range the CLI accepts (`--seed` is a `u64`) is honoured;
+/// floats, exponents, and negatives are refused.
+fn required_seed(object: &JsonValue, key: &str) -> Result<u64, String> {
+    match object.get(key) {
+        Some(JsonValue::Number(raw)) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("field '{key}' must be an unsigned 64-bit integer")),
+        Some(_) => Err("JSON value is not an integer".to_string()),
+        None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+/// Parses the `experiment.montecarlo` `variations` array (see
+/// [`montecarlo_variations_for`] for the shared validation).
+fn montecarlo_variations(
+    arguments: &JsonValue,
+) -> Result<Vec<icstudio_experiment::Variation>, String> {
+    montecarlo_variations_for(arguments, "experiment.montecarlo")
+}
+
+/// Parses the `variations` array shared by `experiment.montecarlo` and
+/// `experiment.yield` (in the CLI the variation parser is likewise shared).
+///
+/// The chosen shape (documented in the tool schema) is one object per
+/// varied parameter: `{parameter, uniform:{low,high}}` or
+/// `{parameter, normal:{mean,stddev}}`, with exactly one distribution
+/// object and finite numbers in absolute base units. Unknown fields
+/// (including a flat `kind` discriminator or an unknown distribution
+/// key), a missing or empty `parameter`, both/neither distributions,
+/// missing or non-finite distribution numbers, and a duplicate
+/// parameter are all refused; a parameter may be varied only once,
+/// because two distributions for one parameter would make the draw
+/// order ambiguous to the caller. Degenerate-but-finite arguments
+/// (reversed uniform bounds, a negative standard deviation) are
+/// accepted; [`icstudio_experiment::MonteCarlo`] defines their
+/// semantics, mirroring the CLI `--variation` grammar. `tool` names the
+/// calling tool in the empty-array message only, so the shared parser
+/// reports `experiment.yield` there when called from that tool while
+/// keeping the `experiment.montecarlo` wording for Monte Carlo.
+fn montecarlo_variations_for(
+    arguments: &JsonValue,
+    tool: &str,
+) -> Result<Vec<icstudio_experiment::Variation>, String> {
+    let member = arguments
+        .get("variations")
+        .ok_or_else(|| "missing JSON array field 'variations'".to_string())?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    if items.is_empty() {
+        return Err(format!(
+            "{tool} 'variations' requires at least one variation"
+        ));
+    }
+    let mut variations: Vec<icstudio_experiment::Variation> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let context = format!("variation {index}");
+        reject_unknown_fields(item, &["parameter", "normal", "uniform"], &context)?;
+        let parameter = required_string(item, "parameter")?;
+        if parameter.is_empty() {
+            return Err(format!("{context}: 'parameter' must be a non-empty string"));
+        }
+        let distribution = match (item.get("normal"), item.get("uniform")) {
+            (Some(normal), None) => {
+                let dist_context = format!("{context}.normal");
+                reject_unknown_fields(normal, &["mean", "stddev"], &dist_context)?;
+                icstudio_experiment::Distribution::Normal {
+                    mean: finite_variation_number(normal, "mean", &dist_context)?,
+                    stddev: finite_variation_number(normal, "stddev", &dist_context)?,
+                }
+            }
+            (None, Some(uniform)) => {
+                let dist_context = format!("{context}.uniform");
+                reject_unknown_fields(uniform, &["low", "high"], &dist_context)?;
+                icstudio_experiment::Distribution::Uniform {
+                    low: finite_variation_number(uniform, "low", &dist_context)?,
+                    high: finite_variation_number(uniform, "high", &dist_context)?,
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "{context}: exactly one of 'normal' or 'uniform' is required; got both"
+                ));
+            }
+            (None, None) => {
+                return Err(format!(
+                    "{context}: exactly one of 'normal' or 'uniform' is required; got neither"
+                ));
+            }
+        };
+        if variations
+            .iter()
+            .any(|variation| variation.parameter == parameter)
+        {
+            return Err(format!(
+                "duplicate variation parameter '{parameter}' in {context}; \
+                 each parameter may be varied only once"
+            ));
+        }
+        variations.push(icstudio_experiment::Variation {
+            parameter,
+            distribution,
+        });
+    }
+    Ok(variations)
+}
+
+/// Reads one required finite number of a variation distribution.
+fn finite_variation_number(object: &JsonValue, key: &str, context: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("{context}: '{key}' must be a finite number")),
+        None => Err(format!("missing JSON number field '{key}'")),
+    }
+}
+
+/// Parses the `experiment.yield` `spec` object: `{low, high}` finite
+/// numbers with `low <= high`, mirroring the CLI `experiment yield`
+/// `--spec LOW:HIGH` grammar ([`parse_experiment_yield_spec`] in the CLI).
+/// `low == high` is allowed (an exact-value pass on the measured voltage);
+/// `low > high` is refused. Unknown fields, a non-object spec, missing
+/// bounds, and non-finite or non-number bounds are likewise refused. The
+/// bounds delimit the MEASURED node voltage, not a parameter draw (see
+/// [`McpServer::experiment_yield_tool`]).
+fn experiment_yield_spec(arguments: &JsonValue) -> Result<(f64, f64), String> {
+    let spec = arguments
+        .get("spec")
+        .ok_or_else(|| "missing JSON object field 'spec'".to_string())?;
+    reject_unknown_fields(spec, &["low", "high"], "spec")?;
+    let low = finite_variation_number(spec, "low", "spec")?;
+    let high = finite_variation_number(spec, "high", "spec")?;
+    if low > high {
+        return Err(format!(
+            "experiment.yield 'spec' bounds must satisfy low <= high (low > high), got ({low}, {high})"
+        ));
+    }
+    Ok((low, high))
+}
+
+/// The parsed `experiment.optimize` `parameters`: the normalized
+/// unit-box vector the minimizer runs over, plus each parameter's actual
+/// `(low, high)` bounds for denormalizing candidates and the best values.
+struct ExperimentOptimizeParameters {
+    normalized: icstudio_experiment::Parameters,
+    actual_bounds: BTreeMap<String, (f64, f64)>,
+    /// The `PARAM=LOW:HIGH[:START]` spec of each parameter in argument
+    /// number text, for the history `inputHash` descriptor — the same
+    /// spellings the CLI hashes from its `--param` texts (and, through
+    /// a saved setup, from the stored number texts).
+    descriptor_specs: Vec<String>,
+}
+
+/// Parses the `experiment.optimize` `parameters` array.
+///
+/// The chosen shape (documented in the tool schema) is one object per
+/// optimized parameter: `{name, low, high, start?}` with finite `low`,
+/// `high`, and optional `start` in the ABSOLUTE base units of the
+/// parameter (a current value is formatted with `Display` and passed
+/// verbatim as the override string, with no suffix scaling, so
+/// `low` 500 to `high` 3000 for a resistor searches ohms). Unknown
+/// fields, a missing or empty `name`, missing or non-finite numbers,
+/// `low >= high`, and a duplicate parameter are all refused; a
+/// parameter may be optimized only once, because two boxes for one
+/// parameter would make the search ambiguous to the caller.
+/// `start` defaults to the midpoint of the bounds (halved before
+/// summing so huge finite bounds cannot overflow), mirroring the CLI
+/// `PARAM=LOW:HIGH[:START]` grammar. The collected vector is built
+/// through [`icstudio_experiment::Parameters::new`] with normalized
+/// unit-box values `(start - low) / (high - low)` and bounds
+/// `(0.0, 1.0)`, so finiteness is enforced by
+/// [`icstudio_experiment::Parameters::validate`] as well; the returned
+/// `actual_bounds` carries the actual `(low, high)` per parameter for
+/// denormalizing candidates during the run and the best values for the
+/// output.
+fn experiment_optimize_parameters(
+    arguments: &JsonValue,
+) -> Result<ExperimentOptimizeParameters, String> {
+    let member = arguments
+        .get("parameters")
+        .ok_or_else(|| "missing JSON array field 'parameters'".to_string())?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    if items.is_empty() {
+        return Err("experiment.optimize 'parameters' requires at least one parameter".to_string());
+    }
+    let mut values = BTreeMap::new();
+    let mut bounds = BTreeMap::new();
+    let mut actual_bounds = BTreeMap::new();
+    let mut descriptor_specs = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let context = format!("parameter {index}");
+        reject_unknown_fields(item, &["name", "low", "high", "start"], &context)?;
+        let parameter = required_string(item, "name")?;
+        if parameter.is_empty() {
+            return Err(format!("{context}: 'name' must be a non-empty string"));
+        }
+        let named_context = format!("{context} ('{parameter}')");
+        let low = finite_parameter_number(item, "low", &named_context)?;
+        let high = finite_parameter_number(item, "high", &named_context)?;
+        if low >= high {
+            return Err(format!(
+                "bounds for '{parameter}' must satisfy low < high, got ({low}, {high})"
+            ));
+        }
+        let start = match item.get("start") {
+            Some(_) => finite_parameter_number(item, "start", &named_context)?,
+            // The documented default start: the midpoint of the bounds
+            // (halved before summing so huge finite bounds cannot
+            // overflow).
+            None => low / 2.0 + high / 2.0,
+        };
+        if values.contains_key(&parameter) {
+            return Err(format!(
+                "duplicate parameter '{parameter}' in {context}; \
+                 each parameter may be optimized only once"
+            ));
+        }
+        // Normalize the start into the unit box; `minimize` clamps it
+        // back into [0, 1] before evaluating, as it clamped the absolute
+        // start into its bounds before normalization.
+        let normalized_start = (start - low) / (high - low);
+        values.insert(parameter.clone(), normalized_start);
+        bounds.insert(parameter.clone(), (0.0, 1.0));
+        // The descriptor spec in the argument's own number text (the
+        // finite checks above have already validated these numbers);
+        // an absent `start` stays absent, exactly as in the CLI grammar.
+        let raw_number = |key: &str| match item.get(key) {
+            Some(JsonValue::Number(raw)) => raw.clone(),
+            _ => unreachable!("finite_parameter_number validated '{key}' above"),
+        };
+        let mut spec_text = format!("{parameter}={}:{}", raw_number("low"), raw_number("high"));
+        if item.get("start").is_some() {
+            spec_text.push_str(&format!(":{}", raw_number("start")));
+        }
+        descriptor_specs.push(spec_text);
+        actual_bounds.insert(parameter, (low, high));
+    }
+    let normalized = icstudio_experiment::Parameters::new(values, bounds)
+        .map_err(|error| format!("invalid parameters for experiment.optimize: {error}"))?;
+    Ok(ExperimentOptimizeParameters {
+        normalized,
+        actual_bounds,
+        descriptor_specs,
+    })
+}
+
+/// Reads one required finite number of an optimized parameter, naming
+/// the parameter in `context` so a bad bound or start is attributable.
+fn finite_parameter_number(object: &JsonValue, key: &str, context: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("{context}: '{key}' must be a finite number")),
+        None => Err(format!("{context}: missing JSON number field '{key}'")),
+    }
+}
+
+/// Parses the optional `inputs` object: each member is either one logic value
+/// (constant from time zero) or an array of `[time, logic]` pairs.
+fn digital_inputs(arguments: &JsonValue) -> Result<BTreeMap<String, Vec<(f64, Logic)>>, String> {
+    let Some(member) = arguments.get("inputs") else {
+        return Ok(BTreeMap::new());
+    };
+    let JsonValue::Object(members) = member else {
+        return Err("inputs is not an object".to_string());
+    };
+    let mut inputs = BTreeMap::new();
+    for (net, value) in members.iter() {
+        let waveform = match value {
+            JsonValue::String(text) => vec![(0.0, logic_value(text)?)],
+            JsonValue::Array(items) => {
+                let mut waveform = Vec::with_capacity(items.len());
+                for item in items {
+                    let pair = item
+                        .as_array()
+                        .ok_or_else(|| format!("inputs.{net}: event is not an array"))?;
+                    if pair.len() != 2 {
+                        return Err(format!("inputs.{net}: event must be [time, logic]"));
+                    }
+                    let time = pair[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("inputs.{net}: event time is not a number"))?;
+                    if !time.is_finite() || time < 0.0 {
+                        return Err(format!(
+                            "inputs.{net}: event time must be finite and non-negative"
+                        ));
+                    }
+                    let text = pair[1]
+                        .as_str()
+                        .ok_or_else(|| format!("inputs.{net}: event value is not a string"))?;
+                    waveform.push((time, logic_value(text)?));
+                }
+                waveform
+            }
+            _ => {
+                return Err(format!(
+                    "inputs.{net}: expected a logic string or an array of [time, logic] pairs"
+                ));
+            }
+        };
+        inputs.insert(net.to_string(), waveform);
+    }
+    Ok(inputs)
+}
+
+/// One four-state logic literal from the MCP surface.
+fn logic_value(text: &str) -> Result<Logic, String> {
+    Logic::parse(text)
+        .ok_or_else(|| format!("unknown logic value '{text}'; expected 0, 1, x, or z"))
+}
+
+/// Default stop time: the last scheduled input event, or zero.
+fn digital_default_stop(inputs: &BTreeMap<String, Vec<(f64, Logic)>>) -> f64 {
+    inputs
+        .values()
+        .flat_map(|waveform| waveform.iter().map(|(time, _)| *time))
+        .reduce(f64::max)
+        .unwrap_or(0.0)
+}
+
+/// Bounded JSON summary of a digital trace: transition count, first and last
+/// time per net, and at most [`MAX_DIGITAL_NETS`] nets with at most
+/// [`MAX_DIGITAL_TRANSITIONS`] transitions each.
+fn digital_trace_json(circuit: &DigitalCircuit, stop_time: f64, trace: &DigitalTrace) -> String {
+    let mut nets = Vec::new();
+    let mut nets_truncated = false;
+    for (index, (net, transitions)) in trace.transitions.iter().enumerate() {
+        if index >= MAX_DIGITAL_NETS {
+            nets_truncated = true;
+            break;
+        }
+        let truncated = transitions.len() > MAX_DIGITAL_TRANSITIONS;
+        let shown = transitions
+            .iter()
+            .take(MAX_DIGITAL_TRANSITIONS)
+            .map(|(time, value)| format!("[{},\"{}\"]", json_number(*time), value.name()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let first = transitions.first().map(|(time, _)| *time).unwrap_or(0.0);
+        let last = transitions.last().map(|(time, _)| *time).unwrap_or(0.0);
+        nets.push(format!(
+            "{{\"net\":{},\"count\":{},\"first\":{},\"last\":{},\"transitions\":[{shown}],\"truncated\":{truncated}}}",
+            json_string(net),
+            transitions.len(),
+            json_number(first),
+            json_number(last)
+        ));
+    }
+    format!(
+        "{{\"circuit\":{},\"stopTime\":{},\"events\":{},\"netCount\":{},\"netsTruncated\":{nets_truncated},\"nets\":[{}]}}",
+        json_string(&circuit.name),
+        json_number(stop_time),
+        trace.events,
+        trace.transitions.len(),
+        nets.join(",")
+    )
+}
+
+fn string_array(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {
+    let member = object
+        .get(key)
+        .ok_or_else(|| format!("missing JSON array field '{key}'"))?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "JSON value is not a string".to_string())
+        })
+        .collect()
+}
+
+fn optional_string_map(object: &JsonValue, key: &str) -> Result<BTreeMap<String, String>, String> {
+    let Some(member) = object.get(key) else {
+        return Ok(BTreeMap::new());
+    };
+    let JsonValue::Object(members) = member else {
+        return Err("JSON value is not an object".to_string());
+    };
+    let mut map = BTreeMap::new();
+    for (name, value) in members.iter() {
+        let value = value
+            .as_str()
+            .ok_or_else(|| "JSON value is not a string".to_string())?;
+        map.insert(name.to_string(), value.to_string());
+    }
+    Ok(map)
+}
+
+/// Reads the `type` member of a `set_parameter_def` operation,
+/// accepting `paramType`/`param_type` as aliases for the
+/// [`ParameterDef`] field name. Exactly one of the three spellings
+/// must be present. Mirrors the CLI patch parser.
+fn parameter_def_type(json: &JsonValue) -> Result<ParameterType, String> {
+    let present = ["type", "paramType", "param_type"]
+        .into_iter()
+        .filter(|key| json.get(key).is_some())
+        .collect::<Vec<_>>();
+    match present.as_slice() {
+        [key] => {
+            let text = required_string(json, key)?;
+            ParameterType::parse(&text).map_err(|error| error.0)
+        }
+        [] => Err("missing JSON string field 'type'".to_string()),
+        keys => Err(format!(
+            "fields {} are mutually exclusive; provide only 'type'",
+            keys.iter()
+                .map(|key| format!("'{key}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Reads an optional string bound (`min`/`max`): absent or JSON
+/// `null` is no bound, a string is the bound as written.
+fn optional_bound_string(object: &JsonValue, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        Some(JsonValue::Null) | None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|text| Some(text.to_string()))
+            .ok_or_else(|| "JSON value is not a string".to_string()),
+    }
+}
+
+/// Reads the optional `visible` member of a `set_parameter_def`
+/// operation, defaulting to `true` (the `ParameterDef::new` shape).
+fn optional_visible(object: &JsonValue) -> Result<bool, String> {
+    match object.get("visible") {
+        Some(JsonValue::Bool(value)) => Ok(*value),
+        Some(_) => Err("JSON value is not a boolean".to_string()),
+        None => Ok(true),
+    }
+}
+
+fn optional_string_array(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {
+    if object.get(key).is_none() {
+        return Ok(Vec::new());
+    }
+    string_array(object, key)
+}
+
+pub(crate) fn reject_unknown_fields(
+    object: &JsonValue,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    let JsonValue::Object(members) = object else {
+        return Err(format!("{context} is not an object"));
+    };
+    for (key, _) in members.iter() {
+        if !allowed.contains(&key) {
+            return Err(format!("{context}: unsupported field '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+fn patch_operations(arguments: &JsonValue) -> Result<SchematicPatch, String> {
+    let member = arguments
+        .get("operations")
+        .ok_or_else(|| "missing JSON array field 'operations'".to_string())?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    let mut operations = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        operations.push(operation(item, index)?);
+    }
+    Ok(SchematicPatch::new(operations))
+}
+
+fn operation(json: &JsonValue, index: usize) -> Result<PatchOp, String> {
+    let context = format!("operation {index}");
+    let op = required_string(json, "op")?;
+    let result = match op.as_str() {
+        "add_instance" => {
+            reject_unknown_fields(
+                json,
+                &[
+                    "op",
+                    "name",
+                    "master",
+                    "terminals",
+                    "modelOrValue",
+                    "parameters",
+                ],
+                &context,
+            )?;
+            let name = required_string(json, "name")?;
+            let master =
+                Master::parse(&required_string(json, "master")?).map_err(|error| error.0)?;
+            let terminals = string_array(json, "terminals")?;
+            let model_or_value = optional_string(json, "modelOrValue")?;
+            let parameters = optional_string_map(json, "parameters")?;
+            PatchOp::add_instance(name, master, terminals, model_or_value, parameters)
+                .map_err(|error| error.0)
+        }
+        "remove_instance" => {
+            reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_instance(required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "add_port" => {
+            reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::add_port(required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "remove_port" => {
+            reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_port(required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "set_parameter" => {
+            reject_unknown_fields(json, &["op", "name", "value"], &context)?;
+            PatchOp::set_parameter(
+                required_string(json, "name")?,
+                required_string(json, "value")?,
+            )
+            .map_err(|error| error.0)
+        }
+        "remove_parameter" => {
+            reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_parameter(required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "set_parameter_def" => {
+            // Field names mirror the `parameterDefinitions` summary
+            // members (`name`, `type`, `min`, `max`, `visible`,
+            // `values`): `name` and `type` are required (`paramType`
+            // and `param_type` are accepted aliases for `type`), the
+            // rest default to the `ParameterDef::new` shape (no
+            // bounds, no values, visible). Semantic rules (enum
+            // values, bounds per type, declared name) are checked
+            // when the whole patch re-validates at apply time.
+            reject_unknown_fields(
+                json,
+                &[
+                    "op",
+                    "name",
+                    "type",
+                    "paramType",
+                    "param_type",
+                    "values",
+                    "min",
+                    "max",
+                    "visible",
+                ],
+                &context,
+            )?;
+            let def = ParameterDef {
+                name: required_string(json, "name")?,
+                param_type: parameter_def_type(json)?,
+                values: optional_string_array(json, "values")?,
+                min: optional_bound_string(json, "min")?,
+                max: optional_bound_string(json, "max")?,
+                visible: optional_visible(json)?,
+            };
+            PatchOp::set_parameter_def(def).map_err(|error| error.0)
+        }
+        "remove_parameter_def" => {
+            reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_parameter_def(required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "set_instance_parameter" => {
+            reject_unknown_fields(json, &["op", "instance", "name", "value"], &context)?;
+            PatchOp::set_instance_parameter(
+                required_string(json, "instance")?,
+                required_string(json, "name")?,
+                required_string(json, "value")?,
+            )
+            .map_err(|error| error.0)
+        }
+        other => return Err(format!("{context}: unknown operation '{other}'")),
+    };
+    result.map_err(|message| format!("{context}: {message}"))
+}
+
+#[cfg(test)]
+mod experiment_yield_tests {
+    use super::experiment_yield_outcome;
+
+    /// The `experiment.yield` Wilson mirror agrees with the library's
+    /// `yield_estimate` on a synthetic analytic predicate (the divider
+    /// formula on the draws), including the degenerate ends and the
+    /// empty run — the same cross-check as the CLI `experiment yield`
+    /// tests.
+    #[test]
+    pub(crate) fn experiment_yield_outcome_matches_library_yield_estimate() {
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let analytic = |draw: &std::collections::BTreeMap<String, f64>| {
+            let out = 1000.0 / (draw["rval"] + 1000.0);
+            (0.3..=0.45).contains(&out)
+        };
+        for library in [
+            icstudio_experiment::yield_estimate(analytic, &experiment),
+            icstudio_experiment::yield_estimate(|_| false, &experiment),
+            icstudio_experiment::yield_estimate(|_| true, &experiment),
+        ] {
+            let mirror = experiment_yield_outcome(library.passing, library.samples);
+            assert_eq!(mirror.samples, library.samples);
+            assert_eq!(mirror.passing, library.passing);
+            assert!(
+                (mirror.yield_fraction - library.yield_fraction).abs() <= 1e-12,
+                "yield {} vs library {}",
+                mirror.yield_fraction,
+                library.yield_fraction
+            );
+            assert!(
+                (mirror.confidence_interval_95.0 - library.confidence_interval_95.0).abs() <= 1e-12,
+                "CI low {} vs library {}",
+                mirror.confidence_interval_95.0,
+                library.confidence_interval_95.0
+            );
+            assert!(
+                (mirror.confidence_interval_95.1 - library.confidence_interval_95.1).abs() <= 1e-12,
+                "CI high {} vs library {}",
+                mirror.confidence_interval_95.1,
+                library.confidence_interval_95.1
+            );
+        }
+        // Degenerate ends are pinned exactly, as the library pins them.
+        assert_eq!(
+            experiment_yield_outcome(0, 16).confidence_interval_95.0,
+            0.0
+        );
+        assert_eq!(
+            experiment_yield_outcome(16, 16).confidence_interval_95.1,
+            1.0
+        );
+        // The empty run mirrors the library: NaN fraction, whole interval.
+        let empty_experiment = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 0,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let library_empty = icstudio_experiment::yield_estimate(|_| true, &empty_experiment);
+        let mirror_empty = experiment_yield_outcome(library_empty.passing, library_empty.samples);
+        assert_eq!(mirror_empty.samples, 0);
+        assert!(mirror_empty.yield_fraction.is_nan());
+        assert_eq!(mirror_empty.confidence_interval_95, (0.0, 1.0));
+        assert_eq!(
+            mirror_empty.confidence_interval_95,
+            library_empty.confidence_interval_95
+        );
+    }
+}
+
+/// CDF enforcement spot checks for `schematic.patch` /
+/// `schematic.inspect`: the `set_parameter_def` /
+/// `remove_parameter_def` operations, pre-save validation against
+/// the stored library (commit and dry-run), and the always-present
+/// bounded `parameterDefinitions` member. Mirrors the CLI
+/// `schematic patch` tests.
+#[cfg(test)]
+mod parameter_def_patch_tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_platform::json::JsonValue;
+    use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+    use crate::McpServer;
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn unique_temp() -> PathBuf {
+        static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-mcp-paramdefs-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn call(server: &McpServer, id: u64, tool: &str, arguments: &str) -> JsonValue {
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{arguments}}}}}\n"
+        );
+        let mut output = Vec::new();
+        server
+            .serve(&mut Cursor::new(request.into_bytes()), &mut output)
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        icstudio_platform::json::parse(text.trim()).expect("response is JSON")
+    }
+
+    fn structured(response: &JsonValue) -> &JsonValue {
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("successful result: {response:?}"))
+            .get("structuredContent")
+            .expect("structured content")
+    }
+
+    fn error_code(response: &JsonValue) -> i64 {
+        response
+            .get("error")
+            .expect("error response")
+            .get("code")
+            .and_then(JsonValue::as_i64)
+            .expect("integer code")
+    }
+
+    fn error_message(response: &JsonValue) -> &str {
+        response
+            .get("error")
+            .expect("error response")
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("error message")
+    }
+
+    #[test]
+    fn schematic_patch_parameter_defs_and_inspect_member() {
+        let root = unique_temp();
+        icstudio_project::ProjectStore::create(
+            &root,
+            "paramdefs-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .unwrap();
+        let child = Schematic::new("child")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("n", "5")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "n").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &child).unwrap();
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::subcircuit("X1", "child", nets(&["in", "out"]))
+                    .unwrap()
+                    .with_parameter("n", "5")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &top).unwrap();
+        let top_file = root.join(".icstudio/schematics/top.icsch");
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Before any definition exists, inspect reports the
+        // always-present empty `parameterDefinitions` array.
+        let response = call(&server, 1, "schematic.inspect", "{\"name\":\"child\"}");
+        let inspected = structured(&response);
+        assert_eq!(
+            inspected
+                .get("parameterDefinitions")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // `set_parameter_def` commits on the child.
+        let response = call(
+            &server,
+            2,
+            "schematic.patch",
+            "{\"name\":\"child\",\"expectedRevision\":1,\"operations\":[\
+             {\"op\":\"set_parameter_def\",\"name\":\"n\",\"type\":\"integer\",\"min\":\"1\",\"max\":\"10\"}]}",
+        );
+        let patched = structured(&response);
+        assert_eq!(patched.get("dryRun"), Some(&JsonValue::Bool(false)));
+        assert_eq!(
+            patched.get("describe").and_then(|value| value.as_str()),
+            Some("1 operations: set_parameter_def x1")
+        );
+        assert_eq!(
+            patched.get("revision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+
+        // Inspect now reports the definition, bounded, in stored order.
+        let response = call(&server, 3, "schematic.inspect", "{\"name\":\"child\"}");
+        let inspected = structured(&response);
+        let defs = inspected
+            .get("parameterDefinitions")
+            .and_then(|value| value.as_array())
+            .expect("parameterDefinitions member");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(
+            defs[0].get("name").and_then(|value| value.as_str()),
+            Some("n")
+        );
+        assert_eq!(
+            defs[0].get("type").and_then(|value| value.as_str()),
+            Some("integer")
+        );
+        assert_eq!(
+            defs[0].get("min").and_then(|value| value.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            defs[0].get("max").and_then(|value| value.as_str()),
+            Some("10")
+        );
+        assert_eq!(defs[0].get("visible"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            defs[0]
+                .get("values")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // An out-of-range instance value on `top` is rejected
+        // pre-save (commit and dry-run alike): invalid-parameter
+        // patch error naming the parameter, stored file untouched.
+        let before = std::fs::read(&top_file).unwrap();
+        for (id, dry_run) in [(4_u64, ""), (5, ",\"dryRun\":true")] {
+            let arguments = format!(
+                "{{\"name\":\"top\",\"expectedRevision\":1{dry_run},\"operations\":[\
+                 {{\"op\":\"set_instance_parameter\",\"instance\":\"X1\",\"name\":\"n\",\"value\":\"99\"}}]}}"
+            );
+            let response = call(&server, id, "schematic.patch", &arguments);
+            assert_eq!(error_code(&response), -32602, "{response:?}");
+            let message = error_message(&response);
+            assert!(message.contains("parameter 'n'"), "{message}");
+            assert!(message.contains("'99'"), "{message}");
+            assert_eq!(std::fs::read(&top_file).unwrap(), before);
+        }
+        assert_eq!(SchematicStore::open(&root, "top").unwrap().revision(), 1);
+
+        // An in-range value commits.
+        let response = call(
+            &server,
+            6,
+            "schematic.patch",
+            "{\"name\":\"top\",\"expectedRevision\":1,\"operations\":[\
+             {\"op\":\"set_instance_parameter\",\"instance\":\"X1\",\"name\":\"n\",\"value\":\"7\"}]}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+
+        // Parser spot checks: unknown type and mistyped `visible`
+        // are invalid parameters naming the field, writing nothing.
+        for (id, arguments, needle) in [
+            (
+                7_u64,
+                "{\"name\":\"child\",\"expectedRevision\":2,\"operations\":[\
+                 {\"op\":\"set_parameter_def\",\"name\":\"n\",\"type\":\"float\"}]}",
+                "unknown parameter type 'float'",
+            ),
+            (
+                8,
+                "{\"name\":\"child\",\"expectedRevision\":2,\"operations\":[\
+                 {\"op\":\"set_parameter_def\",\"name\":\"n\",\"type\":\"integer\",\"visible\":\"yes\"}]}",
+                "JSON value is not a boolean",
+            ),
+        ] {
+            let response = call(&server, id, "schematic.patch", arguments);
+            assert_eq!(error_code(&response), -32602, "{response:?}");
+            assert!(
+                error_message(&response).contains(needle),
+                "{}",
+                error_message(&response)
+            );
+        }
+        assert_eq!(SchematicStore::open(&root, "child").unwrap().revision(), 2);
+
+        // `remove_parameter_def` deletes the definition; inspect is
+        // back to the empty array (the declared parameter stays).
+        let response = call(
+            &server,
+            9,
+            "schematic.patch",
+            "{\"name\":\"child\",\"expectedRevision\":2,\"operations\":[\
+             {\"op\":\"remove_parameter_def\",\"name\":\"n\"}]}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("describe")
+                .and_then(|value| value.as_str()),
+            Some("1 operations: remove_parameter_def x1")
+        );
+        let stored_child = SchematicStore::open(&root, "child").unwrap();
+        assert!(stored_child.parameter_defs().is_empty());
+        assert_eq!(
+            stored_child.parameters().get("n").map(String::as_str),
+            Some("5")
+        );
+        let response = call(&server, 10, "schematic.inspect", "{\"name\":\"child\"}");
+        assert_eq!(
+            structured(&response)
+                .get("parameterDefinitions")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_patch_primitive_parameters_enforced_pre_save() {
+        let root = unique_temp();
+        icstudio_project::ProjectStore::create(
+            &root,
+            "primpatch-demo",
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .unwrap();
+        // `prim` carries an `nmos` primitive (`MN`) whose `w` the
+        // structural scaffold defines as an unbounded number, a
+        // value-token resistor, and the declared parameter
+        // `wv=banana` the width can reference.
+        let prim = Schematic::new("prim")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_parameter("wv", "banana")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "1u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &prim).unwrap();
+        let prim_file = root.join(".icstudio/schematics/prim.icsch");
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        let inspected_mn_w = |server: &McpServer, id: u64| -> (i64, String) {
+            let response = call(server, id, "schematic.inspect", "{\"name\":\"prim\"}");
+            let inspected = structured(&response);
+            let revision = inspected
+                .get("revision")
+                .and_then(|value| value.as_i64())
+                .expect("revision");
+            let instances = inspected
+                .get("instances")
+                .and_then(|value| value.as_array())
+                .expect("instances");
+            let mn = instances
+                .iter()
+                .find(|instance| {
+                    instance.get("name").and_then(|value| value.as_str()) == Some("MN")
+                })
+                .expect("MN instance");
+            let width = mn
+                .get("parameters")
+                .and_then(|value| value.get("w"))
+                .and_then(|value| value.as_str())
+                .expect("MN w")
+                .to_string();
+            (revision, width)
+        };
+
+        // A non-numeric `w` on the `nmos` primitive is rejected
+        // pre-save (commit and dry-run alike) as `-32602`, naming
+        // the instance parameter and the found value; the stored
+        // file is byte-identical and inspect is unchanged. The
+        // scaffold definition is an unbounded number, so what
+        // fires here is the type clause (bounds are pinned only
+        // through the direct bounded-package seam below).
+        let before = std::fs::read(&prim_file).unwrap();
+        for (id, dry_run) in [(1_u64, ""), (2, ",\"dryRun\":true")] {
+            let arguments = format!(
+                "{{\"name\":\"prim\",\"expectedRevision\":1{dry_run},\"operations\":[\
+                 {{\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"banana\"}}]}}"
+            );
+            let response = call(&server, id, "schematic.patch", &arguments);
+            assert_eq!(error_code(&response), -32602, "{response:?}");
+            let message = error_message(&response).to_string();
+            assert!(
+                message.contains(
+                    "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'banana'"
+                ),
+                "{message}"
+            );
+            assert_eq!(std::fs::read(&prim_file).unwrap(), before);
+        }
+        assert_eq!(inspected_mn_w(&server, 3), (1, "1u".to_string()));
+        assert_eq!(SchematicStore::open(&root, "prim").unwrap().revision(), 1);
+
+        // A schematic-parameter reference is resolved before
+        // validation: `wv` is `banana`, so the rejection names the
+        // resolved value, and inspect stays unchanged.
+        let response = call(
+            &server,
+            4,
+            "schematic.patch",
+            "{\"name\":\"prim\",\"expectedRevision\":1,\"operations\":[\
+             {\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"wv\"}]}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        let message = error_message(&response).to_string();
+        assert!(message.contains("found 'banana'"), "{message}");
+        assert!(!message.contains("found 'wv'"), "{message}");
+        assert_eq!(std::fs::read(&prim_file).unwrap(), before);
+        assert_eq!(inspected_mn_w(&server, 5), (1, "1u".to_string()));
+
+        // A numeric width commits, and inspect shows it.
+        let response = call(
+            &server,
+            6,
+            "schematic.patch",
+            "{\"name\":\"prim\",\"expectedRevision\":1,\"operations\":[\
+             {\"op\":\"set_instance_parameter\",\"instance\":\"MN\",\"name\":\"w\",\"value\":\"2u\"}]}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(inspected_mn_w(&server, 7), (2, "2u".to_string()));
+
+        // A value-token resistor is a lookup miss and passes
+        // through untouched: even a garbage `w` commits.
+        let response = call(
+            &server,
+            8,
+            "schematic.patch",
+            "{\"name\":\"prim\",\"expectedRevision\":2,\"operations\":[\
+             {\"op\":\"set_instance_parameter\",\"instance\":\"R1\",\"name\":\"w\",\"value\":\"banana\"}]}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            SchematicStore::open(&root, "prim").unwrap().instances()["R1"]
+                .parameters()
+                .get("w")
+                .map(String::as_str),
+            Some("banana")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn patched_primitive_validation_bounds_fire_for_bounded_package() {
+        // Bounds reachability, honestly: this tool threads only the
+        // hardcoded `sky130_style` scaffold (unbounded `w`/`l`), so
+        // no min/max clause can fire through `schematic.patch`. The
+        // validator is package-parameterised, so this direct seam --
+        // a hand-built package cloned from the scaffold with `w`
+        // tightened to `1u..=10u`, no new production flag -- pins
+        // that bounds fire in the MCP copy whenever a bounded
+        // package is threaded in.
+        use super::validate_patched_instance_parameters;
+        use std::collections::BTreeMap;
+
+        let scaffold = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+            .expect("default structural scaffold");
+        let mut device = scaffold.device("nmos").expect("nmos scaffold").clone();
+        device.parameter_defs[0].min = Some("1u".to_string());
+        device.parameter_defs[0].max = Some("10u".to_string());
+        let mut bounded = icstudio_schematic::DevicePackage::create(
+            "bounded_test",
+            scaffold.technology().clone(),
+            false,
+        )
+        .expect("bounded package shell");
+        bounded.add_device(device).expect("bounded nmos device");
+
+        let patched = Schematic::new("prim")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "99u")
+                .unwrap(),
+            )
+            .unwrap();
+        let library: BTreeMap<String, Schematic> = BTreeMap::new();
+        let error = validate_patched_instance_parameters(&patched, &library, &bounded)
+            .expect_err("99u exceeds the bounded max");
+        assert!(
+            error.contains(
+                "instance 'MN' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '99u'"
+            ),
+            "{error}"
+        );
+
+        let in_bounds = Schematic::new("prim")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "5u")
+                .unwrap(),
+            )
+            .unwrap();
+        validate_patched_instance_parameters(&in_bounds, &library, &bounded)
+            .expect("in-bounds width passes");
+    }
+}
+
+/// `simulate` structural selection: `devicePackage` (scaffold alone, or
+/// a pack name with `pdkRegistry`) superseding the legacy `package`
+/// selection for validation, with the schema advertisement, the
+/// `-32602`-before-`-32003` argument discipline, byte-identical passing
+/// runs, and a bounded pack making min/max enforcement reachable in
+/// schematic mode. Mirrors the CLI `--device-package`/`--pdk-registry`
+/// tests and the `pdk.importSymbols` argument discipline.
+#[cfg(test)]
+mod simulate_device_package_tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_platform::json::JsonValue;
+    use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+    use crate::McpServer;
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn unique_temp(label: &str) -> PathBuf {
+        static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-mcp-simulate-device-package-{label}-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn serve(server: &McpServer, request: &str) -> JsonValue {
+        let mut output = Vec::new();
+        server
+            .serve(&mut Cursor::new(request.as_bytes()), &mut output)
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        icstudio_platform::json::parse(text.trim()).expect("response is JSON")
+    }
+
+    fn call(server: &McpServer, id: u64, tool: &str, arguments: &str) -> JsonValue {
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\
+             \"params\":{{\"name\":\"{tool}\",\"arguments\":{arguments}}}}}\n"
+        );
+        serve(server, &request)
+    }
+
+    fn structured(response: &JsonValue) -> &JsonValue {
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("successful result: {response:?}"))
+            .get("structuredContent")
+            .expect("structured content")
+    }
+
+    fn error_code(response: &JsonValue) -> i64 {
+        response
+            .get("error")
+            .expect("error response")
+            .get("code")
+            .and_then(JsonValue::as_i64)
+            .expect("integer code")
+    }
+
+    fn error_message(response: &JsonValue) -> &str {
+        response
+            .get("error")
+            .expect("error response")
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("error message")
+    }
+
+    /// Resistor-load NMOS stage whose `M1` width resolves from the
+    /// schematic parameter `pw` (mirrors the `fetdev` fixture of
+    /// `tests/mcp_device_package.rs`).
+    fn fetdev(pw_value: &str) -> Schematic {
+        Schematic::new("fetdev")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("g")
+            .unwrap()
+            .with_parameter("pw", pw_value)
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["vdd", "g", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "pw")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["g", "0"]), "1k").unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn fetdev_project(label: &str, pw_value: &str) -> PathBuf {
+        let root = unique_temp(label);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "simulate-device-package-demo",
+            icstudio_project::ObjectId::new(0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc),
+        )
+        .unwrap();
+        let saved = SchematicStore::save(&root, 0, &fetdev(pw_value)).unwrap();
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    /// Saves the bounded pack (`nmos.w` in `[100n, 10u]`) under
+    /// `<root>/pdk-registry/bounded_pack` and returns the registry
+    /// argument, relative to the active project as the tool requires.
+    fn save_bounded_pack(root: &std::path::Path) -> String {
+        let mut pack = icstudio_pdk::PdkPack::from_device_package(
+            &icstudio_pdk::DevicePackage::sky130_style(),
+        )
+        .expect("scaffold pack");
+        pack.name = "bounded_pack".to_string();
+        for device in &mut pack.devices {
+            if device.name == "nmos" {
+                for definition in &mut device.parameter_defs {
+                    if definition.name == "w" {
+                        definition.min = Some("100n".to_string());
+                        definition.max = Some("10u".to_string());
+                    }
+                }
+            }
+        }
+        pack.validate().expect("bounded pack is valid");
+        icstudio_pdk::PdkPack::save(&root.join("pdk-registry").join("bounded_pack"), &pack)
+            .expect("bounded pack saves");
+        "pdk-registry".to_string()
+    }
+
+    #[test]
+    fn tools_list_advertises_simulate_device_package_and_pdk_registry() {
+        let server = McpServer::new(unique_temp("tools-list"), None);
+        let response = serve(
+            &server,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+        );
+        let tools = response
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let simulate = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("simulate"))
+            .expect("simulate listed");
+        let properties = simulate
+            .get("inputSchema")
+            .unwrap()
+            .get("properties")
+            .unwrap();
+        for key in ["devicePackage", "pdkRegistry"] {
+            assert_eq!(
+                properties
+                    .get(key)
+                    .and_then(|property| property.get("type"))
+                    .and_then(JsonValue::as_str),
+                Some("string"),
+                "{key} advertised as a string property"
+            );
+        }
+        let description = simulate
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .expect("simulate description");
+        assert!(description.contains("devicePackage"), "{description}");
+        assert!(description.contains("pdkRegistry"), "{description}");
+    }
+
+    #[test]
+    fn simulate_device_package_arguments_are_32602_before_the_active_project_check() {
+        let unconfigured = McpServer::new(unique_temp("unconfigured"), None);
+        for arguments in [
+            // Unknown scaffold name alone.
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"acme\"}",
+            // Registry without the pack name it requires.
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"pdkRegistry\":\"pdk-registry\"}",
+            // Wrong-typed selection arguments (including null).
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":42}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":null}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":42}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":null}",
+            // Empty pack name and escaping/absolute registry paths.
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"../outside\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"/absolute/path\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\".\"}",
+        ] {
+            let response = call(&unconfigured, 1, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+        }
+
+        // The unknown-scaffold message names `devicePackage` in the
+        // `modelPackage` wording.
+        let response = call(
+            &unconfigured,
+            2,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"acme\"}",
+        );
+        let message = error_message(&response);
+        assert!(
+            message.contains(
+                "invalid 'devicePackage': unknown device package 'acme'; \
+                 expected 'sky130_style' or 'gf180_style'"
+            ),
+            "{message}"
+        );
+
+        // The registry-pairing message names the missing partner.
+        let response = call(
+            &unconfigured,
+            3,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"pdkRegistry\":\"pdk-registry\"}",
+        );
+        let message = error_message(&response);
+        assert!(
+            message.contains("pdkRegistry") && message.contains("requires devicePackage"),
+            "{message}"
+        );
+
+        // Well-formed selections without an active project are `-32003`:
+        // a scaffold name and the registry pair alike.
+        for arguments in [
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"gf180_style\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"pdk-registry\"}",
+        ] {
+            let response = call(&unconfigured, 4, "simulate", arguments);
+            assert_eq!(error_code(&response), -32003, "{arguments}: {response:?}");
+        }
+    }
+
+    #[test]
+    fn simulate_device_package_scaffold_selection_is_byte_identical_when_passing() {
+        let root = fetdev_project("identical", "2u");
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let run = |arguments: &str| {
+            let response = call(&server, 1, "simulate", arguments);
+            structured(&response).clone()
+        };
+        let absent = run("{\"name\":\"fetdev\",\"analysis\":\"op\"}");
+        assert!(
+            absent.get("runId").and_then(JsonValue::as_str).is_some(),
+            "run id present: {absent:?}"
+        );
+        // Explicit default scaffold through either spelling, and the
+        // other scaffold: validation-only, so the summary (run id
+        // included) is byte-identical to absent.
+        for arguments in [
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"sky130_style\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"devicePackage\":\"gf180_style\"}",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\"package\":\"sky130_style\"}",
+        ] {
+            assert_eq!(run(arguments), absent, "{arguments}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_bounded_pack_rejects_out_of_bounds_width_in_schematic_mode() {
+        // `pw` defaults to a width far above the pack's 10u max: the
+        // unbounded scaffolds pass it, the bounded pack rejects it by
+        // name in schematic mode and persists nothing.
+        let root = fetdev_project("bounded", "999u");
+        let registry = save_bounded_pack(&root);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        let response = call(
+            &server,
+            1,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\"}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("analysis")
+                .and_then(JsonValue::as_str),
+            Some("op"),
+            "unbounded scaffold passes: {response:?}"
+        );
+
+        let bounded_arguments = format!(
+            "{{\"name\":\"fetdev\",\"analysis\":\"op\",\"persist\":true,\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+        );
+        let response = call(&server, 2, "simulate", &bounded_arguments);
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        let message = error_message(&response);
+        assert!(
+            message.contains(
+                "instance 'M1' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '999u'"
+            ),
+            "{message}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // Registry failures surface verbatim as `-32001` before any
+        // simulation: unknown pack, then missing registry.
+        let response = call(
+            &server,
+            3,
+            "simulate",
+            &format!(
+                "{{\"name\":\"fetdev\",\"analysis\":\"op\",\
+                 \"devicePackage\":\"nope\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        assert_eq!(
+            error_message(&response),
+            "PDK pack 'nope' is not registered"
+        );
+
+        let response = call(
+            &server,
+            4,
+            "simulate",
+            "{\"name\":\"fetdev\",\"analysis\":\"op\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"no-such-registry\"}",
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        assert!(
+            error_message(&response).starts_with("cannot read PDK pack registry directory '"),
+            "{}",
+            error_message(&response)
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_bounded_pack_type_clause_and_in_bounds_width() {
+        let root = fetdev_project("bounded-type", "2u");
+        let registry = save_bounded_pack(&root);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Non-number width through the bounded pack (parameters branch):
+        // the type clause fires by name and nothing is persisted.
+        let response = call(
+            &server,
+            1,
+            "simulate",
+            &format!(
+                "{{\"name\":\"fetdev\",\"analysis\":\"op\",\"persist\":true,\
+                 \"parameters\":{{\"pw\":\"banana\"}},\
+                 \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        );
+        assert_eq!(error_code(&response), -32001, "{response:?}");
+        let message = error_message(&response);
+        assert!(message.contains("parameter 'w'"), "{message}");
+        assert!(message.contains("found 'banana'"), "{message}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        // In-bounds width through the bounded pack runs normally.
+        let response = call(
+            &server,
+            2,
+            "simulate",
+            &format!(
+                "{{\"name\":\"fetdev\",\"analysis\":\"op\",\
+                 \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        );
+        assert_eq!(
+            structured(&response)
+                .get("analysis")
+                .and_then(JsonValue::as_str),
+            Some("op"),
+            "{response:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

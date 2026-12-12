@@ -1,22 +1,71 @@
 ICStudio isolated-worker control protocol, version 1
+====================================================
 
-Transport: one UTF-8 envelope per line over a process-local byte stream.
-Field encoding: tab separated with backslash, tab, LF, and CR escaped as \\, \t, \n, and \r.
+Transport: one UTF-8 envelope per line over a process-local byte stream
+(the worker serves stdin/stdout; `exchange_with` spawns the executable with
+the `--serve` argument). Envelopes are not terminated by the encoder; the
+wire adds LF. The decoder strips trailing CR and LF, so CRLF is accepted.
 
-Request grammar:
+Field encoding: TAB separated, with backslash, TAB, LF, and CR escaped as
+`\\`, `\t`, `\n`, and `\r`.
+
+Request grammar (7 fields)
+--------------------------
 request<TAB>1<TAB>REQUEST_ID<TAB>PROJECT_ID<TAB>EXPECTED_REVISION<TAB>COMMAND<TAB>PAYLOAD
 
-Response grammar:
+Response grammar (5 fields)
+---------------------------
 response<TAB>1<TAB>REQUEST_ID<TAB>ok|error<TAB>PAYLOAD
 
-Required invariants:
-- request ID is non-empty and correlates exactly one response;
-- project ID identifies the authoritative project context;
-- expected revision is carried on every request;
-- unsupported protocol versions are rejected;
-- malformed envelopes never mutate project state;
-- worker process failure is isolated from the platform and project database.
+Field rules
+-----------
+- The version field is parsed as a signed 64-bit integer and must equal 1.
+- EXPECTED_REVISION is an unsigned 64-bit decimal integer.
+- REQUEST_ID, PROJECT_ID (request only), and COMMAND: 1..=256 UTF-16 code
+  units, no control characters. PROJECT_ID is an opaque token here; the
+  project format itself uses 32 lowercase hex characters.
+- PAYLOAD is free text after unescaping; it is not length- or content-checked.
+- Response status is exactly `ok` or `error`.
 
-M1 commands:
-- worker.ping: deterministic health response;
-- worker.crash: test-only deliberate process abort used to prove isolation.
+Required invariants
+-------------------
+- Request ID is non-empty and correlates exactly one response.
+- Project ID identifies the authoritative project context.
+- Expected revision is carried on every request.
+- Unsupported protocol versions are rejected.
+- Malformed envelopes never mutate project state.
+- Worker process failure is isolated from the platform and project database.
+
+Commands (version 1)
+--------------------
+- `worker.ping`: replies ok with payload
+  `project=<PROJECT_ID> revision=<EXPECTED_REVISION> payload=<PAYLOAD>`.
+- `worker.crash`: test-only deliberate process abort used to prove isolation.
+- Any other command: replies error with
+  `unknown worker command '{command}'`.
+
+Worker process behaviour
+------------------------
+- Blank input lines are skipped; EOF exits successfully.
+- A malformed envelope terminates the loop: the error is printed to stderr as
+  `icstudio-worker: {error}` and the process exits with status 64
+  (EXIT_MALFORMED_REQUEST).
+- `exchange_with` waits up to 60 seconds for the child to exit, then kills it
+  and fails with `worker did not exit within 60 seconds`. An outcome without a
+  response is reported as crashed.
+
+Documented errors
+-----------------
+- `invalid worker request envelope`
+- `invalid worker response envelope`
+- `invalid worker response status '{status}'`
+- `invalid RPC schema version '{value}': For input string: "{value}"`
+- `unsupported RPC schema version {version}; expected 1`
+- `invalid expected revision '{value}': For input string: "{value}"`
+- `{kind} must be 1 to 256 printable characters`
+- `unsupported RPC field escape '\{char}'`
+- `unterminated RPC field escape`
+
+History: v1, 2026-12-08 - refreshed against
+rust/icstudio-worker/src/lib.rs: field counts, version/revision parsing,
+identifier limits, command responses, exit status, and error messages.

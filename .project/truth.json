@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 8.0,
-  "assessment": "ADR-0001 Java M1 parity (J1) accepted at CP-JAVA-M1-KERNEL; M1 credit restored to 8/100",
+  "reported_score": 82.0,
+  "assessment": "Rust + gpui stack (ADR-0002). Current workspace state: 771 Rust tests pass, 32/32 parity checks, CI run 47992682890 green on Ubuntu, macOS, Windows and the Linux container including installer verification. M6 is accepted with a documented deviation (ADR-0004): the OpenStack-runner gate is 'partially-evidenced' by local resource-scaling and cancellation evidence instead; no remote runner was used.",
   "milestones": [
     {
       "id": "M0",
@@ -12,11 +12,11 @@
       "completion": 1.0,
       "status": "accepted",
       "evidence": [
-        "Java J0 factory accepted at CP-JAVA-M0-FACTORY",
-        "GitHub Actions run 40180049285 (accepted commit f8db4ae0c0fecfc83b6744b9909c6a180224ab0e)",
-        "Ubuntu, macOS, and Windows Java reactor gates passed",
-        "Reproducible non-root Temurin 25 factory image passed",
-        "CycloneDX SBOM and dependency licence allowlist passed"
+        "Rust workspace builds and tests locally (cargo test --workspace)",
+        "Rust evidence services exist in icstudio-platform (truth score, capability report, checkpoint/resume, SBOM licence policy)",
+        "MCP stdio gateway and locked protocol baseline are present in Rust",
+        "GitHub Actions run 47992682890 (commit 1e3bfc4) is green on every job; the earlier citation of run 47826700814 is withdrawn because that run failed",
+        "Accepted Rust checkpoint CP-RUST-M0-M1"
       ]
     },
     {
@@ -26,52 +26,96 @@
       "completion": 1.0,
       "status": "accepted",
       "evidence": [
-        "Java J1 parity accepted at CP-JAVA-M1-KERNEL",
-        "GitHub Actions run 40180049285 (accepted commit f8db4ae0c0fecfc83b6744b9909c6a180224ab0e)",
-        "29 oracle and contract tests replay the recorded Rust M1 kernel",
-        "CLI, MCP, and Swing equivalence on the same snapshot and revision",
-        "One-million-shape geometry baseline, worker crash isolation, and project crash recovery passed"
+        "The recorded M1 kernel corpus replays locally in Rust: project codec/store, commands/journal/recovery, geometry, worker RPC, PDK/netlist/result, CLI and MCP",
+        "The conformance corpus now lives at rust/oracle (moved out of the retired Java tree)",
+        "gpui workbench reads the shared project model; CLI and MCP delegate to the same Rust services",
+        "SurfaceEquivalenceTest: CLI, workbench, and MCP expose the same summary and revision for the recorded M1 final snapshot",
+        "GitHub Actions run 47992682890 (commit 1e3bfc4) is green on every job; the earlier citation of run 47826700814 is withdrawn because that run failed",
+        "Accepted Rust checkpoint CP-RUST-M0-M1"
       ]
     },
     {
       "id": "M2",
       "name": "Schematic to reference simulation",
       "weight": 13.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Rust M2 kernel: schematic IR + hierarchical parameter-propagating netlister, editable gpui schematic canvas through the revision-checked store",
+        "Native SPICE engine (MNA/Newton; op, DC, AC, transient; Level-1 MOSFET, diode, BSIM4-class subset) with analytic and canonical circuit regressions",
+        "Open-PDK device packages (structural, unqualified) and optional ngspice/Xyce oracle adapters (Docker ngspice differential passed)",
+        "Results persist through the exact result store with bounded MCP resources; waveform rendering in the workbench",
+        "MCP inverter flow: inspect, dry-run semantic patch, revision-checked commit, simulate, bounded result fetch, stale-revision rejection",
+        "One shared run manifest proven equivalent across CLI, MCP, and UI (manifest_equivalence tests)",
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M3",
       "name": "Layout, transient, and verification loop",
       "weight": 18.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Hierarchical layout model with exact GDSII round trip and revision-checked, journaled layout store",
+        "Native DRC (min width/spacing/enclosure) with structured markers and bounded MCP job resource",
+        "Native LVS (net extraction, device recognition, graph matching, mutation diagnosis) with bounded MCP job resource",
+        "Native RC PEX with back-annotated netlist output and bounded MCP job resource",
+        "gpui layout editor with selection and revision-checked edits; DRC marker browser with canvas overlays",
+        "MCP layout.inspect/layout.patch dry-run and revision-checked commit flow",
+        "Undo/redo with write-ahead journal crash recovery proven by seeded randomized edit sequences",
+        "Cross-probing between schematic and layout; golden draw-list visual QA harness",
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M4",
       "name": "ADE experiments and open-PDK beta",
       "weight": 15.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Reproducible corner and seeded Monte Carlo experiments with deterministic summaries",
+        "Noise analysis (resistor/MOSFET thermal + flicker, input-referred, integrated) and transient module benchmarks",
+        "Bsim4Subset qualified against analytic references (square-law, swing, DIBL, body effect, continuity, derivatives)",
+        "Deterministic PCell cache and package manager with manifests, hashes, verify and list",
+        "Inverter, ring oscillator, 5T op-amp, and 6T SRAM bitcell modules pass",
+        "Public capability report generated from .project state by the CLI",
+        "Open-PDK qualification corpus run through DRC/LVS/PEX",
+        "Guarded MCP agent recipe (inverter_characterize) with per-step provenance, exposed as a prompt",
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M5",
       "name": "Parallel solver expansion I",
       "weight": 14.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "RF track: two-port S-parameters with reciprocity/unitarity metrics and accuracy modes",
+        "FastSPICE track: deterministic partitioning, repeated-instance LU reuse, block Gauss-Seidel matching monolithic results",
+        "Digital/AMS track: four-state event simulator with inertial delay and DFFs, synchronized analog/digital bridges",
+        "PEX/EM track: capped mesher, 2.5D electrostatic extraction, planar MoM prototype, passivity-aware reduction",
+        "Collaboration track: semantic project/schematic diffs on conflicts, concurrent-writer race proofs, isolated branches, deterministic review packages, bounded job registry",
+        "No solver track bypasses the shared IR/provenance contracts; end-to-end regression green",
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M6",
       "name": "All solver classes represented",
       "weight": 14.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Every in-scope solver family has a passing parity check (32/32): spice, drc, lvs, pex, emir, thermal, photonics, em3d, models, experiment, mcp",
+        "Coupled demonstrations run as parity checks: electrothermal, AMS bridge, post-layout RF, EM-extracted passive",
+        "3D electrostatic field PEX solver scales monotonically in mesh nodes, wall time and peak RSS across four mesh sizes (resource-evidence.toml)",
+        "Cancellation evidence: SIGTERM and SIGKILL mid-solve leave the parent and the project snapshot byte-identical with no journal/tmp residue; a one-second CPU limit terminates the stress child (SIGXCPU) while project state survives (resource-evidence.toml)",
+        "The OpenStack-runner gate is a documented deviation accepted by the user (ADR-0004); no remote runner was used",
+        "Accepted Rust checkpoint CP-RUST-M6"
+      ]
     },
     {
       "id": "M7",
@@ -91,22 +135,23 @@
     }
   ],
   "known_risks": [
-    "Authoritative Java 25/Swing migration is in progress; historical Rust/Electron evidence does not count toward live truth",
+    "Java 25/Swing is retired; M0-M6 are accepted on local evidence and checkpoints (M0/M1 also cite cross-platform CI), while M7-M8 have no CI-backed acceptance yet",
     "The MCP gateway uses a bounded bootstrap JSON parser rather than a complete schema-generated implementation",
     "The release-build workflow defines native targets but has not yet been exercised by a version tag",
     "The reference spatial index is not a production R-tree or hierarchical layout index",
     "Transactions remain add-only and do not provide undo redo or concurrent writer coordination",
-    "The M1 desktop shell is a read-only project snapshot and WebGPU scene prototype; packaging and design editors are not implemented",
+    "The gpui workbench has project, schematic, layout, and waveform views, but packaging and full editing parity are not complete",
     "The PDK implementation stores metadata only and does not execute PCells rule decks or compact models",
-    "SPICE and GDSII support is structural parser scaffolding rather than full interoperability",
+    "SPICE and GDSII support is partial: a native reference SPICE core and GDSII framing exist, but full interoperability and model coverage do not",
     "The result database stores bounded scalar vectors without streaming compression plotting or solver integration",
-    "No schematic editor layout editor simulator verification extraction EM thermal photonic optimization or tapeout capability exists"
+    "M6 is accepted with a documented deviation (ADR-0004): no OpenStack or multi-node runner verified resource scaling or distributed cancellation; the evidence is single-host macOS",
+    "No qualified full design flow or tapeout evidence exists; the EM, thermal and photonics solvers are unqualified reference implementations (parity-tested), and the optimizer is library-only (not exposed on CLI/MCP/GUI)"
   ],
   "historical_baseline": {
-    "checkpoint": "CP-M1-KERNEL",
+    "checkpoint": "CP-JAVA-M1-KERNEL",
     "score": 8.0,
-    "architecture": "Rust + Electron/React M1",
+    "architecture": "Java 25 + Swing (ADR-0001, retired by ADR-0002)",
     "credit": "historical-only"
   },
-  "active_architecture": "Java 25 + Swing migration (ADR-0001)"
+  "active_architecture": "Rust + gpui + gpui-kit (ADR-0002)"
 }

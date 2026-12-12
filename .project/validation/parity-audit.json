@@ -1,0 +1,430 @@
+{
+  "tool": "icstudio-parity",
+  "toolVersion": "0.1.0",
+  "summary": {
+    "checks": 32,
+    "passed": 32,
+    "failed": 0,
+    "convergenceStudies": 6
+  },
+  "engines": [
+    {
+      "engine": "drc",
+      "checks": 4,
+      "passed": 4,
+      "failed": 0
+    },
+    {
+      "engine": "em3d",
+      "checks": 1,
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "engine": "emir",
+      "checks": 2,
+      "passed": 2,
+      "failed": 0
+    },
+    {
+      "engine": "experiment",
+      "checks": 1,
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "engine": "lvs",
+      "checks": 2,
+      "passed": 2,
+      "failed": 0
+    },
+    {
+      "engine": "mcp",
+      "checks": 4,
+      "passed": 4,
+      "failed": 0
+    },
+    {
+      "engine": "models",
+      "checks": 1,
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "engine": "pex",
+      "checks": 6,
+      "passed": 6,
+      "failed": 0
+    },
+    {
+      "engine": "photonics",
+      "checks": 2,
+      "passed": 2,
+      "failed": 0
+    },
+    {
+      "engine": "spice",
+      "checks": 7,
+      "passed": 7,
+      "failed": 0
+    },
+    {
+      "engine": "thermal",
+      "checks": 2,
+      "passed": 2,
+      "failed": 0
+    }
+  ],
+  "checks": [
+    {
+      "engine": "drc",
+      "name": "clean_corpus",
+      "expected": 0,
+      "measured": 0,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "width/spacing/enclosure deck over a compliant layout; criterion |measured - expected| <= 0"
+    },
+    {
+      "engine": "drc",
+      "name": "seeded_enclosure",
+      "expected": 1,
+      "measured": 1,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "seeded 10 DBU enclosure margin against a 20 DBU rule: exactly one enclosure marker"
+    },
+    {
+      "engine": "drc",
+      "name": "seeded_min_spacing",
+      "expected": 1,
+      "measured": 1,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "seeded 5 DBU edge-to-edge gap: exactly one min_spacing marker and no others"
+    },
+    {
+      "engine": "drc",
+      "name": "seeded_min_width",
+      "expected": 1,
+      "measured": 1,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "seeded 5 DBU-wide shape: exactly one min_width marker and no others"
+    },
+    {
+      "engine": "em3d",
+      "name": "one_dimensional_wave_impedance",
+      "expected": 376.7303135,
+      "measured": 367.9014298,
+      "tolerance": 0.05,
+      "passed": true,
+      "detail": "|E/H| of a one-dimensional TEM pulse windowed around its first arrival; criterion < 5% from eta0"
+    },
+    {
+      "engine": "emir",
+      "name": "exact_ir_drop",
+      "expected": 0.1,
+      "measured": 0.1,
+      "tolerance": 0.000000000001,
+      "passed": true,
+      "detail": "1 mA through 100 ohm from a 1 V anchor; criterion |measured - expected| <= 0.000000000001"
+    },
+    {
+      "engine": "emir",
+      "name": "kcl_at_interior_nodes",
+      "expected": 0,
+      "measured": 0,
+      "tolerance": 0.000000000001,
+      "passed": true,
+      "detail": "largest KCL residual at the two interior nodes of a 10/20/30 ohm ladder; criterion |measured - expected| <= 0.000000000001"
+    },
+    {
+      "engine": "experiment",
+      "name": "monte_carlo_reproducibility",
+      "expected": 0,
+      "measured": 0,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "same seed reproduces all 64 samples under splitmix64-boxmuller-v1; a neighbouring seed differs (true)"
+    },
+    {
+      "engine": "lvs",
+      "name": "inverter_matched",
+      "expected": 1,
+      "measured": 1,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "matched=true extracted=2 expected=2 mismatches=[]"
+    },
+    {
+      "engine": "lvs",
+      "name": "seeded_mutation_detected",
+      "expected": 1,
+      "measured": 1,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "removed the NMOS drain contact: matched=false net mismatches=1"
+    },
+    {
+      "engine": "mcp",
+      "name": "authorization",
+      "expected": 14,
+      "measured": 14,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "14 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "mcp",
+      "name": "compatibility",
+      "expected": 21,
+      "measured": 21,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "21 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "mcp",
+      "name": "injection_resistance",
+      "expected": 4,
+      "measured": 4,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "4 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "mcp",
+      "name": "transcript_replay",
+      "expected": 5,
+      "measured": 5,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "5 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "models",
+      "name": "square_law_limit",
+      "expected": 0,
+      "measured": 0.001037452133,
+      "tolerance": 0.02,
+      "passed": true,
+      "detail": "max relative Id error against the Level-1 square law with KP = U0_SI * Cox; criterion |measured - expected| <= 0.02"
+    },
+    {
+      "engine": "pex",
+      "name": "back_annotated_net",
+      "expected": 3,
+      "measured": 3,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "parasitic devices Rpar_in, Cgnd_in and Ccc_in_out in the re-parsed inverter"
+    },
+    {
+      "engine": "pex",
+      "name": "coupling",
+      "expected": 3,
+      "measured": 3,
+      "tolerance": 0.000000000001,
+      "passed": true,
+      "detail": "2 x 3 um overlap at 0.5 fF/um^2: 3 fF listed under both nets"
+    },
+    {
+      "engine": "pex",
+      "name": "em_extracted_passive_pole",
+      "expected": 94488567.12,
+      "measured": 95389253.51,
+      "tolerance": 0.05,
+      "passed": true,
+      "detail": "dominant pole of the lumped matrix circuit (C11 = 0.000000000000001684383073 F, C12 = -0.0000000000000005614610244 F) against 1 / (2 pi R C11); criterion |measured - expected| <= 0.05 * |expected|"
+    },
+    {
+      "engine": "pex",
+      "name": "post_layout_rf_bandwidth",
+      "expected": 6067802911,
+      "measured": 5369121268,
+      "tolerance": 0.5,
+      "passed": true,
+      "detail": "back-annotated 50 x 1 um and 20 x 1 um M1 nets into a 5 ohm / 1 pF low pass; bandwidth reduction 11.51457378%; criterion parasitic < ideal and 2% <= reduction <= 50%"
+    },
+    {
+      "engine": "pex",
+      "name": "wire_capacitance",
+      "expected": 10,
+      "measured": 10,
+      "tolerance": 0.000000000001,
+      "passed": true,
+      "detail": "10 x 1 um wire at 1 fF/um^2: C = area_cap * area; criterion |measured - expected| <= 0.000000000001 * |expected|"
+    },
+    {
+      "engine": "pex",
+      "name": "wire_resistance",
+      "expected": 1,
+      "measured": 1,
+      "tolerance": 0.000000000001,
+      "passed": true,
+      "detail": "10 x 1 um wire at 0.1 ohm/square: R = sheet * L / W; criterion |measured - expected| <= 0.000000000001 * |expected|"
+    },
+    {
+      "engine": "photonics",
+      "name": "ring_free_spectral_range",
+      "expected": 0.0000000009559243769,
+      "measured": 0.0000000009558857668,
+      "tolerance": 0.001,
+      "passed": true,
+      "detail": "spacing of adjacent exact resonance orders against lambda^2 / (n_g 2 pi R); criterion |measured - expected| <= 0.001 * |expected|"
+    },
+    {
+      "engine": "photonics",
+      "name": "slab_cutoff_v_pi_over_2",
+      "expected": 1.570796327,
+      "measured": 1.570796327,
+      "tolerance": 0.000000000001,
+      "passed": true,
+      "detail": "symmetric slab at the analytic cutoff: 2 mode(s), effective indices [1.714441885, 1]"
+    },
+    {
+      "engine": "spice",
+      "name": "ams_a2d_d2a",
+      "expected": 0.000001693147181,
+      "measured": 0.0000017,
+      "tolerance": 0.0000001,
+      "passed": true,
+      "detail": "A2D sample of a 0.5 V threshold crossing (1 us + tau ln 2) drives a buf whose D2A output charges a 1 us RC; criterion crossing <= transition <= crossing + step and |final output - 1 V| <= 0.1 V"
+    },
+    {
+      "engine": "spice",
+      "name": "current_mirror",
+      "expected": 0.00009614835208,
+      "measured": 0.00009614835208,
+      "tolerance": 0.02,
+      "passed": true,
+      "detail": "load current of the mirror output device against the reference branch; criterion |measured - expected| <= 0.02 * |expected|"
+    },
+    {
+      "engine": "spice",
+      "name": "diode_kcl",
+      "expected": 0.004307456367,
+      "measured": 0.004307456366,
+      "tolerance": 0.01,
+      "passed": true,
+      "detail": "Shockley diode current against the resistor current at the junction; criterion |measured - expected| <= 0.01 * |expected|"
+    },
+    {
+      "engine": "spice",
+      "name": "divider",
+      "expected": 5,
+      "measured": 4.999999997,
+      "tolerance": 0.00000001,
+      "passed": true,
+      "detail": "operating point of a 1:1 divider driven by 10 V; criterion |measured - expected| <= 0.00000001 * |expected|"
+    },
+    {
+      "engine": "spice",
+      "name": "inverter_switching",
+      "expected": 0,
+      "measured": 0.1252272914,
+      "tolerance": 0.2,
+      "passed": true,
+      "detail": "inverter on-state output (off-state output is 1.8 V); criterion on-state < 0.2 V"
+    },
+    {
+      "engine": "spice",
+      "name": "rc_step",
+      "expected": 0.6357810204,
+      "measured": 0.6339492945,
+      "tolerance": 0.02,
+      "passed": true,
+      "detail": "transient v(out) at t = 1.01 tau against the analytic exponential; criterion |measured - expected| <= 0.02 * |expected|"
+    },
+    {
+      "engine": "spice",
+      "name": "rlc_resonance_q",
+      "expected": 3.16227766,
+      "measured": 3.16227766,
+      "tolerance": 0.01,
+      "passed": true,
+      "detail": "AC |v(out)| at the resonance frequency; criterion |measured - expected| <= 0.01 * |expected|"
+    },
+    {
+      "engine": "thermal",
+      "name": "electrothermal_fixed_point",
+      "expected": 2.499938123,
+      "measured": 2.499938121,
+      "tolerance": 0.000001,
+      "passed": true,
+      "detail": "self-consistent rise of a temperature-dependent divider resistor on a 100 um slab; criterion rise > 0, every residual above the 1e-9 K solver floor smaller than the previous, final residual <= 1e-6 * first, and |measured - bisection root| <= 1e-6 * root"
+    },
+    {
+      "engine": "thermal",
+      "name": "slab_resistance",
+      "expected": 10,
+      "measured": 10,
+      "tolerance": 0.02,
+      "passed": true,
+      "detail": "steady max temperature rise of a 1 mW source on a 100 um slab; criterion |measured - expected| <= 0.02 * |expected|"
+    }
+  ],
+  "convergence": [
+    {
+      "engine": "em3d",
+      "case": "vacuum_wave_speed",
+      "parameter": "fdtdCells",
+      "values": [160, 320, 640],
+      "errors": [0.01344063103, 0.004374154867, 0.001125319538],
+      "observedOrder": 1.958669582,
+      "passed": true,
+      "verdict": "Yee dispersion is second order in the cell size at fixed physical length; observed order 1.958669582 (inside the accepted 1.5..2.5 window)"
+    },
+    {
+      "engine": "experiment",
+      "case": "normal_mean",
+      "parameter": "sampleCount",
+      "values": [256, 1024, 4096, 16384],
+      "errors": [0.001126619265, 0.000586046253, 0.0003101207689, 0.0001517321396],
+      "observedOrder": 0.5156517199,
+      "passed": true,
+      "verdict": "the standard error of a Monte Carlo mean scales as N^-1/2; observed order 0.5156517199 (inside the accepted 0.35..0.65 window)"
+    },
+    {
+      "engine": "pex",
+      "case": "parallel_plate_capacitance",
+      "parameter": "meshSpacing",
+      "values": [8, 4, 2, 1],
+      "errors": [0.00000000001394456254, 0.000000000001017104706, 0.0000000000002599782352, 0.000000000003220059416],
+      "observedOrder": 3.777162565,
+      "passed": true,
+      "verdict": "the uniform field between full-width plates is reproduced up to fringing and CG tolerance; errors non-increasing from index 0 within 1.05x, or below the 0.000000001 round-off plateau (documented)"
+    },
+    {
+      "engine": "photonics",
+      "case": "ring_fsr",
+      "parameter": "ringRadius",
+      "values": [0.00001, 0.00004, 0.00016, 0.00064],
+      "errors": [0.004333938122, 0.0002685244139, 0.0001175299055, 0.00002121140487],
+      "observedOrder": 1.235057908,
+      "passed": true,
+      "verdict": "adjacent exact orders differ from the first-order FSR by 1/(m+1), with m proportional to the radius; observed order 1.235057908 (inside the accepted 0.8..1.5 window)"
+    },
+    {
+      "engine": "spice",
+      "case": "rc_step",
+      "parameter": "timeStep",
+      "values": [0.0001, 0.00005, 0.000025, 0.0000125, 0.00000625, 0.000003125],
+      "errors": [0.01766384852, 0.009010041966, 0.004551182791, 0.002287345853, 0.00114663903, 0.0005740646058],
+      "observedOrder": 0.9981262791,
+      "passed": true,
+      "verdict": "backward Euler is first order at a fixed time; observed order 0.9981262791 (inside the accepted 0.9..1.1 window)"
+    },
+    {
+      "engine": "thermal",
+      "case": "slab_resistance",
+      "parameter": "meshSpacing",
+      "values": [40, 20, 10, 5],
+      "errors": [0.000000000001466560207, 0.00000000000001136868377, 0.0000000000006934897101, 0.0000000000001421085472],
+      "observedOrder": null,
+      "passed": true,
+      "verdict": "the grid is interface-aligned and the 1D slab solution is mesh-exact up to CG tolerance; errors non-increasing from index 0 within 1.05x, or below the 0.000000001 round-off plateau (documented)"
+    }
+  ]
+}

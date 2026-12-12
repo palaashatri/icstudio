@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "icstudio-cli",
+    "icstudio-command",
+    "icstudio-connectivity",
+    "icstudio-drc",
+    "icstudio-experiment",
+    "icstudio-geometry",
+    "icstudio-lvs",
+    "icstudio-mcp",
+    "icstudio-models",
+    "icstudio-netlist",
+    "icstudio-parity",
+    "icstudio-pex",
+    "icstudio-pdk",
+    "icstudio-platform",
+    "icstudio-project",
+    "icstudio-results",
+    "icstudio-schematic",
+    "icstudio-spice",
+    "icstudio-ui",
+    "icstudio-waveform",
+    "icstudio-worker",
+]
+
+[workspace.package]
+rust-version = "1.100"
+# Note: `edition` is not centralised here. Every member crate declares
+# `edition = "2024"` directly and none use `edition.workspace = true`
+# inheritance, so a `[workspace.package] edition` entry would be inert
+# until the member manifests are migrated (out of scope here).

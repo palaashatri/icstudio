@@ -1,0 +1,2829 @@
+//! Shared simulation workflow: one request, one run manifest, one summary.
+//!
+//! This module is the SDK entry point behind the CLI `simulate` command, the
+//! MCP `simulate` tool, the workbench `Simulate` action, and any programmatic
+//! caller. A [`SimulationRequest`] names a stored schematic, one analysis, the
+//! structural device package, the compact-model package, and whether to
+//! persist. [`run_simulation`] loads the schematic from the project store,
+//! flattens it against every stored schematic, binds the model package, runs
+//! the analysis, and derives the run identity from the canonical netlist, the
+//! model package, and the analysis parameters. The same request therefore
+//! produces the same [`RunManifest`] and the same bounded
+//! [`SimulationSummary::to_json`] text on every surface.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use icstudio_models::{DeviceModel, DeviceModelPackage};
+use icstudio_netlist::{DeviceKind, Netlist, SpiceWriter};
+use icstudio_pdk::DevicePackage;
+use icstudio_platform::evidence::fnv1a64;
+use icstudio_platform::json::escape;
+use icstudio_project::{ProjectStore, ProjectStoreError};
+use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
+use icstudio_schematic::{
+    Schematic, SchematicError, SchematicStore, netlist_with_package,
+    schematic_kind_for_primitive_device,
+};
+
+use crate::{
+    AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, SimError,
+    SolverKind, TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
+};
+
+/// Structural primitive-device package used when a request does not name one.
+pub const DEFAULT_DEVICE_PACKAGE: &str = "sky130_style";
+/// Compact device-model package used when a request does not name one.
+pub const DEFAULT_MODEL_PACKAGE: &str = "open_demo_level1";
+/// Solver recorded in every run manifest.
+pub const SOLVER: &str = "icstudio-reference";
+/// Solver version recorded in every run manifest.
+pub const SOLVER_VERSION: &str = "0.1.0";
+/// Maximum node voltages carried by one bounded summary.
+pub const MAX_SUMMARY_NODES: usize = 64;
+/// Maximum samples per signal carried by one bounded sweep summary.
+pub const MAX_SUMMARY_POINTS: usize = 16;
+/// Maximum signals carried by one bounded sweep summary.
+pub const MAX_SUMMARY_SIGNALS: usize = 16;
+/// Significant digits for every voltage in a summary.
+pub const VOLTAGE_DIGITS: usize = 6;
+/// Project id used by a non-persisted run when no project snapshot exists.
+pub const UNVERSIONED_PROJECT_ID: &str = "unversioned";
+
+/// One analysis request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Analysis {
+    /// DC operating point.
+    Op,
+    /// DC sweep of one independent source.
+    Dc {
+        /// Independent source instance name (flattened, e.g. `V_V1`).
+        source: String,
+        /// First swept value.
+        start: f64,
+        /// Last swept value.
+        stop: f64,
+        /// Sweep increment.
+        step: f64,
+    },
+    /// Time-domain transient analysis with a fixed step.
+    Tran {
+        /// Step in seconds.
+        time_step: f64,
+        /// Last simulated time in seconds.
+        stop_time: f64,
+    },
+    /// Small-signal AC sweep, logarithmically spaced.
+    Ac {
+        /// First frequency in hertz.
+        start_frequency: f64,
+        /// Last frequency in hertz.
+        stop_frequency: f64,
+        /// Number of frequency points.
+        points: usize,
+    },
+    /// Small-signal noise sweep at the operating point.
+    Noise {
+        /// First frequency in hertz.
+        start_frequency: f64,
+        /// Last frequency in hertz.
+        stop_frequency: f64,
+        /// Number of frequency points.
+        points: usize,
+        /// Output node; `None` selects the first non-ground node.
+        output_node: Option<String>,
+        /// Input source for the input-referred noise; `None` selects the
+        /// first independent source.
+        input_source: Option<String>,
+    },
+}
+
+impl Analysis {
+    /// Stable analysis name used in run ids and manifests (`op`, `dc`, `ac`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Analysis::Op => "op",
+            Analysis::Dc { .. } => "dc",
+            Analysis::Tran { .. } => "tran",
+            Analysis::Ac { .. } => "ac",
+            Analysis::Noise { .. } => "noise",
+        }
+    }
+
+    /// The analysis parameters folded into the run identity.
+    fn identity_text(&self) -> String {
+        match self {
+            Analysis::Op => String::new(),
+            Analysis::Dc {
+                source,
+                start,
+                stop,
+                step,
+            } => format!(
+                "analysis: dc source={source} start={} stop={} step={}\n",
+                canonical_number(*start),
+                canonical_number(*stop),
+                canonical_number(*step)
+            ),
+            Analysis::Tran {
+                time_step,
+                stop_time,
+            } => format!(
+                "analysis: tran time-step={} stop-time={}\n",
+                canonical_number(*time_step),
+                canonical_number(*stop_time)
+            ),
+            Analysis::Ac {
+                start_frequency,
+                stop_frequency,
+                points,
+            } => format!(
+                "analysis: ac start={} stop={} points={points}\n",
+                canonical_number(*start_frequency),
+                canonical_number(*stop_frequency)
+            ),
+            Analysis::Noise {
+                start_frequency,
+                stop_frequency,
+                points,
+                output_node,
+                input_source,
+            } => format!(
+                "analysis: noise start={} stop={} points={points} output={} input={}\n",
+                canonical_number(*start_frequency),
+                canonical_number(*stop_frequency),
+                output_node.as_deref().unwrap_or("-"),
+                input_source.as_deref().unwrap_or("-")
+            ),
+        }
+    }
+
+    /// Fills in the defaults that need the loaded circuit: the noise output
+    /// node (the first non-ground node) and input source (the first
+    /// independent source), and rejects names the circuit does not have.
+    ///
+    /// Every surface goes through this, so an omitted default and an explicit
+    /// value produce the same analysis, and therefore the same run id.
+    fn resolve(&self, circuit: &Circuit) -> Result<Analysis, SimulationError> {
+        let Analysis::Noise {
+            start_frequency,
+            stop_frequency,
+            points,
+            output_node,
+            input_source,
+        } = self
+        else {
+            return Ok(self.clone());
+        };
+        let output_node = match output_node {
+            Some(node) => node.clone(),
+            None => circuit.node_names().get(1).cloned().ok_or_else(|| {
+                SimulationError::runtime("noise analysis needs a non-ground node")
+            })?,
+        };
+        if !circuit.node_names().contains(&output_node) {
+            return Err(SimulationError::runtime(format!(
+                "unknown output node '{output_node}'"
+            )));
+        }
+        let independent = |element: &Element| match element {
+            Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
+        let input_source = match input_source {
+            Some(source) => source.clone(),
+            None => circuit
+                .elements()
+                .iter()
+                .find_map(independent)
+                .ok_or_else(|| {
+                    SimulationError::runtime("noise analysis needs an independent source")
+                })?,
+        };
+        if !circuit
+            .elements()
+            .iter()
+            .any(|element| independent(element).as_deref() == Some(input_source.as_str()))
+        {
+            return Err(SimulationError::runtime(format!(
+                "unknown independent source '{input_source}'"
+            )));
+        }
+        Ok(Analysis::Noise {
+            start_frequency: *start_frequency,
+            stop_frequency: *stop_frequency,
+            points: *points,
+            output_node: Some(output_node),
+            input_source: Some(input_source),
+        })
+    }
+}
+
+/// `-0` and `0` are the same operating point, so they format alike.
+fn canonical_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// One simulation request shared by every surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimulationRequest {
+    /// Stored schematic name.
+    pub schematic_name: String,
+    /// Analysis to run.
+    pub analysis: Analysis,
+    /// Structural primitive-device package name.
+    pub device_package: String,
+    /// Compact device-model package name.
+    pub model_package: String,
+    /// Whether to store the exact result set under the project.
+    pub persist: bool,
+    /// Real linear solver for the Newton loop ([`SolverKind::Dense`] by
+    /// default; AC and noise analysis stay on the dense complex LU even when
+    /// this is [`SolverKind::Sparse`]).
+    pub solver: SolverKind,
+    /// Adaptive LTE step control for a transient analysis. Only valid with
+    /// [`Analysis::Tran`]; enabling it for any other analysis is a malformed
+    /// request. Tolerances are derived from the run's accuracy mode (see
+    /// [`adaptive_options_for_accuracy`]).
+    pub adaptive: bool,
+    /// Simulation (device) temperature in kelvin, when a temperature corner
+    /// is requested. `None` (the default) reproduces the historical
+    /// behaviour and run ids exactly: BSIM4-subset cards evaluate at their
+    /// own card temperature, and Verilog-A `$temperature`/`$vt`, the noise
+    /// thermal terms, and the optional Level-1 `kt1`/`ute` and diode
+    /// `xti` coefficients evaluate at the nominal 300.15 K.
+    ///
+    /// When set, the temperature is threaded only to evaluators that
+    /// consume one (BSIM4-subset cards, Verilog-A, noise, the Level-1
+    /// card's optional `kt1`/`ute` coefficients, and the diode's optional
+    /// `xti` saturation-current exponent); the diode's explicit
+    /// `thermal_voltage` field and linear elements are unaffected, and
+    /// default (zero-coefficient) Level-1/diode cards are unchanged
+    /// (see [`Circuit::set_temperature_k`]). A set
+    /// temperature is folded into the run identity, so a corner run never
+    /// collides with the nominal run; absent (`None`) adds nothing to the
+    /// identity text.
+    pub temperature_k: Option<f64>,
+}
+
+impl SimulationRequest {
+    /// A request with the default packages, the dense solver, fixed-step
+    /// transient, and no persistence.
+    pub fn new(schematic_name: impl Into<String>, analysis: Analysis) -> Self {
+        SimulationRequest {
+            schematic_name: schematic_name.into(),
+            analysis,
+            device_package: DEFAULT_DEVICE_PACKAGE.to_string(),
+            model_package: DEFAULT_MODEL_PACKAGE.to_string(),
+            persist: false,
+            solver: SolverKind::Dense,
+            adaptive: false,
+            temperature_k: None,
+        }
+    }
+
+    /// An operating-point request.
+    pub fn op(schematic_name: impl Into<String>) -> Self {
+        Self::new(schematic_name, Analysis::Op)
+    }
+
+    /// A DC-sweep request.
+    pub fn dc(
+        schematic_name: impl Into<String>,
+        source: impl Into<String>,
+        start: f64,
+        stop: f64,
+        step: f64,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Dc {
+                source: source.into(),
+                start,
+                stop,
+                step,
+            },
+        )
+    }
+
+    /// An AC-sweep request.
+    pub fn ac(
+        schematic_name: impl Into<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Ac {
+                start_frequency,
+                stop_frequency,
+                points,
+            },
+        )
+    }
+
+    /// A transient request.
+    pub fn tran(schematic_name: impl Into<String>, time_step: f64, stop_time: f64) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Tran {
+                time_step,
+                stop_time,
+            },
+        )
+    }
+
+    /// A noise-sweep request with the default output node and input source.
+    pub fn noise(
+        schematic_name: impl Into<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Noise {
+                start_frequency,
+                stop_frequency,
+                points,
+                output_node: None,
+                input_source: None,
+            },
+        )
+    }
+
+    /// Selects the structural primitive-device package.
+    pub fn with_device_package(mut self, name: impl Into<String>) -> Self {
+        self.device_package = name.into();
+        self
+    }
+
+    /// Selects the compact device-model package.
+    pub fn with_model_package(mut self, name: impl Into<String>) -> Self {
+        self.model_package = name.into();
+        self
+    }
+
+    /// Persists the exact result set when `persist` is true.
+    pub fn with_persist(mut self, persist: bool) -> Self {
+        self.persist = persist;
+        self
+    }
+
+    /// Selects the real linear solver of the Newton loop.
+    pub fn with_solver(mut self, solver: SolverKind) -> Self {
+        self.solver = solver;
+        self
+    }
+
+    /// Enables adaptive LTE step control for a transient analysis when
+    /// `adaptive` is true (the default is fixed-step). Enabling it for a
+    /// non-transient analysis is rejected by the shared runner.
+    pub fn with_adaptive(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+
+    /// Selects the simulation (device) temperature in kelvin for the run
+    /// (the default is `None`: historical behaviour, nominal 300.15 K where
+    /// a model has no card temperature of its own). A non-positive or
+    /// non-finite temperature is rejected by the shared runner as a
+    /// malformed request.
+    pub fn with_temperature_k(mut self, temperature_k: Option<f64>) -> Self {
+        self.temperature_k = temperature_k;
+        self
+    }
+}
+
+/// Adaptive LTE tolerances and step bounds derived from an accuracy mode.
+///
+/// The LTE tolerances are derived from the mode's Newton tolerances:
+///
+/// - `reltol` and `vntol` are loosened by 1000 and capped at the library
+///   defaults (1e-3 and 1e-6), so liberal and moderate land on the caps and
+///   conservative gets 1e-6 / 1e-9;
+/// - `abstol` is loosened by 100000 and clamped to `[1e-4, 1e-3]` A, giving
+///   liberal 1e-3 A and moderate/conservative 1e-4 A.
+///
+/// The loosening is not cosmetic: the LTE estimate is a second divided
+/// difference of accepted solutions, so at the modes' own tolerances it is
+/// dominated by Newton iteration noise and rejects steps no matter how
+/// small they get -- and for branch currents the noise *grows* as the step
+/// shrinks, because Newton resolves them only to their KCL row term scale,
+/// which the capacitor companion conductances (`C/h`) inflate. The
+/// `abstol` floor therefore sits well above the library default (1e-9 A):
+/// branch-current LTE is a guard against gross discontinuities, while the
+/// voltage tolerances above do the actual step control. The remaining
+/// bounds are expressed relative to the requested run:
+///
+/// - the initial step is the requested transient `time_step` (clamped by the
+///   adaptive controller to `[min_step, max_step]` below);
+/// - `max_step` is the whole `stop_time`, so the controller may coarsen up to
+///   (but never past) the end of the run;
+/// - `min_step` is one millionth of the smaller of `time_step` and
+///   `stop_time`, which bounds how far below the requested resolution the
+///   controller can refine before it reports exhaustion instead of looping;
+/// - `max_steps` keeps the library default cap on attempted steps.
+///
+/// Invalid `time_step`/`stop_time` values are not repaired here:
+/// [`Circuit::transient_adaptive`](crate::Circuit::transient_adaptive)
+/// validates them and reports the error.
+pub fn adaptive_options_for_accuracy(
+    accuracy: AccuracyMode,
+    time_step: f64,
+    stop_time: f64,
+) -> AdaptiveOptions {
+    let settings = accuracy.settings();
+    let defaults = AdaptiveOptions::default();
+    AdaptiveOptions {
+        reltol: (settings.reltol * 1e3).min(defaults.reltol),
+        vntol: (settings.vntol * 1e3).min(defaults.vntol),
+        // Loosened by 1e5 and clamped to [1e-4, 1e-3] A: see the doc above.
+        abstol: (settings.abstol * 1e5).clamp(1e-4, 1e-3),
+        min_step: time_step.min(stop_time) * 1e-6,
+        max_step: stop_time,
+        max_steps: defaults.max_steps,
+    }
+}
+
+/// Whether a [`SimulationError`] is a malformed request or an execution failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulationErrorKind {
+    /// Unknown package or otherwise invalid request (MCP `-32602`).
+    Request,
+    /// Store, netlist, model, project, or solver failure (MCP `-32001`).
+    Runtime,
+}
+
+/// Simulation workflow error with a human-readable message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulationError {
+    kind: SimulationErrorKind,
+    message: String,
+}
+
+impl SimulationError {
+    /// A malformed-request error.
+    pub fn request(message: impl Into<String>) -> Self {
+        SimulationError {
+            kind: SimulationErrorKind::Request,
+            message: message.into(),
+        }
+    }
+
+    /// An execution error.
+    pub fn runtime(message: impl Into<String>) -> Self {
+        SimulationError {
+            kind: SimulationErrorKind::Runtime,
+            message: message.into(),
+        }
+    }
+
+    /// Which class of failure this is.
+    pub fn kind(&self) -> SimulationErrorKind {
+        self.kind
+    }
+
+    /// The human-readable message, unchanged across surfaces.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for SimulationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SimulationError {}
+
+impl From<SimError> for SimulationError {
+    fn from(error: SimError) -> Self {
+        SimulationError::runtime(error.0)
+    }
+}
+
+impl From<SchematicError> for SimulationError {
+    fn from(error: SchematicError) -> Self {
+        SimulationError::runtime(error.0)
+    }
+}
+
+impl From<icstudio_netlist::NetlistError> for SimulationError {
+    fn from(error: icstudio_netlist::NetlistError) -> Self {
+        SimulationError::runtime(error.0)
+    }
+}
+
+impl From<icstudio_results::ResultError> for SimulationError {
+    fn from(error: icstudio_results::ResultError) -> Self {
+        SimulationError::runtime(error.0)
+    }
+}
+
+/// Bounded DC-sweep summary.
+///
+/// The legacy `minimum`/`maximum`/`final_value` fields describe the **swept
+/// source's positive node** (the stimulus), not a circuit output; the JSON
+/// keeps them under `output` for compatibility and also names the swept node.
+/// Every other non-ground node is summarized under `outputs`, so a transfer
+/// curve can be read from a DC sweep (issue #14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcSummary {
+    /// Number of sweep points.
+    pub points: usize,
+    /// Swept independent source.
+    pub source: String,
+    /// Positive node of the swept source.
+    pub swept_node: String,
+    /// Minimum stimulus voltage.
+    pub minimum: f64,
+    /// Maximum stimulus voltage.
+    pub maximum: f64,
+    /// Stimulus voltage at the last point.
+    pub final_value: f64,
+    /// Summaries of every non-ground node except the swept node, in circuit
+    /// node order. Empty when the circuit has more than
+    /// [`MAX_SUMMARY_SIGNALS`] such nodes: a partial list would make a
+    /// caller reject an output node that exists, so absence means "re-sweep
+    /// for the node you need" instead.
+    pub outputs: Vec<SignalSummary>,
+}
+
+/// One signal's bounded statistics inside a [`SweepSummary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalSummary {
+    /// Signal name (node, `<node>|mag|`, or a noise density name).
+    pub name: String,
+    /// Physical unit of the values.
+    pub unit: String,
+    /// Total number of samples on the axis.
+    pub samples: usize,
+    /// Smallest value.
+    pub minimum: f64,
+    /// Largest value.
+    pub maximum: f64,
+    /// Value at the first sample.
+    pub first: f64,
+    /// Value at the last sample.
+    pub last: f64,
+    /// At most [`MAX_SUMMARY_POINTS`] strided `(axis, value)` samples, with
+    /// both endpoints always included.
+    pub preview: Vec<(f64, f64)>,
+}
+
+/// Bounded sweep summary shared by transient, AC, and noise analyses.
+///
+/// Every vector-valued analysis is reduced to this shape: the axis extent,
+/// the full sample count, per-signal statistics, and a bounded preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepSummary {
+    /// Total number of samples on the sweep axis.
+    pub points: usize,
+    /// Number of samples kept in each signal preview (at most
+    /// [`MAX_SUMMARY_POINTS`]).
+    pub sampled: usize,
+    /// First axis value (seconds or hertz).
+    pub start: f64,
+    /// Last axis value (seconds or hertz).
+    pub stop: f64,
+    /// Whether any signal or preview point was dropped from the summary.
+    pub truncated: bool,
+    /// Per-signal bounded statistics, at most [`MAX_SUMMARY_SIGNALS`] entries.
+    pub signals: Vec<SignalSummary>,
+}
+
+/// Noise-specific members of a noise [`SweepSummary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoiseSummary {
+    /// Output node the noise is measured at.
+    pub output_node: String,
+    /// Input source the noise is referred to.
+    pub input_source: String,
+    /// Integrated output noise over the sweep band (V^2).
+    pub integrated_output_variance: f64,
+    /// Integrated input-referred noise over the sweep band.
+    pub integrated_input_variance: f64,
+}
+
+/// Bounded adaptive-transient counters of an adaptive [`Analysis::Tran`] run.
+///
+/// Only counts and the accepted step extent are carried: no per-step data
+/// leaves the engine through a summary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveSummary {
+    /// Attempted steps accepted by the LTE controller.
+    pub accepted: usize,
+    /// Attempted steps rejected (LTE violation or Newton failure) and retried
+    /// at a smaller step.
+    pub rejected: usize,
+    /// Smallest accepted step in seconds (the final landing step may be
+    /// shorter than the configured minimum).
+    pub min_step: f64,
+    /// Largest accepted step in seconds.
+    pub max_step: f64,
+}
+
+/// Bounded, deterministic simulation summary shared by every caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimulationSummary {
+    analysis: String,
+    run_id: String,
+    persisted_run: Option<String>,
+    accuracy: AccuracyMode,
+    solver: SolverKind,
+    adaptive: Option<AdaptiveSummary>,
+    iterations: usize,
+    converged: bool,
+    warning: Option<String>,
+    node_voltages: Vec<(String, f64)>,
+    dc: Option<DcSummary>,
+    sweep: Option<SweepSummary>,
+    noise: Option<NoiseSummary>,
+}
+
+impl SimulationSummary {
+    /// Analysis name (`op`, `dc`, `tran`, `ac`, or `noise`).
+    pub fn analysis(&self) -> &str {
+        &self.analysis
+    }
+
+    /// Deterministic run id, `<schematic>-<analysis>-<input hash>`.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Run id of the persisted result set, when persistence was requested.
+    pub fn persisted_run(&self) -> Option<&str> {
+        self.persisted_run.as_deref()
+    }
+
+    /// Accuracy mode the analysis ran under.
+    pub fn accuracy(&self) -> AccuracyMode {
+        self.accuracy
+    }
+
+    /// Real linear solver the Newton loop ran under (`"dense"` or `"sparse"`).
+    pub fn solver(&self) -> SolverKind {
+        self.solver
+    }
+
+    /// Adaptive LTE counters, for an adaptive transient run only.
+    pub fn adaptive(&self) -> Option<&AdaptiveSummary> {
+        self.adaptive.as_ref()
+    }
+
+    /// Newton iterations spent by the analysis (the operating-point solve for
+    /// AC, every sweep point for DC).
+    pub fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    /// Whether the analysis converged. A non-converged operating point still
+    /// returns a summary, with this flag false and [`Self::warning`] set.
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+
+    /// Solver warning, when the analysis did not converge.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    /// Operating-point node voltages in circuit node order, capped at
+    /// [`MAX_SUMMARY_NODES`] entries. Empty for every sweep analysis.
+    pub fn node_voltages(&self) -> &[(String, f64)] {
+        &self.node_voltages
+    }
+
+    /// DC-sweep summary, when the analysis was a DC sweep.
+    pub fn dc(&self) -> Option<&DcSummary> {
+        self.dc.as_ref()
+    }
+
+    /// Sweep summary, when the analysis was transient, AC, or noise.
+    pub fn sweep(&self) -> Option<&SweepSummary> {
+        self.sweep.as_ref()
+    }
+
+    /// Noise-specific summary members, for a noise analysis.
+    pub fn noise(&self) -> Option<&NoiseSummary> {
+        self.noise.as_ref()
+    }
+
+    /// The accuracy block plus iteration and convergence fields.
+    fn accuracy_json(&self) -> String {
+        let settings = self.accuracy.settings();
+        let warning = match &self.warning {
+            Some(warning) => format!(",\"warning\":\"{}\"", escape(warning)),
+            None => String::new(),
+        };
+        format!(
+            "\"accuracy\":{{\"mode\":\"{}\",\"reltol\":{},\"abstol\":{},\"vntol\":{},\
+\"maxIterations\":{}}},\"iterations\":{},\"converged\":{},\"solver\":\"{}\"{warning}",
+            self.accuracy.name(),
+            format_voltage(settings.reltol),
+            format_voltage(settings.abstol),
+            format_voltage(settings.vntol),
+            settings.max_iterations,
+            self.iterations,
+            self.converged,
+            self.solver.name()
+        )
+    }
+
+    /// The one-line summary JSON every surface prints or returns.
+    pub fn to_json(&self) -> String {
+        let persisted = match &self.persisted_run {
+            Some(run) => format!(",\"persistedRun\":\"{}\"", escape(run)),
+            None => String::new(),
+        };
+        let accuracy = self.accuracy_json();
+        match (&self.dc, &self.sweep) {
+            (Some(dc), _) => {
+                let outputs = dc
+                    .outputs
+                    .iter()
+                    .map(signal_json)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{\"analysis\":\"dc\",\"runId\":\"{}\",{accuracy},\"points\":{},\"source\":\"{}\",\
+\"sweptNode\":\"{}\",\"output\":{{\"min\":{},\"max\":{},\"final\":{}}},\"outputs\":[{}]{persisted}}}",
+                    escape(&self.run_id),
+                    dc.points,
+                    escape(&dc.source),
+                    escape(&dc.swept_node),
+                    format_voltage(dc.minimum),
+                    format_voltage(dc.maximum),
+                    format_voltage(dc.final_value),
+                    outputs
+                )
+            }
+            (None, Some(sweep)) => {
+                let noise = match &self.noise {
+                    Some(noise) => format!(
+                        ",\"outputNode\":\"{}\",\"inputSource\":\"{}\",\
+\"integratedOutputVariance\":{},\"integratedInputVariance\":{}",
+                        escape(&noise.output_node),
+                        escape(&noise.input_source),
+                        format_voltage(noise.integrated_output_variance),
+                        format_voltage(noise.integrated_input_variance)
+                    ),
+                    None => String::new(),
+                };
+                let adaptive = match &self.adaptive {
+                    Some(adaptive) => format!(
+                        ",\"adaptive\":{{\"accepted\":{},\"rejected\":{},\"minStep\":{},\"maxStep\":{}}}",
+                        adaptive.accepted,
+                        adaptive.rejected,
+                        format_voltage(adaptive.min_step),
+                        format_voltage(adaptive.max_step)
+                    ),
+                    None => String::new(),
+                };
+                let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
+                format!(
+                    "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{noise},\"signals\":[{}]{persisted}}}",
+                    escape(&self.analysis),
+                    escape(&self.run_id),
+                    sweep.points,
+                    sweep.sampled,
+                    format_voltage(sweep.start),
+                    format_voltage(sweep.stop),
+                    sweep.truncated,
+                    signals.join(",")
+                )
+            }
+            (None, None) => {
+                let entries = self
+                    .node_voltages
+                    .iter()
+                    .map(|(node, voltage)| {
+                        format!(
+                            "{{\"node\":\"{}\",\"voltage\":{}}}",
+                            escape(node),
+                            format_voltage(*voltage)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!(
+                    "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{persisted}}}",
+                    escape(&self.run_id),
+                    entries.join(",")
+                )
+            }
+        }
+    }
+}
+
+/// One bounded signal as JSON: statistics plus the strided preview.
+fn signal_json(signal: &SignalSummary) -> String {
+    let preview = signal
+        .preview
+        .iter()
+        .map(|(axis, value)| format!("[{},{}]", format_voltage(*axis), format_voltage(*value)))
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":\"{}\",\"unit\":\"{}\",\"samples\":{},\"min\":{},\"max\":{},\
+\"first\":{},\"last\":{},\"preview\":[{}]}}",
+        escape(&signal.name),
+        escape(&signal.unit),
+        signal.samples,
+        format_voltage(signal.minimum),
+        format_voltage(signal.maximum),
+        format_voltage(signal.first),
+        format_voltage(signal.last),
+        preview.join(",")
+    )
+}
+
+/// Bounded statistics and preview of one signal over a shared axis.
+fn signal_summary(name: &str, unit: &str, axis: &[f64], values: &[f64]) -> SignalSummary {
+    let samples = axis.len().min(values.len());
+    let values = &values[..samples];
+    let preview = sample_indices(samples, MAX_SUMMARY_POINTS)
+        .into_iter()
+        .map(|index| (axis[index], values[index]))
+        .collect();
+    SignalSummary {
+        name: name.to_string(),
+        unit: unit.to_string(),
+        samples,
+        minimum: values.iter().copied().fold(f64::INFINITY, f64::min),
+        maximum: values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        first: values.first().copied().unwrap_or(0.0),
+        last: values.last().copied().unwrap_or(0.0),
+        preview,
+    }
+}
+
+/// Uniform-stride indices into `len` samples: at most `maximum`, with the
+/// first and last indices always included.
+fn sample_indices(len: usize, maximum: usize) -> Vec<usize> {
+    if len == 0 || maximum == 0 {
+        return Vec::new();
+    }
+    let kept = len.min(maximum);
+    if kept == 1 {
+        return vec![0];
+    }
+    (0..kept)
+        .map(|index| ((index as f64) * ((len - 1) as f64) / ((kept - 1) as f64)).round() as usize)
+        .collect()
+}
+
+/// The unit of a noise density referred to `source`: V^2/Hz for a voltage
+/// source, A^2/Hz for a current source.
+fn source_noise_unit(circuit: &Circuit, source: &str) -> &'static str {
+    for element in circuit.elements() {
+        match element {
+            Element::VoltageSource { name, .. } if name == source => return "V^2/Hz",
+            Element::CurrentSource { name, .. } if name == source => return "A^2/Hz",
+            _ => {}
+        }
+    }
+    "1/Hz"
+}
+
+fn format_voltage(value: f64) -> String {
+    // run_simulation rejects non-finite values before a summary exists.
+    significant(value, VOLTAGE_DIGITS).unwrap_or_else(|_| "null".to_string())
+}
+
+/// The built-in structural device package selected by name.
+pub fn device_package(name: &str) -> Option<DevicePackage> {
+    match name {
+        "sky130_style" => Some(DevicePackage::sky130_style()),
+        "gf180_style" => Some(DevicePackage::gf180_style()),
+        _ => None,
+    }
+}
+
+/// The built-in compact device-model package selected by name.
+pub fn device_model_package(name: &str) -> Option<DeviceModelPackage> {
+    match name {
+        "open_demo_level1" => Some(DeviceModelPackage::open_demo_level1()),
+        "open_demo_bsim4" => Some(DeviceModelPackage::open_demo_bsim4()),
+        _ => None,
+    }
+}
+
+/// The native Level-1 model for a MOSFET device declared by `package`.
+///
+/// A name that is not a MOSFET device of the package has no model.
+pub fn mosfet_model(package: &DevicePackage, name: &str) -> Option<MosfetModel> {
+    match package.device(name)?.kind {
+        // Electron mobility is higher than hole mobility, so the n-channel
+        // demo card is the stronger one (issue #21); PMOS devices are drawn
+        // wider to compensate. Both demo cards carry the documented demo
+        // gate/junction capacitances, so transient timing through this
+        // package is not a series of DC solves.
+        icstudio_pdk::PrimitiveDeviceKind::Nmos => {
+            Some(MosfetModel::nmos(0.4, 2e-3).with_demo_capacitances())
+        }
+        icstudio_pdk::PrimitiveDeviceKind::Pmos => {
+            Some(MosfetModel::pmos(0.4, 1e-3).with_demo_capacitances())
+        }
+        icstudio_pdk::PrimitiveDeviceKind::Resistor
+        | icstudio_pdk::PrimitiveDeviceKind::Capacitor
+        | icstudio_pdk::PrimitiveDeviceKind::Diode => None,
+    }
+}
+
+/// Every stored schematic, keyed by name, as the netlister library.
+pub fn schematic_library(root: &Path) -> Result<BTreeMap<String, Schematic>, SchematicError> {
+    let mut library = BTreeMap::new();
+    for name in SchematicStore::list(root)? {
+        let schematic = SchematicStore::open(root, &name)?;
+        library.insert(name, schematic);
+    }
+    Ok(library)
+}
+
+/// Result database directory of a project root.
+pub fn results_root(project: &Path) -> PathBuf {
+    project.join(".icstudio").join("results")
+}
+
+/// Run id and input hash for one simulation.
+///
+/// The hash is the first 8 lowercase hex digits of the FNV-1a-64 digest of the
+/// run input text (canonical netlist, model package, and analysis parameters).
+/// The run id is `<schematic>-<analysis>-<hash>` and the manifest's
+/// `inputHash` is the same 8-digit text.
+pub fn run_identity(schematic: &str, analysis: &str, run_input: &str) -> (String, String) {
+    let digest = fnv1a64(run_input.as_bytes());
+    let short = digest[..8].to_string();
+    (format!("{schematic}-{analysis}-{short}"), short)
+}
+
+/// The deterministic manifest of one run: solver identity is fixed here.
+pub fn build_run_manifest(
+    run_id: impl Into<String>,
+    project_id: impl Into<String>,
+    project_revision: u64,
+    analysis: impl Into<String>,
+    input_hash: impl Into<String>,
+) -> RunManifest {
+    RunManifest {
+        run_id: run_id.into(),
+        project_id: project_id.into(),
+        project_revision,
+        analysis: analysis.into(),
+        input_hash: input_hash.into(),
+        solver: SOLVER.to_string(),
+        solver_version: SOLVER_VERSION.to_string(),
+    }
+}
+
+/// Loads a stored schematic into its bound native circuit and canonical
+/// netlist text.
+///
+/// The structural package decides which device names exist; the model package
+/// supplies the electrical cards. Unknown names are errors, never defaults.
+///
+/// `package`, when `Some`, is a *validation-only* primitive-device
+/// package: flattening goes through
+/// [`netlist_with_package`](icstudio_schematic::netlist_with_package)
+/// so a primitive whose resolved model names a kind-compatible
+/// device in it has its resolved parameters checked against that
+/// device's definitions (a failure names the full instance path and
+/// no circuit is produced). It does not select the binding package:
+/// the named built-in `device_package_name` still supplies the
+/// structural devices `bind_circuit` resolves, exactly as when
+/// `package` is `None`. `None` is the historical behaviour,
+/// byte-identical canonical netlist included.
+fn load_bound(
+    root: &Path,
+    schematic_name: &str,
+    device_package_name: &str,
+    model_package_name: &str,
+    package: Option<&DevicePackage>,
+) -> Result<(Circuit, String), SimulationError> {
+    let device_package = device_package(device_package_name).ok_or_else(|| {
+        SimulationError::request(format!(
+            "unknown device package '{device_package_name}'; expected 'sky130_style' or 'gf180_style'"
+        ))
+    })?;
+    let model_package = device_model_package(model_package_name).ok_or_else(|| {
+        SimulationError::request(format!(
+            "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
+    let top = SchematicStore::open(root, schematic_name)?;
+    let library = schematic_library(root)?;
+    let flattened = netlist_with_package(&top, &library, package)?;
+    let canonical = SpiceWriter::canonical_text(&flattened)?;
+    let circuit = bind_circuit(&flattened, &device_package, &model_package)?;
+    Ok((circuit, canonical))
+}
+
+/// Loads a stored schematic into the bound native circuit (no analysis).
+///
+/// This is the entry point for analyses that are not one of the shared
+/// [`Analysis`] variants, such as RF S-parameter extraction.
+pub fn load_circuit(
+    root: &Path,
+    schematic_name: &str,
+    device_package_name: &str,
+    model_package_name: &str,
+) -> Result<Circuit, SimulationError> {
+    load_circuit_with_device_package(
+        root,
+        schematic_name,
+        device_package_name,
+        model_package_name,
+        None,
+    )
+}
+
+/// [`load_circuit`] with an optional validation-only primitive-device
+/// package (see `load_bound`): `Some(package)` rejects, by name, a
+/// stored schematic whose resolved primitive parameters violate the
+/// matching device's definitions, before any circuit is bound;
+/// `None` is exactly [`load_circuit`].
+pub fn load_circuit_with_device_package(
+    root: &Path,
+    schematic_name: &str,
+    device_package_name: &str,
+    model_package_name: &str,
+    package: Option<&DevicePackage>,
+) -> Result<Circuit, SimulationError> {
+    load_bound(
+        root,
+        schematic_name,
+        device_package_name,
+        model_package_name,
+        package,
+    )
+    .map(|(circuit, _)| circuit)
+}
+
+/// Runs one [`SimulationRequest`] against a project root with the default
+/// [`AccuracyMode::Moderate`].
+///
+/// The run identity depends only on the stored schematic's canonical netlist,
+/// the model package, the accuracy mode, and the analysis parameters, so
+/// repeated calls and every surface agree. The manifest's project id and
+/// revision come from the project snapshot; a non-persisted run tolerates a
+/// project root with no snapshot so a bare schematic store stays simulatable,
+/// while persistence requires one.
+pub fn run_simulation(
+    root: &Path,
+    request: &SimulationRequest,
+) -> Result<SimulationSummary, SimulationError> {
+    run_simulation_with_accuracy(root, request, AccuracyMode::Moderate)
+}
+
+/// [`run_simulation`] with an optional validation-only
+/// primitive-device package.
+///
+/// `Some(package)` enforces the package devices' parameter
+/// definitions on the stored schematic's resolved primitive
+/// parameters during loading (see `load_bound`): a violation is
+/// rejected by name at this entry and no run exists. The package is
+/// *not* folded into the run identity -- validation has no effect on
+/// a passing run's outputs, so `None`, `Some(package)` with a passing
+/// validation, and the legacy [`run_simulation`] all produce the
+/// same run id and summary for the same request. `None` is exactly
+/// [`run_simulation`]. The request's named device package still
+/// selects the binding package; `package` only validates.
+pub fn run_simulation_with_device_package(
+    root: &Path,
+    request: &SimulationRequest,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_simulation_with_accuracy_and_device_package(root, request, AccuracyMode::Moderate, package)
+}
+
+/// Runs one [`SimulationRequest`] against a project root under `accuracy`.
+///
+/// The mode changes the Newton tolerances, so it is part of the run identity:
+/// two runs that differ only in accuracy get different run ids.
+///
+/// A non-converged operating-point analysis still returns a summary, with
+/// `converged` false, the iterations spent, and a `warning`; the sweep
+/// analyses propagate the solver error instead.
+pub fn run_simulation_with_accuracy(
+    root: &Path,
+    request: &SimulationRequest,
+    accuracy: AccuracyMode,
+) -> Result<SimulationSummary, SimulationError> {
+    run_simulation_with_accuracy_and_device_package(root, request, accuracy, None)
+}
+
+/// [`run_simulation_with_accuracy`] with an optional validation-only
+/// primitive-device package (see [`run_simulation_with_device_package`]
+/// for the semantics and the run-identity rule).
+pub fn run_simulation_with_accuracy_and_device_package(
+    root: &Path,
+    request: &SimulationRequest,
+    accuracy: AccuracyMode,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    validate_adaptive(request.adaptive, &request.analysis)?;
+    validate_temperature(request.temperature_k)?;
+    let (mut circuit, canonical) = load_bound(
+        root,
+        &request.schematic_name,
+        &request.device_package,
+        &request.model_package,
+        package,
+    )?;
+    circuit.set_solver(request.solver);
+    apply_temperature(&mut circuit, request.temperature_k);
+    // Node and source defaults are filled in before hashing, so an omitted
+    // default and its explicit value are the same run.
+    let analysis = request.analysis.resolve(&circuit)?;
+    run_bound(
+        root,
+        &circuit,
+        &canonical,
+        &request.schematic_name,
+        &request.model_package,
+        &analysis,
+        accuracy,
+        request.persist,
+        request.solver,
+        request.adaptive,
+        request.temperature_k,
+        // The stored-schematic request path carries no supply override;
+        // corners thread one through the netlist entry points below.
+        None,
+        // ...and no Verilog-A registry (empty folds nothing).
+        &BTreeMap::new(),
+    )
+}
+
+/// Rejects a non-positive or non-finite simulation temperature: a malformed
+/// request (`SimulationErrorKind::Request`), never a solver run. `None`
+/// always passes (historical behaviour).
+fn validate_temperature(temperature_k: Option<f64>) -> Result<(), SimulationError> {
+    if let Some(temperature_k) = temperature_k
+        && (!temperature_k.is_finite() || temperature_k <= 0.0)
+    {
+        return Err(SimulationError::request(format!(
+            "temperature must be finite and positive (kelvin), got {temperature_k}"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies a validated request temperature to the bound circuit. The caller
+/// validated it with [`validate_temperature`], so the setter cannot reject
+/// it here.
+fn apply_temperature(circuit: &mut Circuit, temperature_k: Option<f64>) {
+    if temperature_k.is_some() {
+        let _ = circuit.set_temperature_k(temperature_k);
+    }
+}
+
+/// Rejects a non-finite supply-override voltage for the named source: a
+/// malformed request (`SimulationErrorKind::Request`), never a solver run.
+/// `None` always passes (no override is requested, and the carried volts
+/// are then meaningless). Any finite value passes, including explicit
+/// `0.0` and negative rails.
+fn validate_supply(supply: Option<(&str, f64)>) -> Result<(), SimulationError> {
+    if let Some((source, volts)) = supply
+        && !volts.is_finite()
+    {
+        return Err(SimulationError::request(format!(
+            "supply voltage for source '{source}' must be finite, got {volts}"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies a supply override to the bound circuit after binding (see
+/// [`Circuit::set_named_source_dc`] for precedence and refusals). Absent is
+/// a no-op: the bound circuit, and therefore the run, is the legacy one.
+fn apply_supply(circuit: &mut Circuit, supply: Option<(&str, f64)>) -> Result<(), SimulationError> {
+    if let Some((source, volts)) = supply {
+        circuit.set_named_source_dc(source, volts)?;
+    }
+    Ok(())
+}
+
+/// The Verilog-A module identity lines folded into the run identity: one
+/// line per registry module, sorted by module name, rendering the module
+/// from its `Debug` (AST) form.
+///
+/// Empty registry adds nothing (byte-identical legacy text). A parsed
+/// [`VerilogAModule`] retains no source text, so this `Debug` rendering is
+/// conservative and whitespace-sensitive (source positions are part of
+/// the AST): it is an identity distinguisher only, explicitly not a
+/// stable serialisation contract -- two sources that parse to the same
+/// AST at different positions get different identities, never the
+/// reverse (same identity must never hide different behaviour).
+fn verilog_a_identity_text(registry: &BTreeMap<String, VerilogAModule>) -> String {
+    if registry.is_empty() {
+        return String::new();
+    }
+    let mut modules: Vec<(&String, &VerilogAModule)> = registry.iter().collect();
+    modules.sort_by(|(left_key, left), (right_key, right)| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left_key.cmp(right_key))
+    });
+    let mut text = String::new();
+    for (key, module) in modules {
+        text.push_str(&format!("verilog-a: {key}={module:?}\n"));
+    }
+    text
+}
+
+/// The run-identity input text: canonical netlist, model package, accuracy,
+/// solver, the adaptive flag, an optional temperature line, an optional
+/// supply line, an optional Verilog-A registry block, and the analysis
+/// parameters (see [`Analysis::identity_text`]).
+///
+/// With no temperature requested the text is byte-identical to the format
+/// used before temperature corners existed, so historical run ids are
+/// preserved. A requested temperature always adds its line, even at the
+/// nominal 300.15 K, because `Some(300.15)` is not the same request as
+/// absent: it also pins BSIM4 cards that carry a non-nominal card
+/// temperature to 300.15 K for the run. A supply override folds in the
+/// same `Some`-only way: absent adds nothing (byte-identical legacy text,
+/// even if a volts value is carried alongside), while a present override
+/// always adds its line -- an explicit `0.0` is a real 0 V rail and must
+/// not collide with the absent-override run. A Verilog-A registry folds
+/// in the same way (see [`verilog_a_identity_text`]): empty adds nothing,
+/// non-empty always adds its lines, so a run bound against a companion
+/// module never collides with the registry-free run.
+#[allow(clippy::too_many_arguments)]
+fn run_input_text(
+    canonical: &str,
+    model_package_name: &str,
+    accuracy: AccuracyMode,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply: Option<(&str, f64)>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
+    analysis: &Analysis,
+) -> String {
+    let temperature = match temperature_k {
+        Some(temperature_k) => format!("temperature: {}\n", canonical_number(temperature_k)),
+        None => String::new(),
+    };
+    let supply = match supply {
+        Some((source, volts)) => format!("supply: {source}={}\n", canonical_number(volts)),
+        None => String::new(),
+    };
+    let verilog_a = verilog_a_identity_text(verilog_a_registry);
+    format!(
+        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{supply}{verilog_a}{}",
+        accuracy.name(),
+        solver.name(),
+        adaptive,
+        analysis.identity_text()
+    )
+}
+
+/// Rejects adaptive step control for every analysis but transient: a
+/// malformed request (`SimulationErrorKind::Request`), never a solver run.
+fn validate_adaptive(adaptive: bool, analysis: &Analysis) -> Result<(), SimulationError> {
+    if adaptive && !matches!(analysis, Analysis::Tran { .. }) {
+        return Err(SimulationError::request(
+            "adaptive is only supported for tran analysis",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs an analysis on an already-parsed structural netlist, for example the
+/// PEX back-annotated netlist, reusing the manifest, run identity and summary
+/// of [`run_simulation`].
+///
+/// The netlist's top circuit must contain only primitive instances (flatten
+/// a hierarchical netlist first), exactly like
+/// [`from_netlist_with_model_package`](crate::from_netlist_with_model_package).
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_solver(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        SolverKind::Dense,
+        false,
+    )
+}
+
+/// [`run_netlist_simulation`] with an optional validation-only
+/// primitive-device package.
+///
+/// `Some(package)` validates the netlist top circuit's instance
+/// parameters against the matching package devices before binding
+/// (see `validate_netlist_against_device_package`): a violation is
+/// rejected by name at this entry and no run exists. The package is
+/// not folded into the run identity, so a passing run -- and `None`,
+/// which is exactly [`run_netlist_simulation`] -- keeps the legacy
+/// run id and summary. The `models` package still supplies the
+/// binding cards; `package` only validates.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_device_package(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_verilog_a_and_device_package(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        SolverKind::Dense,
+        false,
+        None,
+        None,
+        0.0,
+        &BTreeMap::new(),
+        package,
+    )
+}
+
+/// Validates a flattened netlist's top-circuit instance parameters
+/// against `package`, when one is supplied.
+///
+/// An instance is checked only when its model or value names a
+/// *kind-compatible* device in the package (via
+/// [`schematic_kind_for_primitive_device`]); each of its parameters
+/// that has a definition on that device must satisfy the definition,
+/// with the same `check_value` clauses and error voice as the
+/// schematic validator (`instance '<i>' parameter '<n>': expected
+/// <clause>, found '<v>'`, wrapped with the instance and device
+/// names exactly as the netlister's primitive arm wraps it).
+/// Parameters without a definition, def-less devices, lookup misses
+/// (value tokens, sources, unknown devices), and kind-incompatible
+/// hits pass through untouched; a missing top circuit is left for
+/// the binder to report. `None` (the legacy path) checks nothing.
+fn validate_netlist_against_device_package(
+    netlist: &Netlist,
+    package: Option<&DevicePackage>,
+) -> Result<(), SimulationError> {
+    let Some(package) = package else {
+        return Ok(());
+    };
+    let Some(top) = netlist.circuits().get(netlist.top()) else {
+        return Ok(());
+    };
+    for instance in top.instances().values() {
+        let Some(device) = package.device(&instance.model_or_value) else {
+            continue;
+        };
+        if schematic_kind_for_primitive_device(device.kind) != Some(instance.kind)
+            || device.parameter_defs.is_empty()
+        {
+            continue;
+        }
+        for (name, value) in &instance.parameters {
+            let Some(def) = device
+                .parameter_defs
+                .iter()
+                .find(|definition| &definition.name == name)
+            else {
+                continue;
+            };
+            if let Err(expected) = def.check_value(value) {
+                // As in the schematic validator, an unparseable
+                // persisted bound keeps its full-definition form.
+                if expected.starts_with("parameter definition '") {
+                    return Err(SimulationError::runtime(format!(
+                        "invalid parameters at primitive instance '{}' of '{}': {}",
+                        instance.name, device.name, expected
+                    )));
+                }
+                return Err(SimulationError::runtime(format!(
+                    "invalid parameters at primitive instance '{}' of '{}': \
+                     instance '{}' parameter '{name}': expected {expected}, found '{value}'",
+                    instance.name, device.name, instance.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`run_netlist_simulation`] under an explicit linear `solver` and, for a
+/// transient analysis, optional adaptive LTE step control.
+///
+/// The solver and adaptive flag are part of the run identity exactly as in
+/// [`run_simulation_with_accuracy`], so a netlist run and a stored-schematic
+/// run of the same circuit and configuration share one run id. No
+/// temperature corner is requested (the historical behaviour); use
+/// [`run_netlist_simulation_with_temperature`] for one.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_solver(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_temperature(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        None,
+    )
+}
+
+/// [`run_netlist_simulation_with_solver`] under an optional simulation
+/// temperature (`temperature_k`, kelvin), with no supply override.
+///
+/// `None` is the historical behaviour and run identity; `Some(t)` runs the
+/// temperature corner described on [`SimulationRequest::temperature_k`]
+/// and folds the temperature into the run identity. A non-positive or
+/// non-finite temperature is a malformed request
+/// ([`SimulationErrorKind::Request`]). For a supply-override corner use
+/// [`run_netlist_simulation_with_supply`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_temperature(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        None,
+        0.0,
+    )
+}
+
+/// [`run_netlist_simulation_with_temperature`] under an optional explicit
+/// named-supply-source DC override.
+///
+/// `supply_source` names the one voltage source whose DC value the corner
+/// overrides, and `supply_volts` is that value in volts; it is meaningful
+/// only when `supply_source` is `Some`. The absent pair (`None`, any
+/// carried volts) is the historical behaviour: same bound circuit, same
+/// run identity byte for byte. A present pair applies
+/// [`Circuit::set_named_source_dc`] after binding, so it wins over the
+/// netlist DC (including parameter-substituted values), and it folds into
+/// the run identity -- an explicit `0.0` is a real 0 V rail and gets its
+/// own identity. Refusals are named errors and never a solver run: a
+/// non-finite volts value is a malformed request
+/// ([`SimulationErrorKind::Request`]) rejected before binding, while an
+/// unknown source name, a name belonging to a non-voltage-source element,
+/// or a source carrying a waveform (pulse/sine/PWL) fails after binding
+/// with the source named. The source's AC phasor is untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_and_verilog_a(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply_source,
+        supply_volts,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`run_netlist_simulation_with_supply`] additionally binding
+/// companion-file Verilog-A modules from `registry`.
+///
+/// Exactly the supply wrapper's signature plus the registry: every other
+/// knob (temperature, supply override, solver, adaptive) behaves and
+/// folds into the run identity as there, and the netlist is bound with
+/// [`crate::from_netlist_with_verilog_a`] instead of
+/// [`crate::from_netlist_with_model_package`], so an `X`-spelling
+/// instance whose last token names a registry module becomes a
+/// Verilog-A element (see that function's precedence and bounds; an
+/// absent name keeps the flatten-first error). A non-empty registry
+/// folds its module identity into the run identity (see
+/// `run_input_text`); an empty registry is byte-identical to
+/// [`run_netlist_simulation_with_supply`], which delegates here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply_and_verilog_a(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+    registry: &BTreeMap<String, VerilogAModule>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_verilog_a_and_device_package(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply_source,
+        supply_volts,
+        registry,
+        None,
+    )
+}
+
+/// [`run_netlist_simulation_with_supply_and_verilog_a`] with an
+/// optional validation-only primitive-device package.
+///
+/// Exactly the Verilog-A wrapper's signature plus `package`: every
+/// other knob behaves and folds into the run identity as there, and
+/// `package` changes nothing that reaches the run identity either --
+/// when `Some`, the netlist top circuit's instance parameters are
+/// first validated against the matching kind-compatible package
+/// devices (see `validate_netlist_against_device_package`), and a
+/// violation is rejected by name before binding (no run exists);
+/// when `None` this is exactly
+/// [`run_netlist_simulation_with_supply_and_verilog_a`], which
+/// delegates here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+    registry: &BTreeMap<String, VerilogAModule>,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    validate_adaptive(adaptive, analysis)?;
+    validate_temperature(temperature_k)?;
+    let supply = supply_source.map(|source| (source, supply_volts));
+    validate_supply(supply)?;
+    validate_netlist_against_device_package(netlist, package)?;
+    let canonical = SpiceWriter::canonical_text(netlist)?;
+    let mut circuit = crate::netlist::from_netlist_with_verilog_a(netlist, models, registry)?;
+    circuit.set_solver(solver);
+    apply_temperature(&mut circuit, temperature_k);
+    apply_supply(&mut circuit, supply)?;
+    let analysis = analysis.resolve(&circuit)?;
+    run_bound(
+        root,
+        &circuit,
+        &canonical,
+        schematic_name,
+        &models.name,
+        &analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply,
+        registry,
+    )
+}
+
+/// Shared tail of [`run_simulation_with_accuracy`] and
+/// [`run_netlist_simulation`]: identity, manifest, analysis and persistence.
+#[allow(clippy::too_many_arguments)]
+fn run_bound(
+    root: &Path,
+    circuit: &Circuit,
+    canonical: &str,
+    schematic_name: &str,
+    model_package_name: &str,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply: Option<(&str, f64)>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
+) -> Result<SimulationSummary, SimulationError> {
+    validate_adaptive(adaptive, analysis)?;
+    validate_temperature(temperature_k)?;
+    validate_supply(supply)?;
+    // The model package and accuracy mode change the electrical result and
+    // the analysis parameters change the sampled data, so all are part of the
+    // identity. The solver kind and the adaptive flag change the numerical
+    // path (and therefore the sampled data), so they are folded in too:
+    // different configurations never collide, identical ones keep one id.
+    // A requested temperature changes the electrical result for the models
+    // that consume it and is folded in the same way, but only when present:
+    // absent adds nothing, preserving historical run ids byte-identically
+    // (see `run_input_text`). A supply override changes the result by
+    // construction and folds in the same `Some`-only way, as does a
+    // non-empty Verilog-A registry.
+    let run_input = run_input_text(
+        canonical,
+        model_package_name,
+        accuracy,
+        solver,
+        adaptive,
+        temperature_k,
+        supply,
+        verilog_a_registry,
+        analysis,
+    );
+    let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
+    let (project_id, project_revision) = project_identity(root, persist)?;
+    let manifest = build_run_manifest(
+        run_id.clone(),
+        project_id,
+        project_revision,
+        analysis.name(),
+        input_hash,
+    );
+
+    let mut summary = SimulationSummary {
+        analysis: analysis.name().to_string(),
+        run_id,
+        persisted_run: None,
+        accuracy,
+        solver,
+        adaptive: None,
+        iterations: 0,
+        converged: true,
+        warning: None,
+        node_voltages: Vec::new(),
+        dc: None,
+        sweep: None,
+        noise: None,
+    };
+    let mut stored: Option<ResultSet> = None;
+    match &analysis {
+        Analysis::Op => {
+            let point = match circuit.operating_point_with_accuracy(accuracy) {
+                Ok(point) => point,
+                Err(failure) => {
+                    summary.converged = false;
+                    summary.iterations = failure.iterations;
+                    summary.warning = Some(failure.error.to_string());
+                    return Ok(summary);
+                }
+            };
+            summary.iterations = point.iterations;
+            let solution = point.solution;
+            let mut voltages = Vec::with_capacity(circuit.node_names().len());
+            for node in circuit.node_names() {
+                let voltage = solution.voltage(node)?;
+                if !voltage.is_finite() {
+                    return Err(SimulationError::runtime(format!(
+                        "simulation produced a non-finite value {voltage}"
+                    )));
+                }
+                voltages.push((node.clone(), voltage));
+            }
+            summary.node_voltages = voltages.iter().take(MAX_SUMMARY_NODES).cloned().collect();
+            if persist {
+                // One sample per node; the operating point has no sweep axis.
+                let signals: Vec<Signal> = voltages
+                    .iter()
+                    .skip(1)
+                    .map(|(node, voltage)| Signal {
+                        name: node.clone(),
+                        unit: "V".to_string(),
+                        axis: vec![0.0],
+                        values: vec![*voltage],
+                    })
+                    .collect();
+                stored = Some(ResultSet::new(manifest.clone(), signals)?);
+            }
+        }
+        Analysis::Dc {
+            source,
+            start,
+            stop,
+            step,
+        } => {
+            let node = swept_node(circuit, source).ok_or_else(|| {
+                SimulationError::runtime(format!("unknown independent source '{source}'"))
+            })?;
+            let (sweeps, iterations) =
+                circuit.dc_sweep_with_accuracy(source, *start, *stop, *step, accuracy)?;
+            summary.iterations = iterations;
+            let mut values = Vec::with_capacity(sweeps.len());
+            for (_, solution) in &sweeps {
+                values.push(solution.voltage(&node)?);
+            }
+            for value in &values {
+                if !value.is_finite() {
+                    return Err(SimulationError::runtime(format!(
+                        "simulation produced a non-finite value {value}"
+                    )));
+                }
+            }
+            let minimum = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let final_value = *values.last().expect("a DC sweep has at least one point");
+            // Every non-ground node over the swept axis, computed once and
+            // shared by the summary and the persisted result set.
+            let axis: Vec<f64> = sweeps.iter().map(|(value, _)| *value).collect();
+            let per_node: Vec<(String, Vec<f64>)> = circuit
+                .node_names()
+                .iter()
+                .skip(1)
+                .map(|name| {
+                    let values = sweeps
+                        .iter()
+                        .map(|(_, solution)| solution.voltage(name).unwrap_or(0.0))
+                        .collect();
+                    (name.clone(), values)
+                })
+                .collect();
+            let candidates: Vec<&(String, Vec<f64>)> =
+                per_node.iter().filter(|(name, _)| name != &node).collect();
+            // Complete or absent: a truncated list would make `--output-node`
+            // report a real node as unknown, so the caller's re-sweep
+            // fallback must be reachable instead.
+            let outputs = if candidates.len() <= MAX_SUMMARY_SIGNALS {
+                candidates
+                    .into_iter()
+                    .map(|(name, values)| signal_summary(name, "V", &axis, values))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            summary.dc = Some(DcSummary {
+                points: sweeps.len(),
+                source: source.clone(),
+                swept_node: node,
+                minimum,
+                maximum,
+                final_value,
+                outputs,
+            });
+            if persist {
+                // Every non-ground node becomes a signal over the swept axis.
+                let signals: Vec<Signal> = per_node
+                    .into_iter()
+                    .map(|(name, values)| Signal {
+                        name,
+                        unit: "V".to_string(),
+                        axis: axis.clone(),
+                        values,
+                    })
+                    .collect();
+                stored = Some(ResultSet::new(manifest.clone(), signals)?);
+            }
+        }
+        Analysis::Tran {
+            time_step,
+            stop_time,
+        } => {
+            // Adaptive exhaustion (max_steps spent, or a step that cannot
+            // meet its LTE tolerance at min_step) surfaces from
+            // `transient_adaptive` as a `SimError`, which converts to a
+            // runtime `SimulationError` (`-32001` on the MCP surface) exactly
+            // like a fixed-step solver failure.
+            let waveforms = if adaptive {
+                let options = adaptive_options_for_accuracy(accuracy, *time_step, *stop_time);
+                let solution = circuit.transient_adaptive(*time_step, *stop_time, options)?;
+                summary.iterations = solution.iterations;
+                summary.adaptive = Some(AdaptiveSummary {
+                    accepted: solution.accepted,
+                    rejected: solution.rejected,
+                    min_step: solution.min_step_used,
+                    max_step: solution.max_step_used,
+                });
+                TransientSolution {
+                    times: solution.times,
+                    traces: solution.traces,
+                }
+            } else {
+                let (waveforms, iterations) =
+                    circuit.transient_with_iterations(*time_step, *stop_time)?;
+                summary.iterations = iterations;
+                waveforms
+            };
+            summary.sweep = Some(transient_summary(&waveforms));
+            if persist {
+                stored = Some(waveforms.result_set(manifest.clone())?);
+            }
+        }
+        Analysis::Ac {
+            start_frequency,
+            stop_frequency,
+            points,
+        } => {
+            let (set, iterations) = circuit.ac_results_with_accuracy(
+                manifest.clone(),
+                *start_frequency,
+                *stop_frequency,
+                *points,
+                accuracy,
+            )?;
+            summary.iterations = iterations;
+            summary.sweep = Some(result_set_summary(&set));
+            if persist {
+                stored = Some(set);
+            }
+        }
+        Analysis::Noise {
+            start_frequency,
+            stop_frequency,
+            points,
+            output_node,
+            input_source,
+        } => {
+            let output_node = output_node.as_deref().unwrap_or("");
+            let input_source = input_source.as_deref().unwrap_or("");
+            let noise = circuit.noise(
+                output_node,
+                input_source,
+                *start_frequency,
+                *stop_frequency,
+                *points,
+            )?;
+            let unit = source_noise_unit(circuit, input_source);
+            summary.sweep = Some(noise_summary(&noise, unit));
+            summary.noise = Some(NoiseSummary {
+                output_node: output_node.to_string(),
+                input_source: input_source.to_string(),
+                integrated_output_variance: noise.integrated_output_variance,
+                integrated_input_variance: noise.integrated_input_variance,
+            });
+            if persist {
+                let signals = vec![
+                    Signal {
+                        name: "outputDensity".to_string(),
+                        unit: "V^2/Hz".to_string(),
+                        axis: noise.frequencies.clone(),
+                        values: noise.output_density.clone(),
+                    },
+                    Signal {
+                        name: "inputReferred".to_string(),
+                        unit: unit.to_string(),
+                        axis: noise.frequencies.clone(),
+                        values: noise.input_referred.clone(),
+                    },
+                ];
+                stored = Some(ResultSet::new(manifest.clone(), signals)?);
+            }
+        }
+    }
+
+    if persist {
+        let stored = stored.ok_or_else(|| {
+            SimulationError::runtime("simulation produced no result set to persist")
+        })?;
+        let directory = results_root(root).join(&summary.run_id);
+        ResultStore::save(&directory, &stored)?;
+        summary.persisted_run = Some(summary.run_id.clone());
+    }
+    Ok(summary)
+}
+
+/// Sweep summary of a transient solution: every non-ground node, over time.
+fn transient_summary(waveforms: &TransientSolution) -> SweepSummary {
+    let mut signals = Vec::new();
+    let mut truncated = false;
+    for (name, values) in &waveforms.traces {
+        if name == "0" {
+            continue;
+        }
+        if signals.len() == MAX_SUMMARY_SIGNALS {
+            truncated = true;
+            break;
+        }
+        let signal = signal_summary(name, "V", &waveforms.times, values);
+        truncated |= signal.preview.len() < signal.samples;
+        signals.push(signal);
+    }
+    SweepSummary {
+        points: waveforms.times.len(),
+        sampled: waveforms.times.len().min(MAX_SUMMARY_POINTS),
+        start: waveforms.times.first().copied().unwrap_or(0.0),
+        stop: waveforms.times.last().copied().unwrap_or(0.0),
+        truncated,
+        signals,
+    }
+}
+
+/// Sweep summary of a stored result set: each signal's own axis and values.
+fn result_set_summary(results: &ResultSet) -> SweepSummary {
+    let mut signals = Vec::new();
+    let mut truncated = results.signals().len() > MAX_SUMMARY_SIGNALS;
+    for signal in results.signals().values().take(MAX_SUMMARY_SIGNALS) {
+        let summary = signal_summary(&signal.name, &signal.unit, &signal.axis, &signal.values);
+        truncated |= summary.preview.len() < summary.samples;
+        signals.push(summary);
+    }
+    let axis = results
+        .signals()
+        .values()
+        .next()
+        .map(|signal| signal.axis.as_slice())
+        .unwrap_or(&[]);
+    SweepSummary {
+        points: axis.len(),
+        sampled: axis.len().min(MAX_SUMMARY_POINTS),
+        start: axis.first().copied().unwrap_or(0.0),
+        stop: axis.last().copied().unwrap_or(0.0),
+        truncated,
+        signals,
+    }
+}
+
+/// Sweep summary of a noise analysis: output and input-referred densities.
+fn noise_summary(noise: &NoiseResult, input_unit: &str) -> SweepSummary {
+    let signals = vec![
+        signal_summary(
+            "outputDensity",
+            "V^2/Hz",
+            &noise.frequencies,
+            &noise.output_density,
+        ),
+        signal_summary(
+            "inputReferred",
+            input_unit,
+            &noise.frequencies,
+            &noise.input_referred,
+        ),
+    ];
+    SweepSummary {
+        points: noise.frequencies.len(),
+        sampled: noise.frequencies.len().min(MAX_SUMMARY_POINTS),
+        start: noise.frequencies.first().copied().unwrap_or(0.0),
+        stop: noise.frequencies.last().copied().unwrap_or(0.0),
+        truncated: noise.frequencies.len() > MAX_SUMMARY_POINTS,
+        signals,
+    }
+}
+
+/// Project id and revision of the snapshot at `root`.
+///
+/// A non-persisted run against a root with no snapshot falls back to
+/// [`UNVERSIONED_PROJECT_ID`] at revision zero, so a bare schematic store is
+/// still simulatable; every other failure, and any persisted run, is an error.
+fn project_identity(root: &Path, required: bool) -> Result<(String, u64), SimulationError> {
+    match ProjectStore::open(root) {
+        Ok(store) => {
+            let snapshot = store.snapshot();
+            Ok((snapshot.project_id.to_hex(), snapshot.revision.0))
+        }
+        Err(ProjectStoreError::Io(error))
+            if !required && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok((UNVERSIONED_PROJECT_ID.to_string(), 0))
+        }
+        Err(error) => Err(SimulationError::runtime(error.to_string())),
+    }
+}
+
+/// Binds a flattened netlist to the structural and compact-model packages.
+///
+/// The structural package decides which device names exist; the model package
+/// supplies the electrical cards. Unknown names are errors, never defaults.
+fn bind_circuit(
+    flattened: &Netlist,
+    package: &DevicePackage,
+    models: &DeviceModelPackage,
+) -> Result<Circuit, SimulationError> {
+    let top_circuit = flattened
+        .circuits()
+        .get(flattened.top())
+        .ok_or_else(|| SimulationError::runtime("netlist top circuit is missing"))?;
+    let mut level1_models = BTreeMap::new();
+    let mut all_level1 = true;
+    for instance in top_circuit.instances().values() {
+        if instance.kind != DeviceKind::Mosfet {
+            continue;
+        }
+        if mosfet_model(package, &instance.model_or_value).is_none() {
+            return Err(SimulationError::runtime(format!(
+                "unknown MOSFET model '{}' in package '{}'",
+                instance.model_or_value,
+                package.name()
+            )));
+        }
+        match models.device(&instance.model_or_value) {
+            Some(DeviceModel::Level1(card)) => {
+                level1_models.insert(instance.model_or_value.clone(), *card);
+            }
+            Some(DeviceModel::Bsim4(_)) => all_level1 = false,
+            None => {
+                return Err(SimulationError::runtime(format!(
+                    "unknown MOSFET model '{}' in model package '{}'",
+                    instance.model_or_value, models.name
+                )));
+            }
+        }
+    }
+    if all_level1 {
+        from_netlist(flattened, &level1_models, &BTreeMap::new()).map_err(SimulationError::from)
+    } else {
+        from_netlist_with_model_package(flattened, models).map_err(SimulationError::from)
+    }
+}
+
+/// The node whose voltage a DC sweep reports: the swept source's positive node.
+fn swept_node(circuit: &Circuit, source: &str) -> Option<String> {
+    for element in circuit.elements() {
+        match element {
+            crate::Element::VoltageSource { name, positive, .. }
+            | crate::Element::CurrentSource { name, positive, .. }
+                if name == source =>
+            {
+                return circuit.node_names().get(*positive).cloned();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Renders a finite number with `digits` significant digits.
+///
+/// Ordinary magnitudes use positional notation; very small or very large
+/// values use scientific notation. Trailing zeros are removed from a
+/// fractional part, so `0.5` prints as `0.5` and `2.0` as `2`.
+pub fn significant(value: f64, digits: usize) -> Result<String, String> {
+    if !value.is_finite() {
+        return Err(format!("simulation produced a non-finite value {value}"));
+    }
+    if value == 0.0 {
+        return Ok("0".to_string());
+    }
+    let exponent = value.abs().log10().floor() as i32;
+    if exponent >= -4 && exponent < digits as i32 {
+        let decimals = (digits as i32 - 1 - exponent).max(0) as usize;
+        let mut text = format!("{value:.decimals$}");
+        if text.contains('.') {
+            while text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with('.') {
+                text.pop();
+            }
+        }
+        return Ok(text);
+    }
+    Ok(format!("{:.*e}", digits - 1, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voltages_use_six_significant_digits() {
+        assert_eq!(significant(0.0, 6).unwrap(), "0");
+        assert_eq!(significant(-0.0, 6).unwrap(), "0");
+        assert_eq!(significant(0.5, 6).unwrap(), "0.5");
+        assert_eq!(significant(2.0, 6).unwrap(), "2");
+        assert_eq!(significant(1.234_567_89, 6).unwrap(), "1.23457");
+        assert_eq!(significant(1.0e-6, 6).unwrap(), "1.00000e-6");
+        assert!(significant(f64::NAN, 6).is_err());
+        assert!(significant(f64::INFINITY, 6).is_err());
+    }
+
+    #[test]
+    fn supported_models_are_named() {
+        let package = DevicePackage::sky130_style();
+        assert!(mosfet_model(&package, "nmos").is_some());
+        assert!(mosfet_model(&package, "pmos").is_some());
+        // Non-MOSFET devices and unknown names have no MOSFET model.
+        assert!(mosfet_model(&package, "res").is_none());
+        assert!(mosfet_model(&package, "nope").is_none());
+    }
+
+    #[test]
+    fn demo_mosfet_cards_order_nmos_stronger_than_pmos() {
+        // Issue #21: the demo cards had PMOS kp twice NMOS kp.
+        let package = DevicePackage::sky130_style();
+        let nmos = mosfet_model(&package, "nmos").unwrap();
+        let pmos = mosfet_model(&package, "pmos").unwrap();
+        assert!(
+            nmos.kp > pmos.kp,
+            "nmos kp {} must exceed pmos kp {}",
+            nmos.kp,
+            pmos.kp
+        );
+    }
+
+    #[test]
+    fn only_the_builtin_packages_are_selectable() {
+        assert!(device_package("sky130_style").is_some());
+        assert!(device_package("gf180_style").is_some());
+        assert!(device_package("acme").is_none());
+    }
+
+    #[test]
+    fn only_the_builtin_model_packages_are_selectable() {
+        let level1 = device_model_package("open_demo_level1").unwrap();
+        assert_eq!(level1.name, "open_demo_level1");
+        assert!(!level1.qualified);
+        let bsim4 = device_model_package("open_demo_bsim4").unwrap();
+        assert_eq!(bsim4.name, "open_demo_bsim4");
+        assert!(!bsim4.qualified);
+        assert!(device_model_package("acme").is_none());
+    }
+
+    #[test]
+    fn run_identity_uses_the_first_eight_fnv_digits() {
+        let (run, hash) = run_identity("divider", "op", ".subckt divider\n.ends divider\n");
+        assert_eq!(run, format!("divider-op-{hash}"));
+        assert_eq!(hash.len(), 8);
+        assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        // Deterministic for the same canonical netlist.
+        assert_eq!(
+            (run, hash),
+            run_identity("divider", "op", ".subckt divider\n.ends divider\n")
+        );
+    }
+
+    #[test]
+    fn analysis_parameters_change_the_run_identity() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let base = format!("{canonical}model-package: open_demo_level1\n");
+        let op = format!("{base}{}", Analysis::Op.identity_text());
+        let dc_a = format!(
+            "{base}{}",
+            Analysis::Dc {
+                source: "V_V1".to_string(),
+                start: 0.0,
+                stop: 1.0,
+                step: 0.1,
+            }
+            .identity_text()
+        );
+        let dc_b = format!(
+            "{base}{}",
+            Analysis::Dc {
+                source: "V_V1".to_string(),
+                start: 0.0,
+                stop: 2.0,
+                step: 0.1,
+            }
+            .identity_text()
+        );
+        assert_ne!(
+            run_identity("divider", "op", &op),
+            run_identity("divider", "dc", &dc_a)
+        );
+        // Same analysis, different parameters: different hash.
+        assert_ne!(dc_a, dc_b);
+
+        // Each analysis has its own identity text.
+        let tran = Analysis::Tran {
+            time_step: 1e-11,
+            stop_time: 1e-9,
+        }
+        .identity_text();
+        let ac = Analysis::Ac {
+            start_frequency: 1e3,
+            stop_frequency: 1e9,
+            points: 5,
+        }
+        .identity_text();
+        let noise = Analysis::Noise {
+            start_frequency: 1e3,
+            stop_frequency: 1e9,
+            points: 5,
+            output_node: Some("out".to_string()),
+            input_source: Some("VIN".to_string()),
+        }
+        .identity_text();
+        let all = [&op, &dc_a, &tran, &ac, &noise];
+        for (index, left) in all.iter().enumerate() {
+            for right in all.iter().skip(index + 1) {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    #[test]
+    fn noise_defaults_resolve_to_the_first_node_and_source() {
+        let mut circuit = Circuit::new();
+        let supply = circuit.node("vdd");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", supply, ground, 1.8);
+        circuit.voltage_source("VIN", input, ground, 0.9);
+        circuit.resistor("R1", output, ground, 1e3);
+        let requested = Analysis::Noise {
+            start_frequency: 1.0,
+            stop_frequency: 1e6,
+            points: 3,
+            output_node: None,
+            input_source: None,
+        };
+        let resolved = requested.resolve(&circuit).unwrap();
+        // The first non-ground node is `vdd`; the first source is `VDD`.
+        assert_eq!(
+            resolved.identity_text(),
+            Analysis::Noise {
+                start_frequency: 1.0,
+                stop_frequency: 1e6,
+                points: 3,
+                output_node: Some("vdd".to_string()),
+                input_source: Some("VDD".to_string()),
+            }
+            .identity_text()
+        );
+        // Unknown names are errors, never silently replaced.
+        assert!(
+            Analysis::Noise {
+                start_frequency: 1.0,
+                stop_frequency: 1e6,
+                points: 3,
+                output_node: Some("missing".to_string()),
+                input_source: None,
+            }
+            .resolve(&circuit)
+            .is_err()
+        );
+        assert!(
+            Analysis::Noise {
+                start_frequency: 1.0,
+                stop_frequency: 1e6,
+                points: 3,
+                output_node: None,
+                input_source: Some("missing".to_string()),
+            }
+            .resolve(&circuit)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn previews_keep_the_endpoints_and_the_cap() {
+        assert_eq!(sample_indices(0, 16), Vec::<usize>::new());
+        assert_eq!(sample_indices(1, 16), [0]);
+        assert_eq!(sample_indices(3, 16), [0, 1, 2]);
+        let indices = sample_indices(1000, 16);
+        assert_eq!(indices.len(), 16);
+        assert_eq!(indices[0], 0);
+        assert_eq!(indices[15], 999);
+        let axis: Vec<f64> = (0..100).map(|index| index as f64).collect();
+        let values: Vec<f64> = axis.iter().map(|value| value * 2.0).collect();
+        let summary = signal_summary("n", "V", &axis, &values);
+        assert_eq!(summary.samples, 100);
+        assert_eq!(summary.preview.len(), 16);
+        assert_eq!(summary.preview[0], (0.0, 0.0));
+        assert_eq!(summary.preview[15], (99.0, 198.0));
+        assert_eq!(summary.minimum, 0.0);
+        assert_eq!(summary.maximum, 198.0);
+        assert_eq!(summary.first, 0.0);
+        assert_eq!(summary.last, 198.0);
+    }
+
+    #[test]
+    fn absent_temperature_keeps_the_legacy_run_input_byte_identically() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Dc {
+            source: "V_V1".to_string(),
+            start: 0.0,
+            stop: 1.0,
+            step: 0.1,
+        };
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &analysis,
+        );
+        // The exact format in force before temperature corners existed.
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        // A requested temperature adds exactly one line and a new identity,
+        // including at the nominal temperature (see `run_input_text`).
+        for temperature_k in [350.0, icstudio_models::NOMINAL_TEMPERATURE_K] {
+            let corner = run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                Some(temperature_k),
+                None,
+                &BTreeMap::new(),
+                &analysis,
+            );
+            assert_ne!(corner, absent, "temperature {temperature_k} K");
+            assert!(
+                corner.contains(&format!(
+                    "temperature: {}\n",
+                    canonical_number(temperature_k)
+                )),
+                "corner identity must name its temperature: {corner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn temperature_defaults_to_absent_and_validates_as_a_request() {
+        let request = SimulationRequest::op("divider");
+        assert_eq!(request.temperature_k, None);
+        let request = request.with_temperature_k(Some(350.0));
+        assert_eq!(request.temperature_k, Some(350.0));
+        assert_eq!(request.with_temperature_k(None).temperature_k, None);
+
+        for valid in [
+            None,
+            Some(350.0),
+            Some(icstudio_models::NOMINAL_TEMPERATURE_K),
+        ] {
+            validate_temperature(valid).unwrap();
+        }
+        for invalid in [Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let error = validate_temperature(invalid).unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Request, "{invalid:?}");
+            assert!(
+                error.message().contains("temperature"),
+                "invalid {invalid:?}: {}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn absent_supply_keeps_the_legacy_run_input_byte_identically() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Dc {
+            source: "V_V1".to_string(),
+            start: 0.0,
+            stop: 1.0,
+            step: 0.1,
+        };
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &analysis,
+        );
+        // The exact format in force before supply corners existed (and
+        // still in force when no supply is requested).
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        // A present override adds exactly one naming line and a new
+        // identity, including an explicit 0.0 (a real 0 V rail) and a
+        // negative rail; folding is `Some`-only.
+        for volts in [0.0, 0.9, -1.8] {
+            let corner = run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                None,
+                Some(("VDD", volts)),
+                &BTreeMap::new(),
+                &analysis,
+            );
+            assert_ne!(corner, absent, "supply {volts} V");
+            assert!(
+                corner.contains(&format!("supply: VDD={}\n", canonical_number(volts))),
+                "corner identity must name its supply: {corner:?}"
+            );
+        }
+        // Temperature and supply lines compose: each present knob adds its
+        // own line, in temperature-then-supply order.
+        let both = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            Some(350.0),
+            Some(("VDD", 0.9)),
+            &BTreeMap::new(),
+            &analysis,
+        );
+        assert!(
+            both.contains("temperature: 350\nsupply: VDD=0.9\n"),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn absent_verilog_a_registry_keeps_the_legacy_run_input_and_present_folds() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Op;
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &analysis,
+        );
+        // The exact format in force before Verilog-A registry binding.
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        assert_eq!(verilog_a_identity_text(&BTreeMap::new()), "");
+
+        // A non-empty registry folds a deterministic line: the same module
+        // gives the same identity, a different module source a different
+        // one, and insertion order never matters (sorted by module name).
+        let source_1k = "module va_resistor(p, n);\n parameter real r = 1k;\n analog begin\n I(p,n) <+ V(p,n) / r;\n end\nendmodule\n";
+        let source_2k = "module va_resistor(p, n);\n parameter real r = 2k;\n analog begin\n I(p,n) <+ V(p,n) / r;\n end\nendmodule\n";
+        let mut registry_1k = BTreeMap::new();
+        registry_1k.insert(
+            "va_resistor".to_string(),
+            crate::parse_verilog_a(source_1k).unwrap(),
+        );
+        let mut registry_2k = BTreeMap::new();
+        registry_2k.insert(
+            "va_resistor".to_string(),
+            crate::parse_verilog_a(source_2k).unwrap(),
+        );
+        let identity = |registry: &BTreeMap<String, VerilogAModule>| {
+            run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                None,
+                None,
+                registry,
+                &analysis,
+            )
+        };
+        let one = identity(&registry_1k);
+        assert_eq!(one, identity(&registry_1k), "deterministic folding");
+        assert_ne!(one, absent, "a bound module must not collide with absent");
+        assert_ne!(
+            one,
+            identity(&registry_2k),
+            "a different module source must fold differently"
+        );
+        assert!(one.contains("verilog-a: va_resistor="), "{one:?}");
+    }
+
+    #[test]
+    fn supply_volts_validate_as_a_request_only_when_a_source_is_named() {
+        validate_supply(None).unwrap();
+        for valid in [0.0, 0.9, -1.8] {
+            validate_supply(Some(("VDD", valid))).unwrap();
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = validate_supply(Some(("VDD", invalid))).unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Request, "{invalid:?}");
+            assert!(
+                error.message().contains("VDD") && error.message().contains("finite"),
+                "invalid {invalid:?}: {}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_records_the_reference_solver() {
+        let manifest = build_run_manifest("run-1", "0123", 4, "op", "deadbeef");
+        assert_eq!(manifest.run_id, "run-1");
+        assert_eq!(manifest.project_id, "0123");
+        assert_eq!(manifest.project_revision, 4);
+        assert_eq!(manifest.analysis, "op");
+        assert_eq!(manifest.input_hash, "deadbeef");
+        assert_eq!(manifest.solver, SOLVER);
+        assert_eq!(manifest.solver_version, SOLVER_VERSION);
+    }
+
+    // --- device-package validation at the simulate entries ---
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_netlist::SpiceParser;
+    use icstudio_pdk::{
+        ParameterDef, ParameterType, PrimitiveDevice, PrimitiveDeviceKind, PrimitiveTerminal,
+        Technology, default_direction,
+    };
+    use icstudio_schematic::Instance;
+
+    static PACKAGE_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    fn package_unique_temp() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-package-{}-{}",
+            std::process::id(),
+            PACKAGE_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// One-device (`nmos`) package with `w` bounded to `1u..=10u`.
+    fn bounded_fet_package() -> DevicePackage {
+        let mut package = DevicePackage::create(
+            "testpkg",
+            Technology::create("testtech", 1000).unwrap(),
+            false,
+        )
+        .unwrap();
+        let terminals = ["d", "g", "s", "b"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| PrimitiveTerminal {
+                name: (*name).to_string(),
+                direction: default_direction(PrimitiveDeviceKind::Nmos, index, name),
+            })
+            .collect();
+        let device = PrimitiveDevice::new(
+            "nmos",
+            PrimitiveDeviceKind::Nmos,
+            terminals,
+            "nmos",
+            BTreeMap::from([
+                ("w".to_string(), "1u".to_string()),
+                ("l".to_string(), "0.15u".to_string()),
+            ]),
+            vec![ParameterDef {
+                name: "w".to_string(),
+                param_type: ParameterType::Number,
+                values: Vec::new(),
+                min: Some("1u".to_string()),
+                max: Some("10u".to_string()),
+                visible: true,
+            }],
+        )
+        .unwrap();
+        package.add_device(device).unwrap();
+        package
+    }
+
+    /// Stored `fetdev` cell: `M1` (`nmos`, `w = pw` resolved from the
+    /// schematic parameter `pw_value`), gate pulled to ground, drain
+    /// on a 1.8 V source, so the operating point always solves.
+    fn fetdev_project(pw_value: &str) -> PathBuf {
+        let root = package_unique_temp();
+        let schematic = Schematic::new("fetdev")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("g")
+            .unwrap()
+            .with_parameter("pw", pw_value)
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["vdd", "g", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "pw")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["g", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &schematic).unwrap();
+        root
+    }
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn device_package_rejects_out_of_bounds_w_at_the_simulate_entries() {
+        // `w` resolves to `99u`, above the package's `10u` bound: both
+        // the run entry and the bound-circuit loader reject it by
+        // name, and no run exists.
+        let root = fetdev_project("99u");
+        let package = bounded_fet_package();
+        for error in [
+            run_simulation_with_device_package(
+                &root,
+                &SimulationRequest::op("fetdev"),
+                Some(&package),
+            )
+            .unwrap_err(),
+            load_circuit_with_device_package(
+                &root,
+                "fetdev",
+                DEFAULT_DEVICE_PACKAGE,
+                DEFAULT_MODEL_PACKAGE,
+                Some(&package),
+            )
+            .unwrap_err(),
+        ] {
+            let message = error.message();
+            assert!(message.contains("'M1'"), "{message}");
+            assert!(message.contains("parameter 'w'"), "{message}");
+            assert!(message.contains("found '99u'"), "{message}");
+            assert!(message.contains("'10u'"), "{message}");
+        }
+        // The legacy entry point (no package) is the historical
+        // behaviour: the same stored design still runs.
+        run_simulation(&root, &SimulationRequest::op("fetdev")).unwrap();
+    }
+
+    #[test]
+    fn device_package_presence_keeps_the_legacy_run_identity() {
+        // Validation-only: `None` and a passing `Some(package)` keep
+        // the legacy run id and summary byte for byte.
+        let root = fetdev_project("2u");
+        let package = bounded_fet_package();
+        let legacy = run_simulation(&root, &SimulationRequest::op("fetdev")).unwrap();
+        let none =
+            run_simulation_with_device_package(&root, &SimulationRequest::op("fetdev"), None)
+                .unwrap();
+        let some = run_simulation_with_device_package(
+            &root,
+            &SimulationRequest::op("fetdev"),
+            Some(&package),
+        )
+        .unwrap();
+        assert_eq!(none.run_id(), legacy.run_id());
+        assert_eq!(none.to_json(), legacy.to_json());
+        assert_eq!(some.run_id(), legacy.run_id());
+        assert_eq!(some.to_json(), legacy.to_json());
+    }
+
+    #[test]
+    fn netlist_device_package_rejects_out_of_bounds_w_and_keeps_identity() {
+        let root = package_unique_temp();
+        let package = bounded_fet_package();
+        let models = DeviceModelPackage::open_demo_level1();
+        let bad = SpiceParser::parse(
+            "FetDev\n\
+             .subckt fetdev vdd g 0\n\
+             V1 vdd 0 1.8\n\
+             M1 vdd g 0 0 nmos w=99u l=0.15u\n\
+             R1 g 0 1k\n\
+             .ends fetdev\n",
+        )
+        .unwrap();
+        let error = run_netlist_simulation_with_device_package(
+            &root,
+            &bad,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+            Some(&package),
+        )
+        .unwrap_err();
+        let message = error.message();
+        assert!(message.contains("'M1'"), "{message}");
+        assert!(message.contains("parameter 'w'"), "{message}");
+        assert!(message.contains("found '99u'"), "{message}");
+        assert!(message.contains("'10u'"), "{message}");
+        // `None` validates nothing: the legacy entry runs the same
+        // netlist.
+        run_netlist_simulation(
+            &root,
+            &bad,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        // In bounds, a passing package changes neither identity nor
+        // summary.
+        let good = SpiceParser::parse(
+            "FetDev\n\
+             .subckt fetdev vdd g 0\n\
+             V1 vdd 0 1.8\n\
+             M1 vdd g 0 0 nmos w=2u l=0.15u\n\
+             R1 g 0 1k\n\
+             .ends fetdev\n",
+        )
+        .unwrap();
+        let legacy = run_netlist_simulation(
+            &root,
+            &good,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let packaged = run_netlist_simulation_with_device_package(
+            &root,
+            &good,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+            Some(&package),
+        )
+        .unwrap();
+        assert_eq!(packaged.run_id(), legacy.run_id());
+        assert_eq!(packaged.to_json(), legacy.to_json());
+    }
+}

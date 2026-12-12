@@ -191,61 +191,61 @@ MIT licensing is a distribution policy, not a waiver of clean-room, export-contr
 
 # 5. High-level architecture
 
-ICStudio is a **Java 25 application end to end**. Swing is the desktop substrate; the UI and engineering core share one authoritative in-process Java object model. Module boundaries exist for maintainability, testing, and deliberate fault containment, not to recreate a frontend/backend web architecture.
+ICStudio is a **Rust application end to end**. gpui (with gpui-kit) is the desktop substrate; the UI and engineering core share one authoritative in-process Rust object model. Module boundaries exist for maintainability, testing, and deliberate fault containment, not to recreate a frontend/backend web architecture.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ ICStudio Desktop, Headless, and AI Surfaces                                 │
-│ Swing + Studio* design system | Skija/Skia canvases | CLI | SDK | MCP      │
+│ ICStudio Desktop, Headless, and AI Surfaces                                  │
+│ gpui + gpui-kit workbench | gpui GPU canvases | CLI | SDK | MCP              │
 └───────────────────────────────┬──────────────────────────────────────────────┘
-                                │ typed in-process Java query/command APIs
+                                │ typed in-process Rust query/command APIs
 ┌───────────────────────────────▼──────────────────────────────────────────────┐
-│ Authoritative Java 25 Domain Services                                       │
+│ Authoritative Rust Domain Services                                           │
 │ project/session | commands/transactions | geometry/connectivity | PDK        │
 │ netlist/result IR | experiments | jobs | provenance | permission policy      │
 └───────────────┬──────────────────────┬───────────────────────┬───────────────┘
                 │                      │                       │
 ┌───────────────▼────────────┐ ┌───────▼──────────────┐ ┌──────▼──────────────┐
 │ Design/Geometry Domain     │ │ Simulation IR        │ │ Verification IR      │
-│ Java 25                    │ │ Java 25              │ │ Java 25              │
+│ Rust                       │ │ Rust                 │ │ Rust                 │
 │ DBU, hierarchy, topology,  │ │ devices, equations,  │ │ layers, rules, nets, │
 │ spatial index, formats     │ │ analyses, results    │ │ markers, extraction  │
 └───────────────┬────────────┘ └────────┬─────────────┘ └────────┬─────────────┘
                 │                       │                         │
 ┌───────────────▼───────────────────────▼─────────────────────────▼────────────┐
-│ Isolated Java Worker JVMs                                                   │
-│ SPICE | FastSPICE | RF | Digital | AMS | DRC | LVS | PEX | EM | EMIR |      │
-│ Thermal | Reliability | Photonics | Optimization | plugins | hostile import │
+│ Isolated Worker Processes (icstudio-worker)                                  │
+│ SPICE | FastSPICE | RF | Digital | AMS | DRC | LVS | PEX | EM | EMIR |       │
+│ Thermal | Reliability | Photonics | Optimization | plugins | hostile import  │
 └───────────────────────────────┬──────────────────────────────────────────────┘
-                                │ Java FFM / versioned worker protocols
+                                │ Rust FFI / versioned worker protocols
 ┌───────────────────────────────▼──────────────────────────────────────────────┐
-│ Mature Native Libraries, PDKs, Models, Standards, and External Oracles      │
-│ permissive C/C++ libraries through FFM | separate-process reciprocal tools   │
+│ Mature Native Libraries, PDKs, Models, Standards, and External Oracles       │
+│ permissive C/C++ libraries via Rust FFI | separate-process reciprocal tools  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## 5.1 Process isolation
 
-One language does not mean one process. Simulation, DRC, LVS, PEX, EM, thermal, reliability, photonics, optimization, untrusted PDK execution, plugins, and hostile file import may run in isolated Java worker JVMs. A crash, malformed model, runaway job, or malicious extension must not corrupt authoritative project state or terminate the workbench.
+One language does not mean one process. Simulation, DRC, LVS, PEX, EM, thermal, reliability, photonics, optimization, untrusted PDK execution, plugins, and hostile file import may run in isolated worker processes (the `icstudio-worker` RPC boundary). A crash, malformed model, runaway job, or malicious extension must not corrupt authoritative project state or terminate the workbench.
 
 ## 5.2 Authoritative state
 
-Java domain services own authoritative project state. Swing components, CLI commands, SDK calls, and MCP adapters consume the same typed Java query and command interfaces. UI objects may own presentation state such as selection, zoom, window placement, and transient editing affordances, but they must never become the only copy of engineering state.
+Rust domain services own authoritative project state. gpui components, CLI commands, SDK calls, and MCP adapters consume the same typed Rust query and command interfaces. UI objects may own presentation state such as selection, zoom, window placement, and transient editing affordances, but they must never become the only copy of engineering state.
 
 Ordinary desktop interaction is in-process. ICStudio MUST NOT serialize state through JSON, HTTP, REST, subprocess IPC, or a local web server merely to move data between its UI and engineering core.
 
 ## 5.3 Communication and native interoperability
 
-- In-process desktop control uses typed Java interfaces and immutable value objects.
+- In-process desktop control uses typed Rust interfaces and immutable value objects.
 - Worker-process control uses versioned schemas carrying project ID, expected revision, request/idempotency identity, actor, tool version, cancellation state, and structured diagnostics.
 - Large geometry, matrix, mesh, and waveform payloads use memory-mapped files, shared memory where safe, or chunked binary streams rather than oversized JSON.
-- The **Foreign Function and Memory API (FFM)** is the preferred Java/native boundary for mature permissively licensed C/C++ numerical, geometry, and interoperability libraries.
-- JNI is fallback-only for new project-owned bindings and requires an architecture decision explaining why FFM is insufficient.
+- **Rust FFI** is the preferred native boundary for mature permissively licensed C/C++ numerical, geometry, and interoperability libraries.
+- JNI and the JDK Foreign Function and Memory API are not part of the Rust application (ADR-0002); no JVM is embedded.
 - GPL/reciprocal tools remain external processes or differential-test oracles unless an explicit legal and architectural review approves another relationship.
 
 ## 5.4 MCP architectural boundary
 
-The ICStudio MCP server is implemented in Java and delegates to the same query/command services used by Swing and CLI. It may run as a separate least-privilege process for host integration, but it MUST NOT duplicate engineering semantics or independently parse/modify authoritative project files.
+The ICStudio MCP server is the Rust `icstudio-mcp` crate and delegates to the same query/command services used by gpui and CLI. It may run as a separate least-privilege process for host integration, but it MUST NOT duplicate engineering semantics or independently parse/modify authoritative project files.
 
 - Local integrations use `stdio` by default.
 - Remote integrations use Streamable HTTP only when explicitly enabled.
@@ -259,10 +259,10 @@ The desktop experience is professional, comfortable, and informed by Apple Human
 
 - **Approachable by default, powerful on demand.** Advanced parameters use progressive disclosure rather than permanent visual noise.
 - **One product, not beginner/expert modes.** Power emerges through expansion, customization, commands, shortcuts, scripting, and saved workspaces.
-- **Studio-owned components.** Application screens use reusable `Studio*` controls and semantic design tokens; raw look-and-feel keys do not become screen-level APIs.
+- **Project-owned identity over gpui-kit.** Application screens compose gpui-kit components and ICStudio semantic design tokens; raw styling keys do not become screen-level APIs.
 - **Flexible workspaces.** Dock, split, tab, float, collapse, resize, save, restore, and keyboard navigation are first-class.
-- **Engineering surfaces use Skija/Skia.** Schematic, layout, waveform, mesh, and field canvases are custom rendering surfaces rather than enormous Swing component trees.
-- **Semantic materials.** Themes request roles such as solid, sidebar, toolbar, inspector, popover, menu, HUD, and canvas. macOS may map these to AppKit visual-effect materials through FFM; Windows may map them to supported composition materials; Linux uses compositor-aware blur/translucency when available with deterministic fallbacks.
+- **Engineering surfaces use gpui GPU rendering.** Schematic, layout, waveform, mesh, and field canvases are custom gpui elements drawn through the GPU renderer (wgpu: Metal, Direct3D, Vulkan) rather than deep component trees.
+- **Semantic materials.** Themes request roles such as solid, sidebar, toolbar, inspector, popover, menu, HUD, and canvas. Platform material integration sits behind narrow adapters; Linux uses compositor-aware blur/translucency when available with deterministic fallbacks.
 - **Legibility wins over glass.** Schematic, layout, waveform, console, and dense-data surfaces default to controlled solid backgrounds even when surrounding chrome uses transparency or blur.
 - **Accessibility is mandatory.** Respect platform reduce-motion/reduce-transparency preferences where available, provide a fully opaque high-contrast path, preserve visible keyboard focus, and maintain usable keyboard-only workflows.
 
@@ -276,33 +276,36 @@ The desktop experience is professional, comfortable, and informed by Apple Human
 ├── README.md
 ├── LICENSE
 ├── SECURITY.md
-├── pom.xml                        # Java 25 Maven reactor
-├── mvnw / mvnw.cmd               # Maven 3.9.16 wrapper
-├── .mvn/wrapper/
 ├── justfile                      # Canonical human/agent entry points
 ├── toolchains/                   # Locked protocol/toolchain manifests
 ├── schemas/                      # Language-neutral project/RPC/result schemas
-├── java/
-│   ├── icstudio-core/            # IDs, revisions, errors, immutable values
-│   ├── icstudio-project/         # project/library/cell/view and persistence
-│   ├── icstudio-command/         # transactions, history, journaling, recovery
-│   ├── icstudio-geometry/        # exact integer geometry and indexing
-│   ├── icstudio-connectivity/    # electrical/physical connectivity
-│   ├── icstudio-pdk/             # PDK runtime/package model
-│   ├── icstudio-netlist-ir/      # simulator-neutral netlist IR
-│   ├── icstudio-result-db/       # waveform/result storage
-│   ├── icstudio-experiment/      # ADE-style orchestration
-│   ├── icstudio-platform/        # platform integration and FFM adapters
-│   ├── icstudio-worker/          # isolated worker protocol/runtime
+├── assets/                       # Branding and shared application assets
+├── docs/
+│   └── CONSTITUTION.md
+├── rust/                         # Authoritative Cargo workspace (ADR-0002)
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   ├── oracle/                   # Recorded M1 conformance corpus (differential oracle)
 │   ├── icstudio-cli/             # stable headless CLI
+│   ├── icstudio-command/         # transactions, history, journaling, recovery
+│   ├── icstudio-connectivity/    # electrical/physical connectivity
+│   ├── icstudio-drc/             # design-rule checking
+│   ├── icstudio-experiment/      # ADE-style orchestration
+│   ├── icstudio-geometry/        # exact integer geometry and indexing
+│   ├── icstudio-lvs/             # layout-versus-schematic
 │   ├── icstudio-mcp/             # MCP gateway over shared services
-│   ├── icstudio-ui/              # Swing Studio* design system and Skia hosts
-│   ├── icstudio-app/             # desktop application assembly/entry point
-│   └── icstudio-conformance/     # differential and cross-surface tests
-├── native/
-│   ├── numeric/                  # optional project-owned native kernels/adapters
-│   ├── geometry/
-│   └── openaccess-adapter/       # optional; separately built/licensed
+│   ├── icstudio-netlist/         # simulator-neutral netlist IR
+│   ├── icstudio-pdk/             # PDK runtime/package model
+│   ├── icstudio-pex/             # parasitic extraction
+│   ├── icstudio-platform/        # platform integration and evidence services
+│   ├── icstudio-project/         # project/library/cell/view and persistence
+│   ├── icstudio-results/         # waveform/result storage
+│   ├── icstudio-schematic/       # schematic IR, connectivity, netlisting
+│   ├── icstudio-spice/           # native SPICE engine
+│   ├── icstudio-ui/              # gpui + gpui-kit workbench and engineering canvases
+│   ├── icstudio-waveform/        # waveform calculator
+│   └── icstudio-worker/          # isolated worker protocol/runtime
+├── native/                       # optional project-owned native kernels/adapters
 ├── engines/                      # solver modules/workers by capability
 ├── adapters/                     # external/open-tool interoperability
 ├── formats/                      # public format fixtures/specification material
@@ -322,7 +325,7 @@ The desktop experience is professional, comfortable, and informed by Apple Human
     └── checkpoints/
 ```
 
-The ADR-0001 migration is complete. The Rust crates and the Electron/React workbench were removed after `CP-JAVA-M1-KERNEL` was accepted. Language-neutral schemas, the recorded Rust M1 behaviour (`java/icstudio-conformance/src/test/resources/rust-oracle/`), and historical checkpoints are retained as evidence.
+The authoritative stack is Rust + gpui + gpui-kit under ADR-0002. The Java 25 + Swing application (ADR-0001) was retired and removed at migration phase R3; its history remains in git and in the ADR record. Language-neutral schemas, the recorded M1 behaviour (`rust/oracle/`), and historical checkpoints are retained as evidence.
 
 The project MUST NOT accumulate miscellaneous planning Markdown files. Engineering state belongs in this file, the root `AGENTS.md`, or structured files under `.project/`.
 
@@ -332,77 +335,68 @@ The project MUST NOT accumulate miscellaneous planning Markdown files. Engineeri
 
 ## 7.1 Languages
 
-- **Java 25:** authoritative language for the desktop, project model, commands, geometry, connectivity, PDK runtime, formats, orchestration, CLI, MCP, solver orchestration, and project-owned reference solvers.
-- **C/C++23:** permitted behind Java FFM for mature ecosystem integration or kernels with demonstrated technical need. New native project-owned code requires a Java reference or conformance path where practical.
+- **Rust:** authoritative language for the desktop (gpui + gpui-kit), project model, commands, geometry, connectivity, PDK runtime, formats, orchestration, CLI, MCP, solver orchestration, and project-owned reference solvers. The workspace is rooted at `rust/Cargo.toml`; crates forbid `unsafe` by default.
+- **C/C++23:** permitted behind Rust FFI for mature ecosystem integration or kernels with demonstrated technical need. New native project-owned code requires a Rust reference or conformance path where practical.
 - **Python 3.12+:** research, model generation, golden references, corpus generation, teaching, and user automation; never authoritative project state.
 - **CUDA/HIP and other accelerator languages:** optional acceleration behind tested CPU/reference behaviour.
 - **WASM:** preferred portable sandbox target where deterministic PCells/plugins benefit from it.
-- **Rust and TypeScript:** retired under ADR-0001. The Rust and Electron application code was removed at J2; no Rust or TypeScript is part of the build, and the recorded Rust M1 behaviour is retained only as test corpora.
+- **Java:** retired under ADR-0002. The Java 25 + Swing application was removed at migration phase R3; no Java is part of the build. Its history and the recorded M1 corpus remain as evidence only.
 
-## 7.2 Java and build baseline
+## 7.2 Rust and build baseline
 
 The migration baseline is:
 
-- Eclipse Temurin **25.0.4+7** for CI/reference JDK distribution;
-- Java language/API target **25**;
-- Apache Maven **3.9.16** through the Maven Wrapper;
-- JUnit **6.1.2** for Java tests;
-- FlatLaf **3.7.2** as optional Swing look-and-feel plumbing, never as the product design system;
-- Skija/Skia **0.143.17** for engineering-canvas rendering;
-- CycloneDX Maven Plugin **2.9.3** for Java dependency SBOM evidence.
+- stable Rust (rustc 1.100.1 verified in the R3 environment);
+- Cargo workspace rooted at `rust/Cargo.toml` with a committed `rust/Cargo.lock`;
+- gpui **0.3.15** and gpui-kit **0.12.0** (Apache-2.0) for the desktop;
+- `cargo test --workspace` for tests, `cargo clippy --workspace --all-targets` for lints, `cargo fmt --all -- --check` for formatting;
+- CycloneDX SBOM generation from the Cargo dependency graph for dependency licence evidence.
 
-Maven 4 preview/RC builds are not production build dependencies until a later ADR adopts a GA release.
-
-Canonical developer entry points remain exposed through `just` so humans and agents do not need to know the underlying build topology:
+Canonical developer entry points are the Cargo commands; the `justfile` remains the human convenience layer and is re-pointed at the Rust workspace as the migration completes:
 
 ```bash
-just bootstrap
-just build
-just test
-just test-fast
-just test-capability CAP-SIM-DC
-just bench
-just studio
-just checkpoint
-just resume-check
+cargo build --workspace
+cargo test --workspace
+cargo test -p icstudio-platform
+cargo clippy --workspace --all-targets
+cargo fmt --all
+cargo run -p icstudio-cli -- project show --path DIR
+cargo run -p icstudio-ui -- --headless --project DIR
+cargo run -p icstudio-mcp
 ```
 
 Internally:
 
-- Maven Wrapper manages the authoritative Java reactor.
+- Cargo manages the authoritative Rust workspace and dependency lockfile.
 - CMake + Ninja manage optional project-owned C/C++ code.
 - `uv` manages Python research/automation environments.
 - OCI containers provide reproducible CI images.
-- Java dependency resolution is locked by explicit versions, repository policy, SBOM, licence evidence, and reproducibility checks.
-- Cargo and npm are not part of the build. `just` runs only the Java reactor and its evidence gates.
+- Rust dependency resolution is locked by explicit versions, repository policy, SBOM, licence evidence, and reproducibility checks.
 
-Agents MUST call canonical `just` targets rather than inventing undocumented build commands.
+Agents MUST call canonical Cargo targets (or documented `just` recipes) rather than inventing undocumented build commands.
 
 ## 7.3 Supported platforms
 
 Production desktop targets are:
 
-- Windows 11 x86-64; ARM64 becomes mandatory when the chosen JDK/native dependency set is supportable without emulation-only product claims;
+- Windows 11 x86-64; ARM64 becomes mandatory when the chosen gpui/wgpu dependency set is supportable without emulation-only product claims;
 - macOS current and previous major release, Apple Silicon first, Intel while dependencies remain supportable;
 - Linux x86-64, with Ubuntu LTS and Fedora as reference distributions.
 
 Headless workers support Linux first when a capability requires platform-specific acceleration, but ordinary desktop use MUST NOT require a Linux VM.
 
-## 7.4 ADR-0001 migration gate
+## 7.4 Migration gates under ADR-0002
 
-The accepted Rust/Electron `CP-M1-KERNEL` checkpoint is historical evidence, not current implementation credit after this architecture switch.
+The Java J0/J1/J2 gates of ADR-0001 are retired history. `CP-JAVA-M0-FACTORY` and `CP-JAVA-M1-KERNEL` remain recorded checkpoints, but the 8/100 Java score is historical evidence, not current implementation credit.
 
-Migration proceeds in three gates:
+Migration proceeds under ADR-0002 in conformance-first phases:
 
-1. **J0 — Java factory:** Java 25/Maven builds, tests, licence/SBOM evidence, checkpoints, and Windows/macOS/Linux/container CI are accepted. Live truth becomes **2/100**.
-2. **J1 — Java M1 parity:** Java reproduces the M1 project, recovery, geometry, worker, PDK/netlist/result, CLI/MCP, Swing shell, Skia scene, and cross-surface equivalence contracts. Live truth becomes **8/100** and `CP-JAVA-M1-KERNEL` is created.
-3. **J2 — Legacy retirement (complete):** the Rust/Electron/Node application code was removed after J1 evidence was archived. Removing superseded code does not itself increase truth score.
+1. **R0 - Rust + gpui + gpui-kit shell:** Cargo workspace, workbench shell, read-only project reader, headless mode.
+2. **R1 - Engineering canvases + workbench parity:** schematic/layout/waveform scenes on gpui, design tokens, keyboard/accessibility, docking.
+3. **R2 - Authoritative state in Rust:** project model, commands, journal, geometry, CLI/MCP over the same Rust services; differential conformance against the recorded oracle.
+4. **R3 - Remove Java + Swing:** delete the Java stack, amend this constitution and `AGENTS.md`, reset truth, re-earn checkpoints.
 
-Status: J0 is accepted at `CP-JAVA-M0-FACTORY` (live truth 2/100). J1 is accepted at `CP-JAVA-M1-KERNEL` (live truth 8/100). J2 is complete.
-
-Immediately after this architecture switch, live truth is **0/100**. The previous 8/100 remains preserved in `CP-M1-KERNEL` and historical evidence. No M2 schematic/simulation implementation may begin before J1 is accepted.
-
----
+Status: R0-R2 have produced the Rust workspace and gpui workbench, full local replay of the recorded M1 kernel corpus, and first M2 solver slices. R3 was executed on 2026-12-07: the Java stack was removed and this constitution, `AGENTS.md`, the evidence services, and the truth state were amended for Rust. `.project/truth.json` now records 82/100 with M0-M6 accepted (M6 under the documented ADR-0004 deviation) and M7-M8 not started. Cross-platform CI and accepted Rust checkpoints remain the gate for further milestone credit; the M6/M7 acceptance review still records internal work and external blockers.
 
 # 8. Core data model
 
@@ -1009,10 +1003,10 @@ The optimizer must never conceal simulator failures by treating them as ordinary
 
 ## 11.1 Technology
 
-- Electron provides a controlled cross-platform runtime.
-- React manages shell-level UI only.
-- WebGPU renders schematic, layout, waveforms, meshes, and fields.
-- Large engineering data must not be represented as DOM elements or copied through React state.
+- Rust + gpui provides the controlled cross-platform desktop runtime (ADR-0002).
+- gpui-kit supplies the component library and theming; ICStudio owns semantic tokens and identity.
+- gpui GPU rendering (wgpu) draws schematic, layout, waveforms, meshes, and fields.
+- Large engineering data must not be represented as UI element trees or copied through presentation state.
 
 ## 11.2 Required workbench capabilities
 
@@ -2271,7 +2265,7 @@ The first orchestration wave should create at least the following independent pa
 
 ## UI and infrastructure
 
-44. Electron shell;
+44. gpui workbench shell;
 45. docking and command system;
 46. RPC client generation;
 47. deterministic visual-test harness;
@@ -2471,7 +2465,7 @@ Each solver track must expand its own machine-readable bibliography with public 
 # Atomic implementation blueprint and design notes
 
 > **Effective:** 2026-09-26  
-> **Authority:** This section refines the Java 25/Swing migration into small, independently implementable and testable units. It does not relax the J0/J1 migration gates or the prohibition on beginning M2 engineering editors before Java M1 parity is accepted.
+> **Authority:** This section refines the desktop and engineering programme into small, independently implementable and testable units. It does not relax the R0-R3 migration gates or the prohibition on beginning M2 engineering editors before Rust R2 parity is accepted.
 
 ## Documentation policy
 
@@ -2491,7 +2485,7 @@ ICStudio is built from the inside out and from atoms upward. A higher layer may 
 ```text
 Design tokens
   → semantic material roles
-    → atomic Swing controls
+    → atomic gpui-kit controls
       → compound controls
         → workspace containers
           → engineering canvas host
@@ -2515,7 +2509,7 @@ ObjectId + Revision
                 → cross-surface conformance
 ```
 
-The UI consumes these services through typed Java APIs. UI code never becomes authoritative engineering state.
+The UI consumes these services through typed Rust APIs. UI code never becomes authoritative engineering state.
 
 ## UI design-system decomposition
 
@@ -2532,7 +2526,7 @@ The UI consumes these services through typed Java APIs. UI code never becomes au
 - spacing scale is monotonic;
 - hit-target/control dimensions meet the project minimums;
 - token accessors always return non-null values;
-- mutable AWT value objects are returned defensively.
+- mutable presentation values are returned defensively.
 
 ### U1 — Material roles
 
@@ -2601,7 +2595,7 @@ Workspace state is presentation state and may be persisted separately from engin
 
 ### U5 — Engineering canvas host
 
-Schematic, layout, waveform, mesh, and field views use a common scene-host contract. Swing owns focus, accessibility bridge, menus, clipboard, drag/drop, windowing, and surrounding controls; Skija/Skia owns dense engineering rendering.
+Schematic, layout, waveform, mesh, and field views use a common scene-host contract. gpui owns focus, accessibility (AccessKit), menus, clipboard, drag/drop, windowing, and surrounding controls; the gpui GPU renderer draws dense engineering content.
 
 The canvas host must define:
 - logical-to-device coordinate transforms;
@@ -2702,14 +2696,14 @@ Each editor is decomposed into model adapter, command adapter, scene/view, inspe
 ### C7 — Surfaces
 - CLI
 - MCP
-- Swing
+- gpui desktop
 - SDK
 
 All surfaces delegate to the same command/query services and must produce equivalent revision-addressed project state for equivalent operations.
 
-## Feature decomposition after Java M1 parity
+## Feature decomposition after Rust R2 parity
 
-After `CP-JAVA-M1-KERNEL`, product capability proceeds in thin vertical slices. Each slice must be useful, testable, and reviewable before the next is started.
+After Rust R2 parity is accepted, product capability proceeds in thin vertical slices. Each slice must be useful, testable, and reviewable before the next is started.
 
 ### Schematic vertical slices
 1. open blank schematic;
@@ -2778,21 +2772,21 @@ No slice receives completion credit from UI presence alone; the corresponding co
 Every atomic unit uses the cheapest test that can prove its contract:
 
 - pure value objects: unit tests;
-- Swing controls: headless/EDT contract tests;
+- gpui components: headless `#[gpui_kit::test]` contract tests;
 - workspace composition: component-tree tests;
-- keyboard/focus/accessibility: EDT behavioral tests;
+- keyboard/focus/accessibility: headless behavioral tests;
 - engineering canvases: deterministic scene and image regression tests;
 - persistence: byte-for-byte round-trip fixtures where specified;
 - crash recovery: injected termination tests;
 - worker boundaries: subprocess integration tests;
-- CLI/MCP/Swing equivalence: conformance tests over one shared fixture;
+- CLI/MCP/gpui equivalence: conformance tests over one shared fixture;
 - performance baselines: dedicated non-default benchmark gates with hardware/runtime metadata.
 
 A change is not complete because it compiles. It is complete when the narrow contract named by its work item has a deterministic test and the parent module passes.
 
 ## Current implementation slice
 
-The first implementation slice is `java/icstudio-ui`:
+The first implementation slice is `rust/icstudio-ui`:
 
 - semantic tokens and typography;
 - semantic material roles with an opaque deterministic fallback;
@@ -2837,11 +2831,11 @@ Remote transport, authentication, PDK handling, plugins, semantic design patches
 
 ## Security acceptance extension
 
-The Java/Swing architecture adds the following mandatory boundaries:
+The Rust + gpui architecture adds the following mandatory boundaries:
 
-- Swing components must never execute arbitrary shell commands from display text, project metadata, PDK metadata, or MCP-provided strings.
-- File importers handling hostile or untrusted content must be bounded and may be isolated in worker JVMs before their output becomes authoritative state.
-- Worker JVMs receive explicit inputs and capabilities; they do not inherit unrestricted application secrets or arbitrary filesystem/network access by default.
+- gpui components must never execute arbitrary shell commands from display text, project metadata, PDK metadata, or MCP-provided strings.
+- File importers handling hostile or untrusted content must be bounded and may be isolated in worker processes before their output becomes authoritative state.
+- Worker processes receive explicit inputs and capabilities; they do not inherit unrestricted application secrets or arbitrary filesystem/network access by default.
 - MCP write operations, external data transfer, expensive solver dispatch, and plugin execution require explicit permission policy and audit records before they can be enabled.
-- Native FFM adapters must validate lifetimes, bounds, ownership, and failure paths and must have a pure-Java or disabled fallback where platform support is optional.
+- Native FFI adapters must validate lifetimes, bounds, ownership, and failure paths and must have a Rust or disabled fallback where platform support is optional.
 - UI material/blur integration is cosmetic and may never weaken sandboxing, accessibility, or engineering-canvas legibility.

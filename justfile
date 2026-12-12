@@ -1,67 +1,236 @@
-set dotenv-load := false
+# ICStudio Rust workspace tasks (ADR-0002). The Cargo workspace is rooted at rust/.
+# --manifest-path is a subcommand option, so it always follows the cargo subcommand.
+cargo := "cargo"
+manifest := "--manifest-path rust/Cargo.toml"
 
-# Authoritative stack: Java 25 + Maven Wrapper (ADR-0001). Every task runs through the reactor.
-maven := "./mvnw -B -ntp"
-cli-classpath := "java/icstudio-cli/target/classpath.txt"
+# List the available recipes.
+default:
+    @just --list
 
+# Fetch every locked dependency into the local Cargo cache.
 bootstrap:
-    {{maven}} -DskipTests install
+    {{cargo}} fetch {{manifest}}
 
+# Build every workspace crate.
 build:
-    {{maven}} -DskipTests package
+    {{cargo}} build {{manifest}} --workspace
 
+# Fast test pass over the whole workspace.
 test-fast:
-    {{maven}} test
+    {{cargo}} test {{manifest}} --workspace
 
-verify:
-    {{maven}} verify
+# The definition of done: tests, lints, and formatting.
+verify: test-fast
+    {{cargo}} clippy {{manifest}} --workspace --all-targets -- -D warnings
+    cd rust && cargo fmt --all -- --check
 
-# One-million-shape reference geometry baseline (CP-M1-KERNEL parity gate).
+# Recorded M1 geometry baseline (differential oracle under rust/oracle/geometry).
 test-m1-geometry:
-    {{maven}} -pl java/icstudio-conformance -am test -Dtest=GeometryOracleTest -Dsurefire.failIfNoSpecifiedTests=false
+    {{cargo}} test {{manifest}} -p icstudio-geometry
 
-# Stdio MCP and cross-surface equivalence gates.
+# Headless CLI. Example: just cli project show --path demo.icstudio
+cli *ARGS:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- {{ARGS}}
+
+# Stdio MCP smoke test: send one JSON-RPC initialize request and print the response.
 mcp-smoke:
-    {{maven}} -pl java/icstudio-conformance -am test -Dtest=McpOracleTest,SurfaceEquivalenceTest -Dsurefire.failIfNoSpecifiedTests=false
+    cd rust && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"just","version":"0"}}}' | cargo run -q -p icstudio-mcp
 
-# Compile and record the headless CLI classpath once, then run commands against it.
-cli-setup:
-    {{maven}} -q -pl java/icstudio-cli -am install -DskipTests
-    {{maven}} -q -pl java/icstudio-cli dependency:build-classpath -Dmdep.outputFile=target/classpath.txt -Dmdep.includeScope=runtime
+# Desktop workbench. Example: just studio --project demo.icstudio
+studio *ARGS:
+    {{cargo}} run {{manifest}} -q -p icstudio-ui -- {{ARGS}}
 
-cli *ARGS: cli-setup
-    java -cp "$(cat {{cli-classpath}}):java/icstudio-cli/target/classes" dev.icstudio.cli.IcStudioCli {{ARGS}}
+# Validate the programme state (.project/, schemas, MCP lock).
+validate:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- validate
 
-# Desktop workbench (Swing + Skia). Pass --project PATH to open a project read-only.
-app-setup:
-    {{maven}} -q -pl java/icstudio-app -am install -DskipTests
-    {{maven}} -q -pl java/icstudio-app dependency:build-classpath -Dmdep.outputFile=target/classpath.txt -Dmdep.includeScope=runtime
+# Print the conservative truth score.
+truth:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- truth
 
-studio *ARGS: app-setup
-    java -cp "$(cat java/icstudio-app/target/classpath.txt):java/icstudio-app/target/classes" dev.icstudio.app.ICStudio {{ARGS}}
+# Print the evidence-backed capability matrix.
+capabilities:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- capabilities
 
-validate: cli-setup
-    java -cp "$(cat {{cli-classpath}}):java/icstudio-cli/target/classes" dev.icstudio.cli.IcStudioCli validate
+# Record a checkpoint: just checkpoint CP-RUST-M1-KERNEL
+checkpoint name:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- checkpoint --name {{name}}
 
-truth: cli-setup
-    java -cp "$(cat {{cli-classpath}}):java/icstudio-cli/target/classes" dev.icstudio.cli.IcStudioCli truth
+# Verify a checkpoint is compatible with the current tree: just resume-check CP-RUST-M1-KERNEL
+resume-check name:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- resume-check --checkpoint {{name}}
 
-capability-report: cli-setup
-    java -cp "$(cat {{cli-classpath}}):java/icstudio-cli/target/classes" dev.icstudio.cli.IcStudioCli capabilities --output artifacts/capability-report.md
+# Enforce the MIT project licence and the permissive dependency allowlist.
+license-check:
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- license-check
 
-# CycloneDX aggregate SBOM covering the Java reactor, archived under artifacts/.
+# Verify the recorded benchmark baseline against a fresh parity run.
+baseline-check:
+    {{cargo}} run {{manifest}} -q -p icstudio-parity -- --verify-baseline .project/benchmarks/baseline.toml
+
+# Everything CI runs locally.
+ci: verify validate license-check truth baseline-check
+
+# CycloneDX SBOM for the locked dependency graph -> artifacts/sbom.cdx.json
+# (deterministic; generated by the in-tree icstudio-platform SBOM code).
 sbom:
-    {{maven}} -DskipTests verify
-    mkdir -p artifacts
-    cp target/icstudio.cdx.json artifacts/icstudio.cdx.json
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- sbom --output artifacts/sbom.cdx.json
 
-license-check: sbom
-    {{maven}} -pl java/icstudio-conformance -am test -Dtest=SbomLicencePolicyTest -Dsurefire.failIfNoSpecifiedTests=false
+# Enforce the licence allowlist over the generated SBOM document.
+# Strict gate: it fails on any dependency outside the permissive allowlist.
+sbom-check: sbom
+    {{cargo}} run {{manifest}} -q -p icstudio-cli -- license-check --sbom artifacts/sbom.cdx.json
 
-checkpoint name: cli-setup
-    java -cp "$(cat {{cli-classpath}}):java/icstudio-cli/target/classes" dev.icstudio.cli.IcStudioCli checkpoint --name {{name}}
+# Build and bundle the host release: just package 0.1.0
+# Produces artifacts/icstudio-<version>-<target>.tar.gz with the CLI, MCP
+# gateway, worker and desktop binaries, README.md, LICENSE, SHA256SUMS and a
+# manifest.tsv (name, target, sha256). Mirrors release-builds.yml. Unix hosts;
+# Windows packaging runs in the workflow.
+package version="0.0.0-dev":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{cargo}} build {{manifest}} --release --locked -p icstudio-cli -p icstudio-mcp -p icstudio-worker -p icstudio-ui
+    target=$(rustc -vV | sed -n 's/^host: //p')
+    staging="artifacts/icstudio-{{version}}-${target}"
+    rm -rf "$staging" "${staging}.tar.gz"
+    mkdir -p "$staging"
+    for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+        cp "rust/target/release/$binary" "$staging/"
+    done
+    cp README.md LICENSE "$staging/"
+    printf 'name\ttarget\tsha256\n' > "$staging/manifest.tsv"
+    : > "$staging/SHA256SUMS"
+    for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+        if command -v sha256sum >/dev/null 2>&1; then
+            digest=$(sha256sum "$staging/$binary" | awk '{ print $1 }')
+        else
+            digest=$(shasum -a 256 "$staging/$binary" | awk '{ print $1 }')
+        fi
+        printf '%s  %s\n' "$digest" "$binary" >> "$staging/SHA256SUMS"
+        printf '%s\t%s\t%s\n' "$binary" "$target" "$digest" >> "$staging/manifest.tsv"
+    done
+    # Deterministic archive: fixed entry mtimes, sorted names, no gzip name/time.
+    find "$staging" -exec touch -h -t 198001010000 {} +
+    if tar --version 2>/dev/null | grep -q bsdtar; then
+        ( cd artifacts && find "$(basename "$staging")" -print | LC_ALL=C sort | tar -cnf - -T - | gzip -n ) > "${staging}.tar.gz"
+    else
+        ( cd artifacts && find "$(basename "$staging")" -print | LC_ALL=C sort | tar --no-recursion -cf - -T - | gzip -n ) > "${staging}.tar.gz"
+    fi
+    ( cd artifacts && if command -v sha256sum >/dev/null 2>&1; then sha256sum "$(basename "${staging}.tar.gz")"; else shasum -a 256 "$(basename "${staging}.tar.gz")"; fi > SHA256SUMS )
+    echo "package: artifacts/$(basename "${staging}.tar.gz")"
 
-resume-check name: cli-setup
-    java -cp "$(cat {{cli-classpath}}):java/icstudio-cli/target/classes" dev.icstudio.cli.IcStudioCli resume-check --checkpoint {{name}}
+# Build the host installer archive: just installers 0.1.0
+# macOS: ICStudio.app (Contents/MacOS binaries + Info.plist + icon) inside a
+# versioned tar.gz. Linux: binaries + icstudio.desktop + icon + install.sh in a
+# versioned tar.gz. Windows installers are built by release-builds.yml.
+# Checksums are written next to the archive under artifacts/installers/.
+installers version="0.0.0-dev":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{cargo}} build {{manifest}} --release --locked -p icstudio-cli -p icstudio-mcp -p icstudio-worker -p icstudio-ui
+    target=$(rustc -vV | sed -n 's/^host: //p')
+    out="artifacts/installers"
+    name="icstudio-{{version}}-${target}"
+    staging="$out/$name"
+    rm -rf "$staging" "$out/$name.tar.gz"
+    mkdir -p "$staging"
+    for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+        cp "rust/target/release/$binary" "$staging/"
+    done
+    cp README.md LICENSE "$staging/"
+    case "$(uname -s)" in
+        Darwin)
+            app="$staging/ICStudio.app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            mv "$staging"/icstudio-cli "$staging"/icstudio-mcp "$staging"/icstudio-worker "$staging"/icstudio-ui "$app/Contents/MacOS/"
+            cp README.md LICENSE "$app/Contents/Resources/"
+            cp assets/brand/icon.icns "$app/Contents/Resources/icon.icns"
+            bundle_version="{{version}}"
+            bundle_version="${bundle_version#v}"
+            cat > "$app/Contents/Info.plist" <<PLIST
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>CFBundleDisplayName</key><string>ICStudio</string>
+      <key>CFBundleExecutable</key><string>icstudio-ui</string>
+      <key>CFBundleIconFile</key><string>icon.icns</string>
+      <key>CFBundleIdentifier</key><string>org.icstudio.ICStudio</string>
+      <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+      <key>CFBundleName</key><string>ICStudio</string>
+      <key>CFBundlePackageType</key><string>APPL</string>
+      <key>CFBundleShortVersionString</key><string>${bundle_version}</string>
+      <key>CFBundleVersion</key><string>${bundle_version}</string>
+      <key>LSMinimumSystemVersion</key><string>11.0</string>
+      <key>NSHighResolutionCapable</key><true/>
+    </dict>
+    </plist>
+    PLIST
+            ;;
+        *)
+            cp assets/brand/icon-256.png "$staging/"
+            cat > "$staging/icstudio.desktop" <<'DESKTOP'
+    [Desktop Entry]
+    Type=Application
+    Name=ICStudio
+    Comment=Local-first custom IC design and signoff environment
+    Exec=icstudio-ui
+    Icon=icstudio
+    Terminal=false
+    Categories=Development;Electronics;
+    DESKTOP
+            cat > "$staging/install.sh" <<'INSTALL'
+    #!/bin/sh
+    # Install ICStudio for the current user into ${PREFIX:-$HOME/.local}.
+    set -eu
+    here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    prefix="${PREFIX:-$HOME/.local}"
+    install -d "$prefix/bin" "$prefix/share/applications" \
+               "$prefix/share/icons/hicolor/256x256/apps"
+    for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+      install -m 0755 "$here/$binary" "$prefix/bin/$binary"
+    done
+    install -m 0644 "$here/icstudio.desktop" "$prefix/share/applications/icstudio.desktop"
+    install -m 0644 "$here/icon-256.png" "$prefix/share/icons/hicolor/256x256/apps/icstudio.png"
+    echo "installed ICStudio into $prefix"
+    INSTALL
+            chmod +x "$staging/install.sh"
+            ;;
+    esac
+    # Deterministic archive: fixed entry mtimes, sorted names, no gzip name/time.
+    find "$staging" -exec touch -h -t 198001010000 {} +
+    if tar --version 2>/dev/null | grep -q bsdtar; then
+        ( cd "$out" && find "$name" -print | LC_ALL=C sort | tar -cnf - -T - | gzip -n ) > "$out/$name.tar.gz"
+    else
+        ( cd "$out" && find "$name" -print | LC_ALL=C sort | tar --no-recursion -cf - -T - | gzip -n ) > "$out/$name.tar.gz"
+    fi
+    rm -rf "$staging"
+    ( cd "$out" && if command -v sha256sum >/dev/null 2>&1; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > SHA256SUMS )
+    echo "installers: $out/$name.tar.gz"
 
-ci: verify validate license-check truth
+# Release gate: everything CI runs, plus the SBOM gate, plus verification of
+# the packaged artifacts under artifacts/ (run `just package <version>` first).
+release-check: ci sbom-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+    archives=(artifacts/icstudio-*.tar.gz)
+    if [ "${#archives[@]}" -eq 0 ]; then
+        echo "release-check: no archives in artifacts/; run: just package <version>" >&2
+        exit 1
+    fi
+    if [ ! -f artifacts/SHA256SUMS ]; then
+        echo "release-check: artifacts/SHA256SUMS is missing" >&2
+        exit 1
+    fi
+    ( cd artifacts && if command -v sha256sum >/dev/null 2>&1; then sha256sum --check SHA256SUMS; else shasum -a 256 --check SHA256SUMS; fi )
+    for archive in "${archives[@]}"; do
+        listing=$(tar -tzf "$archive")
+        for required in LICENSE README.md manifest.tsv SHA256SUMS; do
+            if ! grep -q "/$required\$" <<< "$listing"; then
+                echo "release-check: $archive is missing $required" >&2
+                exit 1
+            fi
+        done
+    done
+    echo "release-check: packaged artifacts verified"

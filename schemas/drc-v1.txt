@@ -1,0 +1,82 @@
+ICStudio DRC rule-deck and report format, version 1
+===================================================
+
+Part A - rule deck (text, version 1)
+------------------------------------
+
+Encoding: UTF-8 text, TAB-separated fields, one directive per line. CRLF is
+tolerated on read (the CR is stripped); the parser emits no text. Blank or
+whitespace-only lines are ignored. Every error is prefixed with the 1-based
+line number: `line {n}: {message}`.
+
+Grammar
+-------
+ICSTUDIO_DRC<TAB>1
+layer<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+rule<TAB>NAME<TAB>min_width<TAB>LAYER<TAB>DBU
+rule<TAB>NAME<TAB>min_spacing<TAB>LAYER_A<TAB>LAYER_B<TAB>DBU
+rule<TAB>NAME<TAB>enclosure<TAB>ENCLOSING<TAB>ENCLOSED<TAB>DBU
+
+- The header must be the first non-blank line, with exactly 2 fields; the
+  version is a decimal u32 and must be 1.
+- LAYER / DATATYPE are decimal 0..=65535. DBU is a signed 64-bit decimal and
+  must be non-negative.
+- Layer and rule names are non-empty printable ASCII without whitespace
+  (every byte in 0x21..=0x7E) and are unique.
+- Every layer reference must name a declared layer.
+- A `min_width` rule has exactly 5 fields; `min_spacing` and `enclosure` have
+  exactly 6. Layers are kept in deck order (one for min_width, A then B for
+  min_spacing, enclosing then enclosed for enclosure).
+- A second `ICSTUDIO_DRC` line after the header is reported as an unknown
+  directive (`expected 'layer' or 'rule'`), not as a duplicate header.
+
+Ordering: layers are keyed by name (BTreeMap); rules keep source order.
+
+Documented deck errors
+----------------------
+- `missing ICSTUDIO_DRC header`
+- `ICSTUDIO_DRC header must have 2 fields, found {n}`
+- `invalid deck version '{value}'; expected 1`
+- `unsupported deck version {n}; expected 1`
+- `unknown directive '{directive}'; expected 'layer' or 'rule'`
+- `layer directive must have 4 fields, found {n}`
+- `{kind} name must not be empty`
+- `{kind} name '{name}' must be printable ASCII without whitespace`
+- `duplicate layer name '{name}'`
+- `duplicate rule name '{name}'`
+- `invalid layer number '{text}'; expected 0..=65535`
+- `invalid datatype '{text}'; expected 0..=65535`
+- `rule directive needs a name and a kind`
+- `unknown rule kind '{kind}'; expected min_width, min_spacing, or enclosure`
+- `{kind} rule must have {expected} fields, found {n}`
+- `unknown layer '{name}'`
+- `invalid DBU value '{text}'`
+- `DBU value must be non-negative, found {n}`
+
+Part B - persisted report (JSON)
+-------------------------------
+
+Path: `<project>/.icstudio/drc/<runId>/report.json`, written by the MCP
+`drc.run` tool when persistence is requested. Violations are sorted by rule,
+marker coordinates, then cell.
+
+Shape (stable key order, one line):
+{"layout":"...","violations":[
+  {"rule":"...","kind":"min_width|min_spacing|enclosure",
+   "layers":[{"name":"...","layer":N,"datatype":N}],
+   "marker":{"minX":N,"minY":N,"maxX":N,"maxY":N},
+   "cell":"...","message":"..."}],
+ "checkedRules":N,"checkedShapes":N}
+
+The reader requires every field and ignores unknown fields. Text is JSON
+escaped; string values are UTF-8. Documented report errors: `invalid DRC
+report JSON: {message}`, `DRC report is missing 'violations'`, `violation
+{index}: {message}`, `DRC report is missing string field '{key}'`, `DRC
+report is missing integer field '{key}'`, `DRC report field '{key}' is
+negative: {n}`, `unknown DRC rule kind '{kind}'`, `DRC violation is missing
+'layers'`, `DRC violation is missing 'marker'`, `DRC layer is missing integer
+field '{key}'`, `DRC layer field '{key}' is out of range: {n}`, `DRC marker is
+missing integer field '{key}'`, `invalid DRC marker: {message}`.
+
+History: v1, 2026-12-08 - new contract documented from
+rust/icstudio-drc/src/deck.rs, report.rs, and lib.rs.

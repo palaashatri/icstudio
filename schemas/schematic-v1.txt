@@ -1,0 +1,149 @@
+ICStudio schematic format, versions 1, 2, and 3
+===============================================
+
+Scope: one durable schematic cell: name, revision, ordered ports, parameters,
+typed parameter definitions (v3), graphical records (v2: positions, wires,
+labels, orientations, port directions), and named instances of primitive
+devices or subcircuits.
+Non-scope: layout, symbol geometry, connectivity sidecars, and netlist text
+(the netlister produces SPICE separately).
+
+Encoding
+--------
+UTF-8 text with LF line endings, one record per line, TAB-separated fields.
+Inside a field, backslash, TAB, LF, and CR are escaped as `\\`, `\t`, `\n`,
+and `\r`. A raw CR anywhere is rejected. The writer always ends with LF.
+Blank lines are rejected except the final empty line produced by the trailing
+LF.
+
+Grammar
+-------
+ICSTUDIO_SCHEMATIC<TAB>1|2|3
+schematic<TAB>NAME<TAB>REVISION
+port<TAB>NAME
+param<TAB>KEY<TAB>VALUE
+instance<TAB>NAME<TAB>MASTER<TAB>TERM1,TERM2,...<TAB>MODEL_OR_VALUE<TAB>K1=V1;K2=V2
+paramdef<TAB>NAME<TAB>TYPE<TAB>MIN<TAB>MAX<TAB>VISIBILITY[<TAB>VALUES...]   (v3 only)
+pos<TAB>INSTANCE<TAB>X<TAB>Y                                                (v2+ only)
+wire<TAB>FROM_INSTANCE<TAB>FROM_PIN<TAB>TO_INSTANCE<TAB>TO_PIN[<TAB>X,Y;X,Y,...]  (v2+ only)
+label<TAB>NET<TAB>X<TAB>Y                                                   (v2+ only)
+orient<TAB>INSTANCE<TAB>TOKEN                                              (v2+ only)
+portdir<TAB>PORT<TAB>TOKEN                                                 (v2+ only)
+
+- The header must be the first line, with exactly 2 fields and version
+  `1`, `2`, or `3`. The writer emits version 3 if and only if the
+  schematic carries at least one parameter definition, version 2 if and
+  only if it carries graphical data (positions, wires, labels,
+  non-default orientations, or non-default port directions), and
+  version 1 otherwise, so a definition-free/graphical-free schematic
+  serializes byte-for-byte as version 1. The reader accepts all three
+  versions (including a version-2 file with no graphical records) and
+  rejects any other version.
+- Graphical records (`pos`, `wire`, `label`, `orient`, `portdir`) in a
+  version-1 file are rejected; `paramdef` records in a version-1 or
+  version-2 file are rejected. Graphical records may appear in any
+  order after the `schematic` record and are applied once every
+  instance is known; `paramdef` records are collected and applied
+  after every record has been read, so they may appear anywhere after
+  the `schematic` record. The optional trailing `wire` field carries
+  editable via points as `x,y` pairs joined by `;` and is emitted only
+  when the wire carries via points. An `orient` record is emitted only
+  for a non-default orientation and a `portdir` record only for a
+  non-default port direction (bidirectional is the absence of a record).
+- `paramdef` TYPE is `token|integer|number|enum`, VISIBILITY is
+  `visible|hidden`, and `-` spells an absent MIN/MAX bound; trailing
+  fields are the allowed values for `enum` definitions.
+- `schematic` is required exactly once and must precede port/param/instance
+  records; REVISION is a decimal u64.
+- Ports are stored in file order.
+- MASTER is `primitive:<device>` with device one of `resistor`, `capacitor`,
+  `voltage_source`, `mosfet`, or `subckt:<name>`.
+- TERM1,TERM2,... is comma separated; an empty field means no terminals.
+- The parameter field is `;` separated `key=value` assignments; an empty
+  field means no parameters. The serialized empty map is the empty final
+  field, so an instance line ends with a TAB.
+- MODEL_OR_VALUE is required and non-empty for a primitive, and must be empty
+  for a subcircuit.
+
+Names and values
+----------------
+Names (schematic, port, parameter, instance, subcircuit, net): 1..=128 bytes,
+no whitespace or control characters. Values (model or value, parameter
+value): non-empty, no whitespace or control characters. Primitive terminal
+counts are 2 for R/C/V and 4 for M; a subcircuit's terminals bind
+positionally to its ports.
+
+Ordering
+--------
+Canonical writer order: header, schematic record, ports in stored order,
+parameters by name, instances by name, each instance's parameters by name,
+`paramdef` records in stored order (v3), then graphical records in
+`pos`, `wire`, `label`, `orient`, `portdir` order (v2+).
+
+Invariants
+----------
+- One header, one schematic record, unique port names, unique parameter names,
+  unique instance names, unique parameter-definition names.
+- Every parameter definition names a declared schematic parameter; enum
+  definitions carry a non-empty duplicate-free value list, and MIN/MAX
+  bounds appear only on `integer`/`number` definitions.
+- Primitive instances carry a non-empty model or value; subcircuit instances
+  carry none.
+- Instance map keys equal instance names.
+- Serialization rejects a terminal containing `,`, a parameter name
+  containing `=` or `;`, and a parameter value containing `;`.
+
+Documented errors
+-----------------
+- `schematic text is empty or missing the ICSTUDIO_SCHEMATIC header`
+- `schematic record is missing`
+- `line {n}: duplicate or misplaced header`
+- `line {n}: unsupported schematic format; expected 'ICSTUDIO_SCHEMATIC\t1', 'ICSTUDIO_SCHEMATIC\t2', or 'ICSTUDIO_SCHEMATIC\t3'`
+- `line {n}: record '{record}' requires schematic format version 2`
+- `line {n}: record 'paramdef' requires schematic format version 3`
+- `line {n}: record 'paramdef' has {count} fields, expected at least 6`
+- `line {n}: invalid paramdef visibility '{value}': expected 'visible' or 'hidden'`
+- `line {n}: duplicate parameter definition '{key}'`
+- `unknown parameter type '{value}' (expected token, integer, number, or enum)`
+- `line {n}: raw CR is not allowed; the format uses LF line endings`
+- `line {n}: blank line`
+- `line {n}: duplicate schematic record`
+- `line {n}: record before the schematic line`
+- `line {n}: unknown record '{record}'`
+- `line {n}: record '{record}' has {count} fields, expected {expected}`
+- `line {n}: invalid revision '{value}'`
+- `line {n}: invalid parameter assignment '{assignment}'`
+- `line {n}: duplicate parameter '{key}'`
+- `unsupported field escape '\{char}'`
+- `field ends with a trailing backslash`
+- `{kind} name '{value}' is invalid`
+- `{kind} value '{value}' is invalid`
+- `instance '{name}' has no terminals`
+- `instance '{name}' of kind '{kind}' requires {n} terminals, found {m}`
+- `instance '{name}' uses the subcircuit device kind as a primitive master`
+- `subcircuit instance '{name}' does not take a model or value`
+- `unknown primitive master '{device}'`
+- `master '{text}' is not 'primitive:<device>' or 'subckt:<name>'`
+- `port '{port}' already exists in schematic '{name}'`
+- `parameter '{key}' already exists in schematic '{name}'`
+- `instance '{name}' already exists in schematic '{name}'`
+- `duplicate port '{port}'`
+- `instance map key '{key}' is inconsistent`
+- `terminal '{terminal}' of instance '{name}' contains the terminal separator ','`
+- `parameter name '{key}' of instance '{name}' contains a parameter separator`
+- `parameter value '{value}' of instance '{name}' contains the parameter separator ';'`
+
+Store
+-----
+Schematics live at `<root>/.icstudio/schematics/<name>.icsch`. Saves are
+revision checked: a stale expected revision fails with
+`revision conflict: expected N, current M` (carrying a semantic diff), and a
+successful save stores revision N+1. The write is serialized by the
+`.<name>.icsch.lock` sentinel and is atomic (temporary file, fsync, rename).
+Opening verifies that the file's schematic name equals the requested name.
+
+History: v1, 2026-12-08 - new contract documented from
+rust/icstudio-schematic/src/codec.rs, ir.rs, and store.rs.
+History: v2/v3, 2026-12-12 - graphical records (v2, previously
+undocumented here) and parameter definitions (v3) documented from
+rust/icstudio-schematic/src/codec.rs and ir.rs.

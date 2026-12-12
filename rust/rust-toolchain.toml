@@ -1,0 +1,6 @@
+# Pins the toolchain that CI, the Linux factory image and local builds use.
+# It sits beside the Cargo workspace root (rust/Cargo.toml), so rustup selects
+# it whenever Cargo runs from rust/.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

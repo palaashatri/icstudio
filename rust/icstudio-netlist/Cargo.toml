@@ -1,0 +1,11 @@
+[package]
+name = "icstudio-netlist"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio structural SPICE netlist IR, bounded parser, and canonical writer (Rust port of icstudio-netlist-ir, ADR-0002)"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
