@@ -3456,6 +3456,11 @@ fn parse_experiment_pss_measure(
 /// ignored then), so a run carries at most one mode. Both off is
 /// `None` at every call site and the legacy operating-point path,
 /// byte-identically.
+/// The PAC measure group as the descriptor append carries it:
+/// `(period, harmonics, input_source, start, stop, points)` -- the
+/// [`ExperimentPssMeasure::Pac`] fields in descriptor order.
+type PacMeasureGroup = (f64, usize, String, f64, f64, usize);
+
 #[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
     /// Driven PSS: the typed pair is the given period and fixed step.
@@ -3562,6 +3567,51 @@ enum ExperimentPssMeasure {
         /// Frequency in hertz (finite positive; `noiseFreq`).
         freq: f64,
     },
+    /// Periodic AC (PAC): the `k = 0` sideband magnitude at the
+    /// measure node at the first input frequency (`start`), in the
+    /// probe source's unit (`V` for a voltage-source probe) through
+    /// [`icstudio_spice::pac_k0_node_magnitude`] (see
+    /// [`measure_op_with_overrides_persisted`]). The helper's landed
+    /// definition (read from `icstudio-spice` `simulate.rs`): a PAC
+    /// summary's sweep preview is the `k = 0` sideband magnitudes
+    /// over the log-spaced input-frequency axis, and the helper
+    /// returns the first sample's magnitude (`SignalSummary::first`,
+    /// provably the `start` frequency sample -- the preview always
+    /// includes index 0) -- never an interpolation, never another
+    /// sideband, and with no multi-point refusal (the preview is
+    /// multi-point by design; the first sample is defined at every
+    /// point count). The run is the multi-point
+    /// [`icstudio_spice::Analysis::Pac`] sweep over
+    /// `start..=stop` at `points` log-spaced frequencies about the
+    /// HB steady state at `period` (the `Analysis::Pac` arm of
+    /// [`Self::analysis`]; the measure stage resolves the typed
+    /// `input_source` to its bound element name per evaluation, the
+    /// DC-source precedent, leaving the empty name empty for the
+    /// core's first-independent-source default). The graded work
+    /// cap and the DC-crossing rejection are core-only constraints
+    /// (`PacOptions::validate`, needing the circuit unknown count
+    /// and the sideband frequencies): they are not pre-checked by
+    /// the PAC measure parser and surface at run time as named
+    /// errors through each arm's usual failure routing (see
+    /// [`parse_experiment_pac_measure`]).
+    Pac {
+        /// LO period in seconds (finite positive; `pacPeriod`).
+        period: f64,
+        /// Retained sidebands each way (1..=10; `pacHarmonics`).
+        harmonics: usize,
+        /// Independent input source name (schematic instance or bound
+        /// name; empty is the core default, `pacInputSource`).
+        input_source: String,
+        /// First input frequency in hertz (finite positive;
+        /// `pacStartFrequency` -- the frequency the k = 0 value is
+        /// read at).
+        start: f64,
+        /// Last input frequency in hertz (finite positive, at least
+        /// `start`; `pacStopFrequency`).
+        stop: f64,
+        /// Input-frequency point count (1..=64; `pacPoints`).
+        points: usize,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -3575,7 +3625,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3591,7 +3642,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3605,7 +3657,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3624,7 +3677,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3638,7 +3692,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3652,7 +3707,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3667,7 +3723,41 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
-            | ExperimentPssMeasure::Ac { .. } => None,
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
+        }
+    }
+
+    /// The PAC `(period, harmonics, input_source, start, stop,
+    /// points)` group, or `None` under any
+    /// PSS/HB/DC/tran/AC/noise mode (whose descriptor/store keys are
+    /// its pair/quad/frequency). The `input_source` half is the
+    /// caller-typed (trimmed) name exactly as the descriptor/store
+    /// carry it (empty = the core default).
+    fn pac_group(&self) -> Option<PacMeasureGroup> {
+        match self {
+            ExperimentPssMeasure::Pac {
+                period,
+                harmonics,
+                input_source,
+                start,
+                stop,
+                points,
+            } => Some((
+                *period,
+                *harmonics,
+                input_source.clone(),
+                *start,
+                *stop,
+                *points,
+            )),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. } => None,
         }
     }
 
@@ -3722,6 +3812,26 @@ impl ExperimentPssMeasure {
                 points: 1,
                 output_node: None,
                 input_source: None,
+            },
+            // The typed input source passes verbatim here (empty =
+            // the core's first-independent-source resolution); the
+            // measure stage resolves a typed name to its bound
+            // element name per evaluation (see
+            // `measure_op_with_overrides_persisted`).
+            ExperimentPssMeasure::Pac {
+                period,
+                harmonics,
+                input_source,
+                start,
+                stop,
+                points,
+            } => icstudio_spice::Analysis::Pac {
+                period: *period,
+                harmonics: *harmonics,
+                input_source: input_source.clone(),
+                start_frequency: *start,
+                stop_frequency: *stop,
+                points: *points,
             },
         }
     }
@@ -4217,6 +4327,69 @@ fn parse_experiment_noise_measure(noise_on: bool, freq_text: &str) -> Result<Opt
         return Ok(None);
     }
     Ok(Some(parse_simulate_noise_freq(freq_text)?))
+}
+
+/// Parses the shared Simulate PAC fields for one experiment-arm run,
+/// when the PAC measure toggle (`inspector-experiment-pac-toggle`,
+/// session-only form state) is on: the period through
+/// [`parse_simulate_pss_period`] (the shared PSS period parser,
+/// reused verbatim -- period parsed first, so a blank period under
+/// PAC names the period error, exactly as under the Simulate PAC
+/// chip), the harmonics through [`parse_simulate_hb_harmonics`]
+/// (integer 1..=10), and the shared AC sweep fields plus the PAC
+/// input-source field through [`parse_simulate_pac_sweep`] (the
+/// landed Simulate PAC chip parser, reused verbatim: start/stop
+/// finite positive hertz, points a positive integer, then the
+/// core-mirrored `stop >= start`; a blank input source is the empty
+/// string, the core's first-independent-source default, never a
+/// named error) -- in that field order -- then the one pure-value
+/// bound the chip parser does not impose but the experiment store
+/// validator does (`pacPoints` 1..=64, the core
+/// `PAC_MAX_INPUT_POINTS` cap): a points count above 64 is the
+/// named error below, mirroring the CLI `--pac-points` discipline.
+/// The graded work cap and the DC-crossing rejection are core-only
+/// constraints (they need the circuit unknown count and the
+/// sideband frequencies): they are NOT pre-checked here and
+/// surface at run time as named errors from the core's
+/// `PacOptions::validate` through each arm's usual failure routing
+/// (per-corner/sample slots, yield failed measures, optimize's
+/// stopped minimization, sensitivity's whole-action error), with
+/// nothing persisted for a failed evaluation.
+///
+/// Toggle off is absent (`None`) and no PAC field text is parsed at
+/// all, so every arm takes its legacy (PSS/HB/DC/tran/AC/noise or
+/// operating-point) path byte-identically. Toggle on with a blank
+/// or invalid field is the named shared-parser error: the caller
+/// reports it in the inspector error slot (after temperature/
+/// supply/structural, at the PSS-choice parse site below),
+/// simulates and stores nothing, records no history line, and
+/// keeps the previous readout of that arm. The returned input
+/// source is the caller's typed name (or empty), not yet the bound
+/// element name: the measure helper resolves it per evaluation
+/// (see [`measure_op_with_overrides_persisted`]).
+fn parse_experiment_pac_measure(
+    pac_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    input_text: &str,
+) -> Result<Option<PacMeasureGroup>, String> {
+    if !pac_on {
+        return Ok(None);
+    }
+    let period = parse_simulate_pss_period(period_text)?;
+    let harmonics = parse_simulate_hb_harmonics(harmonics_text)?;
+    let (start, stop, points, input_source) =
+        parse_simulate_pac_sweep(start_text, stop_text, points_text, input_text)?;
+    if points > 64 {
+        return Err(format!(
+            "simulate PAC points must be between 1 and 64, found '{}'",
+            points_text.trim()
+        ));
+    }
+    Ok(Some((period, harmonics, input_source, start, stop, points)))
 }
 
 /// Parses one AC sweep bound field of the Simulate AC chip
@@ -4796,6 +4969,7 @@ fn parse_experiment_pss_choice_with_ac(
 /// behaviour for its landed callers and tests (every runner and save
 /// builder now calls this wrapper).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // legacy seven-mode entry kept delegating (see docs)
 fn parse_experiment_pss_choice_with_noise(
     driven_on: bool,
     auto_on: bool,
@@ -4815,6 +4989,82 @@ fn parse_experiment_pss_choice_with_noise(
     tran_step_text: &str,
     ac_freq_text: &str,
     noise_freq_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_pac(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        ac_on,
+        noise_on,
+        false,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        ac_freq_text,
+        noise_freq_text,
+        "",
+        "",
+        "",
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the eight mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): any of the
+/// driven/autonomous/HB/DC/tran/AC/noise toggles on delegates to
+/// [`parse_experiment_pss_choice_with_noise`] verbatim (its landed
+/// precedence autonomous > HB > driven > DC > tran > AC > noise --
+/// untouched); otherwise the PAC toggle on reuses
+/// [`parse_experiment_pac_measure`] verbatim (the shared Simulate
+/// PAC fields: period/harmonics, the shared AC sweep fields, and the
+/// PAC input-source field); all eight toggles off parses nothing at
+/// all (absent -- the legacy operating-point path byte-identically,
+/// and no PAC field is ever parsed). A programmatically multi-on
+/// state resolves in the documented order autonomous > HB > driven >
+/// DC > tran > AC > noise > PAC: PAC is placed LAST so the legacy
+/// seven-mode precedence is untouched, matching the eight toggles'
+/// mutual-exclusion construction (the panel itself can never produce
+/// a multi-on state, and PAC is unreachable beside any prior toggle
+/// from the UI). [`parse_experiment_pss_choice_with_noise`] is kept
+/// delegating to this wrapper with the PAC toggle off, so its landed
+/// callers and tests keep their exact behaviour (every runner and
+/// save builder now calls this wrapper).
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_pac(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    noise_on: bool,
+    pac_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
+    noise_freq_text: &str,
+    pac_start_text: &str,
+    pac_stop_text: &str,
+    pac_points_text: &str,
+    pac_input_source_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_ac(
         driven_on,
@@ -4836,8 +5086,28 @@ fn parse_experiment_pss_choice_with_noise(
     )? {
         return Ok(Some(measure));
     }
-    Ok(parse_experiment_noise_measure(noise_on, noise_freq_text)?
-        .map(|freq| ExperimentPssMeasure::Noise { freq }))
+    if let Some(freq) = parse_experiment_noise_measure(noise_on, noise_freq_text)? {
+        return Ok(Some(ExperimentPssMeasure::Noise { freq }));
+    }
+    Ok(parse_experiment_pac_measure(
+        pac_on,
+        period_text,
+        hb_harmonics_text,
+        pac_start_text,
+        pac_stop_text,
+        pac_points_text,
+        pac_input_source_text,
+    )?
+    .map(
+        |(period, harmonics, input_source, start, stop, points)| ExperimentPssMeasure::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        },
+    ))
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -5091,6 +5361,60 @@ fn append_noise_to_descriptor(legacy: String, noise: Option<f64>) -> String {
             // before that brace.
             let body = legacy.strip_suffix('}').unwrap_or(&legacy);
             format!("{body},\"noiseFreq\":{}}}", experiment_history_number(freq))
+        }
+    }
+}
+
+/// Appends the presence-keyed PAC members (`pacPeriod`, `pacHarmonics`,
+/// `pacInputSource` when typed non-empty, `pacStartFrequency`,
+/// `pacStopFrequency`, `pacPoints`) to any experiment arm's history
+/// descriptor, LAST -- after the noise `noiseFreq` member when
+/// [`append_noise_to_descriptor`] added it, otherwise after the AC
+/// frequency, the tran pair, the DC quad, the HB pair, the
+/// autonomous/driven PSS pair, the supply members, or the legacy
+/// final member -- and only when the PAC measure toggle was on (the
+/// group is present). A toggle-off run (`None`) returns `legacy`
+/// byte-identically, so every pre-PAC descriptor and `inputHash` on
+/// every arm is unchanged. A sibling of [`append_noise_to_descriptor`],
+/// applied after it at every experiment runner's history site; the
+/// eight measure toggles are mutually exclusive, so at most one of
+/// the eight appends extends a descriptor. The numbers are spelled
+/// by [`experiment_history_number`] and the counts as bare integers,
+/// matching the CLI/MCP descriptor for the same group on every arm;
+/// the `pacInputSource` member is present only when the typed source
+/// is non-empty (the CLI/MCP decision: a blank source is the empty
+/// core-default string and leaves no member, so omitted and
+/// explicit-empty/blank sources hash identically), spelled by
+/// [`experiment_json_string`] (the supply/DC descriptor escape
+/// precedent). Replay note: experiment history entries gain NO argv
+/// tokens for PAC -- a recorded setup replays through the saved
+/// spec, whose saved-spec synthesis (CLI/MCP) carries the PAC keys
+/// (the `simulate pac` argv surface is the single-run Simulate
+/// surface's, unchanged).
+fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> String {
+    match pac {
+        None => legacy,
+        Some((period, harmonics, input_source, start, stop, points)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the PAC members after
+            // the last member (the noiseFreq when present), before
+            // that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            let input = if input_source.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ",\"pacInputSource\":{}",
+                    experiment_json_string(&input_source)
+                )
+            };
+            format!(
+                "{body},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\
+                 \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                experiment_history_number(period),
+                experiment_history_number(start),
+                experiment_history_number(stop)
+            )
         }
     }
 }
@@ -8633,13 +8957,25 @@ fn measure_op_with_overrides(
 /// an interpolation between swept frequencies, never a fallback to
 /// another analysis; a multi-point trace is its named error) --
 /// whose named errors surface verbatim and route exactly as the PSS
-/// branch's do. `None`
-/// (all seven toggles off, the default) keeps the historical
+/// branch's do. `Some(Pac)` runs probe and persisted re-run alike
+/// as a multi-point [`icstudio_spice::Analysis::Pac`] sweep (the
+/// same wrapper call, temperature/supply/package composition
+/// unchanged; the typed input source resolves to its bound element
+/// name per evaluation, the empty name left empty for the core's
+/// first-independent-source default) and reads the `k = 0` sideband
+/// magnitude at the measure node at the first input frequency
+/// through [`icstudio_spice::pac_k0_node_magnitude`] -- the
+/// helper's landed definition: the first-frequency sample of the
+/// PAC summary's `k = 0` preview, defined at every point count --
+/// whose named errors surface verbatim and route exactly as the
+/// PSS branch's do, as do the core PAC work-cap and DC-crossing
+/// rejections from the run itself. `None`
+/// (all eight toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
 /// `pss` (driven) or `pss-auto` (autonomous), an HB run's is `hb`,
-/// a tran run's is `tran`, an AC run's is `ac`, and a noise run's is
-/// `noise`;
+/// a tran run's is `tran`, an AC run's is `ac`, a noise run's is
+/// `noise`, and a PAC run's is `pac`;
 /// each run id folds the analysis line, through the same entry point
 /// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
@@ -8751,6 +9087,39 @@ fn measure_op_with_overrides_persisted(
                 input_source: None,
             }
         }
+        Some(ExperimentPssMeasure::Pac {
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+        }) => {
+            // The caller-typed input source (a schematic instance
+            // name, or the bound name directly) resolves to the bound
+            // element name the spice PAC analysis matches on, against
+            // this evaluation's flattened top circuit -- the DC
+            // source's rule, shared with the DC arm above (the supply
+            // resolver: an exact flattened name wins, otherwise the
+            // unique instance-path match). An unmatched name passes
+            // through verbatim so spice's named unknown-source
+            // refusal surfaces as this evaluation's error; the empty
+            // name (a blank field) stays empty for the core's
+            // first-independent-source default.
+            let bound_source = if input_source.is_empty() {
+                String::new()
+            } else {
+                resolve_simulate_corners_supply_source(top_circuit, input_source)?
+            };
+            icstudio_spice::Analysis::Pac {
+                period: *period,
+                harmonics: *harmonics,
+                input_source: bound_source,
+                start_frequency: *start,
+                stop_frequency: *stop,
+                points: *points,
+            }
+        }
         Some(mode) => mode.analysis(),
         None => icstudio_spice::Analysis::Op,
     };
@@ -8820,6 +9189,17 @@ fn measure_op_with_overrides_persisted(
         }
         if matches!(pss, Some(ExperimentPssMeasure::Noise { .. })) {
             return icstudio_spice::noise_node_density(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        if matches!(pss, Some(ExperimentPssMeasure::Pac { .. })) {
+            // The k = 0 sideband magnitude at the first input
+            // frequency (`pacStartFrequency`) through the landed
+            // spice helper (see the `Pac` variant docs): its named
+            // errors -- and the core PAC work-cap/DC-crossing
+            // rejections from the run itself, which arrive through
+            // `run_op` above -- surface verbatim and route exactly
+            // as the other modes' do.
+            return icstudio_spice::pac_k0_node_magnitude(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         if pss.is_some() {
@@ -12245,13 +12625,15 @@ struct SchematicForm {
     /// [`parse_simulate_noise_freq`]).
     simulate_noise_freq: Entity<InputState>,
     /// Run-only AC sweep start in hertz
-    /// (`inspector-simulate-ac-start-input`): rendered only under
-    /// the Simulate `Ac` chip, and parsed by the Simulate button
-    /// only then (the PSS fields' precedent: when the chip is not
-    /// selected no runner parses this field at all), never applied
-    /// to the schematic and never read by any experiment arm -- the
-    /// single-frequency AC experiment field ([`Self::simulate_ac_freq`])
-    /// is a separate home with separate semantics. Prefilled blank
+    /// (`inspector-simulate-ac-start-input`): rendered under the
+    /// Simulate `Ac`/`Pac` chips and while the experiment PAC
+    /// measure toggle ([`Self::experiment_pac_measure`]) is on
+    /// (one shared field set), parsed by the Simulate button only
+    /// under a chip and by experiment-arm runs only under the PAC
+    /// toggle (when neither is on no runner parses this field at
+    /// all), never applied to the schematic -- the single-frequency
+    /// AC experiment field ([`Self::simulate_ac_freq`]) is a
+    /// separate home with separate semantics. Prefilled blank
     /// by the PSS precedent's inverse: an AC sweep has no sane
     /// default bounds in this panel, so a blank field under the chip
     /// is the named blank-field error, never a silent default (see
@@ -12297,12 +12679,14 @@ struct SchematicForm {
     /// precedent).
     simulate_noise_input_source: Entity<InputState>,
     /// Run-only PAC input source
-    /// (`inspector-simulate-pac-input-source-input`): rendered only
-    /// under the Simulate `Pac` chip (beside the shared period /
-    /// harmonics / AC sweep fields), and parsed by the Simulate
-    /// button only then (the PSS fields' precedent), never applied
-    /// to the schematic and never read by any experiment arm (the
-    /// experiments gain no PAC toggle in this slice). Prefilled
+    /// (`inspector-simulate-pac-input-source-input`): rendered while
+    /// the PAC measure toggle ([`Self::experiment_pac_measure`]) is
+    /// on OR the Simulate `Pac` chip is selected (beside the shared
+    /// period / harmonics / AC sweep fields -- one field set, two
+    /// surfaces, the DC fields' precedent), parsed by the Simulate
+    /// button only under the chip and by every experiment-arm run
+    /// only under the toggle, never applied to the schematic.
+    /// Prefilled
     /// blank: a blank field passes the empty string, the landed
     /// core contract's default -- the first independent source,
     /// filled in by the core `resolve` step (see
@@ -12474,6 +12858,39 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent key leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_noise_measure: bool,
+    /// Experiment PAC measure toggle
+    /// (`inspector-experiment-pac-toggle`, label "PAC measure"):
+    /// session-only form state, off by default, and MUTUALLY
+    /// EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`],
+    /// [`Self::experiment_hb_measure`], [`Self::experiment_dc_measure`],
+    /// [`Self::experiment_tran_measure`],
+    /// [`Self::experiment_ac_measure`], and
+    /// [`Self::experiment_noise_measure`] (enabling any of the eight
+    /// toggles clears the other seven -- see
+    /// [`Workbench::toggle_experiment_pac_measure`]). When on, every
+    /// experiment-arm run (probe and persisted re-runs alike) parses
+    /// the shared Simulate PAC fields
+    /// ([`Self::simulate_pss_period`] /
+    /// [`Self::simulate_hb_harmonics`] / [`Self::simulate_ac_start`] /
+    /// [`Self::simulate_ac_stop`] / [`Self::simulate_ac_points`] /
+    /// [`Self::simulate_pac_input_source`]) and measures the `k = 0`
+    /// sideband magnitude at the measure node at the first input
+    /// frequency (`V` for a voltage-source probe, through
+    /// [`icstudio_spice::pac_k0_node_magnitude`]) instead of the
+    /// operating point (see [`parse_experiment_pac_measure`]); when
+    /// off none of those fields is parsed by any experiment runner
+    /// at all and -- with all other measure toggles also off --
+    /// every arm is byte-identical to its legacy operating-point
+    /// behaviour. A saved-experiment save of any kind stores the
+    /// PAC group (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/
+    /// `pacStopFrequency`/`pacPoints`, plus `pacInputSource` only
+    /// when typed non-empty) iff this toggle is on at save time (see
+    /// [`experiment_save_spec`]), and showing a spec that carries
+    /// the group turns it on (see [`LoadedExperimentProvenance`]);
+    /// an absent group leaves it untouched. Never persisted in the
+    /// schematic or workspace file.
+    experiment_pac_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -20616,6 +21033,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -20655,6 +21073,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -20695,6 +21114,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -20737,6 +21157,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -20780,6 +21201,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -20824,6 +21246,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -20870,6 +21293,59 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_pac_measure = false;
+            }
+        }
+    }
+
+    /// Toggles PAC measure mode for the experiment arms
+    /// (the "PAC measure" chip, `inspector-experiment-pac-toggle`,
+    /// joining the AC/noise measure chips' micro-row -- see
+    /// [`experiment_ac_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_pac_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared Simulate PAC fields (period/harmonics,
+    /// the shared AC sweep fields, and the PAC input-source field)
+    /// and measures the `k = 0` sideband magnitude at the measure
+    /// node at the first input frequency instead of the operating
+    /// point (see [`parse_experiment_pac_measure`]); when off none
+    /// of those fields is parsed for PAC mode at all. MUTUALLY
+    /// EXCLUSIVE with all seven PSS/HB/DC/tran/AC/noise toggles:
+    /// turning PAC on clears driven, autonomous, HB, DC, tran, AC,
+    /// and noise (and turning any of those on clears PAC -- see
+    /// [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`] /
+    /// [`Self::toggle_experiment_hb_measure`] /
+    /// [`Self::toggle_experiment_dc_measure`] /
+    /// [`Self::toggle_experiment_tran_measure`] /
+    /// [`Self::toggle_experiment_ac_measure`] /
+    /// [`Self::toggle_experiment_noise_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly). The core-only PAC work-cap
+    /// and DC-crossing rejections are not pre-checked by the fields:
+    /// they surface at run time through each arm's failure routing
+    /// (see [`parse_experiment_pac_measure`]).
+    fn toggle_experiment_pac_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pac_measure = !form.experiment_pac_measure;
+            // Mutually exclusive with all seven other measure
+            // toggles (see `toggle_experiment_pss_measure`).
+            if form.experiment_pac_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -22682,6 +23158,11 @@ impl Workbench {
             ac_measure,
             noise_freq_text,
             noise_measure,
+            pac_measure,
+            pac_start_text,
+            pac_stop_text,
+            pac_points_text,
+            pac_input_source_text,
             persist,
             model_package,
             controls,
@@ -22720,6 +23201,11 @@ impl Workbench {
                 form.experiment_ac_measure,
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
+                form.experiment_pac_measure,
+                form.simulate_ac_start.read(cx).value().to_string(),
+                form.simulate_ac_stop.read(cx).value().to_string(),
+                form.simulate_ac_points.read(cx).value().to_string(),
+                form.simulate_pac_input_source.read(cx).value().to_string(),
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -22836,7 +23322,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_noise(
+        let pss = match parse_experiment_pss_choice_with_pac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -22844,6 +23330,7 @@ impl Workbench {
             tran_measure,
             ac_measure,
             noise_measure,
+            pac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -22855,6 +23342,10 @@ impl Workbench {
             &tran_step_text,
             &ac_freq_text,
             &noise_freq_text,
+            &pac_start_text,
+            &pac_stop_text,
+            &pac_points_text,
+            &pac_input_source_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -22872,6 +23363,7 @@ impl Workbench {
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
+        let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         match run_simulate_corners(
             &root,
             &name,
@@ -22916,40 +23408,44 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_noise_to_descriptor(
-                        append_ac_to_descriptor(
-                            append_tran_to_descriptor(
-                                append_dc_to_descriptor(
-                                    append_hb_to_descriptor(
-                                        append_pss_auto_to_descriptor(
-                                            append_pss_to_descriptor(
-                                                append_supply_to_descriptor(
-                                                    append_model_package_to_descriptor(
-                                                        simulate_corners_descriptor(
-                                                            &name,
-                                                            parameter,
-                                                            &values,
-                                                            measure,
-                                                            temperature
-                                                                .map(|(celsius, _kelvin)| celsius),
+                    &append_pac_to_descriptor(
+                        append_noise_to_descriptor(
+                            append_ac_to_descriptor(
+                                append_tran_to_descriptor(
+                                    append_dc_to_descriptor(
+                                        append_hb_to_descriptor(
+                                            append_pss_auto_to_descriptor(
+                                                append_pss_to_descriptor(
+                                                    append_supply_to_descriptor(
+                                                        append_model_package_to_descriptor(
+                                                            simulate_corners_descriptor(
+                                                                &name,
+                                                                parameter,
+                                                                &values,
+                                                                measure,
+                                                                temperature.map(
+                                                                    |(celsius, _kelvin)| celsius,
+                                                                ),
+                                                            ),
+                                                            model_package,
                                                         ),
-                                                        model_package,
+                                                        supply.as_ref(),
                                                     ),
-                                                    supply.as_ref(),
+                                                    pss_driven,
                                                 ),
-                                                pss_driven,
+                                                pss_auto,
                                             ),
-                                            pss_auto,
+                                            pss_hb,
                                         ),
-                                        pss_hb,
+                                        pss_dc,
                                     ),
-                                    pss_dc,
+                                    pss_tran,
                                 ),
-                                pss_tran,
+                                pss_ac,
                             ),
-                            pss_ac,
+                            pss_noise,
                         ),
-                        pss_noise,
+                        pss_pac,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -23158,6 +23654,11 @@ impl Workbench {
             ac_measure,
             noise_freq_text,
             noise_measure,
+            pac_measure,
+            pac_start_text,
+            pac_stop_text,
+            pac_points_text,
+            pac_input_source_text,
             persist,
             model_package,
             controls,
@@ -23199,6 +23700,11 @@ impl Workbench {
                 form.experiment_ac_measure,
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
+                form.experiment_pac_measure,
+                form.simulate_ac_start.read(cx).value().to_string(),
+                form.simulate_ac_stop.read(cx).value().to_string(),
+                form.simulate_ac_points.read(cx).value().to_string(),
+                form.simulate_pac_input_source.read(cx).value().to_string(),
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -23350,7 +23856,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_noise(
+        let pss = match parse_experiment_pss_choice_with_pac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -23358,6 +23864,7 @@ impl Workbench {
             tran_measure,
             ac_measure,
             noise_measure,
+            pac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -23369,6 +23876,10 @@ impl Workbench {
             &tran_step_text,
             &ac_freq_text,
             &noise_freq_text,
+            &pac_start_text,
+            &pac_stop_text,
+            &pac_points_text,
+            &pac_input_source_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -23389,6 +23900,7 @@ impl Workbench {
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
+        let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -23430,7 +23942,8 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_noise_to_descriptor(
+                    &append_pac_to_descriptor(
+                        append_noise_to_descriptor(
                         append_ac_to_descriptor(
                         append_tran_to_descriptor(
                             append_dc_to_descriptor(
@@ -23468,7 +23981,9 @@ impl Workbench {
                         ),
                             pss_ac,
                         ),
-                        pss_noise,
+                            pss_noise,
+                        ),
+                        pss_pac,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -23686,6 +24201,11 @@ impl Workbench {
             ac_measure,
             noise_freq_text,
             noise_measure,
+            pac_measure,
+            pac_start_text,
+            pac_stop_text,
+            pac_points_text,
+            pac_input_source_text,
             persist,
             model_package,
             controls,
@@ -23729,6 +24249,11 @@ impl Workbench {
                 form.experiment_ac_measure,
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
+                form.experiment_pac_measure,
+                form.simulate_ac_start.read(cx).value().to_string(),
+                form.simulate_ac_stop.read(cx).value().to_string(),
+                form.simulate_ac_points.read(cx).value().to_string(),
+                form.simulate_pac_input_source.read(cx).value().to_string(),
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -23859,7 +24384,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_noise(
+        let pss = match parse_experiment_pss_choice_with_pac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -23867,6 +24392,7 @@ impl Workbench {
             tran_measure,
             ac_measure,
             noise_measure,
+            pac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -23878,6 +24404,10 @@ impl Workbench {
             &tran_step_text,
             &ac_freq_text,
             &noise_freq_text,
+            &pac_start_text,
+            &pac_stop_text,
+            &pac_points_text,
+            &pac_input_source_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -23893,6 +24423,7 @@ impl Workbench {
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
+        let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         match run_simulate_yield(
             &root,
             &name,
@@ -23938,7 +24469,8 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_noise_to_descriptor(
+                    &append_pac_to_descriptor(
+                        append_noise_to_descriptor(
                         append_ac_to_descriptor(
                             append_tran_to_descriptor(
                                 append_dc_to_descriptor(
@@ -23978,7 +24510,9 @@ impl Workbench {
                             ),
                             pss_ac,
                         ),
-                        pss_noise,
+                            pss_noise,
+                        ),
+                        pss_pac,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -24199,6 +24733,11 @@ impl Workbench {
             ac_measure,
             noise_freq_text,
             noise_measure,
+            pac_measure,
+            pac_start_text,
+            pac_stop_text,
+            pac_points_text,
+            pac_input_source_text,
             persist,
             model_package,
             controls,
@@ -24241,6 +24780,11 @@ impl Workbench {
                 form.experiment_ac_measure,
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
+                form.experiment_pac_measure,
+                form.simulate_ac_start.read(cx).value().to_string(),
+                form.simulate_ac_stop.read(cx).value().to_string(),
+                form.simulate_ac_points.read(cx).value().to_string(),
+                form.simulate_pac_input_source.read(cx).value().to_string(),
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -24380,7 +24924,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_noise(
+        let pss = match parse_experiment_pss_choice_with_pac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -24388,6 +24932,7 @@ impl Workbench {
             tran_measure,
             ac_measure,
             noise_measure,
+            pac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -24399,6 +24944,10 @@ impl Workbench {
             &tran_step_text,
             &ac_freq_text,
             &noise_freq_text,
+            &pac_start_text,
+            &pac_stop_text,
+            &pac_points_text,
+            &pac_input_source_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -24414,6 +24963,7 @@ impl Workbench {
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
+        let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         match run_simulate_optimize(
             &root,
             &name,
@@ -24460,7 +25010,8 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_noise_to_descriptor(
+                    &append_pac_to_descriptor(
+                        append_noise_to_descriptor(
                         append_ac_to_descriptor(
                             append_tran_to_descriptor(
                                 append_dc_to_descriptor(
@@ -24497,7 +25048,9 @@ impl Workbench {
                             ),
                             pss_ac,
                         ),
-                        pss_noise,
+                            pss_noise,
+                        ),
+                        pss_pac,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -24713,6 +25266,11 @@ impl Workbench {
             ac_measure,
             noise_freq_text,
             noise_measure,
+            pac_measure,
+            pac_start_text,
+            pac_stop_text,
+            pac_points_text,
+            pac_input_source_text,
             persist,
             model_package,
             controls,
@@ -24753,6 +25311,11 @@ impl Workbench {
                 form.experiment_ac_measure,
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
+                form.experiment_pac_measure,
+                form.simulate_ac_start.read(cx).value().to_string(),
+                form.simulate_ac_stop.read(cx).value().to_string(),
+                form.simulate_ac_points.read(cx).value().to_string(),
+                form.simulate_pac_input_source.read(cx).value().to_string(),
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -24898,7 +25461,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_noise(
+        let pss = match parse_experiment_pss_choice_with_pac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -24906,6 +25469,7 @@ impl Workbench {
             tran_measure,
             ac_measure,
             noise_measure,
+            pac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -24917,6 +25481,10 @@ impl Workbench {
             &tran_step_text,
             &ac_freq_text,
             &noise_freq_text,
+            &pac_start_text,
+            &pac_stop_text,
+            &pac_points_text,
+            &pac_input_source_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -24937,6 +25505,7 @@ impl Workbench {
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
+        let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -24977,7 +25546,8 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_noise_to_descriptor(
+                    &append_pac_to_descriptor(
+                        append_noise_to_descriptor(
                         append_ac_to_descriptor(
                         append_tran_to_descriptor(
                             append_dc_to_descriptor(
@@ -25012,7 +25582,9 @@ impl Workbench {
                         ),
                             pss_ac,
                         ),
-                        pss_noise,
+                            pss_noise,
+                        ),
+                        pss_pac,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -25788,6 +26360,14 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulateAcFreq);
         let simulate_noise_freq =
             experiment_load_text(pending_fields, SimulationPanelField::SimulateNoiseFreq);
+        let simulate_ac_start =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateAcStart);
+        let simulate_ac_stop =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateAcStop);
+        let simulate_ac_points =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateAcPoints);
+        let simulate_pac_input_source =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulatePacInputSource);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -25888,6 +26468,24 @@ impl Workbench {
             && !experiment_dc_measure
             && !experiment_tran_measure
             && !experiment_ac_measure;
+        // The queued load's PAC measure restoration, the mirror of
+        // the toggles above: `Some(true)` when the spec carried the
+        // PAC group, `None` (the off default on a new form) when it
+        // did not. PAC is seeded last (the documented programmatic
+        // precedence autonomous > HB > driven > DC > tran > AC >
+        // noise > PAC), so it turns on only when no other queued
+        // measure toggle did.
+        let experiment_pac_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.pac_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure
+            && !experiment_dc_measure
+            && !experiment_tran_measure
+            && !experiment_ac_measure
+            && !experiment_noise_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -26016,26 +26614,49 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
-            // The AC chip's sweep fields and the Noise chip's
-            // sweep/output/input fields likewise start blank (no
-            // sane chip defaults; see the form-field docs): no
-            // saved-experiment load seeds them, because no experiment
-            // spec carries them -- they are Simulate-chip-only fields.
-            simulate_ac_start: cx.new(|cx| InputState::new(window, cx)),
-            simulate_ac_stop: cx.new(|cx| InputState::new(window, cx)),
-            simulate_ac_points: cx.new(|cx| InputState::new(window, cx)),
+            // The Noise chip's sweep/output/input fields likewise
+            // start blank (no sane chip defaults; see the form-field
+            // docs): no saved-experiment load seeds them, because no
+            // experiment spec carries them -- they are
+            // Simulate-chip-only fields.
+            // The AC sweep fields likewise start blank (no sane
+            // chip defaults; see the form-field docs), except that a
+            // queued saved-experiment load naming the PAC group
+            // seeds them with its exact stored texts (and turns the
+            // PAC measure toggle on, below), exactly as the
+            // immediate `apply_experiment_panel_load` path fills
+            // them with `set_value` on an existing form.
+            simulate_ac_start: cx.new(|cx| match simulate_ac_start {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_ac_stop: cx.new(|cx| match simulate_ac_stop {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_ac_points: cx.new(|cx| match simulate_ac_points {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             simulate_noise_start: cx.new(|cx| InputState::new(window, cx)),
             simulate_noise_stop: cx.new(|cx| InputState::new(window, cx)),
             simulate_noise_points: cx.new(|cx| InputState::new(window, cx)),
             simulate_noise_output_node: cx.new(|cx| InputState::new(window, cx)),
             simulate_noise_input_source: cx.new(|cx| InputState::new(window, cx)),
-            // The PAC chip's input-source field likewise starts
-            // blank: blank passes the empty string and the core
-            // `resolve` selects the first independent source (the
-            // landed contract; see the form-field docs). No
-            // saved-experiment load seeds it (no experiment spec
-            // carries it -- there is no PAC experiment toggle).
-            simulate_pac_input_source: cx.new(|cx| InputState::new(window, cx)),
+            // The PAC input-source field likewise starts blank:
+            // blank passes the empty string and the core `resolve`
+            // selects the first independent source (the landed
+            // contract; see the form-field docs). A queued
+            // saved-experiment load naming the PAC group with a
+            // present `pacInputSource` seeds it with the exact
+            // stored text (and turns the PAC measure toggle on,
+            // below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills it with
+            // `set_value` on an existing form.
+            simulate_pac_input_source: cx.new(|cx| match simulate_pac_input_source {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -26076,6 +26697,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_noise_measure,
+            // The PAC measure toggle likewise starts off; a queued
+            // load carrying the PAC group turns it on at creation
+            // (see above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_pac_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -33528,6 +34155,7 @@ impl Workbench {
         let tran_measure = experiment_tran_measure(&stored)?;
         let ac_measure = experiment_ac_measure(&stored)?;
         let noise_measure = experiment_noise_measure(&stored)?;
+        let pac_measure = experiment_pac_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -33552,6 +34180,7 @@ impl Workbench {
             tran_measure,
             ac_measure,
             noise_measure,
+            pac_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -33599,6 +34228,7 @@ impl Workbench {
         let tran_measure = load.tran_measure;
         let ac_measure = load.ac_measure;
         let noise_measure = load.noise_measure;
+        let pac_measure = load.pac_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -33610,6 +34240,7 @@ impl Workbench {
         self.apply_loaded_tran_measure(tran_measure);
         self.apply_loaded_ac_measure(ac_measure);
         self.apply_loaded_noise_measure(noise_measure);
+        self.apply_loaded_pac_measure(pac_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -33708,6 +34339,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -33742,6 +34374,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -33776,6 +34409,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -33810,6 +34444,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -33844,6 +34479,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -33878,6 +34514,7 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -33913,6 +34550,42 @@ impl Workbench {
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
+                form.experiment_pac_measure = false;
+            }
+        }
+    }
+
+    /// Sets the PAC measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::pac_measure`] and
+    /// [`experiment_pac_measure`]) on the open form: a present PAC
+    /// group (`Some(true)`) turns the PAC toggle on AND all seven
+    /// PSS/HB/DC/tran/AC/noise toggles off (the eight modes are
+    /// mutually exclusive; a multi-mode spec never reaches
+    /// application -- it is refused at extraction). `None` (the spec
+    /// carried no PAC key) leaves the toggle untouched, exactly as
+    /// absent optionals leave their fields untouched (a prior-mode
+    /// load applied just before this one has already set its
+    /// toggle). A no-op with no form open (the queued path seeds the
+    /// toggle at form creation instead; see `ensure_form`).
+    fn apply_loaded_pac_measure(&mut self, pac_measure: Option<bool>) {
+        let Some(value) = pac_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pac_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
             }
         }
     }
@@ -34025,6 +34698,15 @@ impl Workbench {
         let noise_intact = provenance
             .noise_measure
             .is_none_or(|value| form.experiment_noise_measure == value);
+        // A carried PAC group joins the bound exactly like the noise
+        // frequency above (its texts already ride `fields` in the
+        // shared period/harmonics, AC sweep, and PAC input-source
+        // panel fields): turning PAC measure off after the load
+        // invalidates provenance, restoring it revalidates it. An
+        // absent PAC group (`None`) binds no toggle.
+        let pac_intact = provenance
+            .pac_measure
+            .is_none_or(|value| form.experiment_pac_measure == value);
         (intact
             && package_intact
             && structural_intact
@@ -34034,7 +34716,8 @@ impl Workbench {
             && dc_intact
             && tran_intact
             && ac_intact
-            && noise_intact)
+            && noise_intact
+            && pac_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -34301,6 +34984,11 @@ impl Workbench {
             experiment_ac_measure: form.experiment_ac_measure,
             simulate_noise_freq: form.simulate_noise_freq.read(cx).value().to_string(),
             experiment_noise_measure: form.experiment_noise_measure,
+            simulate_ac_start: form.simulate_ac_start.read(cx).value().to_string(),
+            simulate_ac_stop: form.simulate_ac_stop.read(cx).value().to_string(),
+            simulate_ac_points: form.simulate_ac_points.read(cx).value().to_string(),
+            simulate_pac_input_source: form.simulate_pac_input_source.read(cx).value().to_string(),
+            experiment_pac_measure: form.experiment_pac_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -38604,6 +39292,21 @@ struct LoadedExperimentProvenance {
     /// load); an absent `noiseFreq` binds no toggle, exactly as for
     /// any absent optional.
     noise_measure: Option<bool>,
+    /// PAC-measure restoration for application: `Some(true)` when a
+    /// spec of any kind carried the PAC group (see
+    /// [`experiment_pac_measure`]), `None` when it carried no PAC
+    /// key. Beside `fields` exactly like `noise_measure` above and
+    /// part of the same record bound: the group's texts (when
+    /// present) are ordinary `fields` entries (in the shared period/
+    /// harmonics, AC sweep, and PAC input-source panel fields), and
+    /// this toggle is compared against the form's PAC toggle --
+    /// turning it off after application invalidates provenance,
+    /// restoring it revalidates it -- because the history descriptor
+    /// hashes the PAC group for a PAC-toggle-on run. At most one of
+    /// the eight measure toggles is `Some` (a multi-mode spec is
+    /// refused at load); an absent PAC group binds no toggle,
+    /// exactly as for any absent optional.
+    pac_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -38677,6 +39380,20 @@ enum SimulationPanelField {
     /// Shared experiment noise freq (loaded only when the spec sets
     /// `noiseFreq`; every kind).
     SimulateNoiseFreq,
+    /// Shared Simulate AC sweep start (loaded only when the spec
+    /// sets the PAC group; every kind -- the period/harmonics halves
+    /// ride `SimulatePssPeriod`/`SimulateHbHarmonics`).
+    SimulateAcStart,
+    /// Shared Simulate AC sweep stop (loaded only with the PAC
+    /// group).
+    SimulateAcStop,
+    /// Shared Simulate AC sweep points (loaded only with the PAC
+    /// group).
+    SimulateAcPoints,
+    /// Shared Simulate PAC input source (loaded only when the spec
+    /// sets the PAC group with a present `pacInputSource` member;
+    /// every kind).
+    SimulatePacInputSource,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -38727,6 +39444,10 @@ impl SimulationPanelField {
             SimulationPanelField::SimulateTranStep => form.simulate_tran_step.clone(),
             SimulationPanelField::SimulateAcFreq => form.simulate_ac_freq.clone(),
             SimulationPanelField::SimulateNoiseFreq => form.simulate_noise_freq.clone(),
+            SimulationPanelField::SimulateAcStart => form.simulate_ac_start.clone(),
+            SimulationPanelField::SimulateAcStop => form.simulate_ac_stop.clone(),
+            SimulationPanelField::SimulateAcPoints => form.simulate_ac_points.clone(),
+            SimulationPanelField::SimulatePacInputSource => form.simulate_pac_input_source.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -39528,6 +40249,216 @@ fn experiment_push_pss_load(
         }
         load.push((SimulationPanelField::SimulateNoiseFreq, text.to_string()));
     }
+    // The PAC group, checked after `noiseFreq` exactly as the store
+    // validator calls `experiment_validate_optional_pac_keys` after
+    // `experiment_validate_optional_noise_freq` on every kind: any
+    // PAC key beside a driven key is the driven/PAC
+    // mutual-exclusion error, beside only an autonomous key the
+    // autonomous/PAC one, beside only an HB key the HB/PAC one,
+    // beside only a DC key the DC/PAC one, beside only a tran key
+    // the tran/PAC one, beside only an `acFreq` the AC/PAC one,
+    // beside only a `noiseFreq` the noise/PAC one -- all before the
+    // PAC grouping or any PAC value is examined. The five required
+    // keys (`pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
+    // `pacStopFrequency`, `pacPoints`) are all-or-none, and a lone
+    // `pacInputSource` counts as PAC presence: any incomplete
+    // grouping is the named requires-together error naming the
+    // first present key and the first missing required key in
+    // pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/
+    // pacPoints/pacInputSource order. When all five are present:
+    // `pacPeriod` finite (`'pacPeriod' must be a finite number`)
+    // and positive (`'pacPeriod' must be positive, found
+    // '<text>'`); `pacHarmonics` an unsigned integer in 1..=10
+    // (`'pacHarmonics' must be an unsigned 64-bit integer` /
+    // `'pacHarmonics' must be between 1 and 10, found '<text>'`);
+    // `pacStartFrequency`/`pacStopFrequency` finite and positive
+    // (`'<key>' must be positive, found '<text>'`); `pacPoints` an
+    // unsigned integer in 1..=64 (`'pacPoints' must be an unsigned
+    // 64-bit integer` / `'pacPoints' must be between 1 and 64,
+    // found '<text>'`); the optional `pacInputSource`, when
+    // present, a string (`'pacInputSource' must be a string` -- any
+    // string, kept verbatim, empty included); and
+    // `pacStopFrequency` at least `pacStartFrequency`
+    // (`'pacStopFrequency' must be greater than or equal to
+    // 'pacStartFrequency', found pacStartFrequency '<start text>'
+    // and pacStopFrequency '<stop text>'`) -- every one the
+    // validator's wording, wrapped in [`experiment_load_error`].
+    // The texts ride their panel fields (period/harmonics in the
+    // shared Simulate PSS period / HB harmonics fields exactly as
+    // the HB pair's do; start/stop/points in the shared Simulate AC
+    // sweep fields; a present input source in its PAC field --
+    // the exact-stored-text rule, harmonics/points canonical
+    // integers like the HB pair's; the run-time PAC parsers trim
+    // and re-validate).
+    let pac_keys = [
+        "pacPeriod",
+        "pacHarmonics",
+        "pacStartFrequency",
+        "pacStopFrequency",
+        "pacPoints",
+        "pacInputSource",
+    ];
+    let pac_present = pac_keys.iter().any(|key| stored.spec.get(key).is_some());
+    if pac_present {
+        if driven_present {
+            return Err(experiment_pac_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_pac_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_pac_both_pairs_error(stored, "hb"));
+        }
+        if dc_present {
+            return Err(experiment_pac_both_pairs_error(stored, "dc"));
+        }
+        if tran_present {
+            return Err(experiment_pac_both_pairs_error(stored, "tran"));
+        }
+        if stored.spec.get("acFreq").is_some() {
+            return Err(experiment_pac_both_pairs_error(stored, "ac"));
+        }
+        if stored.spec.get("noiseFreq").is_some() {
+            return Err(experiment_pac_both_pairs_error(stored, "noise"));
+        }
+        let required = &pac_keys[..5];
+        if required.iter().any(|key| stored.spec.get(key).is_none()) {
+            let first_present = pac_keys
+                .iter()
+                .copied()
+                .find(|key| stored.spec.get(key).is_some())
+                .expect("some PAC key present");
+            let first_missing = required
+                .iter()
+                .copied()
+                .find(|key| stored.spec.get(key).is_none())
+                .expect("some required PAC key missing");
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'{first_present}' requires '{first_missing}'; pacPeriod, \
+                     pacHarmonics, pacStartFrequency, pacStopFrequency and \
+                     pacPoints must be given together"
+                ),
+            ));
+        }
+        // pacPeriod: finite (proved by experiment_number_value),
+        // then positive.
+        let period_text = experiment_number_value(
+            stored.spec.get("pacPeriod").expect("checked present above"),
+            "pacPeriod",
+        )
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+        let period_value = period_text.parse::<f64>().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'pacPeriod' must be positive, found '{period_text}'"),
+            ));
+        }
+        // pacHarmonics: unsigned integer in 1..=10 (the HB range
+        // wording).
+        let harmonics_raw = stored
+            .spec
+            .get("pacHarmonics")
+            .expect("checked present above");
+        let harmonics_value = experiment_integer_value(harmonics_raw, "pacHarmonics")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        if !(1..=10).contains(&harmonics_value) {
+            let found = match harmonics_raw {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => "'pacHarmonics' must be an unsigned 64-bit integer",
+            };
+            if matches!(harmonics_raw, JsonValue::Number(_)) {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'pacHarmonics' must be between 1 and 10, found '{found}'"),
+                ));
+            }
+            return Err(experiment_load_error(stored, found.to_string()));
+        }
+        // pacStartFrequency / pacStopFrequency: finite, then
+        // positive (the AC/noise frequency bound, per key).
+        let mut sweep_texts: Vec<String> = Vec::with_capacity(2);
+        let mut sweep_values: Vec<f64> = Vec::with_capacity(2);
+        for key in ["pacStartFrequency", "pacStopFrequency"] {
+            let text =
+                experiment_number_value(stored.spec.get(key).expect("checked present above"), key)
+                    .map_err(|reason| experiment_load_error(stored, reason))?;
+            let hertz = text.parse::<f64>().unwrap_or(f64::NAN);
+            if !hertz.is_finite() || hertz <= 0.0 {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'{key}' must be positive, found '{text}'"),
+                ));
+            }
+            sweep_values.push(hertz);
+            sweep_texts.push(text.to_string());
+        }
+        // pacPoints: unsigned integer in 1..=64 (the core's
+        // single-sweep point cap).
+        let points_raw = stored.spec.get("pacPoints").expect("checked present above");
+        let points_value = experiment_integer_value(points_raw, "pacPoints")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        if !(1..=64).contains(&points_value) {
+            let found = match points_raw {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => "'pacPoints' must be an unsigned 64-bit integer",
+            };
+            if matches!(points_raw, JsonValue::Number(_)) {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'pacPoints' must be between 1 and 64, found '{found}'"),
+                ));
+            }
+            return Err(experiment_load_error(stored, found.to_string()));
+        }
+        // The optional pacInputSource: a string when present (any
+        // string, kept verbatim -- the validator imposes no
+        // non-empty rule; absent/empty/blank resolves to the core
+        // default at run time).
+        let pac_input_source = match stored.spec.get("pacInputSource") {
+            Some(value) => Some(
+                experiment_string_value(value, "pacInputSource")
+                    .map_err(|reason| experiment_load_error(stored, reason))?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        // The progression bound (each bound already proved finite
+        // and positive above), in the DC progression voice.
+        if sweep_values[1] < sweep_values[0] {
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'pacStopFrequency' must be greater than or equal to \
+                     'pacStartFrequency', found pacStartFrequency '{}' and \
+                     pacStopFrequency '{}'",
+                    sweep_texts[0], sweep_texts[1]
+                ),
+            ));
+        }
+        load.push((
+            SimulationPanelField::SimulatePssPeriod,
+            period_text.to_string(),
+        ));
+        load.push((
+            SimulationPanelField::SimulateHbHarmonics,
+            harmonics_value.to_string(),
+        ));
+        if let Some(source) = &pac_input_source {
+            load.push((SimulationPanelField::SimulatePacInputSource, source.clone()));
+        }
+        load.push((
+            SimulationPanelField::SimulateAcStart,
+            sweep_texts[0].clone(),
+        ));
+        load.push((SimulationPanelField::SimulateAcStop, sweep_texts[1].clone()));
+        load.push((
+            SimulationPanelField::SimulateAcPoints,
+            points_value.to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -39718,6 +40649,57 @@ fn experiment_noise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> S
     )
 }
 
+/// The named load error for a spec carrying a PAC key beside a
+/// PSS/HB/DC/tran/AC/noise mode (any PAC key beside driven
+/// `pssPeriod`/`pssTimeStep` when `mode` is `"driven"`, beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when
+/// `"autonomous"`, beside `hbPeriod`/`hbHarmonics` when `"hb"`,
+/// beside `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`,
+/// beside `tranStop`/`tranStep` when `"tran"`, beside `acFreq`
+/// when `"ac"`, or beside `noiseFreq` when `"noise"`): the eight
+/// measure modes are mutually exclusive, mirroring the project
+/// store validator's wording and full PAC key list exactly
+/// (`experiment_validate_optional_pac_keys`, called after the
+/// noise frequency validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_pac_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_pac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                             pacPoints/pacInputSource";
+    let (lead, pairs) = match mode {
+        "autonomous" => (
+            "'pssAutoPeriod'/'pacPeriod'",
+            format!("pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS}"),
+        ),
+        "hb" => (
+            "'hbPeriod'/'pacPeriod'",
+            format!("hbPeriod/hbHarmonics and {PAC_KEYS}"),
+        ),
+        "dc" => (
+            "'dcSource'/'pacPeriod'",
+            format!("dcSource/dcStart/dcStop/dcStep and {PAC_KEYS}"),
+        ),
+        "tran" => (
+            "'tranStop'/'pacPeriod'",
+            format!("tranStop/tranStep and {PAC_KEYS}"),
+        ),
+        "ac" => ("'acFreq'/'pacPeriod'", format!("acFreq and {PAC_KEYS}")),
+        "noise" => (
+            "'noiseFreq'/'pacPeriod'",
+            format!("noiseFreq and {PAC_KEYS}"),
+        ),
+        _ => (
+            "'pssPeriod'/'pacPeriod'",
+            format!("pssPeriod/pssTimeStep and {PAC_KEYS}"),
+        ),
+    };
+    experiment_load_error(
+        stored,
+        format!("{lead} are mutually exclusive; {pairs} must not be given together"),
+    )
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -39849,6 +40831,34 @@ struct ExperimentSaveTexts {
     /// above, so at most one measure mode is stored). Shared by
     /// every arm, like the field it parses.
     experiment_noise_measure: bool,
+    /// Shared Simulate AC sweep start field text (hertz): stored as
+    /// `"pacStartFrequency":<num>` only under the PAC measure toggle
+    /// on any kind's save (the Simulate PAC chip's shared sweep
+    /// field, reused verbatim); toggle off never parses it.
+    simulate_ac_start: String,
+    /// Shared Simulate AC sweep stop field text (hertz): stored as
+    /// `"pacStopFrequency":<num>` only paired under the PAC toggle.
+    simulate_ac_stop: String,
+    /// Shared Simulate AC sweep points field text (integer 1..=64
+    /// under the PAC toggle): stored as `"pacPoints":<int>` only
+    /// paired under the PAC toggle.
+    simulate_ac_points: String,
+    /// Shared Simulate PAC input-source field text: stored as
+    /// `"pacInputSource":<name>` only under the PAC toggle and only
+    /// when the typed (trimmed) name is non-empty (the CLI/MCP
+    /// decision: a blank source is the empty core-default string
+    /// and stores no member, so omitted and explicit-empty sources
+    /// save identically); toggle off never reads it.
+    simulate_pac_input_source: String,
+    /// PAC measure toggle state at save time (the form's
+    /// `experiment_pac_measure`, set by the "PAC measure" chip):
+    /// a save of any kind stores the PAC group
+    /// (`pacPeriod`/`pacHarmonics`/sweep, plus `pacInputSource`
+    /// when typed non-empty) iff this is on (mutually exclusive
+    /// with all seven PSS/HB/DC/tran/AC/noise toggles above, so at
+    /// most one measure mode is stored). Shared by every arm, like
+    /// the fields it parses.
+    experiment_pac_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -40189,7 +41199,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_noise(
+        parse_experiment_pss_choice_with_pac(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
@@ -40197,6 +41207,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             texts.experiment_tran_measure,
             texts.experiment_ac_measure,
             texts.experiment_noise_measure,
+            texts.experiment_pac_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
@@ -40208,6 +41219,10 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_tran_step,
             &texts.simulate_ac_freq,
             &texts.simulate_noise_freq,
+            &texts.simulate_ac_start,
+            &texts.simulate_ac_stop,
+            &texts.simulate_ac_points,
+            &texts.simulate_pac_input_source,
         )
     };
     let text = match kind {
@@ -40326,6 +41341,33 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Noise { freq }) => {
                     text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    // `pacInputSource` only when typed non-empty
+                    // (the blank-field/core-default decision; see
+                    // the descriptor append).
+                    let pac_input = if input_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"pacInputSource\":{}",
+                            experiment_json_string(&input_source)
+                        )
+                    };
+                    text.push_str(&format!(
+                        ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
                 }
                 None => {}
             }
@@ -40447,6 +41489,33 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Noise { freq }) => {
                     text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    // `pacInputSource` only when typed non-empty
+                    // (the blank-field/core-default decision; see
+                    // the descriptor append).
+                    let pac_input = if input_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"pacInputSource\":{}",
+                            experiment_json_string(&input_source)
+                        )
+                    };
+                    text.push_str(&format!(
+                        ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
                 }
                 None => {}
             }
@@ -40572,6 +41641,33 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Noise { freq }) => {
                     text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    // `pacInputSource` only when typed non-empty
+                    // (the blank-field/core-default decision; see
+                    // the descriptor append).
+                    let pac_input = if input_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"pacInputSource\":{}",
+                            experiment_json_string(&input_source)
+                        )
+                    };
+                    text.push_str(&format!(
+                        ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
                 }
                 None => {}
             }
@@ -40732,6 +41828,33 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 Some(ExperimentPssMeasure::Noise { freq }) => {
                     text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
                 }
+                Some(ExperimentPssMeasure::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    // `pacInputSource` only when typed non-empty
+                    // (the blank-field/core-default decision; see
+                    // the descriptor append).
+                    let pac_input = if input_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"pacInputSource\":{}",
+                            experiment_json_string(&input_source)
+                        )
+                    };
+                    text.push_str(&format!(
+                        ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -40866,6 +41989,33 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 }
                 Some(ExperimentPssMeasure::Noise { freq }) => {
                     text.push_str(&format!(",\"noiseFreq\":{}", experiment_json_number(freq)));
+                }
+                Some(ExperimentPssMeasure::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    // `pacInputSource` only when typed non-empty
+                    // (the blank-field/core-default decision; see
+                    // the descriptor append).
+                    let pac_input = if input_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"pacInputSource\":{}",
+                            experiment_json_string(&input_source)
+                        )
+                    };
+                    text.push_str(&format!(
+                        ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
                 }
                 None => {}
             }
@@ -42010,6 +43160,108 @@ fn experiment_noise_measure(stored: &StoredExperiment) -> Result<Option<bool>, S
     }
     if stored.spec.get("acFreq").is_some() {
         return Err(experiment_noise_both_pairs_error(stored, "ac"));
+    }
+    Ok(Some(true))
+}
+
+/// The PAC-measure toggle restoration one stored experiment's spec
+/// carries: `Some(true)` for a spec of any kind carrying the PAC
+/// group (all five required keys, with the optional
+/// `pacInputSource`), `None` when it carries no PAC key -- the
+/// mirror of [`experiment_noise_measure`] for the PAC group (a
+/// present group turns the PAC toggle on when the load applies, see
+/// [`Workbench::apply_loaded_pac_measure`], and clears all seven
+/// PSS/HB/DC/tran/AC/noise toggles by the mutual-exclusion
+/// construction; an absent group leaves the toggle untouched). The
+/// group's texts ride the ordinary `fields` through
+/// [`experiment_push_pss_load`] (in the shared period/harmonics,
+/// AC sweep, and PAC input-source panel fields); this helper is the
+/// sole reader of the toggle half on the load path. Its errors
+/// mirror the store validator's ordering
+/// (`experiment_validate_optional_pac_keys`, called after
+/// `experiment_validate_optional_noise_freq`, which is called after
+/// the driven pair, the driven/autonomous mutual exclusion, the
+/// autonomous pair, the PSS/HB mutual exclusion, the HB pair, the
+/// DC mutual exclusions, the DC quad, the tran mutual exclusion,
+/// and the tran pair on every kind): every prior mode is validated
+/// first -- by delegating to [`experiment_noise_measure`], whose
+/// checks are exactly those validators in that order (pairing and
+/// mutual exclusions; values are the push helper's half) -- then
+/// any PAC key beside a driven key is the driven/PAC
+/// mutual-exclusion error, beside only an autonomous key the
+/// autonomous/PAC one, beside only an HB key the HB/PAC one,
+/// beside only a DC key the DC/PAC one, beside only a tran key the
+/// tran/PAC one, beside only an `acFreq` the AC/PAC one, beside
+/// only a `noiseFreq` the noise/PAC one, and only then the PAC
+/// grouping error (first present key requiring the first missing
+/// required key in pacPeriod/pacHarmonics/pacStartFrequency/
+/// pacStopFrequency/pacPoints/pacInputSource order; a lone
+/// `pacInputSource` counts as PAC presence). Through the store a
+/// spec carrying any of those shapes is already refused at `open`
+/// by the project validator before a spec can be shown; this is the
+/// defensive half for direct callers.
+fn experiment_pac_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Every prior mode first (the validator's ordering): pairing and
+    // mutual-exclusion errors among the PSS/HB/DC/tran/AC/noise
+    // modes win over the PAC mutual exclusion, exactly as in the
+    // store.
+    let _ = experiment_noise_measure(stored)?;
+    let pac_keys = [
+        "pacPeriod",
+        "pacHarmonics",
+        "pacStartFrequency",
+        "pacStopFrequency",
+        "pacPoints",
+        "pacInputSource",
+    ];
+    if !pac_keys.iter().any(|key| stored.spec.get(key).is_some()) {
+        return Ok(None);
+    }
+    if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
+        return Err(experiment_pac_both_pairs_error(stored, "driven"));
+    }
+    if stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some() {
+        return Err(experiment_pac_both_pairs_error(stored, "autonomous"));
+    }
+    if stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some() {
+        return Err(experiment_pac_both_pairs_error(stored, "hb"));
+    }
+    if stored.spec.get("dcSource").is_some()
+        || stored.spec.get("dcStart").is_some()
+        || stored.spec.get("dcStop").is_some()
+        || stored.spec.get("dcStep").is_some()
+    {
+        return Err(experiment_pac_both_pairs_error(stored, "dc"));
+    }
+    if stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some() {
+        return Err(experiment_pac_both_pairs_error(stored, "tran"));
+    }
+    if stored.spec.get("acFreq").is_some() {
+        return Err(experiment_pac_both_pairs_error(stored, "ac"));
+    }
+    if stored.spec.get("noiseFreq").is_some() {
+        return Err(experiment_pac_both_pairs_error(stored, "noise"));
+    }
+    let required = &pac_keys[..5];
+    if required.iter().any(|key| stored.spec.get(key).is_none()) {
+        let first_present = pac_keys
+            .iter()
+            .copied()
+            .find(|key| stored.spec.get(key).is_some())
+            .expect("some PAC key present");
+        let first_missing = required
+            .iter()
+            .copied()
+            .find(|key| stored.spec.get(key).is_none())
+            .expect("some required PAC key missing");
+        return Err(experiment_load_error(
+            stored,
+            format!(
+                "'{first_present}' requires '{first_missing}'; pacPeriod, \
+                 pacHarmonics, pacStartFrequency, pacStopFrequency and \
+                 pacPoints must be given together"
+            ),
+        ));
     }
     Ok(Some(true))
 }
@@ -51877,6 +53129,13 @@ fn experiment_hb_measure_row(
 /// is `experiment_noise_toggles_are_mutually_exclusive`, which
 /// asserts the chip visible and clickable at 288 px on this row;
 /// only a miss there would earn it a dedicated micro-row below.
+/// The "PAC measure" chip (`inspector-experiment-pac-toggle`)
+/// joins this row third on the same measured-first discipline:
+/// the click-probe is
+/// `experiment_pac_toggles_are_mutually_exclusive`, which asserts
+/// the chip visible and clickable at 288 px on this row; only a
+/// miss there would earn it a dedicated micro-row below (the HB
+/// precedent).
 ///
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the same frame-size discipline
@@ -51887,6 +53146,7 @@ fn experiment_hb_measure_row(
 fn experiment_ac_measure_row(
     ac_measure: bool,
     noise_measure: bool,
+    pac_measure: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     div()
@@ -51910,6 +53170,15 @@ fn experiment_ac_measure_row(
             true,
             cx,
             |workbench| workbench.toggle_experiment_noise_measure(),
+        ))
+        .child(simulation_chip(
+            "inspector-experiment-pac-toggle",
+            "PAC measure",
+            pac_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_pac_measure(),
         ))
 }
 
@@ -52304,7 +53573,12 @@ fn simulation_section(
             // (no silent default; see `parse_simulate_pss_period`).
             // Construction lives in `pss_fields_row` (`#[inline(never)]`,
             // outside `inspector`; see its docs).
-            if controls.analysis.is_pss() {
+            // While the experiment PAC toggle is on its PAC fields
+            // row (below) owns the shared period field, so the PSS
+            // row is suppressed then to keep one period field in the
+            // tree (the DC/tran shared-field precedent, taken one
+            // row further for the shared period/harmonics fields).
+            if controls.analysis.is_pss() && !form.experiment_pac_measure {
                 simulation = simulation.child(pss_fields_row(form, controls.analysis));
             }
             // HB period/harmonics fields (only under the HB chip -- the
@@ -52314,7 +53588,7 @@ fn simulation_section(
             // height is byte-identical and the HB tests use the taller
             // window helper like the PSS tests. Construction lives in
             // `hb_fields_row` (`#[inline(never)]`, outside `inspector`).
-            if controls.analysis.is_hb() {
+            if controls.analysis.is_hb() && !form.experiment_pac_measure {
                 simulation = simulation.child(hb_fields_row(form, controls.analysis));
             }
             // PAC period/harmonics/input fields (only under the PAC
@@ -52326,8 +53600,13 @@ fn simulation_section(
             // helper like the PSS/HB tests. Construction lives in
             // `pac_fields_row` (`#[inline(never)]`, outside
             // `inspector`).
-            if controls.analysis.is_pac() {
-                simulation = simulation.child(pac_fields_row(form, controls.analysis));
+            // While the experiment PAC toggle is on OR the Simulate
+            // Pac chip is selected (one shared field set, two
+            // surfaces, rendered once either way -- the DC fields'
+            // precedent): the period label reads `pac period (s)`
+            // in both cases, so the row is built at the Pac choice.
+            if controls.analysis.is_pac() || form.experiment_pac_measure {
+                simulation = simulation.child(pac_fields_row(form, SimulationAnalysisChoice::Pac));
             }
             // AC sweep fields (under the AC chip -- the chip's own
             // start/stop/points fields, distinct from the experiment
@@ -52339,7 +53618,10 @@ fn simulation_section(
             // window helper like the PSS/HB tests. Construction
             // lives in `ac_sweep_fields_row` (`#[inline(never)]`,
             // outside `inspector`).
-            if controls.analysis.is_ac() || controls.analysis.is_pac() {
+            if controls.analysis.is_ac()
+                || controls.analysis.is_pac()
+                || form.experiment_pac_measure
+            {
                 simulation = simulation.child(ac_sweep_fields_row(form));
             }
             // Noise sweep fields (only under the Noise chip -- the
@@ -52467,6 +53749,7 @@ fn simulation_section(
             simulation = simulation.child(experiment_ac_measure_row(
                 form.experiment_ac_measure,
                 form.experiment_noise_measure,
+                form.experiment_pac_measure,
                 cx,
             ));
             // DC sweep fields (while the DC measure toggle is on OR
@@ -72037,6 +73320,60 @@ mod tests {
     /// so there is no discretization error to budget).
     const NOISE_DENSITY_REL_BAND: f64 = 1.0e-3;
 
+    /// Analytic `k = 0` PAC magnitude of the PAC RC fixture
+    /// ([`pac_rc_fixture`]) at the first input frequency (200 Hz,
+    /// the sweep start the PAC experiment tests type) under the
+    /// unit-phasor `VPROBE` probe: the circuit is LTI, so PAC
+    /// sidebands vanish and the `k = 0` block is the AC response at
+    /// the input frequency -- the RC lowpass
+    /// `1/sqrt(1+(2*pi*f*tau)^2)` with `tau = rval * 1uF` (the
+    /// closed form the Simulate PAC GUI test derives, banded at
+    /// 1e-3 there for the engine GMIN shunt and the Moderate
+    /// HB-trajectory stopping rule).
+    fn pac_rc_k0_exact(r_ohms: f64) -> f64 {
+        let omega_tau = 2.0 * std::f64::consts::PI * 200.0 * (r_ohms * 1.0e-6);
+        1.0 / (1.0 + omega_tau * omega_tau).sqrt()
+    }
+
+    /// `d|H|/dR` of [`pac_rc_k0_exact`] at the 200 Hz first frequency:
+    /// with `w = 2*pi*f*C` (per ohm), `|H| = (1+(wR)^2)^(-1/2)`, so
+    /// `d|H|/dR = -(w^2 R) (1+(wR)^2)^(-3/2)` -- negative: the k = 0
+    /// magnitude falls as `rval` grows.
+    fn pac_rc_k0_gradient_exact(r_ohms: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * 200.0 * 1.0e-6;
+        let wr = w * r_ohms;
+        -(w * w * r_ohms) * (1.0 + wr * wr).powf(-1.5)
+    }
+
+    /// Absolute-error band for PAC k = 0 magnitudes of
+    /// [`pac_rc_fixture`] at the arms' Moderate accuracy: the
+    /// Simulate PAC GUI test's 1e-3 band (its derivation there: the
+    /// AC closed form is exact for this linear circuit up to the
+    /// GMIN shunt and the HB-trajectory stopping rule, asserted
+    /// far tighter than any operating-point confusion -- the
+    /// probe's DC value is 0, so an Op-shaped readout reads 0).
+    const PAC_K0_BAND: f64 = 1.0e-3;
+
+    /// Types the shared Simulate PAC fields for a PAC experiment run:
+    /// 1 ms LO period (the fixture's 1 kHz sine), H = 1, the typed
+    /// input source, and the shared AC sweep 200 Hz .. 20 kHz at 3
+    /// log points (200, 2000, 20000 -- all clear of the k = -1 DC
+    /// crossing at the LO frequency; the k = 0 value reads at 200 Hz,
+    /// [`pac_rc_k0_exact`]'s frequency).
+    fn fill_pac_experiment_fields(window: &mut Window, cx: &mut gpui_kit::App, input: &str) {
+        type_into(window, cx, "inspector-simulate-pss-period-input", "0.001");
+        type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+        type_into(
+            window,
+            cx,
+            "inspector-simulate-pac-input-source-input",
+            input,
+        );
+        type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+        type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+        type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+    }
+
     /// AC choice parse: AC off parses nothing (garbage tolerated);
     /// AC on parses the shared freq field (trimmed, finite positive;
     /// the validator's only numeric bounds -- no frequency cap);
@@ -74897,6 +76234,1651 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// PAC choice parse: PAC off parses nothing (garbage tolerated);
+    /// PAC on parses the shared period/harmonics + AC sweep + PAC
+    /// input fields (blank input = the empty core default) with the
+    /// validator's pure-value bounds (points 1..=64 on top of the
+    /// chip parser's start/stop/points grammar); a programmatically
+    /// multi-on state resolves
+    /// autonomous > HB > driven > DC > tran > AC > noise > PAC (PAC
+    /// last, so the legacy seven-mode precedence is untouched -- the
+    /// panel itself can never produce a multi-on state). The legacy
+    /// `parse_experiment_pss_choice_with_noise` entry keeps its
+    /// landed behaviour (no PAC arm). Accessors, analysis mapping,
+    /// and the descriptor append (absent byte-identical, present
+    /// LAST after `noiseFreq`, `pacInputSource` only when typed
+    /// non-empty, hash-distinct) ride along.
+    #[test]
+    fn experiment_pac_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_pac(
+                false, false, false, false, false, false, false, false, "abc", "def", "abc", "abc",
+                "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def", "abc", "V1"
+            ),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pac_measure(false, "abc", "abc", "abc", "def", "ghi", "V1"),
+            Ok(None),
+            "pac toggle off never parses any pac field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pac(
+                false, false, false, false, false, false, false, true, "0.001", "def", "1", "abc",
+                "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3", " VPROBE "
+            ),
+            Ok(Some(ExperimentPssMeasure::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+            })),
+            "pac on parses the shared fields (input trimmed, other fields ignored)"
+        );
+        // Blank input source is the empty core-default string, not
+        // an error (the landed Simulate PAC chip contract).
+        assert_eq!(
+            parse_experiment_pac_measure(true, "0.001", "1", "200", "20000", "3", "  "),
+            Ok(Some((0.001, 1, String::new(), 200.0, 20000.0, 3))),
+            "blank pac input source passes empty (core default)"
+        );
+        // Multi-on precedence: pac last (after noise).
+        assert_eq!(
+            parse_experiment_pss_choice_with_pac(
+                true, false, false, false, false, false, true, true, "1e-3", "2e-6", "1", "abc",
+                "def", "ghi", "jkl", "abc", "def", "abc", "1000", "200", "20000", "3", ""
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven+pac resolves to driven (pac last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pac(
+                false, false, false, false, false, false, true, true, "0.001", "def", "1", "abc",
+                "def", "ghi", "jkl", "abc", "def", "abc", "1000", "200", "20000", "3", ""
+            ),
+            Ok(Some(ExperimentPssMeasure::Noise { freq: 1000.0 })),
+            "noise+pac resolves to noise (pac last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pac(
+                true, true, true, true, true, true, true, true, "8e-9", "4e-11", "3", "V1", "0",
+                "2", "0.5", "2e-3", "1e-6", "440", "1000", "200", "20000", "3", ""
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Legacy seven-mode wrapper kept intact (no PAC arm there).
+        assert_eq!(
+            parse_experiment_pss_choice_with_noise(
+                false, false, false, false, false, false, false, "abc", "def", "abc", "abc", "def",
+                "ghi", "jkl", "abc", "def", "abc", "def"
+            ),
+            Ok(None),
+            "legacy with_noise all-off still parses nothing"
+        );
+        // Named errors, in field order: blank period, harmonics
+        // outside 1..=10, blank/non-numeric sweep fields, stop <
+        // start, points 0/abc, and the validator's points cap.
+        let error = parse_experiment_pac_measure(true, "  ", "1", "200", "20000", "3", "")
+            .expect_err("blank period under pac");
+        assert!(
+            error.contains("simulate PSS period is required") && error.contains("blank"),
+            "{error}"
+        );
+        for bad in ["0", "11", "abc"] {
+            let error = parse_experiment_pac_measure(true, "0.001", bad, "200", "20000", "3", "")
+                .expect_err("bad harmonics under pac");
+            assert!(
+                error.contains("simulate HB harmonics") && error.contains("between 1 and 10"),
+                "{bad}: {error}"
+            );
+        }
+        let error = parse_experiment_pac_measure(true, "0.001", "1", "", "20000", "3", "")
+            .expect_err("blank start under pac");
+        assert!(
+            error.contains("simulate PAC start is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_pac_measure(true, "0.001", "1", "20000", "200", "3", "")
+            .expect_err("stop < start under pac");
+        assert!(
+            error.contains(
+                "simulate PAC stop must be greater than or equal to start, found start 2e4 Hz and stop 2e2 Hz"
+            ),
+            "{error}"
+        );
+        for bad in ["0", "abc", ""] {
+            let error = parse_experiment_pac_measure(true, "0.001", "1", "200", "20000", bad, "")
+                .expect_err("bad points under pac");
+            assert!(
+                error.contains("simulate PAC points") && error.contains("positive integer"),
+                "{bad:?}: {error}"
+            );
+        }
+        let error = parse_experiment_pac_measure(true, "0.001", "1", "200", "20000", "65", "")
+            .expect_err("points over the validator cap under pac");
+        assert!(
+            error.contains("simulate PAC points must be between 1 and 64")
+                && error.contains("'65'"),
+            "{error}"
+        );
+        // Accessors + analysis mapping (typed source verbatim here;
+        // the measure stage bounds it per evaluation).
+        let pac = ExperimentPssMeasure::Pac {
+            period: 0.001,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start: 200.0,
+            stop: 20000.0,
+            points: 3,
+        };
+        assert_eq!(
+            pac.pac_group(),
+            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3))
+        );
+        assert_eq!(pac.driven_pair(), None);
+        assert_eq!(pac.auto_pair(), None);
+        assert_eq!(pac.hb_pair(), None);
+        assert_eq!(pac.dc_quad(), None);
+        assert_eq!(pac.tran_pair(), None);
+        assert_eq!(pac.ac_freq(), None);
+        assert_eq!(pac.noise_freq(), None);
+        assert_eq!(
+            pac.analysis(),
+            icstudio_spice::Analysis::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 200.0,
+                stop_frequency: 20000.0,
+                points: 3,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // the PAC group LAST (after noiseFreq/acFreq when chained in
+        // runner order), the input-source member only when the
+        // typed source is non-empty.
+        let legacy = r#"{"schematic":"divider"}"#;
+        assert_eq!(
+            append_pac_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "pac toggle off leaves the descriptor byte-identical"
+        );
+        let group = (0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3);
+        let extended = append_pac_to_descriptor(
+            append_noise_to_descriptor(
+                append_ac_to_descriptor(legacy.to_string(), Some(440.0)),
+                Some(1000.0),
+            ),
+            Some(group.clone()),
+        );
+        assert!(
+            extended.ends_with(
+                r#","acFreq":440,"noiseFreq":1000,"pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#
+            ),
+            "pac group appends last, after noiseFreq: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "pac group hashes distinctly"
+        );
+        let blank_input = append_pac_to_descriptor(
+            legacy.to_string(),
+            Some((0.001, 1, String::new(), 200.0, 20000.0, 3)),
+        );
+        assert!(
+            blank_input.ends_with(
+                r#","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#
+            ) && !blank_input.contains("pacInputSource"),
+            "blank input source leaves no pacInputSource member: {blank_input}"
+        );
+    }
+
+    /// Save-builder PAC emission (every kind): toggle on stores the
+    /// PAC group (after the noiseFreq's position, before `persist`;
+    /// `pacInputSource` only when typed non-empty); toggle off
+    /// stores no keys and never parses the fields; toggle on with a
+    /// blank/invalid field is the named refusal (nothing stored).
+    #[test]
+    fn experiment_save_spec_emits_pac_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("pacPeriod").is_none(),
+                "toggle-off {kind} save stores no pacPeriod: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field text: still no keys, no parse.
+        texts.simulate_pss_period = "abc".to_string();
+        texts.simulate_hb_harmonics = "abc".to_string();
+        texts.simulate_ac_start = "abc".to_string();
+        texts.simulate_ac_points = "abc".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec over garbage: {error}"));
+            assert!(
+                spec.get("pacPeriod").is_none(),
+                "toggle-off {kind} save over garbage stores no pacPeriod: {spec:?}"
+            );
+        }
+        // Toggle on with a blank input source: the group without
+        // the source member, on every kind, no prior-mode keys.
+        texts.experiment_pac_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_ac_start = "200".to_string();
+        texts.simulate_ac_stop = "20000".to_string();
+        texts.simulate_ac_points = "3".to_string();
+        texts.simulate_pac_input_source = "  ".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} pac spec: {error}"));
+            assert_eq!(
+                spec.get("pacPeriod").and_then(JsonValue::as_f64),
+                Some(0.001),
+                "{kind} pacPeriod: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pacHarmonics").and_then(JsonValue::as_f64),
+                Some(1.0),
+                "{kind} pacHarmonics: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pacStartFrequency").and_then(JsonValue::as_f64),
+                Some(200.0),
+                "{kind} pacStartFrequency: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pacStopFrequency").and_then(JsonValue::as_f64),
+                Some(20000.0),
+                "{kind} pacStopFrequency: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pacPoints").and_then(JsonValue::as_f64),
+                Some(3.0),
+                "{kind} pacPoints: {spec:?}"
+            );
+            assert!(
+                spec.get("pacInputSource").is_none(),
+                "{kind} blank input source stores no pacInputSource: {spec:?}"
+            );
+            assert!(
+                spec.get("pssPeriod").is_none()
+                    && spec.get("pssAutoPeriod").is_none()
+                    && spec.get("hbPeriod").is_none()
+                    && spec.get("dcSource").is_none()
+                    && spec.get("tranStop").is_none()
+                    && spec.get("acFreq").is_none()
+                    && spec.get("noiseFreq").is_none(),
+                "{kind} pac save stores no prior-mode keys: {spec:?}"
+            );
+        }
+        // A typed input source stores the member.
+        texts.simulate_pac_input_source = "VPROBE".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("typed-source pac spec");
+        assert_eq!(
+            spec.get("pacInputSource").and_then(JsonValue::as_str),
+            Some("VPROBE"),
+            "typed pacInputSource stored: {spec:?}"
+        );
+        texts.simulate_pac_input_source = "  ".to_string();
+        // Invalid fields under the toggle: named refusal, no spec.
+        for (field, bad, needle) in [
+            ("period", "", "simulate PSS period is required"),
+            ("harmonics", "0", "simulate HB harmonics"),
+            ("harmonics", "11", "simulate HB harmonics"),
+            (
+                "stop",
+                "100",
+                "simulate PAC stop must be greater than or equal to start",
+            ),
+            ("points", "0", "simulate PAC points"),
+            ("points", "abc", "simulate PAC points"),
+            (
+                "points",
+                "65",
+                "simulate PAC points must be between 1 and 64",
+            ),
+        ] {
+            let saved_period = texts.simulate_pss_period.clone();
+            let saved_harmonics = texts.simulate_hb_harmonics.clone();
+            let saved_stop = texts.simulate_ac_stop.clone();
+            let saved_points = texts.simulate_ac_points.clone();
+            match field {
+                "period" => texts.simulate_pss_period = bad.to_string(),
+                "harmonics" => texts.simulate_hb_harmonics = bad.to_string(),
+                "stop" => texts.simulate_ac_stop = bad.to_string(),
+                _ => texts.simulate_ac_points = bad.to_string(),
+            }
+            let error = experiment_save_spec("corners", &texts)
+                .expect_err("invalid pac field under the pac toggle");
+            assert!(error.contains(needle), "{field}={bad:?}: {error}");
+            texts.simulate_pss_period = saved_period;
+            texts.simulate_hb_harmonics = saved_harmonics;
+            texts.simulate_ac_stop = saved_stop;
+            texts.simulate_ac_points = saved_points;
+        }
+    }
+
+    /// Panel-load PAC restoration (every kind's shared
+    /// `experiment_push_pss_load`): a present PAC group fills the
+    /// period/harmonics/AC-sweep/PAC-input fields with their exact
+    /// stored texts (harmonics/points canonical integers) and
+    /// restores only the PAC toggle; an absent group assigns
+    /// nothing; wrong-typed/out-of-range/progression-invalid PAC
+    /// members are the named validator-wording load errors; a
+    /// hand-written spec carrying any PAC key beside any prior mode
+    /// is the named mutual-exclusion error on every load reader.
+    /// In-memory specs bypassing the store (the precedents above):
+    /// through the store, `open` refuses such specs first with the
+    /// same wording.
+    #[test]
+    fn experiment_panel_load_restores_pac_and_refuses_modes_beside_pac() {
+        for (name, kind, spec_text) in [
+            (
+                "c-pac",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+            ),
+            (
+                "m-pac",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+            ),
+            (
+                "o-pac",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+            ),
+            (
+                "s-pac",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+            ),
+            (
+                "y-pac",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000.0,"pacPoints":3}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).as_deref(),
+                Some("0.001"),
+                "{kind} pacPeriod exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateHbHarmonics).as_deref(),
+                Some("1"),
+                "{kind} pacHarmonics canonical text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateAcStart).as_deref(),
+                Some("200"),
+                "{kind} pacStartFrequency exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateAcStop).as_deref(),
+                // The yield fixture spells the stop 20000.0; its
+                // exact stored text rides verbatim (the
+                // exact-stored-text rule).
+                if kind == "yield" {
+                    Some("20000.0")
+                } else {
+                    Some("20000")
+                },
+                "{kind} pacStopFrequency exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateAcPoints).as_deref(),
+                Some("3"),
+                "{kind} pacPoints canonical text"
+            );
+            if kind == "corners" {
+                assert_eq!(
+                    experiment_load_text(&load, SimulationPanelField::SimulatePacInputSource)
+                        .as_deref(),
+                    Some("VPROBE"),
+                    "corners pacInputSource text"
+                );
+            } else {
+                assert!(
+                    experiment_load_text(&load, SimulationPanelField::SimulatePacInputSource)
+                        .is_none(),
+                    "{kind} absent pacInputSource assigns nothing"
+                );
+            }
+            assert_eq!(
+                experiment_pac_measure(&stored).expect("pac toggle"),
+                Some(true),
+                "{kind} pac toggle restoration"
+            );
+            assert_eq!(experiment_pss_measure(&stored).expect("pss toggle"), None);
+            assert_eq!(
+                experiment_pss_auto_measure(&stored).expect("auto toggle"),
+                None
+            );
+            assert_eq!(experiment_hb_measure(&stored).expect("hb toggle"), None);
+            assert_eq!(experiment_dc_measure(&stored).expect("dc toggle"), None);
+            assert_eq!(
+                experiment_tran_measure(&stored).expect("tran toggle"),
+                None,
+                "{kind} tran toggle stays off beside pac"
+            );
+            assert_eq!(
+                experiment_ac_measure(&stored).expect("ac toggle"),
+                None,
+                "{kind} ac toggle stays off beside pac"
+            );
+            assert_eq!(
+                experiment_noise_measure(&stored).expect("noise toggle"),
+                None,
+                "{kind} noise toggle stays off beside pac"
+            );
+        }
+        // Absent PAC group: no assignments, no toggle.
+        let stored = stored_experiment_for_load(
+            "plain",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("plain load");
+        assert!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAcStart).is_none()
+                && experiment_load_text(&load, SimulationPanelField::SimulatePacInputSource)
+                    .is_none(),
+            "absent pac group assigns nothing"
+        );
+        assert_eq!(experiment_pac_measure(&stored).expect("pac toggle"), None);
+        // PAC beside noise (hand-written): the named
+        // mutual-exclusion error on the push reader and the toggle
+        // reader alike (the full PAC key list).
+        let stored = stored_experiment_for_load(
+            "both-noise-pac",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+        );
+        let needle = "'noiseFreq'/'pacPeriod' are mutually exclusive; \
+                      noiseFreq and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be given together";
+        let error = experiment_panel_load(&stored).expect_err("noise beside pac refused");
+        assert!(error.contains(needle), "{error}");
+        let error = experiment_pac_measure(&stored).expect_err("noise beside pac toggle refused");
+        assert!(error.contains(needle), "{error}");
+        // PAC beside AC: the ac wording.
+        let stored = stored_experiment_for_load(
+            "both-ac-pac",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":440,"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+        );
+        let error = experiment_pac_measure(&stored).expect_err("ac beside pac refused");
+        assert!(
+            error.contains(
+                "'acFreq'/'pacPeriod' are mutually exclusive; \
+                 acFreq and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be given together"
+            ),
+            "{error}"
+        );
+        // PAC beside driven PSS: the driven wording.
+        let stored = stored_experiment_for_load(
+            "both-pss-pac",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+        );
+        let error = experiment_pac_measure(&stored).expect_err("driven beside pac refused");
+        assert!(
+            error.contains(
+                "'pssPeriod'/'pacPeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be given together"
+            ),
+            "{error}"
+        );
+        // Grouping: a lone pacInputSource counts as PAC presence and
+        // names itself against the first missing required key; an
+        // incomplete quintet names its first present/missing pair.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacInputSource":"VPROBE"}"#,
+                "'pacInputSource' requires 'pacPeriod'; pacPeriod, pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacStartFrequency":200}"#,
+                "'pacPeriod' requires 'pacHarmonics'; pacPeriod, pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints must be given together",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-pac-group", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("pac grouping refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+            let error = experiment_pac_measure(&stored).expect_err("pac grouping toggle refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+        // Invalid PAC members: validator wordings.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+                "'pacPeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":"0.001","pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+                "'pacPeriod' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":11,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+                "'pacHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":0,"pacStopFrequency":20000,"pacPoints":3}"#,
+                "'pacStartFrequency' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":20000,"pacStopFrequency":200,"pacPoints":3}"#,
+                "'pacStopFrequency' must be greater than or equal to 'pacStartFrequency', found pacStartFrequency '20000' and pacStopFrequency '200'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":65}"#,
+                "'pacPoints' must be between 1 and 64, found '65'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":0}"#,
+                "'pacPoints' must be between 1 and 64, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":42,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+                "'pacInputSource' must be a string",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-pac", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid pac member refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+    }
+
+    /// The eight experiment measure toggles are mutually exclusive:
+    /// each chip starts off; enabling any one clears the other seven
+    /// (and the form bools mirror the chips); toggling the on one
+    /// off leaves all off.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s. This test
+    /// is also the 288 px row-fit measurement for the eighth chip:
+    /// joining the AC/noise micro-row (two chips) was measured
+    /// first -- asserted visible and clickable there (the noise
+    /// precedent measured joining that row at two chips; the PAC
+    /// chip is asserted by this click-probe before earning any
+    /// wider placement).
+    #[gpui_kit::test]
+    fn experiment_pac_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-pac-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                [
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                    window.find("inspector-experiment-dc-toggle").selected(),
+                    window.find("inspector-experiment-tran-toggle").selected(),
+                    window.find("inspector-experiment-ac-toggle").selected(),
+                    window.find("inspector-experiment-noise-toggle").selected(),
+                    window.find("inspector-experiment-pac-toggle").selected(),
+                ]
+            };
+            let all_off = [Some(false); 8];
+            assert_eq!(toggles(window), all_off, "all eight chips off");
+            assert!(
+                window.find("inspector-experiment-pac-toggle").visible(),
+                "pac chip joins the ac/noise micro-row at 288px (visible and clickable)"
+            );
+            let only = |index: usize| {
+                let mut state = [Some(false); 8];
+                state[index] = Some(true);
+                state
+            };
+            let ids = [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+            ];
+            // Enable PAC, then each other chip in turn (enabling it
+            // clears PAC), re-enabling PAC between probes.
+            window.click(ids[7], cx);
+            assert_eq!(toggles(window), only(7), "pac on, others off");
+            for (index, id) in ids.iter().enumerate().take(7) {
+                window.click(*id, cx);
+                assert_eq!(
+                    toggles(window),
+                    only(index),
+                    "enabling chip {index} clears pac"
+                );
+                window.click(ids[7], cx);
+                assert_eq!(toggles(window), only(7), "enabling pac clears chip {index}");
+            }
+            window.click(ids[7], cx);
+            assert_eq!(toggles(window), all_off, "all off again");
+            window.click(ids[7], cx);
+            let (driven, auto, hb, dc, tran, ac, noise, pac) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                    form.experiment_tran_measure,
+                    form.experiment_ac_measure,
+                    form.experiment_noise_measure,
+                    form.experiment_pac_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb, dc, tran, ac, noise, pac),
+                (false, false, false, false, false, false, false, true),
+                "form bools mirror the chips, eight-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with PAC measure on (sine-LO RC fixture): the k = 0
+    /// sideband magnitude at the first input frequency (200 Hz)
+    /// matches the RC closed form in the Simulate PAC test's 1e-3
+    /// band, differs from the operating-point readout (0 V -- the
+    /// probe's DC value), and the history descriptor hashes with
+    /// the trailing PAC group (typed input source included).
+    /// Toggle off first proves the legacy OP readout.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s (plus the PAC
+    /// field rows that render while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_pac_measure_k0_matches_rc_closed_form_and_hashes_pac(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point.
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false),
+                "pac measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for ((name, result), _ohms) in baseline.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-9,
+                    "baseline OP {name} is the probe DC value 0, got {value}"
+                );
+            }
+
+            // PAC measure on: 1 ms LO period, H = 1, typed VPROBE,
+            // sweep 200 Hz .. 20 kHz at 3 log points (200, 2000,
+            // 20000 -- all clear of the k = -1 DC crossing at the
+            // 1 kHz LO frequency). The k = 0 value is read at the
+            // first frequency, 200 Hz.
+            window.click("inspector-experiment-pac-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "pac measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
+                Some(false),
+                "enabling pac keeps noise off"
+            );
+            type_into(window, cx, "inspector-simulate-pss-period-input", "0.001");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "VPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pac corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("pac corner ok");
+                let exact = pac_rc_k0_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= PAC_K0_BAND,
+                    "pac {name} k0 {value} vs closed-form {exact} ({PAC_K0_BAND} band)"
+                );
+                assert!(
+                    value.abs() > 0.1,
+                    "pac {name} k0 {value} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the PAC-extended
+            // hash (group last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcpac",
+                "rval",
+                &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let pac_hash = experiment_history_input_hash(&append_pac_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcpac",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(pac_hash.as_str()),
+                "pac run hashes with the trailing pac group"
+            );
+        })
+        .unwrap();
+    }
+
+    /// PAC toggle on with blank/invalid fields (blank period,
+    /// harmonics 0/11, stop < start, points 0/abc/65): the named
+    /// shared-parser error in the inspector slot, the previous
+    /// corners readout kept verbatim, and no history line recorded.
+    /// A blank PAC input source is not among them: it succeeds via
+    /// the core default (asserted by the closing valid run).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pac_toggle_on_invalid_fields_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (
+                param_state,
+                values_state,
+                measure_state,
+                period_state,
+                harmonics_state,
+                start_state,
+                stop_state,
+                points_state,
+            ) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_hb_harmonics.clone(),
+                    form.simulate_ac_start.clone(),
+                    form.simulate_ac_stop.clone(),
+                    form.simulate_ac_points.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // PAC on with valid fields; then each invalid text in
+            // turn (the mutated field restored valid after its run).
+            window.click("inspector-experiment-pac-toggle", cx);
+            set_input_value(window, cx, &period_state, "0.001");
+            set_input_value(window, cx, &harmonics_state, "1");
+            set_input_value(window, cx, &start_state, "200");
+            set_input_value(window, cx, &stop_state, "20000");
+            set_input_value(window, cx, &points_state, "3");
+            for (field, bad, valid, needle) in [
+                (
+                    "period",
+                    "",
+                    "0.001",
+                    "simulate PSS period is required (blank field)",
+                ),
+                (
+                    "harmonics",
+                    "0",
+                    "1",
+                    "simulate HB harmonics must be an integer between 1 and 10",
+                ),
+                (
+                    "harmonics",
+                    "11",
+                    "1",
+                    "simulate HB harmonics must be an integer between 1 and 10",
+                ),
+                (
+                    "stop",
+                    "100",
+                    "20000",
+                    "simulate PAC stop must be greater than or equal to start",
+                ),
+                (
+                    "points",
+                    "0",
+                    "3",
+                    "simulate PAC points must be a positive integer",
+                ),
+                (
+                    "points",
+                    "abc",
+                    "3",
+                    "simulate PAC points must be a positive integer",
+                ),
+                (
+                    "points",
+                    "65",
+                    "3",
+                    "simulate PAC points must be between 1 and 64",
+                ),
+            ] {
+                let state = match field {
+                    "period" => &period_state,
+                    "harmonics" => &harmonics_state,
+                    "stop" => &stop_state,
+                    _ => &points_state,
+                };
+                set_input_value(window, cx, state, bad);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid pac field error")
+                    .to_string();
+                assert!(error.contains(needle), "{field}={bad:?}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid pac {field}={bad:?} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid pac field")
+                        .len(),
+                    history_len,
+                    "invalid pac {field}={bad:?} records no history"
+                );
+                set_input_value(window, cx, state, valid);
+            }
+
+            // Blank input source (the untouched field): the run
+            // succeeds via the core's first-independent-source
+            // default, replacing the readout with finite corners.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("blank-input pac readout");
+            for ((name, result), _ohms) in readout.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("blank-input pac {name} ok: {error}"));
+                assert!(value.is_finite(), "blank-input pac {name} finite: {value}");
+            }
+            assert!(readout.summary.is_some());
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with PAC measure on (spot-check): every sample
+    /// measures the closed-form k = 0 magnitude at its drawn
+    /// resistance (the `pac_rc_k0_exact` band).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_pac_measure_matches_closed_form_k0(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pac-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("pac monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "pac samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("pac sample ok");
+                let exact = pac_rc_k0_exact(draw["rval"]);
+                assert!(
+                    (value - exact).abs() <= PAC_K0_BAND,
+                    "draw rval={} k0 {value} vs closed-form {exact} ({PAC_K0_BAND} band)",
+                    draw["rval"]
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with PAC measure on: every objective evaluation (and
+    /// the search) runs the PAC sweep, reaching a finite objective
+    /// at a finite in-bounds best point for the target (the k = 0
+    /// magnitude at rval=2000; the objective scale here is
+    /// volt-scale, unlike the noise arm's ~1e-9 densities, so no
+    /// tolerance-stop caveat applies -- the asserted contract is
+    /// the task's "optimize finite" spot-check).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_pac_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pac-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10e}", pac_rc_k0_exact(2000.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("pac optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "pac objective is finite (not the objective-none failure): {readout:?}"
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (500.0..=3000.0).contains(&best),
+                "pac best rval {best} is finite and in bounds: {readout:?}"
+            );
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with PAC measure on: the nominal output is the
+    /// closed-form k = 0 magnitude at the declared rval, and the
+    /// central-difference gradient/sensitivity match the analytic
+    /// derivative (sign and magnitude -- negative: the magnitude
+    /// falls as rval grows).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_pac_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pac-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("pac sensitivity readout");
+            let exact_nominal = pac_rc_k0_exact(1000.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= PAC_K0_BAND,
+                "pac nominal {} vs closed-form {exact_nominal} ({PAC_K0_BAND} band)",
+                readout.nominal_output
+            );
+            let gradient = readout.gradient["rval"];
+            let analytic_grad = pac_rc_k0_gradient_exact(1000.0);
+            assert!(
+                gradient < 0.0,
+                "k0 magnitude falls with rval: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "pac gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (negative gradient over positive magnitude): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "pac sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted PAC corners: each successful corner stores a run
+    /// whose manifest analysis is `pac`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_persisted_pac_corners_manifest_is_pac_and_auto_collects(cx: &mut TestAppContext) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pac corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two pac corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("rcpac-pac-"),
+                    "persisted pac run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted pac corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "pac",
+                "persisted run {run_id} manifest analysis is pac"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, PAC RC fixture): with the PAC
+    /// toggle on, Save stores the PAC group (builder-emitted last
+    /// among the measure keys, before `persist`; the typed input
+    /// source included); scrambling the fields + toggle off and
+    /// Showing the setup restores the toggle and the stored texts
+    /// (immediate path). The field texts are the short spellings
+    /// save/show round-trips exactly (`0.001`/`1`/`200`/`20000`/`3`).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pac_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, input_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_pac_input_source.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "pac-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "pac corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored texts restore both.
+            set_input_value(window, cx, &period_state, "9");
+            set_input_value(window, cx, &input_state, "X");
+            window.click("inspector-experiment-pac-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-pac-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "shown pac setup restores the toggle on"
+            );
+            for chip in [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+            ] {
+                assert_eq!(
+                    window.find(chip).selected(),
+                    Some(false),
+                    "shown pac setup keeps {chip} off"
+                );
+            }
+            assert_eq!(
+                window.find("inspector-simulate-pss-period-input").value(),
+                Some("0.001"),
+                "shown pacPeriod restores the period field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-hb-harmonics-input").value(),
+                Some("1"),
+                "shown pacHarmonics restores the harmonics field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-ac-start-input").value(),
+                Some("200"),
+                "shown pacStartFrequency restores the start field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-ac-stop-input").value(),
+                Some("20000"),
+                "shown pacStopFrequency restores the stop field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-ac-points-input").value(),
+                Some("3"),
+                "shown pacPoints restores the points field"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pac-input-source-input")
+                    .value(),
+                Some("VPROBE"),
+                "shown pacInputSource restores the input field"
+            );
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "pac-corners").expect("open saved pac");
+        assert_eq!(
+            stored.spec.get("pacPeriod").and_then(JsonValue::as_f64),
+            Some(0.001),
+            "saved pacPeriod: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored
+                .spec
+                .get("pacInputSource")
+                .and_then(JsonValue::as_str),
+            Some("VPROBE"),
+            "saved pacInputSource: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none()
+                && stored.spec.get("dcSource").is_none()
+                && stored.spec.get("tranStop").is_none()
+                && stored.spec.get("acFreq").is_none()
+                && stored.spec.get("noiseFreq").is_none(),
+            "pac save stores no prior-mode keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "pac-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""pacPeriod":0.001"#)
+                && text.contains(r#""pacInputSource":"VPROBE""#)
+                && text.contains(r#""pacPoints":3"#),
+            "stored file carries the pac group: {text}"
+        );
+    }
+
+    /// Queued-path PAC load: a show clicked with no schematic open
+    /// queues the PAC group + toggle, and creating the next form
+    /// seeds the period/harmonics/sweep/input fields with the exact
+    /// stored texts and the PAC toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_pac_group(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-pac",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pac",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pac", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "queued pac group turns the pac toggle on at form creation"
+            );
+            for chip in [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+            ] {
+                assert_eq!(
+                    window.find(chip).selected(),
+                    Some(false),
+                    "queued pac group keeps {chip} off"
+                );
+            }
+        })
+        .unwrap();
+
+        let (period_text, harmonics_text, start_text, stop_text, points_text, input_text, pac) = cx
+            .update(|app| {
+                let form = content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.simulate_pss_period.read(app).value().to_string(),
+                    form.simulate_hb_harmonics.read(app).value().to_string(),
+                    form.simulate_ac_start.read(app).value().to_string(),
+                    form.simulate_ac_stop.read(app).value().to_string(),
+                    form.simulate_ac_points.read(app).value().to_string(),
+                    form.simulate_pac_input_source.read(app).value().to_string(),
+                    form.experiment_pac_measure,
+                )
+            });
+        assert_eq!(period_text, "0.001", "queued pacPeriod seeds its field");
+        assert_eq!(harmonics_text, "1", "queued pacHarmonics seeds its field");
+        assert_eq!(
+            start_text, "200",
+            "queued pacStartFrequency seeds its field"
+        );
+        assert_eq!(
+            stop_text, "20000",
+            "queued pacStopFrequency seeds its field"
+        );
+        assert_eq!(points_text, "3", "queued pacPoints seeds its field");
+        assert_eq!(
+            input_text, "VPROBE",
+            "queued pacInputSource seeds its field"
+        );
+        assert!(pac, "queued pac group seeds the pac toggle on");
+    }
+
+    /// PAC-beside-noise hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten with a spec
+    /// carrying both `noiseFreq` and the PAC group): the show fails
+    /// naming the noise/PAC mutual exclusion (the store validator's
+    /// wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above
+    /// covers the latter directly) and leaves every field and
+    /// toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_pac_beside_noise_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-pac-beside-noise",
+            &[(
+                "corner-both-pac",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, period_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+                form.simulate_pss_period.clone(),
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &period_state, "old-period");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-pac")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-pac", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'noiseFreq'/'pacPeriod' are mutually exclusive; \
+                     noiseFreq and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-noise-toggle").selected(),
                 Some(false)
             );
         })
@@ -96698,6 +99680,11 @@ END LIBRARY
             experiment_ac_measure: false,
             simulate_noise_freq: "".to_string(),
             experiment_noise_measure: false,
+            simulate_ac_start: "".to_string(),
+            simulate_ac_stop: "".to_string(),
+            simulate_ac_points: "".to_string(),
+            simulate_pac_input_source: "".to_string(),
+            experiment_pac_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
