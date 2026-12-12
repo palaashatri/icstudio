@@ -9,7 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use icstudio_project::{
-    Project, ProjectDiff, ProjectError, ProjectStore, Revision, STATE_DIRECTORY,
+    LibraryTechnologies, LibraryTechnologiesError, Project, ProjectDiff, ProjectError,
+    ProjectStore, Revision, STATE_DIRECTORY, ViewLinks, ViewLinksError,
 };
 
 /// `ProjectCommand`: typed project mutation applied to an immutable value.
@@ -59,6 +60,166 @@ impl ProjectCommand for AddView {
             self.name.clone(),
             self.kind.clone(),
         )
+    }
+}
+
+/// Library/cell manager operation: a copy, rename, or delete of one
+/// library or one cell.
+///
+/// [`ManagerOperation::apply`] delegates to the landed S0 model
+/// operations (`Project::with_library_copied`,
+/// `Project::with_library_renamed`, `Project::with_library_removed`,
+/// and their cell analogues) and, like those operations, does *not*
+/// change the revision: revision increment happens exactly once in
+/// the commit paths ([`CommandBus::apply`] for the plain command bus,
+/// [`TransactionalProjectService::commit_manager_operation`] for the
+/// registry-aware manager path).
+///
+/// The same type also implements [`ProjectCommand`], so it can ride
+/// the plain [`TransactionalProjectService::commit`] bus for a
+/// snapshot-only change. That plain path performs *no* registry
+/// fix-ups; use `commit_manager_operation` whenever the view-links
+/// and library-technology registries must follow the operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerOperation {
+    /// Copy a library under a new name, re-deriving every id below it.
+    CopyLibrary { source: String, new_name: String },
+    /// Rename a library, keeping its id and every id below it.
+    RenameLibrary { old_name: String, new_name: String },
+    /// Delete a library; `cascade` removes a non-empty library.
+    DeleteLibrary { name: String, cascade: bool },
+    /// Copy a cell to another (or the same) library under a new name,
+    /// re-deriving the cell and view ids.
+    CopyCell {
+        source_library: String,
+        source_cell: String,
+        dest_library: String,
+        dest_cell: String,
+    },
+    /// Rename a cell, keeping its id and every view id below it.
+    RenameCell {
+        library: String,
+        old_name: String,
+        new_name: String,
+    },
+    /// Delete a cell; `cascade` removes a cell that has views.
+    DeleteCell {
+        library: String,
+        cell_name: String,
+        cascade: bool,
+    },
+}
+
+impl ManagerOperation {
+    /// Applies this operation to `project` via the S0 model operation
+    /// it names. The revision is left unchanged (see the type docs);
+    /// commit paths bump it exactly once.
+    pub fn apply(&self, project: &Project) -> Result<Project, ProjectError> {
+        apply_manager_operation(self, project)
+    }
+
+    /// Applies the corresponding [`ViewLinks`] fix-up verb to `links`:
+    /// copy duplicates the same stored-artifact targets, rename
+    /// rekeys, delete drops. The S0 verbs check destination
+    /// collisions before mutating, so a collision errors with the map
+    /// unchanged.
+    fn apply_view_links_fixup(&self, links: &mut ViewLinks) -> Result<(), ViewLinksError> {
+        match self {
+            ManagerOperation::CopyLibrary { source, new_name } => {
+                links.copy_library(source, new_name)?;
+            }
+            ManagerOperation::RenameLibrary { old_name, new_name } => {
+                links.rename_library(old_name, new_name)?;
+            }
+            ManagerOperation::DeleteLibrary { name, .. } => {
+                links.drop_library(name)?;
+            }
+            ManagerOperation::CopyCell {
+                source_library,
+                source_cell,
+                dest_library,
+                dest_cell,
+            } => {
+                links.copy_cell(source_library, source_cell, dest_library, dest_cell)?;
+            }
+            ManagerOperation::RenameCell {
+                library,
+                old_name,
+                new_name,
+            } => {
+                links.rename_cell(library, old_name, new_name)?;
+            }
+            ManagerOperation::DeleteCell {
+                library, cell_name, ..
+            } => {
+                links.drop_cell(library, cell_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the corresponding [`LibraryTechnologies`] fix-up verb
+    /// to `registry`. That registry is keyed by library only, so the
+    /// cell operations are no-ops here (the registry is then
+    /// unchanged and is not re-saved).
+    fn apply_library_technologies_fixup(
+        &self,
+        registry: &mut LibraryTechnologies,
+    ) -> Result<(), LibraryTechnologiesError> {
+        match self {
+            ManagerOperation::CopyLibrary { source, new_name } => {
+                registry.copy_library(source, new_name)?;
+            }
+            ManagerOperation::RenameLibrary { old_name, new_name } => {
+                registry.rename_library(old_name, new_name)?;
+            }
+            ManagerOperation::DeleteLibrary { name, .. } => {
+                registry.drop_library(name)?;
+            }
+            ManagerOperation::CopyCell { .. }
+            | ManagerOperation::RenameCell { .. }
+            | ManagerOperation::DeleteCell { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl ProjectCommand for ManagerOperation {
+    fn apply(&self, project: &Project) -> Result<Project, ProjectError> {
+        apply_manager_operation(self, project)
+    }
+}
+
+fn apply_manager_operation(
+    operation: &ManagerOperation,
+    project: &Project,
+) -> Result<Project, ProjectError> {
+    match operation {
+        ManagerOperation::CopyLibrary { source, new_name } => {
+            project.with_library_copied(source, new_name.clone())
+        }
+        ManagerOperation::RenameLibrary { old_name, new_name } => {
+            project.with_library_renamed(old_name, new_name.clone())
+        }
+        ManagerOperation::DeleteLibrary { name, cascade } => {
+            project.with_library_removed(name, *cascade)
+        }
+        ManagerOperation::CopyCell {
+            source_library,
+            source_cell,
+            dest_library,
+            dest_cell,
+        } => project.with_cell_copied(source_library, source_cell, dest_library, dest_cell.clone()),
+        ManagerOperation::RenameCell {
+            library,
+            old_name,
+            new_name,
+        } => project.with_cell_renamed(library, old_name, new_name.clone()),
+        ManagerOperation::DeleteCell {
+            library,
+            cell_name,
+            cascade,
+        } => project.with_cell_removed(library, cell_name, *cascade),
     }
 }
 
@@ -286,6 +447,154 @@ impl TransactionalProjectService {
         self.project = next.clone();
         Ok(next.revision)
     }
+
+    /// `TransactionalProjectService.commitManagerOperation`.
+    ///
+    /// Applies one [`ManagerOperation`] and keeps the two registries
+    /// that are keyed by library/cell names in step with the snapshot:
+    /// `view-links.json` ([`ViewLinks`] fix-ups for every operation)
+    /// and `library-technology.json` ([`LibraryTechnologies`] fix-ups
+    /// for the library operations; the registry is keyed by library
+    /// only, so cell operations leave it unchanged and it is not
+    /// re-saved).
+    ///
+    /// Orchestration, under the same exclusive commit lock as
+    /// [`TransactionalProjectService::commit`].
+    ///
+    /// Step 1 loads both registries first. A malformed registry (or a
+    /// filesystem read failure) is a named
+    /// [`CommandError::ViewLinks`] / [`CommandError::LibraryTechnologies`]
+    /// error before any write.
+    ///
+    /// Step 2 re-reads the snapshot under the lock, runs the same
+    /// revision check as `commit` (a mismatch is a
+    /// [`CommandError::RevisionConflict`] carrying the semantic
+    /// [`ProjectDiff`]), applies the operation via its S0 model op,
+    /// and dry-runs the fix-ups on clones of both registries. A
+    /// fix-up collision discovered here (for example a stale view
+    /// link or technology assignment already sitting at the
+    /// destination) is also a named pre-write error: no journal
+    /// record, snapshot, or registry file has been touched yet.
+    ///
+    /// Step 3 journal-publishes and saves the snapshot, exactly as
+    /// `commit` does. The revision increments exactly once.
+    ///
+    /// Step 4 atomically saves each registry whose fix-up changed it
+    /// (the already-validated clones are persisted as-is; the
+    /// fix-ups are not re-applied). A save failure here is
+    /// *post-commit*: the snapshot (and the other registry, if it
+    /// saved) is already durable, so the error is
+    /// [`CommandError::ManagerOperationCommittedButFixupsFailed`],
+    /// which names the committed revision. Both registries are
+    /// attempted so one failure does not block the other's fix-up.
+    ///
+    /// Step 5 retires the journal record. On a step-4 failure the
+    /// journal record is deliberately left in place: the next
+    /// `Journal::recover` sees its revision is not newer than the
+    /// snapshot, removes it, and changes nothing.
+    ///
+    /// Crash window (documented, honest partial state): a crash
+    /// between steps 3 and 4 leaves the snapshot authoritative and
+    /// one or both registries stale (entries for names the snapshot
+    /// no longer has are ignored at resolve time). The fix-up verbs
+    /// are idempotent and self-healing — a copy onto an identical
+    /// destination is skipped, a rename/drop with no source entries
+    /// affects nothing — so replaying the fix-up path with the
+    /// original operation's names converges the registries, and a
+    /// later manager operation touching those keys operates on the
+    /// converged state without duplicating or resurrecting entries.
+    pub fn commit_manager_operation(
+        &mut self,
+        expected_revision: Revision,
+        request_id: &str,
+        actor: &str,
+        operation: &ManagerOperation,
+    ) -> Result<Revision, CommandError> {
+        require_non_blank("request_id", request_id)?;
+        require_non_blank("actor", actor)?;
+
+        // Fail with the store's diagnostic before creating a lock file
+        // when there is no project at all (mirrors `commit`).
+        ProjectStore::open(&self.root).map_err(CommandError::Store)?;
+        let _lock = commit_lock(&self.root).map_err(CommandError::Io)?;
+
+        // Step 1: registries first, before any write. A missing file
+        // loads as empty; a malformed file is a named error.
+        let view_links = ViewLinks::load(&self.root).map_err(CommandError::ViewLinks)?;
+        let library_technologies =
+            LibraryTechnologies::load(&self.root).map_err(CommandError::LibraryTechnologies)?;
+
+        // Step 2: re-read under the lock and run the same revision
+        // check as `commit`.
+        let mut store = ProjectStore::open(&self.root).map_err(CommandError::Store)?;
+        let current = store.project().clone();
+        if expected_revision != current.revision {
+            return Err(CommandError::RevisionConflict {
+                expected: expected_revision.to_unsigned_string(),
+                current: current.revision.to_unsigned_string(),
+                diff: Box::new(ProjectDiff::between(
+                    &self.project.snapshot(),
+                    &current.snapshot(),
+                )),
+            });
+        }
+
+        let applied = operation.apply(&current).map_err(CommandError::Project)?;
+        let revision = current.revision.next().map_err(CommandError::Revision)?;
+        let next = applied.with_revision(revision);
+
+        // Pre-commit dry-run: apply the fix-ups to clones so a
+        // destination collision (or any other fix-up failure) is a
+        // named error before ANY write — journal, snapshot, and both
+        // registry files are still untouched.
+        let mut fixed_view_links = view_links.clone();
+        operation
+            .apply_view_links_fixup(&mut fixed_view_links)
+            .map_err(CommandError::ViewLinks)?;
+        let mut fixed_library_technologies = library_technologies.clone();
+        operation
+            .apply_library_technologies_fixup(&mut fixed_library_technologies)
+            .map_err(CommandError::LibraryTechnologies)?;
+
+        // Step 3: journal publish + snapshot save (existing mechanics).
+        self.journal.publish(&next).map_err(CommandError::Io)?;
+        store.save(next.clone()).map_err(CommandError::Store)?;
+        // The snapshot is committed and authoritative from here on,
+        // even if a registry save below fails: reflect it in memory
+        // before attempting the fix-up persistence.
+        self.project = next.clone();
+
+        // Step 4: persist each changed registry from the validated
+        // clones. Attempt both, collecting failures, so one failed
+        // save does not block the other's fix-up.
+        let mut fixup_failures: Vec<String> = Vec::new();
+        if fixed_view_links != view_links
+            && let Err(error) = fixed_view_links.save_to(&self.root)
+        {
+            fixup_failures.push(format!("view-links: {error}"));
+        }
+        if fixed_library_technologies != library_technologies
+            && let Err(error) = fixed_library_technologies.save_to(&self.root)
+        {
+            fixup_failures.push(format!("library-technology: {error}"));
+        }
+        if !fixup_failures.is_empty() {
+            // Post-commit partial state: the journal record is left
+            // for `Journal::recover` to clean up (its revision is not
+            // newer than the snapshot, so recovery changes nothing).
+            // The fix-ups are idempotent, so replaying them converges.
+            return Err(CommandError::ManagerOperationCommittedButFixupsFailed {
+                revision: next.revision,
+                message: fixup_failures.join("; "),
+            });
+        }
+
+        // Step 5: retire the journal.
+        self.journal
+            .retire(next.revision)
+            .map_err(CommandError::Io)?;
+        Ok(next.revision)
+    }
 }
 
 /// Error type for transactions.
@@ -303,6 +612,28 @@ pub enum CommandError {
     },
     Io(io::Error),
     Store(icstudio_project::ProjectStoreError),
+    /// `view-links.json` could not be loaded, or its pre-commit
+    /// fix-up dry-run for a manager operation failed (for example a
+    /// destination collision). Returned before any write.
+    ViewLinks(ViewLinksError),
+    /// `library-technology.json` could not be loaded, or its
+    /// pre-commit fix-up dry-run for a manager operation failed.
+    /// Returned before any write.
+    LibraryTechnologies(LibraryTechnologiesError),
+    /// A manager operation's snapshot committed at `revision`, but
+    /// persisting one or both registry fix-ups failed afterwards.
+    ///
+    /// This is an honest partial state: the snapshot at `revision`
+    /// is authoritative and durable, `self.project` already reflects
+    /// it, and the journal record was left for recovery to clean up.
+    /// The fix-ups are idempotent, so replaying the fix-up path (or a
+    /// later manager operation touching the same keys) converges the
+    /// registries. `message` names each registry whose save failed
+    /// and its underlying error.
+    ManagerOperationCommittedButFixupsFailed {
+        revision: Revision,
+        message: String,
+    },
     /// `CommitFailpoint.AFTER_JOURNAL_READY` injected `IOException`.
     InjectedTermination,
 }
@@ -338,6 +669,15 @@ impl std::fmt::Display for CommandError {
             }
             CommandError::Io(e) => write!(f, "{e}"),
             CommandError::Store(e) => write!(f, "{e}"),
+            CommandError::ViewLinks(e) => write!(f, "{e}"),
+            CommandError::LibraryTechnologies(e) => write!(f, "{e}"),
+            CommandError::ManagerOperationCommittedButFixupsFailed { revision, message } => write!(
+                f,
+                "manager operation committed at revision {} but registry fix-ups failed: {}; \
+                 snapshot is authoritative and fix-ups are idempotent (replay converges)",
+                revision.to_unsigned_string(),
+                message
+            ),
             CommandError::InjectedTermination => {
                 write!(f, "injected termination after journal publication")
             }
