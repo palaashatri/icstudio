@@ -1977,6 +1977,22 @@ fn tran_step_default_text() -> String {
 /// `--param` override path. Experiments gain NO PAC toggle in this
 /// slice (deferred, the pac module docs' Phase-1 note): no experiment
 /// arm parses a PAC field, and the measure toggles are unchanged.
+///
+/// The tenth chip, `Pxf`, is the bounded multi-probe periodic-AC
+/// analysis: like `Pac`, but driven in turn by each named input
+/// source (the comma-separated `pxf inputs` field,
+/// `inspector-simulate-pxf-input-sources-input`; at least one name
+/// is required, there is no default probe -- the core PXF contract),
+/// over the shared period/harmonics fields and the shared AC sweep
+/// fields. The readout's PXF row prints the summary's `PxfSummary`
+/// counters (probe count, harmonics, samples, resolved input
+/// sources, PXF residual/tail, and the underlying HB counters --
+/// see the readout in `simulation_section`). Like Op/PSS/HB/DC/AC/
+/// Noise/Pac, `Pxf` clears adaptive step control (see
+/// [`SimulationControls::set_analysis`]) and reuses the same
+/// `--param` override path. Experiments gain NO PXF toggle in this
+/// slice (deferred, documented): no experiment arm parses a PXF
+/// field, and the measure toggles are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -2026,11 +2042,19 @@ enum SimulationAnalysisChoice {
     /// counters (see the type docs). Like Op/PSS/HB, `Pac` clears
     /// adaptive step control.
     Pac,
+    /// Bounded multi-probe periodic AC about the HB trajectory at
+    /// the typed (shared) period, retained sidebands from the
+    /// shared harmonics field, driven in turn by each typed input
+    /// source (comma-separated; at least one required, no core
+    /// default) over the shared AC sweep fields: the readout
+    /// prints the `PxfSummary` counters (see the type docs). Like
+    /// Op/PSS/HB, `Pxf` clears adaptive step control.
+    Pxf,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 9] = [
+    const ALL: [SimulationAnalysisChoice; 10] = [
         SimulationAnalysisChoice::Op,
         SimulationAnalysisChoice::Tran,
         SimulationAnalysisChoice::Pss,
@@ -2040,6 +2064,7 @@ impl SimulationAnalysisChoice {
         SimulationAnalysisChoice::Ac,
         SimulationAnalysisChoice::Noise,
         SimulationAnalysisChoice::Pac,
+        SimulationAnalysisChoice::Pxf,
     ];
 
     /// Visible chip text.
@@ -2054,6 +2079,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Ac => "AC",
             SimulationAnalysisChoice::Noise => "Noise",
             SimulationAnalysisChoice::Pac => "PAC",
+            SimulationAnalysisChoice::Pxf => "PXF",
         }
     }
 
@@ -2069,6 +2095,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Ac => "inspector-simulate-analysis-ac",
             SimulationAnalysisChoice::Noise => "inspector-simulate-analysis-noise",
             SimulationAnalysisChoice::Pac => "inspector-simulate-analysis-pac",
+            SimulationAnalysisChoice::Pxf => "inspector-simulate-analysis-pxf",
         }
     }
 
@@ -2128,6 +2155,15 @@ impl SimulationAnalysisChoice {
         matches!(self, SimulationAnalysisChoice::Pac)
     }
 
+    /// Whether this is the multi-probe periodic-AC analysis (the
+    /// shared period and harmonics fields are the LO period and
+    /// retained sideband count there, the AC sweep fields are its
+    /// input-frequency sweep, and its own comma-separated
+    /// input-sources field names the probes).
+    fn is_pxf(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Pxf)
+    }
+
     /// Label of the shared period field under this choice: driven PSS
     /// keeps the historical `pss period (s)` text byte-identically,
     /// while autonomous PSS names the initial-guess semantics.
@@ -2136,6 +2172,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::PssAuto => "pss-auto initial period guess (s)",
             SimulationAnalysisChoice::Hb => "hb period (s)",
             SimulationAnalysisChoice::Pac => "pac period (s)",
+            SimulationAnalysisChoice::Pxf => "pxf period (s)",
             _ => "pss period (s)",
         }
     }
@@ -2460,7 +2497,7 @@ impl SimulationControls {
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
     /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
-    /// PssAuto, Hb, Dc, Ac, Noise, or Pac) clears adaptive step control: it is
+    /// PssAuto, Hb, Dc, Ac, Noise, Pac, or Pxf) clears adaptive step control: it is
     /// disabled (with a hint) there, never carried silently into an
     /// operating-point or steady-state request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
@@ -2549,16 +2586,21 @@ impl SimulationControls {
     /// handler never runs a Pss/PssAuto/Hb request built here (the Hb
     /// placeholder below likewise carries a non-finite period and a
     /// zero harmonic count the spice HB validator rejects by name).
-    /// DC/AC/Noise/Pac are not built here either, for the same reason:
+    /// DC/AC/Noise/Pac/Pxf are not built here either, for the same reason:
     /// their sweep fields are click-time form text threaded through
     /// [`Self::dc_request`] / [`Self::ac_request`] /
-    /// [`Self::noise_request`] / [`Self::pac_request`] after parsing, and the placeholders
+    /// [`Self::noise_request`] / [`Self::pac_request`] / [`Self::pxf_request`]
+    /// after parsing, and the placeholders
     /// below (blank source, non-finite bounds, zero points) are
     /// rejected by name by the spice validators rather than silently
     /// simulating at a default. The Pac placeholder likewise carries
     /// a non-finite period/bounds, zero harmonics/points, and an
     /// empty input source the spice PAC validator rejects by name;
-    /// the handler never runs a Pac request built here. Tran is likewise not built here: its
+    /// the handler never runs a Pac request built here. The Pxf
+    /// placeholder likewise carries a non-finite period/bounds, zero
+    /// harmonics/points, and an empty input-source list the spice
+    /// PXF validator rejects by name; the handler never runs a Pxf
+    /// request built here. Tran is likewise not built here: its
     /// stop/step are the shared tran fields' click-time texts threaded
     /// through [`Self::tran_request`] after parsing (the fields are
     /// prefilled with [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`], so the
@@ -2597,6 +2639,15 @@ impl SimulationControls {
             SimulationAnalysisChoice::Pac => {
                 SimulationRequest::pac(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0)
             }
+            SimulationAnalysisChoice::Pxf => SimulationRequest::pxf(
+                schematic_name,
+                f64::NAN,
+                0,
+                Vec::new(),
+                f64::NAN,
+                f64::NAN,
+                0,
+            ),
         };
         self.with_shared_choices(request)
     }
@@ -2731,6 +2782,50 @@ impl SimulationControls {
             period,
             harmonics,
             input_source,
+            start_frequency,
+            stop_frequency,
+            points,
+        ))
+    }
+
+    /// The shared multi-probe periodic-AC [`SimulationRequest`] for a
+    /// stored schematic at the already-parsed `period` (seconds; the
+    /// handler parses the shared period field, see
+    /// [`parse_simulate_pss_period`]), `harmonics` (the retained
+    /// sideband count; see [`parse_simulate_hb_harmonics`], at least 1
+    /// and at most 10), `start_frequency`/`stop_frequency` (hertz)
+    /// and `points` (the shared AC sweep fields, see
+    /// `parse_simulate_ac_sweep`'s fields), and `input_sources` (the
+    /// already-*bound* independent-source names in list order, each
+    /// resolved by the handler exactly like the DC/PAC sources; at
+    /// least one is guaranteed by
+    /// [`parse_simulate_pxf_input_sources`], and duplicate/over-cap
+    /// refusals are the core validator's, at run time), through the
+    /// same `with_*` setters as the Op/Tran/PSS/HB/PAC arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (PXF is not Tran). The
+    /// temperature hook is applied by the handler on top, exactly as
+    /// for Op/Tran. Both Simulate paths consume this request: the
+    /// plain `run_simulation` path and the `--param` override runner,
+    /// which re-runs the overridden netlist with the passed request's
+    /// analysis verbatim, so a PXF run with parameter overrides
+    /// re-runs the PXF analysis it names.
+    #[allow(clippy::too_many_arguments)]
+    fn pxf_request(
+        &self,
+        schematic_name: &str,
+        period: f64,
+        harmonics: usize,
+        input_sources: Vec<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::pxf(
+            schematic_name,
+            period,
+            harmonics,
+            input_sources,
             start_frequency,
             stop_frequency,
             points,
@@ -4588,6 +4683,71 @@ fn parse_simulate_pac_sweep(
         parse_simulate_sweep_bounds("PAC", start_text, stop_text, points_text)?;
     let input_source = parse_simulate_pac_input_source(input_text);
     Ok((start, stop, points, input_source))
+}
+
+/// Parses the Simulate PXF chip's input-sources field
+/// (`inspector-simulate-pxf-input-sources-input`): a comma-separated
+/// list of independent-source names, whitespace around each entry
+/// trimmed.
+///
+/// The list grammar mirrors the landed sensitivity-params precedent
+/// ([`parse_simulate_sensitivity_params`], the other comma-separated
+/// *name* list in this panel -- entries split on `,`, each entry
+/// trimmed): a blank field is the named required error (PXF has no
+/// default probe -- the core contract, unlike PAC's blank-is-first-
+/// source rule), and any entry empty after trimming (including a
+/// `,,` or a trailing comma) is the named error echoing the field
+/// text, never silently dropped. Duplicate names and counts above
+/// the core cap are NOT refused here: the GUI parses the list shape
+/// only (the PAC input-source philosophy -- the core owns the
+/// semantic refusals), so duplicates and an over-cap count pass
+/// through verbatim and the core PXF validator refuses them by name
+/// at run time (`PXF input_sources contains duplicate probe ...`,
+/// the `PXF_MAX_PROBES` cap). At least one entry is therefore
+/// guaranteed on `Ok`. The returned names are the caller's typed
+/// names (schematic instance names or bound names directly), not
+/// yet the bound element names.
+fn parse_simulate_pxf_input_sources(text: &str) -> Result<Vec<String>, String> {
+    if text.trim().is_empty() {
+        return Err(
+            "simulate PXF input sources is required (blank field): enter at \
+             least one independent source name, found ''"
+                .to_string(),
+        );
+    }
+    let mut sources: Vec<String> = Vec::new();
+    for raw_entry in text.split(',') {
+        let source = raw_entry.trim();
+        if source.is_empty() {
+            return Err(format!(
+                "simulate PXF input sources requires a non-empty source name \
+                 in '{text}'"
+            ));
+        }
+        sources.push(source.to_string());
+    }
+    Ok(sources)
+}
+
+/// Parses the Simulate PXF chip's sweep/sources fields for one
+/// Simulate-button run: the shared AC start/stop/points fields
+/// through [`parse_simulate_sweep_bounds`] at `PXF` (finite positive
+/// hertz, positive integer points, then `stop >= start`) and the
+/// input-sources field through [`parse_simulate_pxf_input_sources`]
+/// -- in that field order, after the period/harmonics parses (the
+/// handler's parse order: params -> temperature -> period ->
+/// harmonics -> sweep -> sources). The returned sources are the
+/// caller's typed names, not yet the bound element names.
+fn parse_simulate_pxf_sweep(
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    inputs_text: &str,
+) -> Result<(f64, f64, usize, Vec<String>), String> {
+    let (start, stop, points) =
+        parse_simulate_sweep_bounds("PXF", start_text, stop_text, points_text)?;
+    let input_sources = parse_simulate_pxf_input_sources(inputs_text)?;
+    Ok((start, stop, points, input_sources))
 }
 
 /// Parses one noise sweep bound field of the Simulate Noise chip
@@ -7796,6 +7956,7 @@ fn simulate_replay_argv_with_pss_and_hb(
         "",
         "",
         "",
+        "",
     )
 }
 
@@ -7842,7 +8003,13 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// --points <t>` from the shared AC sweep fields (the period and
 /// harmonics texts are the shared PSS-period / HB-harmonics fields'
 /// texts; the input text is the PAC chip's own field, appended at
-/// the END of the parameter list like the tran slice's texts).
+/// the END of the parameter list like the tran slice's texts);
+/// under a PXF selection `--analysis pxf --period <t> --harmonics
+/// <t>` plus one `--input-source <typed-trimmed entry>` per parsed
+/// input-sources entry (the PXF chip's comma-separated field,
+/// appended at the END of the parameter list like the PAC slice's
+/// text), then `--start-frequency <t> --stop-frequency <t>
+/// --points <t>` from the shared AC sweep fields.
 /// All texts are the validated trimmed field texts, verbatim like
 /// the PSS/temperature elements; Op/PSS/HB arms are byte-identical to
 /// [`simulate_replay_argv_with_pss_and_hb`], and the Tran arm carries
@@ -7879,6 +8046,7 @@ fn simulate_replay_argv_with_dc_ac_noise(
     tran_stop_text: &str,
     tran_step_text: &str,
     pac_input_text: &str,
+    pxf_inputs_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -7967,6 +8135,30 @@ fn simulate_replay_argv_with_dc_ac_noise(
             if !input_source.is_empty() {
                 argv.push("--input-source".to_string());
                 argv.push(input_source.to_string());
+            }
+            argv.push("--start-frequency".to_string());
+            argv.push(ac_start_text.trim().to_string());
+            argv.push("--stop-frequency".to_string());
+            argv.push(ac_stop_text.trim().to_string());
+            argv.push("--points".to_string());
+            argv.push(ac_points_text.trim().to_string());
+        }
+        SimulationAnalysisChoice::Pxf => {
+            argv.push("pxf".to_string());
+            argv.push("--period".to_string());
+            argv.push(pss_period_text.trim().to_string());
+            argv.push("--harmonics".to_string());
+            argv.push(hb_harmonics_text.trim().to_string());
+            // One `--input-source` token per parsed entry (the
+            // trimmed typed texts, via the chip's own list parser;
+            // a blank/unparseable text -- reachable only from the
+            // test-only wrappers that pass blanks -- contributes
+            // none, exactly like the PAC blank-input omission).
+            if let Ok(input_sources) = parse_simulate_pxf_input_sources(pxf_inputs_text) {
+                for input_source in input_sources {
+                    argv.push("--input-source".to_string());
+                    argv.push(input_source);
+                }
             }
             argv.push("--start-frequency".to_string());
             argv.push(ac_start_text.trim().to_string());
@@ -12692,6 +12884,17 @@ struct SchematicForm {
     /// filled in by the core `resolve` step (see
     /// [`parse_simulate_pac_input_source`]).
     simulate_pac_input_source: Entity<InputState>,
+    /// Run-only PXF input sources
+    /// (`inspector-simulate-pxf-input-sources-input`): rendered
+    /// only under the Simulate `Pxf` chip (beside the shared period
+    /// / harmonics / AC sweep fields), parsed by the Simulate
+    /// button only then, never applied to the schematic and never
+    /// read by any experiment arm (experiments gain NO PXF toggle
+    /// in this slice). Prefilled blank: a blank field is the named
+    /// blank-field error on Simulate under the chip, never a silent
+    /// default -- PXF has no default probe (see
+    /// [`parse_simulate_pxf_input_sources`]).
+    simulate_pxf_input_sources: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -22183,6 +22386,7 @@ impl Workbench {
             structural_registry_text,
             structural_pack_text,
             pac_input_text,
+            pxf_inputs_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -22300,6 +22504,11 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_pac_input_source.read(cx).value().to_string())
                 .unwrap_or_default();
+            let pxf_inputs_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_pxf_input_sources.read(cx).value().to_string())
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -22327,6 +22536,7 @@ impl Workbench {
                 structural_registry_text,
                 structural_pack_text,
                 pac_input_text,
+                pxf_inputs_text,
             ))
         })
         else {
@@ -22399,6 +22609,21 @@ impl Workbench {
             console_param_pairs.push(("pacStart", &ac_start_text));
             console_param_pairs.push(("pacStop", &ac_stop_text));
             console_param_pairs.push(("pacPoints", &ac_points_text));
+        }
+        if controls.analysis.is_pxf() {
+            // The PXF entry's keys (mirroring the PAC site above):
+            // `pxfPeriod` is the shared period field's text,
+            // `pxfHarmonics` the shared harmonics field's,
+            // `pxfInputSources` the PXF chip's own comma-separated
+            // inputs field's verbatim text, and
+            // `pxfStart`/`pxfStop`/`pxfPoints` the shared AC sweep
+            // fields' texts.
+            console_param_pairs.push(("pxfPeriod", &pss_period_text));
+            console_param_pairs.push(("pxfHarmonics", &hb_harmonics_text));
+            console_param_pairs.push(("pxfInputSources", &pxf_inputs_text));
+            console_param_pairs.push(("pxfStart", &ac_start_text));
+            console_param_pairs.push(("pxfStop", &ac_stop_text));
+            console_param_pairs.push(("pxfPoints", &ac_points_text));
         }
         let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
@@ -22541,6 +22766,53 @@ impl Workbench {
         } else {
             None
         };
+        // PXF period/harmonics/sweep/sources parse after the PAC
+        // fields (the handler's parse order: params -> temperature
+        // -> period -> harmonics -> sweep -> sources) and only
+        // under the PXF chip, period first through the shared PSS
+        // period parser, then the harmonics count, then the shared
+        // AC sweep fields and the PXF input sources through
+        // `parse_simulate_pxf_sweep` (a blank field or an empty
+        // list entry names itself -- PXF has no default probe):
+        // a blank/invalid field names itself in the same error
+        // slot and nothing is simulated, still before argv
+        // construction below, so its console entry records the
+        // plain params like every other parse failure. Under every
+        // other chip the PXF fields are not parsed at all.
+        let mut pxf_fields = if controls.analysis.is_pxf() {
+            let period = match parse_simulate_pss_period(&pss_period_text) {
+                Ok(period) => period,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let harmonics = match parse_simulate_hb_harmonics(&hb_harmonics_text) {
+                Ok(harmonics) => harmonics,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let (start, stop, points, input_sources) = match parse_simulate_pxf_sweep(
+                &ac_start_text,
+                &ac_stop_text,
+                &ac_points_text,
+                &pxf_inputs_text,
+            ) {
+                Ok(sweep) => sweep,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            Some((period, harmonics, start, stop, points, input_sources))
+        } else {
+            None
+        };
         // DC sweep fields parse after the PAC fields (the handler's
         // parse order) and only under the DC chip, through
         // `parse_simulate_dc_sweep` (the shared DC fields, source
@@ -22661,7 +22933,8 @@ impl Workbench {
                 return;
             }
         };
-        // DC source / noise input-source / PAC input-source resolution after the
+        // DC source / noise input-source / PAC input-source / PXF
+        // input-sources resolution after the
         // structural selection (its validation package threads into
         // the loads) and before argv construction: the typed instance
         // names resolve session-first against the session-flattened
@@ -22680,7 +22953,8 @@ impl Workbench {
         // replay).
         let needs_source_resolution = dc_sweep.is_some()
             || matches!(&noise_sweep, Some((_, _, _, _, Some(_))))
-            || matches!(&pac_fields, Some((_, _, _, _, _, source)) if !source.is_empty());
+            || matches!(&pac_fields, Some((_, _, _, _, _, source)) if !source.is_empty())
+            || pxf_fields.is_some();
         // Set when the session bound name is the resolved one and
         // differs from the stored circuit's (or the stored circuit
         // cannot be loaded): the plain no-override branch below
@@ -22699,6 +22973,14 @@ impl Workbench {
                 .as_ref()
                 .map(|fields| fields.5.clone())
                 .filter(|source| !source.is_empty());
+            // Every typed PXF probe resolves individually, in list
+            // order, exactly like the single PAC input above: the
+            // parser already guaranteed at least one name and no
+            // empty entry.
+            let pxf_typed_inputs: Vec<String> = pxf_fields
+                .as_ref()
+                .map(|fields| fields.5.clone())
+                .unwrap_or_default();
             let dc_session_bound = match dc_typed_source.as_deref().map(|typed| {
                 resolve_simulate_independent_source_against_session(
                     &root,
@@ -22747,6 +23029,25 @@ impl Workbench {
                 }
                 None => None,
             };
+            // Each typed PXF probe resolves session-first in list
+            // order (an ambiguous session match on any probe names
+            // itself in the same slot, before anything is simulated).
+            let mut pxf_session_bound: Vec<Option<String>> = Vec::new();
+            for typed in &pxf_typed_inputs {
+                match resolve_simulate_independent_source_against_session(
+                    &root,
+                    &session_schematic,
+                    &structural_devices,
+                    typed,
+                ) {
+                    Ok(bound) => pxf_session_bound.push(bound),
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                }
+            }
             // The stored circuit serves the fallback resolution and
             // the routing comparison. Its load failure is named
             // exactly as before when a session miss needs it; a
@@ -22763,6 +23064,8 @@ impl Workbench {
                     if (dc_typed_source.is_some() && dc_session_bound.is_none())
                         || (noise_typed_input.is_some() && noise_session_bound.is_none())
                         || (pac_typed_input.is_some() && pac_session_bound.is_none())
+                        || (!pxf_typed_inputs.is_empty()
+                            && pxf_session_bound.iter().any(Option::is_none))
                     {
                         let error = error.message().to_string();
                         self.last_error = Some(error.clone());
@@ -22882,6 +23185,51 @@ impl Workbench {
                     }
                 }
             }
+            if !pxf_typed_inputs.is_empty() {
+                // Each typed probe in turn: session bound when the
+                // session lookup found it (the session routing flag
+                // set when the stored circuit binds the same typed
+                // name differently or not at all), else the stored
+                // circuit's verbatim CLI resolution -- an unknown
+                // probe on both sides names itself (with the
+                // available sources) in the same slot, readout kept.
+                let mut bound_sources: Vec<String> = Vec::new();
+                for (typed_input, session_bound) in
+                    pxf_typed_inputs.iter().zip(pxf_session_bound.iter())
+                {
+                    match session_bound {
+                        Some(bound_input) => {
+                            let stored_bound = stored_circuit.as_ref().and_then(|circuit| {
+                                resolve_simulate_independent_source(circuit, typed_input).ok()
+                            });
+                            if stored_bound.as_deref() != Some(bound_input.as_str()) {
+                                run_session_for_resolved_source = true;
+                            }
+                            bound_sources.push(bound_input.clone());
+                        }
+                        None => {
+                            if let Some(circuit) = stored_circuit.as_ref() {
+                                match resolve_simulate_independent_source(circuit, typed_input) {
+                                    Ok(bound_input) => bound_sources.push(bound_input),
+                                    Err(error) => {
+                                        self.last_error = Some(error.clone());
+                                        self.record_console_action(
+                                            "simulate",
+                                            &console_params,
+                                            "error",
+                                            &error,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(fields) = pxf_fields.as_mut() {
+                    fields.5 = bound_sources;
+                }
+            }
         }
         // Console phase 2: from here on every input is parsed, so
         // the CLI argv is honestly constructible from values this
@@ -22921,6 +23269,7 @@ impl Workbench {
                 &tran_stop_text,
                 &tran_step_text,
                 &pac_input_text,
+                &pxf_inputs_text,
             ),
         );
         let request = if let Some((stop, step)) = tran_stop_step {
@@ -22940,6 +23289,8 @@ impl Workbench {
             )
         } else if let Some((period, harmonics, start, stop, points, input_source)) = pac_fields {
             controls.pac_request(&name, period, harmonics, &input_source, start, stop, points)
+        } else if let Some((period, harmonics, start, stop, points, input_sources)) = pxf_fields {
+            controls.pxf_request(&name, period, harmonics, input_sources, start, stop, points)
         } else if let Some((period, harmonics)) = hb_period_harmonics {
             controls.hb_request(&name, period, harmonics)
         } else {
@@ -26657,6 +27008,14 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The PXF input-sources field likewise starts blank:
+            // PXF has no default probe, so a blank field is the
+            // named blank-field error on Simulate under the PXF
+            // chip, never a silent default (see the form-field
+            // docs). No saved-experiment load seeds it, because no
+            // experiment spec carries it -- it is a Simulate-chip-only
+            // field.
+            simulate_pxf_input_sources: cx.new(|cx| InputState::new(window, cx)),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -52760,6 +53119,52 @@ fn pac_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
         )]))
 }
 
+/// The PXF fields, shown only under the PXF chip: the shared period
+/// field (id `inspector-simulate-pss-period-input`, label
+/// [`SimulationAnalysisChoice::pss_period_label`] reads `pxf period
+/// (s)` there) beside the shared HB harmonics field
+/// (`inspector-simulate-hb-harmonics-input`, label `pxf harmonics`
+/// here), then the PXF input-sources field
+/// (`inspector-simulate-pxf-input-sources-input`, label `pxf
+/// inputs`) on its own micro-row (the PAC input-source placement
+/// precedent -- the measured-in-view shape at the 288 px inspector).
+/// The input sweep is the shared AC sweep fields row (rendered by
+/// the caller under `Ac`, `Pac`, or `Pxf`); there is deliberately
+/// no time-step field under PXF (harmonic balance has no
+/// integration step). Blank period / harmonics / input sources stay
+/// named errors on Simulate (see [`parse_simulate_pss_period`] /
+/// [`parse_simulate_hb_harmonics`] /
+/// [`parse_simulate_pxf_input_sources`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn pxf_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-pss-period-input",
+                analysis.pss_period_label(),
+                &form.simulate_pss_period,
+            ),
+            text_field(
+                "inspector-simulate-hb-harmonics-input",
+                "pxf harmonics",
+                &form.simulate_hb_harmonics,
+            ),
+        ]))
+        .child(field_row([text_field(
+            "inspector-simulate-pxf-input-sources-input",
+            "pxf inputs",
+            &form.simulate_pxf_input_sources,
+        )]))
+}
+
 /// The corners Persist chip and the shared experiment "PSS measure"
 /// chips (`inspector-experiment-pss-toggle`, driven, and
 /// `inspector-experiment-pss-auto-toggle`, autonomous) on the one
@@ -53183,11 +53588,12 @@ fn experiment_ac_measure_row(
 }
 
 /// The analysis chips on their two micro-rows (the five legacy
-/// chips Op/Tran/Pss/PssAuto/Hb on the first, the Dc/Ac/Noise/Pac
-/// chips on the second -- the short PAC label joins the second row;
-/// its clickability at the 288 px inspector is measured by the
-/// `simulate_pac_*` GUI tests against this row, and only a miss
-/// there would earn it a dedicated row below): nine chips on one row was measured first at
+/// chips Op/Tran/Pss/PssAuto/Hb on the first, the Dc/Ac/Noise/Pac/Pxf
+/// chips on the second -- the short PAC and PXF labels join the second
+/// row; their clickability at the 288 px inspector (five chips on the
+/// row, PXF fifth) is measured by the `simulate_pac_*` / `simulate_pxf_*`
+/// GUI tests against this row, and only a miss there would earn them a
+/// dedicated row below): nine chips on one row was measured first at
 /// the 288 px inspector and does not fit -- the harness finds the
 /// eighth (Noise) chip and reads it visible, but a click at its
 /// centre misses it entirely (the DC chip sixth and the AC chip
@@ -53222,7 +53628,12 @@ fn analysis_chip_rows(
             cx,
             move |workbench| workbench.set_simulation_analysis(choice),
         );
-        if choice.is_dc() || choice.is_ac() || choice.is_noise() || choice.is_pac() {
+        if choice.is_dc()
+            || choice.is_ac()
+            || choice.is_noise()
+            || choice.is_pac()
+            || choice.is_pxf()
+        {
             second_row = second_row.child(chip);
         } else {
             first_row = first_row.child(chip);
@@ -53234,6 +53645,41 @@ fn analysis_chip_rows(
         .gap(gpui_kit::px(space.hairline))
         .child(first_row)
         .child(second_row)
+}
+
+/// The PXF readout row: the `PxfSummary` counters verbatim (probe
+/// count, period, harmonics, samples, input points, resolved input
+/// sources joined in transfer-column order, the PXF block
+/// residual/tail, and the underlying HB trajectory counters).
+/// Absent on every non-PXF summary (the caller gates on
+/// `summary.pxf()`), so those readouts stay byte-identical; the
+/// first probe's `k = 0` magnitudes ride the sweep summary
+/// (`<node>|mag|` signals).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline:
+/// this row's construction must not grow either caller's stack
+/// frame (the chop test at the default stack is the regressor
+/// that pins it).
+#[inline(never)]
+fn pxf_summary_row(pxf: &icstudio_spice::PxfSummary) -> impl IntoElement {
+    info_row(
+        "inspector-simulate-pxf",
+        format!(
+            "pxf: probes {}, period {:e} s, harmonics {}, samples {}, points {}, inputs {}, residual {:e}, tail {:e}, hb newton {}, hb residual {:e}, hb tail {:e}",
+            pxf.input_sources.len(),
+            pxf.period,
+            pxf.harmonics,
+            pxf.samples_per_period,
+            pxf.points,
+            pxf.input_sources.join(", "),
+            pxf.residual_ratio,
+            pxf.tail_ratio,
+            pxf.hb_newton_iterations,
+            pxf.hb_residual_ratio,
+            pxf.hb_tail_ratio
+        ),
+    )
 }
 
 /// Simulation section: the analysis/solver/adaptive controls and
@@ -53608,6 +54054,21 @@ fn simulation_section(
             if controls.analysis.is_pac() || form.experiment_pac_measure {
                 simulation = simulation.child(pac_fields_row(form, SimulationAnalysisChoice::Pac));
             }
+            // PXF period/harmonics/inputs fields (only under the PXF
+            // chip -- the shared period and harmonics fields beside
+            // the PXF input-sources field, no time-step field; see
+            // `pxf_fields_row`): the same micro-row position the
+            // PSS/HB/PAC fields occupy, so the Op/Tran panel height
+            // is byte-identical and the PXF tests use the taller
+            // window helper like the PSS/HB/PAC tests. Construction
+            // lives in `pxf_fields_row` (`#[inline(never)]`, outside
+            // `inspector`). While the experiment PAC toggle is on
+            // its PAC fields row (above) owns the shared period
+            // field, so the PXF row is suppressed then to keep one
+            // period field in the tree (the HB row's precedent).
+            if controls.analysis.is_pxf() && !form.experiment_pac_measure {
+                simulation = simulation.child(pxf_fields_row(form, controls.analysis));
+            }
             // AC sweep fields (under the AC chip -- the chip's own
             // start/stop/points fields, distinct from the experiment
             // AC freq field below -- and under the PAC chip, which
@@ -53620,6 +54081,7 @@ fn simulation_section(
             // outside `inspector`).
             if controls.analysis.is_ac()
                 || controls.analysis.is_pac()
+                || controls.analysis.is_pxf()
                 || form.experiment_pac_measure
             {
                 simulation = simulation.child(ac_sweep_fields_row(form));
@@ -54586,6 +55048,11 @@ fn simulation_section(
                     pac.hb_tail_ratio
                 ),
             ));
+        }
+        // The PXF row prints the PxfSummary counters (see
+        // `pxf_summary_row`).
+        if let Some(pxf) = summary.pxf() {
+            simulation = simulation.child(pxf_summary_row(pxf));
         }
         // The DC row prints the DcSummary's bound source, swept node,
         // point count and final (last-point) swept-node value verbatim
@@ -62434,6 +62901,7 @@ mod tests {
             " 2e-9 ",
             "2e-11",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -62489,6 +62957,7 @@ mod tests {
                 "",
                 &stop_text,
                 &step_text,
+                "",
                 "",
             );
             assert_eq!(
@@ -63142,6 +63611,89 @@ mod tests {
         .expect("create project");
         SchematicStore::save(root.path(), 0, &pac_rc_fixture()).expect("save rcpac");
         let workbench = Workbench::open_schematic(root.path(), "rcpac").expect("open rcpac");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    /// Two-probe sine-LO RC fixture (the PXF analytic fixture): the
+    /// PAC fixture's circuit plus a distinct zero-value current
+    /// probe `IPROBE` from ground into `out`. PXF drives each probe
+    /// in turn with a unit phasor, so the `k = 0` response at
+    /// `out` is, per probe, an AC closed form at tau = 1 ms: for
+    /// the voltage probe `VPROBE` (series between `lo` and `in`)
+    /// the RC lowpass `1/sqrt(1+(2*pi*f*tau)^2)` (V/V), and for
+    /// the current probe `IPROBE` (into `out`) the parallel
+    /// impedance `1000/sqrt(1+(2*pi*f*tau)^2)` (V/A). The summary
+    /// sweep previews the FIRST probe's column only (the landed
+    /// PXF preview contract), so the GUI analytic test reverses
+    /// the typed list for the second probe's column.
+    fn pxf_rc_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("rcpxf")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("VLO", DeviceKind::VoltageSource, nets(&["lo", "0"]), "0")
+                    .expect("VLO")
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .expect("VLO waveform"),
+            )
+            .expect("add VLO")
+            .with_instance(
+                Instance::primitive(
+                    "VPROBE",
+                    DeviceKind::VoltageSource,
+                    nets(&["lo", "in"]),
+                    "0",
+                )
+                .expect("VPROBE"),
+            )
+            .expect("add VPROBE")
+            .with_instance(
+                Instance::primitive(
+                    "IPROBE",
+                    DeviceKind::CurrentSource,
+                    nets(&["0", "out"]),
+                    "0",
+                )
+                .expect("IPROBE"),
+            )
+            .expect("add IPROBE")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .expect("C1"),
+            )
+            .expect("add C1")
+    }
+
+    /// Temp project holding the stored PXF RC schematic, opened in
+    /// a tall workbench (the PAC rationale: the PXF field rows
+    /// render only under the PXF chip and push the Simulate button
+    /// below the default window's fold).
+    fn pxf_rc_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &pxf_rc_fixture()).expect("save rcpxf");
+        let workbench = Workbench::open_schematic(root.path(), "rcpxf").expect("open rcpxf");
         let (window, content) = open_tall_workbench(cx, workbench);
         (root, window, content)
     }
@@ -64883,6 +65435,7 @@ mod tests {
             "",
             "",
             " VPROBE ",
+            "",
         );
         assert_eq!(
             argv,
@@ -64948,6 +65501,7 @@ mod tests {
             "",
             "",
             "  ",
+            "",
         );
         assert_eq!(
             argv,
@@ -65010,6 +65564,7 @@ mod tests {
             "",
             "",
             "VPROBE",
+            "",
         );
         assert_eq!(
             argv,
@@ -65096,6 +65651,458 @@ mod tests {
             let omega_tau = 2.0 * std::f64::consts::PI * freq * 2.0e-3;
             let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
             println!("gui pac-override: f={freq:e} |H|={value} vs analytic {expected}");
+            assert!(
+                (value - expected).abs() <= BAND,
+                "f={freq}: {value} vs analytic {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_pxf_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then Pxf selected: cleared (the
+        // generic non-Tran clearing precedent, PXF included),
+        // toggling there is a no-op, and the PXF request carries
+        // the same package/solver setters as Op/Tran/PSS/HB/PAC
+        // with adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Pxf);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        // The input sources threaded here are the bound (flattened)
+        // names in list order, exactly as the handler resolves each
+        // typed name before building.
+        let request = controls.pxf_request(
+            "rcpxf",
+            1e-3,
+            5,
+            vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()],
+            200.0,
+            20_000.0,
+            3,
+        );
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Pxf {
+                period: 1e-3,
+                harmonics: 5,
+                input_sources: vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()],
+                start_frequency: 200.0,
+                stop_frequency: 20_000.0,
+                points: 3,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        // Solver/package choices thread identically on the PXF arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.pxf_request(
+            "rcpxf",
+            1e-3,
+            5,
+            vec!["V_VPROBE".to_string()],
+            200.0,
+            20_000.0,
+            3,
+        );
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        // The analysis-independent builder stays total under Pxf
+        // with the rejected-by-validator placeholder (non-finite
+        // period/bounds, zero harmonics/points, empty source list),
+        // exactly like the PSS/HB/DC/AC/Noise/Pac arms: the handler
+        // never runs a request built this way.
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Pxf);
+        let placeholder = placeholder_controls.request("rcpxf");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Pxf {
+                period,
+                harmonics,
+                ref input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+            } if period.is_nan()
+                && harmonics == 0
+                && input_sources.is_empty()
+                && start_frequency.is_nan()
+                && stop_frequency.is_nan()
+                && points == 0
+        ));
+    }
+
+    #[test]
+    fn simulate_pxf_sweep_fields_parse_blank_invalid_and_valid() {
+        // Valid: finite positive bounds, positive integer points,
+        // comma-separated sources trimmed per entry.
+        assert_eq!(
+            parse_simulate_pxf_sweep(" 200 ", "20000", "3", " VPROBE , IPROBE ")
+                .expect("pxf sweep"),
+            (
+                200.0,
+                20_000.0,
+                3,
+                vec!["VPROBE".to_string(), "IPROBE".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_simulate_pxf_input_sources("V1").expect("one source"),
+            vec!["V1".to_string()]
+        );
+        // Equal start/stop is the core's valid repeated frequency.
+        assert_eq!(
+            parse_simulate_pxf_sweep("2000", "2000", "1", "VPROBE").expect("equal bounds"),
+            (2_000.0, 2_000.0, 1, vec!["VPROBE".to_string()])
+        );
+        // Blank field: PXF has no default probe, so (unlike PAC's
+        // blank input source) blank is the named required error.
+        for text in ["", "   "] {
+            let error = parse_simulate_pxf_input_sources(text).expect_err("blank sources");
+            assert!(
+                error.contains("simulate PXF input sources is required") && error.contains("blank"),
+                "{error}"
+            );
+        }
+        // Empty entries -- a trailing comma, a doubled comma, a
+        // whitespace-only entry -- are named errors echoing the
+        // field text (the sensitivity-params list precedent),
+        // never silently dropped.
+        for text in ["VPROBE,", "VPROBE,,IPROBE", "VPROBE, ,IPROBE", ",VPROBE"] {
+            let error = parse_simulate_pxf_input_sources(text).expect_err("empty entry");
+            assert!(
+                error.contains("simulate PXF input sources requires a non-empty source name")
+                    && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // Duplicates pass the GUI list-shape parse (the core owns
+        // the duplicate refusal at run time -- see the GUI invalid
+        // test's duplicate case).
+        assert_eq!(
+            parse_simulate_pxf_input_sources("VPROBE,VPROBE").expect("duplicates pass shape"),
+            vec!["VPROBE".to_string(), "VPROBE".to_string()]
+        );
+        // Blank start (no silent default), bad stop text.
+        let error = parse_simulate_pxf_sweep("", "20000", "3", "VPROBE").expect_err("blank start");
+        assert!(
+            error.contains("simulate PXF start is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_simulate_pxf_sweep("200", "abc", "3", "VPROBE").expect_err("bad stop");
+        assert!(
+            error.contains("simulate PXF stop") && error.contains("'abc'"),
+            "{error}"
+        );
+        // Points: blank, zero, non-integer all named.
+        let error =
+            parse_simulate_pxf_sweep("200", "20000", "", "VPROBE").expect_err("blank points");
+        assert!(
+            error.contains("simulate PXF points is required") && error.contains("blank"),
+            "{error}"
+        );
+        for text in ["0", "abc"] {
+            let error =
+                parse_simulate_pxf_sweep("200", "20000", text, "VPROBE").expect_err("bad points");
+            assert!(
+                error.contains("simulate PXF points") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // stop < start: the core `ac_frequencies` bound.
+        let error =
+            parse_simulate_pxf_sweep("20000", "200", "3", "VPROBE").expect_err("stop < start");
+        assert!(
+            error.contains("simulate PXF stop must be greater than or equal to start"),
+            "{error}"
+        );
+        // Non-positive / non-finite bounds name the field.
+        for text in ["0", "-200", "inf", "NaN"] {
+            let error = parse_simulate_sweep_hz("PXF", "start", text).expect_err("invalid start");
+            assert!(
+                error.contains("simulate PXF start") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // Sweep parses before sources (the handler order): bad
+        // points with blank sources names the points error.
+        let error = parse_simulate_pxf_sweep("200", "20000", "abc", "").expect_err("order");
+        assert!(error.contains("simulate PXF points"), "{error}");
+    }
+
+    #[test]
+    fn simulate_pxf_replay_argv_carries_exact_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pxf);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the temperature
+        // element), period/harmonics immediately after
+        // `--analysis pxf`, one `--input-source` per parsed
+        // (trimmed) entry of the PXF inputs field, then the shared
+        // AC sweep tokens; the period text is the shared PSS
+        // period field's, the harmonics text the shared HB field's,
+        // and the sweep texts the AC chip fields'. The inputs text
+        // is appended at the END of the builder's parameter list,
+        // like the PAC slice.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpxf",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            " 1e-3 ",
+            "",
+            " 5 ",
+            "",
+            "",
+            "",
+            "",
+            " 200 ",
+            "20000",
+            " 3 ",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            " VPROBE , IPROBE ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpxf",
+                "--analysis",
+                "pxf",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--input-source",
+                "VPROBE",
+                "--input-source",
+                "IPROBE",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // A blank inputs text (reachable only from the test-only
+        // wrappers that pass blanks) contributes no `--input-source`
+        // token, exactly like the PAC blank-input omission; the
+        // legacy arms are byte-identical (the Op argv below is the
+        // pre-PXF spelling).
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpxf",
+            &controls,
+            &BTreeMap::new(),
+            None,
+            "",
+            "1e-3",
+            "",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "  ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpxf",
+                "--analysis",
+                "pxf",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+        let op_controls = SimulationControls::default();
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpxf",
+            &op_controls,
+            &BTreeMap::new(),
+            None,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpxf",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ],
+            "legacy Op argv is byte-identical after the PXF slice"
+        );
+    }
+
+    /// PXF through the `--param` override runner (the PAC override
+    /// test's harness): at `rval=2k` the RC tau doubles to 2 ms, so
+    /// the overridden PXF run's first-probe `k = 0` `out|mag|`
+    /// follows the 2 ms analytic lowpass and its counters name both
+    /// probes in list order -- proving the runner re-runs the
+    /// overridden netlist with the request's PXF analysis.
+    #[test]
+    fn simulate_pxf_with_parameter_overrides_runs_pxf_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-pxf-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pxf_rc_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save rcpxf");
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pxf);
+        // The bound probe names, exactly as the handler resolves
+        // the typed names before building.
+        let request = controls.pxf_request(
+            "rcpxf",
+            1e-3,
+            1,
+            vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()],
+            200.0,
+            20_000.0,
+            3,
+        );
+        let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
+            .into_iter()
+            .collect();
+        let summary = run_simulation_with_parameter_overrides(
+            root.path(),
+            "rcpxf",
+            &fixture,
+            &overrides,
+            &request,
+            &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                .expect("default structural package"),
+        )
+        .expect("pxf override run");
+        assert_eq!(summary.analysis(), "pxf");
+        let counters = summary.pxf().expect("pxf counters");
+        assert_eq!(counters.harmonics, 1);
+        assert_eq!(counters.samples_per_period, 9);
+        assert_eq!(counters.points, 3);
+        assert_eq!(
+            counters.input_sources,
+            vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()]
+        );
+        assert!(counters.residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+
+        // Analytic first-probe k = 0 magnitudes at tau = 2 ms (the
+        // PAC override test's band, 1e-3).
+        const BAND: f64 = 1.0e-3;
+        let out = summary
+            .sweep()
+            .expect("pxf sweep")
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out|mag|")
+            .expect("out magnitude signal");
+        assert_eq!(out.preview.len(), 3, "all three points previewed");
+        for (freq, value) in &out.preview {
+            let omega_tau = 2.0 * std::f64::consts::PI * freq * 2.0e-3;
+            let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+            println!("gui pxf-override: f={freq:e} |H|={value} vs analytic {expected}");
             assert!(
                 (value - expected).abs() <= BAND,
                 "f={freq}: {value} vs analytic {expected}"
@@ -65496,6 +66503,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -65564,6 +66572,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -65612,6 +66621,7 @@ mod tests {
             "100",
             "10000",
             "3",
+            "",
             "",
             "",
             "",
@@ -65684,6 +66694,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -65734,6 +66745,7 @@ mod tests {
             "3",
             "out",
             " V1 ",
+            "",
             "",
             "",
             "",
@@ -66885,6 +67897,593 @@ mod tests {
             assert!(
                 !counters.input_source.is_empty(),
                 "blank input resolves to a named source: {counters:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pxf_on_two_probe_rc_matches_ac_closed_forms_k0(cx: &mut TestAppContext) {
+        let (_root, window, content) = pxf_rc_workbench(cx, "simulate-pxf-rc-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No PXF (or PSS/HB/PAC) fields under the default Op
+            // selection; the PXF chip renders inside the 288 px
+            // inspector (visible at its centre -- the harness
+            // click probe; the click below is the clickability
+            // measurement for the fifth chip on the second row).
+            for field in [
+                "inspector-simulate-pxf-input-sources-input",
+                "inspector-simulate-pac-input-source-input",
+                "inspector-simulate-hb-harmonics-input",
+                "inspector-simulate-pss-period-input",
+                "inspector-simulate-ac-start-input",
+            ] {
+                assert!(window.try_find(field).is_none(), "{field}");
+            }
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pxf").selected(),
+                Some(false)
+            );
+            assert!(window.find("inspector-simulate-analysis-pxf").visible());
+
+            // The shared AC sweep fields render under Ac and Pac
+            // (without any PXF field), and will render once under
+            // Pxf below (the shared-row condition).
+            window.click("inspector-simulate-analysis-ac", cx);
+            assert!(window.find("inspector-simulate-ac-start-input").visible());
+            assert!(
+                window
+                    .try_find("inspector-simulate-pxf-input-sources-input")
+                    .is_none(),
+                "no pxf inputs under AC"
+            );
+            window.click("inspector-simulate-analysis-pac", cx);
+            assert!(window.find("inspector-simulate-ac-start-input").visible());
+            assert!(
+                window
+                    .try_find("inspector-simulate-pxf-input-sources-input")
+                    .is_none(),
+                "no pxf inputs under PAC"
+            );
+
+            // Baseline Tran run (adaptive on), for the run-id comparison.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: rcpxf-tran-"), "{tran_run}");
+
+            // Selecting Pxf clears adaptive (non-Tran precedent),
+            // shows the pxf period/harmonics row, the PXF inputs
+            // field, and the shared AC sweep fields exactly once;
+            // hides the time-step field, the PAC input field, and
+            // the Tran defaults row.
+            window.click("inspector-simulate-analysis-pxf", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pxf").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none(),
+                "no time-step field under PXF"
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pac-input-source-input")
+                    .is_none(),
+                "no pac input field under PXF"
+            );
+            assert!(window.find("inspector-simulate-pss-period-input").visible());
+            assert!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input")
+                    .visible()
+            );
+            assert!(
+                window
+                    .find("inspector-simulate-pxf-input-sources-input")
+                    .visible()
+            );
+            for field in [
+                "inspector-simulate-ac-start-input",
+                "inspector-simulate-ac-stop-input",
+                "inspector-simulate-ac-points-input",
+            ] {
+                assert!(window.find(field).visible(), "{field}");
+            }
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pss-period-input-label")
+                    .value(),
+                Some("pxf period (s)")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input-label")
+                    .value(),
+                Some("pxf harmonics")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pxf-input-sources-input-label")
+                    .value(),
+                Some("pxf inputs")
+            );
+
+            // 1 ms LO period (1 kHz), H = 1, probes VPROBE then
+            // IPROBE, sweep 200 Hz .. 20 kHz at 3 log points (all
+            // clear of the k = -1 DC crossing at the 1 kHz LO
+            // frequency the core PXF validation refuses).
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pxf-input-sources-input",
+                "VPROBE,IPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pxf run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpxf-pxf-"), "{run}");
+            assert_ne!(run, tran_run, "pxf identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: pxf")
+            );
+            let pxf_row = window
+                .find("inspector-simulate-pxf")
+                .value()
+                .expect("pxf readout row")
+                .to_string();
+            assert!(
+                pxf_row.starts_with(
+                    "pxf: probes 2, period 1e-3 s, harmonics 1, samples 9, points 3, \
+                     inputs V_VPROBE, I_IPROBE, residual "
+                ),
+                "{pxf_row}"
+            );
+            assert!(pxf_row.contains(", tail "), "{pxf_row}");
+            assert!(pxf_row.contains(", hb newton "), "{pxf_row}");
+            assert!(pxf_row.contains(", hb residual "), "{pxf_row}");
+            assert!(pxf_row.contains(", hb tail "), "{pxf_row}");
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+            assert!(window.try_find("inspector-simulate-hb").is_none());
+            assert!(window.try_find("inspector-simulate-pss").is_none());
+            assert!(window.try_find("inspector-simulate-pac").is_none());
+
+            // Analytic k = 0 magnitudes, derived in-test: the
+            // circuit is LTI, so PXF sidebands vanish and each
+            // probe's k = 0 block is that probe's AC response at
+            // each input frequency (the core PXF/PAC gate) -- the
+            // RC lowpass with tau = 1k * 1u = 1 ms. The summary
+            // sweep previews the FIRST probe's column only (the
+            // landed preview contract): here VPROBE's
+            // `1/sqrt(1+(2*pi*f*tau)^2)` (V/V). Band derivation is
+            // the PAC GUI test's (LTI trajectory at machine
+            // precision; asserted at 1e-3 absolute, far tighter
+            // than any operating-point confusion).
+            const BAND: f64 = 1.0e-3;
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pxf summary");
+            assert_eq!(summary.analysis(), "pxf");
+            let counters = summary.pxf().expect("pxf counters");
+            assert!((counters.period - 1e-3).abs() <= 1e-9, "{counters:?}");
+            assert_eq!(counters.harmonics, 1);
+            assert_eq!(counters.samples_per_period, 9);
+            assert_eq!(counters.points, 3);
+            assert_eq!(
+                counters.input_sources,
+                vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()]
+            );
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.residual_ratio),
+                "{counters:?}"
+            );
+            assert!(
+                counters.tail_ratio.is_finite() && counters.tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            assert!(counters.hb_newton_iterations >= 1, "{counters:?}");
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.hb_residual_ratio),
+                "{counters:?}"
+            );
+            assert!(
+                counters.hb_tail_ratio.is_finite() && counters.hb_tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            let sweep = summary.sweep().expect("pxf sweep");
+            assert_eq!(sweep.points, 3);
+            let out = sweep
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            assert_eq!(out.unit, "V", "first probe (VPROBE) preview unit");
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pxf-rc vprobe: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= BAND,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
+
+            // Second probe's column: reverse the typed list so
+            // IPROBE is the previewed first probe. Its k = 0
+            // closed form is the out node's parallel impedance
+            // under the unit current phasor, `|Z| = 1000 *
+            // 1/sqrt(1+(2*pi*f*tau)^2)` (V/A -- R = 1k in parallel
+            // with the 1uF, tau = 1 ms), asserted at 1e-3 relative
+            // (the same derivation band, scaled). The run identity
+            // folds list order, so the run id changes.
+            let pxf_inputs_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pxf_input_sources.clone())
+                .expect("pxf inputs field");
+            set_input_value(window, cx, &pxf_inputs_state, "IPROBE,VPROBE");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let reversed_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("reversed pxf run label")
+                .to_string();
+            assert_ne!(reversed_run, run, "probe order folds into the run id");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored reversed pxf summary");
+            let counters = summary.pxf().expect("reversed pxf counters");
+            assert_eq!(
+                counters.input_sources,
+                vec!["I_IPROBE".to_string(), "V_VPROBE".to_string()]
+            );
+            let out = summary
+                .sweep()
+                .expect("reversed pxf sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            assert_eq!(out.unit, "V/A", "first probe (IPROBE) preview unit");
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected = 1000.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pxf-rc iprobe: f={freq:e} |Z|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() / expected <= BAND,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pxf_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pxf_rc_workbench(cx, "simulate-pxf-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpxf-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pxf", cx);
+            macro_rules! assert_readout_kept {
+                () => {
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-run")
+                            .value()
+                            .map(|value| value.to_string()),
+                        Some(kept_run.clone()),
+                        "pxf field failure must keep the previous readout"
+                    )
+                };
+            }
+            macro_rules! fill_valid_pxf_fields {
+                () => {
+                    type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+                    type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+                    type_into(
+                        window,
+                        cx,
+                        "inspector-simulate-pxf-input-sources-input",
+                        "VPROBE,IPROBE",
+                    );
+                    type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+                    type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+                    type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+                };
+            }
+
+            // Blank period (everything else valid): the shared PSS
+            // period parser names it first (the handler's parse
+            // order), nothing simulated.
+            fill_valid_pxf_fields!();
+            let period_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pss_period.clone())
+                .expect("pxf period field");
+            set_input_value(window, cx, &period_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Valid period, blank harmonics: the shared HB parser
+            // names it.
+            set_input_value(window, cx, &period_state, "1e-3");
+            let harmonics_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_hb_harmonics.clone())
+                .expect("pxf harmonics field");
+            set_input_value(window, cx, &harmonics_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank harmonics error")
+                .to_string();
+            assert!(
+                error.contains("simulate HB harmonics is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Harmonics 0 and 11: named, echoing the typed text.
+            for text in ["0", "11"] {
+                set_input_value(window, cx, &harmonics_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid harmonics error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate HB harmonics") && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &harmonics_state, "1");
+
+            // Sweep points 0 and abc: named, echoing the text.
+            let points_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_points.clone())
+                .expect("pxf points field (shared AC points)");
+            for text in ["0", "abc"] {
+                set_input_value(window, cx, &points_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid points error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate PXF points") && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &points_state, "3");
+
+            // stop < start: the core-mirrored bound, named.
+            let start_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_start.clone())
+                .expect("pxf start field (shared AC start)");
+            let stop_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_ac_stop.clone())
+                .expect("pxf stop field (shared AC stop)");
+            set_input_value(window, cx, &start_state, "20000");
+            set_input_value(window, cx, &stop_state, "200");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("stop<start error")
+                .to_string();
+            assert!(
+                error.contains("simulate PXF stop must be greater than or equal to start"),
+                "{error}"
+            );
+            assert_readout_kept!();
+            set_input_value(window, cx, &start_state, "200");
+            set_input_value(window, cx, &stop_state, "20000");
+
+            // Input sources: blank (no default probe), a trailing-
+            // comma empty entry, and an unknown name -- each named
+            // (the unknown with the available sources, per-probe
+            // session-first/stored resolution), readout kept,
+            // nothing simulated.
+            let pxf_inputs_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pxf_input_sources.clone())
+                .expect("pxf inputs field");
+            set_input_value(window, cx, &pxf_inputs_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank sources error")
+                .to_string();
+            assert!(
+                error.contains("simulate PXF input sources is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            set_input_value(window, cx, &pxf_inputs_state, "VPROBE,");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("trailing-comma error")
+                .to_string();
+            assert!(
+                error.contains("simulate PXF input sources requires a non-empty source name")
+                    && error.contains("'VPROBE,'"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            set_input_value(window, cx, &pxf_inputs_state, "VPROBE,NOPE");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unknown source error")
+                .to_string();
+            assert!(
+                error.contains("unknown independent source 'NOPE'"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Duplicates pass the GUI list-shape parse and resolve;
+            // the core validator refuses them by name at run time
+            // (the documented core-owns-refusals choice), readout
+            // kept.
+            set_input_value(window, cx, &pxf_inputs_state, "VPROBE,VPROBE");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("duplicate probe error")
+                .to_string();
+            assert!(
+                error.contains("duplicate") && error.contains("V_VPROBE"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Valid again: the run succeeds and its PXF counters
+            // name both resolved probes in list order.
+            set_input_value(window, cx, &pxf_inputs_state, "VPROBE,IPROBE");
+            window.click("simulate-schematic", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "valid pxf fields must run, error: {:?}",
+                window.find("inspector-error").value()
+            );
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pxf run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpxf-pxf-"), "{run}");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pxf summary");
+            let counters = summary.pxf().expect("pxf counters");
+            assert_eq!(
+                counters.input_sources,
+                vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()]
             );
         })
         .unwrap();
