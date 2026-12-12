@@ -14,6 +14,7 @@ use crate::markers::{
     RunProvenance, Severity,
 };
 use gpui_kit::base::{A11yDisabledExt, Disableable};
+use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
@@ -31892,14 +31893,19 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         )
         .child(toolbar_separator());
 
-    // Device palette. No visible "Place" label: the seven compact buttons
+    // Device palette. No visible "Place" label: the seven palette buttons
     // (each with a "Place …" tooltip) already fill the toolbar width
     // available at the editor window size, and a label would push the
-    // zoom controls off the right edge.
+    // zoom controls off the right edge. The buttons are glyph-only, so
+    // they use the Small size (24px min-width/height, vs Medium's 32px):
+    // at Medium the seventh button pushed zoom-fit 36px past the right
+    // content edge at `ds::window::EDITOR.0`, while Small keeps every
+    // control inside the editor width with slack to spare.
     for device in DevicePalette::ALL {
         bar = bar.child(
             Button::new(device.id())
                 .label(device.glyph())
+                .small()
                 .compact()
                 .tooltip(device.label())
                 .disabled(!editable_schematic)
@@ -54677,33 +54683,6 @@ mod tests {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
                         size: size(px(ds::window::EDITOR.0), px(1800.0)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| workbench),
-            )
-            .expect("open test window")
-        })
-    }
-
-    /// Like [`open_workbench`] in a wider window: the toolbar's
-    /// seven compact device-palette buttons fill the editor width,
-    /// pushing the zoom-fit button past the right edge at
-    /// `ds::window::EDITOR.0`, so the zoom tests (which click
-    /// zoom-fit and compare against the initially fitted zoom) open
-    /// here instead; their assertions are relative to the fitted
-    /// zoom captured at runtime and are unchanged.
-    fn open_wide_workbench(
-        cx: &mut TestAppContext,
-        workbench: Workbench,
-    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
-        cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(ds::window::EDITOR.0 + 200.0), px(ds::window::EDITOR.1)),
                     })),
                     ..Default::default()
                 },
@@ -92141,17 +92120,6 @@ END LIBRARY
         (root, window)
     }
 
-    /// Like [`editable_window`] in the wider window (see
-    /// `open_wide_workbench`): for the zoom tests that click the
-    /// toolbar's zoom-fit button at the editor width.
-    fn editable_wide_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
-        cx.update(gpui_kit::init);
-        let root = root_with_fixture();
-        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
-        let (window, _content) = open_wide_workbench(cx, workbench);
-        (root, window)
-    }
-
     /// Like [`editable_tall_window`] in the extra-tall (2400 px)
     /// window, for the three exact-Y drag/move tests only: the
     /// phase-3 console input row in the Session log section (one
@@ -97229,10 +97197,7 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn palette_command_produces_the_same_effect_as_its_button(cx: &mut TestAppContext) {
-        // The wider window: see `open_wide_workbench` (the zoom-fit
-        // button sits past the editor width behind the seventh
-        // palette button; assertions unchanged).
-        let (_root, window) = editable_wide_window(cx);
+        let (_root, window) = editable_window(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -100237,9 +100202,7 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn zoom_buttons_and_arrow_pan_update_the_canvas_state(cx: &mut TestAppContext) {
-        // The wider window: see `open_wide_workbench` (assertions
-        // unchanged).
-        let (_root, window) = editable_wide_window(cx);
+        let (_root, window) = editable_window(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
