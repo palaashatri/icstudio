@@ -21,8 +21,8 @@ use icstudio_results::{
     read_vcd, write_csv, write_fst, write_png, write_vcd,
 };
 use icstudio_schematic::{
-    Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, SymbolStore,
-    generate_symbol, netlist,
+    Instance, Master, ParameterDef, ParameterType, PatchOp, Schematic, SchematicPatch,
+    SchematicStore, SymbolStore, generate_symbol, netlist, validate_instance_parameters,
 };
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
@@ -413,6 +413,28 @@ impl McpServer {
         )
     }
 
+    /// `schematic.patch`: apply semantic operations to a stored
+    /// schematic all-or-nothing, mirroring the CLI `schematic patch`
+    /// semantics, including the `set_parameter_def` /
+    /// `remove_parameter_def` operations (fields `name`, `type`
+    /// — `paramType`/`param_type` accepted as aliases — optional
+    /// `values`, `min`, `max`, `visible`).
+    ///
+    /// Missing or mistyped arguments and operations, unknown fields,
+    /// and a patch that does not apply are invalid parameters
+    /// (`-32602`); a missing active project is `-32003`, store
+    /// failures `-32001`, and a stale commit revision `-32004`.
+    ///
+    /// Parameter-definition enforcement: after the patch applies (on
+    /// both the commit and dry-run paths), the patched schematic's
+    /// subcircuit instances are validated against the stored project
+    /// library's masters (see
+    /// [`validate_patched_instance_parameters`]); a violation is a
+    /// named `-32602` patch error before anything is saved, on the
+    /// dry-run path too. Masters absent from the library are
+    /// skipped — a patch worked without library context for a master
+    /// keeps the historical behaviour (the netlister still reports
+    /// a missing master at flatten/dry-run time).
     pub(crate) fn schematic_patch_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -441,13 +463,19 @@ impl McpServer {
             Ok(patched) => patched,
             Err(error) => return error_response(id, -32602, &error.0),
         };
+        // CDF enforcement, before any save (and before the dry-run
+        // flatten below): the stored project library supplies the
+        // masters, exactly as on the CLI patch path.
+        let library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if let Err(message) = validate_patched_instance_parameters(&patched, &library) {
+            return error_response(id, -32602, &message);
+        }
         // A dry run previews the patch against the current revision. The
         // expected revision is enforced only on commit, by the store.
         if dry_run {
-            let library = match schematic_library(active) {
-                Ok(library) => library,
-                Err(error) => return error_response(id, -32001, &error.0),
-            };
             let flattened = match netlist(&patched, &library) {
                 Ok(flattened) => flattened,
                 Err(error) => return error_response(id, -32001, &error.0),
@@ -4689,6 +4717,12 @@ fn bounded_names(names: &[String]) -> String {
     shown.join(", ")
 }
 
+/// Bounded schematic summary (`schematic.inspect` and
+/// `schematic.create`): `name`, `revision`, `ports`, `instances`,
+/// `parameters`, and the always-present `parameterDefinitions`
+/// array (empty when the schematic declares no definitions; see
+/// [`parameter_definitions_json`]), mirroring the CLI
+/// `schematic show` shape.
 fn schematic_summary(schematic: &Schematic) -> String {
     let instances = schematic
         .instances()
@@ -4697,7 +4731,7 @@ fn schematic_summary(schematic: &Schematic) -> String {
         .map(instance_json)
         .collect::<Vec<_>>();
     format!(
-        "{{\"name\":{},\"revision\":{},\"ports\":{},\"instances\":[{}],\"parameters\":{}}}",
+        "{{\"name\":{},\"revision\":{},\"ports\":{},\"instances\":[{}],\"parameters\":{},\"parameterDefinitions\":{}}}",
         json_string(schematic.name()),
         schematic.revision(),
         json_array(
@@ -4708,8 +4742,78 @@ fn schematic_summary(schematic: &Schematic) -> String {
                 .map(|port| json_string(port))
         ),
         instances.join(","),
-        parameters_json(schematic.parameters())
+        parameters_json(schematic.parameters()),
+        parameter_definitions_json(schematic)
     )
+}
+
+/// Bounded `parameterDefinitions` array: at most [`MAX_ENTRIES`]
+/// definitions in stored order, each `{"name","type","min","max",
+/// "visible","values"}` with `min`/`max` rendered `null` when absent
+/// and `values` bounded the same way (empty for non-enum
+/// definitions, whose stored `values` are always empty). Always
+/// present in the summary, even when empty.
+fn parameter_definitions_json(schematic: &Schematic) -> String {
+    let bound = |value: &Option<String>| -> String {
+        value
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string())
+    };
+    let definitions = schematic
+        .parameter_defs()
+        .iter()
+        .take(MAX_ENTRIES)
+        .map(|def| {
+            let values = def
+                .values
+                .iter()
+                .take(MAX_ENTRIES)
+                .map(|value| json_string(value))
+                .collect::<Vec<_>>();
+            format!(
+                "{{\"name\":{},\"type\":{},\"min\":{},\"max\":{},\"visible\":{},\"values\":[{}]}}",
+                json_string(&def.name),
+                json_string(def.param_type.text()),
+                bound(&def.min),
+                bound(&def.max),
+                def.visible,
+                values.join(",")
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", definitions.join(","))
+}
+
+/// Validates a patched schematic's subcircuit-instance parameters
+/// against the parameter definitions of their masters in `library`
+/// (the stored project schematics, via [`schematic_library`]).
+///
+/// Only instances whose subcircuit master exists in the library are
+/// checked; a master absent from the library is skipped, preserving
+/// the historical behaviour of a patch worked without library
+/// context for that master (documented bound). Parameters with no
+/// definition on the master pass through untouched, exactly as
+/// [`validate_instance_parameters`] specifies, and primitive
+/// instances are never checked (no master definitions context). The
+/// library holds the stored (pre-patch) masters: a patch to this
+/// schematic cannot change another schematic's definitions, and a
+/// patch to a master itself is checked against the stored masters
+/// of *its* instances. Mirrors the CLI `schematic patch` helper.
+fn validate_patched_instance_parameters(
+    patched: &Schematic,
+    library: &BTreeMap<String, Schematic>,
+) -> Result<(), String> {
+    for instance in patched.instances().values() {
+        let Master::Subcircuit(master_name) = instance.master() else {
+            continue;
+        };
+        let Some(master) = library.get(master_name) else {
+            continue;
+        };
+        validate_instance_parameters(instance, master).map_err(|error| error.0)?;
+    }
+    Ok(())
 }
 
 fn instance_json(instance: &Instance) -> String {
@@ -6352,6 +6456,60 @@ fn optional_string_map(object: &JsonValue, key: &str) -> Result<BTreeMap<String,
     Ok(map)
 }
 
+/// Reads the `type` member of a `set_parameter_def` operation,
+/// accepting `paramType`/`param_type` as aliases for the
+/// [`ParameterDef`] field name. Exactly one of the three spellings
+/// must be present. Mirrors the CLI patch parser.
+fn parameter_def_type(json: &JsonValue) -> Result<ParameterType, String> {
+    let present = ["type", "paramType", "param_type"]
+        .into_iter()
+        .filter(|key| json.get(key).is_some())
+        .collect::<Vec<_>>();
+    match present.as_slice() {
+        [key] => {
+            let text = required_string(json, key)?;
+            ParameterType::parse(&text).map_err(|error| error.0)
+        }
+        [] => Err("missing JSON string field 'type'".to_string()),
+        keys => Err(format!(
+            "fields {} are mutually exclusive; provide only 'type'",
+            keys.iter()
+                .map(|key| format!("'{key}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Reads an optional string bound (`min`/`max`): absent or JSON
+/// `null` is no bound, a string is the bound as written.
+fn optional_bound_string(object: &JsonValue, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        Some(JsonValue::Null) | None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|text| Some(text.to_string()))
+            .ok_or_else(|| "JSON value is not a string".to_string()),
+    }
+}
+
+/// Reads the optional `visible` member of a `set_parameter_def`
+/// operation, defaulting to `true` (the `ParameterDef::new` shape).
+fn optional_visible(object: &JsonValue) -> Result<bool, String> {
+    match object.get("visible") {
+        Some(JsonValue::Bool(value)) => Ok(*value),
+        Some(_) => Err("JSON value is not a boolean".to_string()),
+        None => Ok(true),
+    }
+}
+
+fn optional_string_array(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {
+    if object.get(key).is_none() {
+        return Ok(Vec::new());
+    }
+    string_array(object, key)
+}
+
 pub(crate) fn reject_unknown_fields(
     object: &JsonValue,
     allowed: &[&str],
@@ -6431,6 +6589,44 @@ fn operation(json: &JsonValue, index: usize) -> Result<PatchOp, String> {
         "remove_parameter" => {
             reject_unknown_fields(json, &["op", "name"], &context)?;
             PatchOp::remove_parameter(required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "set_parameter_def" => {
+            // Field names mirror the `parameterDefinitions` summary
+            // members (`name`, `type`, `min`, `max`, `visible`,
+            // `values`): `name` and `type` are required (`paramType`
+            // and `param_type` are accepted aliases for `type`), the
+            // rest default to the `ParameterDef::new` shape (no
+            // bounds, no values, visible). Semantic rules (enum
+            // values, bounds per type, declared name) are checked
+            // when the whole patch re-validates at apply time.
+            reject_unknown_fields(
+                json,
+                &[
+                    "op",
+                    "name",
+                    "type",
+                    "paramType",
+                    "param_type",
+                    "values",
+                    "min",
+                    "max",
+                    "visible",
+                ],
+                &context,
+            )?;
+            let def = ParameterDef {
+                name: required_string(json, "name")?,
+                param_type: parameter_def_type(json)?,
+                values: optional_string_array(json, "values")?,
+                min: optional_bound_string(json, "min")?,
+                max: optional_bound_string(json, "max")?,
+                visible: optional_visible(json)?,
+            };
+            PatchOp::set_parameter_def(def).map_err(|error| error.0)
+        }
+        "remove_parameter_def" => {
+            reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_parameter_def(required_string(json, "name")?).map_err(|error| error.0)
         }
         "set_instance_parameter" => {
             reject_unknown_fields(json, &["op", "instance", "name", "value"], &context)?;
@@ -6529,5 +6725,274 @@ mod experiment_yield_tests {
             mirror_empty.confidence_interval_95,
             library_empty.confidence_interval_95
         );
+    }
+}
+
+/// CDF enforcement spot checks for `schematic.patch` /
+/// `schematic.inspect`: the `set_parameter_def` /
+/// `remove_parameter_def` operations, pre-save validation against
+/// the stored library (commit and dry-run), and the always-present
+/// bounded `parameterDefinitions` member. Mirrors the CLI
+/// `schematic patch` tests.
+#[cfg(test)]
+mod parameter_def_patch_tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_platform::json::JsonValue;
+    use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+    use crate::McpServer;
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn unique_temp() -> PathBuf {
+        static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-mcp-paramdefs-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn call(server: &McpServer, id: u64, tool: &str, arguments: &str) -> JsonValue {
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{arguments}}}}}\n"
+        );
+        let mut output = Vec::new();
+        server
+            .serve(&mut Cursor::new(request.into_bytes()), &mut output)
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        icstudio_platform::json::parse(text.trim()).expect("response is JSON")
+    }
+
+    fn structured(response: &JsonValue) -> &JsonValue {
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("successful result: {response:?}"))
+            .get("structuredContent")
+            .expect("structured content")
+    }
+
+    fn error_code(response: &JsonValue) -> i64 {
+        response
+            .get("error")
+            .expect("error response")
+            .get("code")
+            .and_then(JsonValue::as_i64)
+            .expect("integer code")
+    }
+
+    fn error_message(response: &JsonValue) -> &str {
+        response
+            .get("error")
+            .expect("error response")
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("error message")
+    }
+
+    #[test]
+    fn schematic_patch_parameter_defs_and_inspect_member() {
+        let root = unique_temp();
+        icstudio_project::ProjectStore::create(
+            &root,
+            "paramdefs-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .unwrap();
+        let child = Schematic::new("child")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("n", "5")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "n").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &child).unwrap();
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::subcircuit("X1", "child", nets(&["in", "out"]))
+                    .unwrap()
+                    .with_parameter("n", "5")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &top).unwrap();
+        let top_file = root.join(".icstudio/schematics/top.icsch");
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Before any definition exists, inspect reports the
+        // always-present empty `parameterDefinitions` array.
+        let response = call(&server, 1, "schematic.inspect", "{\"name\":\"child\"}");
+        let inspected = structured(&response);
+        assert_eq!(
+            inspected
+                .get("parameterDefinitions")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // `set_parameter_def` commits on the child.
+        let response = call(
+            &server,
+            2,
+            "schematic.patch",
+            "{\"name\":\"child\",\"expectedRevision\":1,\"operations\":[\
+             {\"op\":\"set_parameter_def\",\"name\":\"n\",\"type\":\"integer\",\"min\":\"1\",\"max\":\"10\"}]}",
+        );
+        let patched = structured(&response);
+        assert_eq!(patched.get("dryRun"), Some(&JsonValue::Bool(false)));
+        assert_eq!(
+            patched.get("describe").and_then(|value| value.as_str()),
+            Some("1 operations: set_parameter_def x1")
+        );
+        assert_eq!(
+            patched.get("revision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+
+        // Inspect now reports the definition, bounded, in stored order.
+        let response = call(&server, 3, "schematic.inspect", "{\"name\":\"child\"}");
+        let inspected = structured(&response);
+        let defs = inspected
+            .get("parameterDefinitions")
+            .and_then(|value| value.as_array())
+            .expect("parameterDefinitions member");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(
+            defs[0].get("name").and_then(|value| value.as_str()),
+            Some("n")
+        );
+        assert_eq!(
+            defs[0].get("type").and_then(|value| value.as_str()),
+            Some("integer")
+        );
+        assert_eq!(
+            defs[0].get("min").and_then(|value| value.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            defs[0].get("max").and_then(|value| value.as_str()),
+            Some("10")
+        );
+        assert_eq!(defs[0].get("visible"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            defs[0]
+                .get("values")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // An out-of-range instance value on `top` is rejected
+        // pre-save (commit and dry-run alike): invalid-parameter
+        // patch error naming the parameter, stored file untouched.
+        let before = std::fs::read(&top_file).unwrap();
+        for (id, dry_run) in [(4_u64, ""), (5, ",\"dryRun\":true")] {
+            let arguments = format!(
+                "{{\"name\":\"top\",\"expectedRevision\":1{dry_run},\"operations\":[\
+                 {{\"op\":\"set_instance_parameter\",\"instance\":\"X1\",\"name\":\"n\",\"value\":\"99\"}}]}}"
+            );
+            let response = call(&server, id, "schematic.patch", &arguments);
+            assert_eq!(error_code(&response), -32602, "{response:?}");
+            let message = error_message(&response);
+            assert!(message.contains("parameter 'n'"), "{message}");
+            assert!(message.contains("'99'"), "{message}");
+            assert_eq!(std::fs::read(&top_file).unwrap(), before);
+        }
+        assert_eq!(SchematicStore::open(&root, "top").unwrap().revision(), 1);
+
+        // An in-range value commits.
+        let response = call(
+            &server,
+            6,
+            "schematic.patch",
+            "{\"name\":\"top\",\"expectedRevision\":1,\"operations\":[\
+             {\"op\":\"set_instance_parameter\",\"instance\":\"X1\",\"name\":\"n\",\"value\":\"7\"}]}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+
+        // Parser spot checks: unknown type and mistyped `visible`
+        // are invalid parameters naming the field, writing nothing.
+        for (id, arguments, needle) in [
+            (
+                7_u64,
+                "{\"name\":\"child\",\"expectedRevision\":2,\"operations\":[\
+                 {\"op\":\"set_parameter_def\",\"name\":\"n\",\"type\":\"float\"}]}",
+                "unknown parameter type 'float'",
+            ),
+            (
+                8,
+                "{\"name\":\"child\",\"expectedRevision\":2,\"operations\":[\
+                 {\"op\":\"set_parameter_def\",\"name\":\"n\",\"type\":\"integer\",\"visible\":\"yes\"}]}",
+                "JSON value is not a boolean",
+            ),
+        ] {
+            let response = call(&server, id, "schematic.patch", arguments);
+            assert_eq!(error_code(&response), -32602, "{response:?}");
+            assert!(
+                error_message(&response).contains(needle),
+                "{}",
+                error_message(&response)
+            );
+        }
+        assert_eq!(SchematicStore::open(&root, "child").unwrap().revision(), 2);
+
+        // `remove_parameter_def` deletes the definition; inspect is
+        // back to the empty array (the declared parameter stays).
+        let response = call(
+            &server,
+            9,
+            "schematic.patch",
+            "{\"name\":\"child\",\"expectedRevision\":2,\"operations\":[\
+             {\"op\":\"remove_parameter_def\",\"name\":\"n\"}]}",
+        );
+        assert_eq!(
+            structured(&response)
+                .get("describe")
+                .and_then(|value| value.as_str()),
+            Some("1 operations: remove_parameter_def x1")
+        );
+        let stored_child = SchematicStore::open(&root, "child").unwrap();
+        assert!(stored_child.parameter_defs().is_empty());
+        assert_eq!(
+            stored_child.parameters().get("n").map(String::as_str),
+            Some("5")
+        );
+        let response = call(&server, 10, "schematic.inspect", "{\"name\":\"child\"}");
+        assert_eq!(
+            structured(&response)
+                .get("parameterDefinitions")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

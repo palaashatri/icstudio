@@ -79,13 +79,32 @@
 //! replaced by that parameter's value, recursively; no arithmetic is
 //! evaluated. Parameter reference cycles are errors. All parameters are
 //! substituted into device fields, so no `.param` lines are emitted.
+//!
+//! # Parameter-definition enforcement (CDF)
+//!
+//! When a subcircuit instance is expanded, its parameters are validated
+//! against the child schematic's [`ParameterDef`](crate::ParameterDef)s
+//! with [`crate::validate_instance_parameters`] *before* any binding for
+//! that instance happens; a failure aborts flattening through the same
+//! error channel as the other expansion errors and names the full
+//! instance path (for example `Xtop/X1`). The check is the pure
+//! validator's: parameters with no definition on the master pass
+//! through untouched, hidden definitions are validated exactly like
+//! visible ones, and a defined `token` parameter accepts parameter
+//! references such as `{w}` unchanged (other types check the written
+//! instance value as a literal). A master with no definitions imposes
+//! no constraint, so def-less designs netlist byte-identically to
+//! before enforcement existed. Top-level instances of *primitives* are
+//! not validated: there is no master schematic to carry definitions,
+//! and primitive parameter schemas are deferred, so a primitive's
+//! parameters keep their historical behaviour.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
 
 use crate::SchematicError;
-use crate::ir::{Master, NetRef, Schematic, validate_name};
+use crate::ir::{Master, NetRef, Schematic, validate_instance_parameters, validate_name};
 
 /// Flattens `top` through `library` and returns a parsed structural netlist.
 ///
@@ -225,6 +244,22 @@ fn flatten_scope(
                         instance.terminals().len(),
                         child.ports().len()
                     )));
+                }
+                // CDF enforcement (see the module docs): validate the
+                // instance's written parameters against the master's
+                // parameter definitions before binding or recursing.
+                // Parameters with no definition pass through untouched,
+                // so a def-less master flattens exactly as before.
+                // Primitive instances never reach this arm and are not
+                // validated (no master definitions context; primitive
+                // parameter schemas are deferred).
+                if !child.parameter_defs().is_empty() {
+                    validate_instance_parameters(instance, child).map_err(|error| {
+                        SchematicError(format!(
+                            "invalid parameters at subcircuit instance '{path_key}' of '{master_name}': {}",
+                            error.0
+                        ))
+                    })?;
                 }
                 // Bind positionally per expanded scalar bit, in normalized
                 // (descending-index) order on both sides. A scalar port
@@ -393,4 +428,252 @@ fn emit(top: &Schematic, devices: &[Device]) -> Result<Netlist, SchematicError> 
     source.push_str(&format!(".ends {}\n", top.name()));
     SpiceParser::parse(&source)
         .map_err(|error| SchematicError(format!("generated SPICE netlist is invalid: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Instance, ParameterDef, ParameterType};
+    use icstudio_netlist::{DeviceKind, SpiceWriter};
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn ranged_integer(name: &str, min: &str, max: &str) -> ParameterDef {
+        ParameterDef {
+            name: name.to_string(),
+            param_type: ParameterType::Integer,
+            values: Vec::new(),
+            min: Some(min.to_string()),
+            max: Some(max.to_string()),
+            visible: true,
+        }
+    }
+
+    /// Child cell `child` (ports `in`/`out`, declared parameter `n`
+    /// defaulting to `5`) with one resistor whose value is `n`.
+    fn child(def: Option<ParameterDef>) -> Schematic {
+        let mut schematic = Schematic::new("child")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("n", "5")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "n").unwrap(),
+            )
+            .unwrap();
+        if let Some(def) = def {
+            schematic = schematic.with_parameter_def(def).unwrap();
+        }
+        schematic.validate().unwrap();
+        schematic
+    }
+
+    fn subcircuit_instance(name: &str, master: &str, params: &[(&str, &str)]) -> Instance {
+        let mut instance = Instance::subcircuit(name, master, nets(&["in", "out"])).unwrap();
+        for (key, value) in params {
+            instance = instance.with_parameter(*key, *value).unwrap();
+        }
+        instance
+    }
+
+    /// Top cell `top` holding `X1`, a `child` instance overriding `n`.
+    fn top(n_value: &str) -> Schematic {
+        Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(subcircuit_instance("X1", "child", &[("n", n_value)]))
+            .unwrap()
+    }
+
+    #[test]
+    fn flatten_rejects_out_of_range_integer_instance_parameter_with_path() {
+        // `n = 99` violates the child's integer definition (1..=10);
+        // the error names the nested instance path, not just `X1`.
+        let mid = Schematic::new("mid")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(subcircuit_instance("X1", "child", &[("n", "99")]))
+            .unwrap();
+        mid.validate().unwrap();
+        let top_cell = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(Instance::subcircuit("Xtop", "mid", nets(&["in", "out"])).unwrap())
+            .unwrap();
+        let mut library = BTreeMap::new();
+        library.insert(
+            "child".to_string(),
+            child(Some(ranged_integer("n", "1", "10"))),
+        );
+        library.insert("mid".to_string(), mid);
+        let error = netlist(&top_cell, &library).unwrap_err();
+        assert!(error.0.contains("'Xtop/X1'"), "{error}");
+        assert!(error.0.contains("'child'"), "{error}");
+        assert!(error.0.contains("parameter 'n'"), "{error}");
+        assert!(error.0.contains("'99'"), "{error}");
+        assert!(error.0.contains("'10'"), "{error}");
+
+        // The same violation at the top level names the bare path.
+        let mut library = BTreeMap::new();
+        library.insert(
+            "child".to_string(),
+            child(Some(ranged_integer("n", "1", "10"))),
+        );
+        let error = netlist(&top("99"), &library).unwrap_err();
+        assert!(error.0.contains("'X1'"), "{error}");
+        assert!(error.0.contains("parameter 'n'"), "{error}");
+    }
+
+    #[test]
+    fn flatten_accepts_in_range_and_undefined_instance_parameters() {
+        let mut library = BTreeMap::new();
+        library.insert(
+            "child".to_string(),
+            child(Some(ranged_integer("n", "1", "10"))),
+        );
+        // In-range defined value passes; an undefined parameter name
+        // passes through untouched even though it is not numeric.
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(subcircuit_instance(
+                "X1",
+                "child",
+                &[("n", "7"), ("other", "banana")],
+            ))
+            .unwrap();
+        let flattened = netlist(&top, &library).unwrap();
+        let circuit = flattened.circuits().get("top").unwrap();
+        let device = circuit.instances().get("R_X1/R1").unwrap();
+        assert_eq!(device.model_or_value, "7");
+    }
+
+    #[test]
+    fn flatten_token_definition_accepts_parameter_reference_values() {
+        // A `token` definition accepts parameter references such as
+        // `{ext}` (and SPICE literals) unchanged.
+        let labelled_child = {
+            let def = ParameterDef::new("label", ParameterType::Token).unwrap();
+            let schematic = Schematic::new("child")
+                .unwrap()
+                .with_port("in")
+                .unwrap()
+                .with_port("out")
+                .unwrap()
+                .with_parameter("label", "hello")
+                .unwrap()
+                .with_parameter_def(def)
+                .unwrap()
+                .with_instance(
+                    Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                        .unwrap(),
+                )
+                .unwrap();
+            schematic.validate().unwrap();
+            schematic
+        };
+        let mut library = BTreeMap::new();
+        library.insert("child".to_string(), labelled_child);
+        for value in ["{ext}", "ext", "pulse:1,2"] {
+            let top = Schematic::new("top")
+                .unwrap()
+                .with_port("in")
+                .unwrap()
+                .with_port("out")
+                .unwrap()
+                .with_parameter("ext", "world")
+                .unwrap()
+                .with_instance(subcircuit_instance("X1", "child", &[("label", value)]))
+                .unwrap();
+            netlist(&top, &library)
+                .unwrap_or_else(|error| panic!("token value {value:?} rejected: {error}"));
+        }
+    }
+
+    #[test]
+    fn flatten_def_less_child_is_byte_identical_to_defined_valid_child() {
+        // A def-less master imposes no constraint: the same design
+        // with a satisfied definition (and with no definition at all)
+        // produces byte-identical canonical SPICE.
+        let texts = [child(None), child(Some(ranged_integer("n", "1", "10")))]
+            .into_iter()
+            .map(|child| {
+                let mut library = BTreeMap::new();
+                library.insert("child".to_string(), child);
+                let flattened = netlist(&top("99"), &library);
+                match flattened {
+                    Ok(netlist) => SpiceWriter::canonical_text(&netlist).unwrap(),
+                    Err(error) => format!("error: {error}"),
+                }
+            })
+            .collect::<Vec<_>>();
+        // The def-less design (value 99, unconstrained) succeeds; the
+        // defined design rejects the same value, so compare the
+        // def-less success text against the in-range defined text.
+        assert!(
+            texts[0].starts_with("* ICStudio flattened netlist top"),
+            "{}",
+            texts[0]
+        );
+        assert!(texts[0].contains(" 99 "), "{}", texts[0]);
+        assert!(texts[1].starts_with("error:"), "{}", texts[1]);
+
+        let mut defined_library = BTreeMap::new();
+        defined_library.insert(
+            "child".to_string(),
+            child(Some(ranged_integer("n", "1", "10"))),
+        );
+        let defined_ok =
+            SpiceWriter::canonical_text(&netlist(&top("7"), &defined_library).unwrap()).unwrap();
+        let mut def_less_library = BTreeMap::new();
+        def_less_library.insert("child".to_string(), child(None));
+        let def_less_ok =
+            SpiceWriter::canonical_text(&netlist(&top("7"), &def_less_library).unwrap()).unwrap();
+        assert_eq!(defined_ok, def_less_ok);
+        // And the def-less 99 text differs from the 7 text only in the
+        // substituted value.
+        assert_eq!(
+            texts[0].replace(" 99 ", " 7 "),
+            def_less_ok,
+            "{texts:?} vs {def_less_ok}"
+        );
+    }
+
+    #[test]
+    fn flatten_does_not_validate_primitive_instance_parameters() {
+        // Primitive instances have no master definitions context
+        // (primitive schemas are deferred): their parameters keep the
+        // historical unchecked behaviour at the top level.
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap()
+                    .with_parameter("n", "banana")
+                    .unwrap(),
+            )
+            .unwrap();
+        netlist(&top, &BTreeMap::new()).unwrap();
+    }
 }
