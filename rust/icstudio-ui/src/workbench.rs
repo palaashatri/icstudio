@@ -23,7 +23,9 @@ use gpui_kit::{
     Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
     Window, canvas as paint_canvas, div, point, quad, size,
 };
-use icstudio_command::{AddCell, ManagerOperation, TransactionalProjectService};
+use icstudio_command::{
+    AddCell, ManagerOperation, TransactionalProjectService, project_commit_lock,
+};
 use icstudio_connectivity::{
     DevicePin, ErcNetlist, ErcReport, ErcRules, Net as ErcNet, PinDirection as ErcPinDirection,
     PinMap, Port, Terminal, check as erc_check,
@@ -9754,9 +9756,15 @@ impl Workbench {
     /// The design's kind must match the open editor: a view named after a
     /// kind (`schematic`, `layout`, or `symbol`) requires an open design
     /// of that kind, while a view with any other name accepts the first
-    /// open design. The link is applied to a clone and persisted through
-    /// [`ViewLinks::save`] first; only a successful save replaces the
-    /// in-memory links, so a validation or write failure leaves both
+    /// open design. Validation runs outside the project commit lock
+    /// on a throwaway clone (as before); the guard from
+    /// [`project_commit_lock`] is then held across the authoritative
+    /// fresh load-modify-save (fresh snapshot and fresh
+    /// [`ViewLinks::load`], re-validated, then [`ViewLinks::save`]),
+    /// mirroring CLI `project link-view`, so a concurrent
+    /// CLI/GUI/MCP writer's link cannot be lost to a stale load. Only
+    /// a successful save replaces the in-memory links, so a
+    /// validation, lock-acquisition, or write failure leaves both
     /// memory and disk untouched and records the error for the panel.
     pub fn link_current_design(&mut self) {
         match self.link_current_design_inner() {
@@ -9804,25 +9812,64 @@ impl Workbench {
                 .ok_or_else(|| "no schematic, layout, or symbol is open to link".to_string())?,
         };
         let link = ViewLink::new(kind, name).map_err(|error| error.to_string())?;
-        let mut candidate = self.view_links.clone();
+        // Validation outside the commit lock, as before: a throwaway
+        // clone linked against the cached snapshot surfaces a named
+        // validation failure immediately and writes nothing.
+        {
+            let mut validation = self.view_links.clone();
+            validation
+                .link(&snapshot, &library, &cell, &view, link.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        // Commit-lock adoption (mirroring CLI `project link-view`):
+        // the guard serializes the authoritative fresh
+        // load-modify-save below against concurrent CLI/GUI/MCP
+        // view-links writers; acquisition timeout/IO failures surface
+        // in the caller's error slots and nothing is written. The
+        // display snapshot is not refreshed here (its staleness bound
+        // is unchanged): the fresh snapshot is used only to
+        // re-validate the hierarchy under the lock, as the CLI does.
+        let _commit_lock = project_commit_lock(&root).map_err(|error| error.to_string())?;
+        let fresh_snapshot =
+            ProjectStore::open_snapshot(&root).map_err(|error| error.to_string())?;
+        let mut candidate = ViewLinks::load(&root).map_err(|error| error.to_string())?;
         candidate
-            .link(&snapshot, &library, &cell, &view, link)
+            .link(&fresh_snapshot, &library, &cell, &view, link)
             .map_err(|error| error.to_string())?;
         ViewLinks::save(&root, &candidate).map_err(|error| error.to_string())?;
         self.view_links = candidate;
         Ok(())
     }
 
-    /// Removes the link of one hierarchy view, persisting the removal
-    /// through [`ViewLinks::save`] before the in-memory links change, so
-    /// a failure leaves both memory and disk untouched.
+    /// Removes the link of one hierarchy view. The cached-clone
+    /// validation runs outside the project commit lock (as before);
+    /// the guard from [`project_commit_lock`] is then held across
+    /// the authoritative fresh [`ViewLinks::load`] / unlink /
+    /// [`ViewLinks::save`] round-trip, mirroring CLI
+    /// `project unlink-view`, and only a successful save replaces
+    /// the in-memory links, so a validation, lock-acquisition, or
+    /// write failure leaves both memory and disk untouched.
     pub fn unlink_view(&mut self, library: &str, cell: &str, view: &str) {
         let outcome = (|| -> Result<(), String> {
             let root = self
                 .project_root
                 .clone()
                 .ok_or_else(|| "no project root is open".to_string())?;
-            let mut candidate = self.view_links.clone();
+            // Validation outside the commit lock, as before: a
+            // throwaway cached clone surfaces the named
+            // `no view link for ...` failure and writes nothing.
+            {
+                let mut validation = self.view_links.clone();
+                validation
+                    .unlink(library, cell, view)
+                    .map_err(|error| error.to_string())?;
+            }
+            // Commit-lock adoption (mirroring CLI `project
+            // unlink-view`): the guard serializes the authoritative
+            // fresh load-modify-save below against concurrent
+            // CLI/GUI/MCP view-links writers.
+            let _commit_lock = project_commit_lock(&root).map_err(|error| error.to_string())?;
+            let mut candidate = ViewLinks::load(&root).map_err(|error| error.to_string())?;
             candidate
                 .unlink(library, cell, view)
                 .map_err(|error| error.to_string())?;
@@ -10481,7 +10528,11 @@ impl Workbench {
     /// (`library-technology.json`), through a fresh
     /// [`LibraryTechnologies::load`] / `set`/`clear` /
     /// [`LibraryTechnologies::save`] round-trip on disk; the cached
-    /// registry is replaced with the saved one.
+    /// registry is replaced with the saved one. Validation runs
+    /// outside the project commit lock; the
+    /// [`project_commit_lock`] guard is held across that fresh
+    /// round-trip (mirroring CLI `project attach-library-technology`),
+    /// so a concurrent writer's registry entry cannot be lost.
     ///
     /// The attached name is the selection
     /// [`Workbench::show_technology`] remembered (as the workspace
@@ -10528,6 +10579,16 @@ impl Workbench {
             .technology_selected
             .clone()
             .ok_or_else(|| format!("no technology is selected to attach to library '{library}'"))?;
+        // Commit-lock adoption (after validation, before the
+        // registry load-modify-save, mirroring CLI
+        // `attach-library-technology` / `detach-library-technology`):
+        // the snapshot and shown-technology reads above stay outside
+        // the lock so a named validation failure surfaces
+        // immediately; the guard is held across the fresh load below
+        // so a concurrent CLI/GUI/MCP writer of the same registry
+        // cannot be lost to a stale load. An acquisition failure
+        // surfaces in the shared error slots and writes nothing.
+        let _commit_lock = project_commit_lock(&root).map_err(|error| error.to_string())?;
         let mut registry = LibraryTechnologies::load(&root).map_err(|error| error.to_string())?;
         if registry.get(library) == Some(shown.as_str()) {
             registry.clear(library).map_err(|error| error.to_string())?;
@@ -10554,7 +10615,11 @@ impl Workbench {
     /// [`LibraryTechnologies::load`] / `set_cell`/`clear_cell` /
     /// [`LibraryTechnologies::save`] round-trip on disk; the cached
     /// registry is replaced with the saved one and the LSW names are
-    /// refreshed from the effective attachment.
+    /// refreshed from the effective attachment. Validation runs
+    /// outside the project commit lock; the [`project_commit_lock`]
+    /// guard is held across that fresh round-trip (mirroring CLI
+    /// `project attach-library-technology --cell`), so a concurrent
+    /// writer's registry entry cannot be lost.
     ///
     /// Mirrors [`Workbench::toggle_library_technology`]: the shown
     /// name is [`Workbench::technology_selected`], so a technology
@@ -10607,6 +10672,16 @@ impl Workbench {
         let shown = self.technology_selected.clone().ok_or_else(|| {
             format!("no technology is selected to attach to cell '{library}/{cell}'")
         })?;
+        // Commit-lock adoption (after validation, before the
+        // registry load-modify-save, mirroring CLI
+        // `attach-library-technology --cell`): the snapshot and
+        // shown-technology reads above stay outside the lock so a
+        // named validation failure surfaces immediately; the guard
+        // is held across the fresh load below so a concurrent
+        // CLI/GUI/MCP writer of the same registry cannot be lost to
+        // a stale load. An acquisition failure surfaces in the
+        // shared error slots and writes nothing.
+        let _commit_lock = project_commit_lock(&root).map_err(|error| error.to_string())?;
         let mut registry = LibraryTechnologies::load(&root).map_err(|error| error.to_string())?;
         let confirmation = if registry.get_cell(library, cell) == Some(shown.as_str()) {
             registry
@@ -79065,6 +79140,225 @@ END LIBRARY
         assert!(!icstudio_project::ViewLinks::file_path(root.path()).exists());
     }
 
+    /// Spawns a thread holding the public project commit lock
+    /// (`icstudio_command::project_commit_lock`) on `root`,
+    /// signalling acquisition on the returned receiver and releasing
+    /// the lock when the returned sender fires (or is dropped). The
+    /// contention tests below coordinate through channels exactly
+    /// like the CLI adoption tests (`link_view_waits_for_commit_lock`
+    /// in `icstudio-cli`): the GUI handler under test runs on its own
+    /// spawned thread, stays pending while the holder owns the lock
+    /// (bounded 2 s pending assert), and completes once released.
+    ///
+    /// The handlers are invoked at the programmatic level (the same
+    /// `pub` methods the panel clicks dispatch to, on a `Workbench`
+    /// constructed inside the worker thread) rather than through
+    /// `TestAppContext` clicks: gpui test clicks dispatch
+    /// synchronously on the test thread, so a handler blocking on
+    /// the lock there would stall the very thread that must signal
+    /// the holder, for up to the lock's 30 s timeout. The sequential
+    /// click paths are covered unmodified by the existing gpui
+    /// hierarchy tests. The 30 s lock-timeout path itself is not
+    /// exercised here: it is a production constant behind the
+    /// command crate's private injectable-timeout seam, covered by
+    /// that crate's own seam tests (the same bound the CLI tests
+    /// document).
+    fn spawn_commit_lock_holder(
+        root: PathBuf,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard =
+                icstudio_command::project_commit_lock(&root).expect("holder acquires lock");
+            let _ = acquired_tx.send(());
+            let _ = release_rx.recv();
+        });
+        (holder, acquired_rx, release_tx)
+    }
+
+    #[test]
+    fn hierarchy_unlink_view_waits_for_commit_lock() {
+        let root = view_link_root();
+        write_view_link(root.path());
+        let (holder, acquired_rx, release_tx) = spawn_commit_lock_holder(root.path().to_path_buf());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("holder acquired the commit lock");
+
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<(Option<String>, Option<String>, bool)>();
+        let worker_root = root.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut workbench =
+                Workbench::open(&worker_root).expect("open project on worker thread");
+            workbench.unlink_view("analog", "inverter", "schematic");
+            let schematic_cleared = workbench
+                .view_links
+                .get("analog", "inverter", "schematic")
+                .is_none();
+            let _ = result_tx.send((
+                workbench.view_link_error.clone(),
+                workbench.last_error.clone(),
+                schematic_cleared,
+            ));
+        });
+
+        // While the holder owns the lock the unlink stays pending in
+        // its lock acquisition (bounded wait).
+        assert!(
+            matches!(
+                result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "unlink_view completed while the commit lock was held"
+        );
+
+        // A link landing during the contention window (direct save
+        // stands in for a writer completed before the GUI's
+        // post-lock load) must survive the unlink's fresh load; a
+        // stale pre-lock load saved back would clobber it.
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("snapshot");
+        let mut external = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        external
+            .link(
+                &snapshot,
+                "analog",
+                "inverter",
+                "symbol",
+                icstudio_project::ViewLink::new(icstudio_project::LinkKind::Schematic, "amp")
+                    .expect("external view link"),
+            )
+            .expect("store external link");
+        icstudio_project::ViewLinks::save(root.path(), &external).expect("save external links");
+
+        release_tx.send(()).expect("release holder");
+        let (view_link_error, last_error, schematic_cleared) = result_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("unlink completes after the holder releases");
+        assert_eq!(view_link_error, None);
+        assert_eq!(last_error, None);
+        assert!(schematic_cleared);
+        holder.join().expect("holder thread");
+        worker.join().expect("worker thread");
+
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert!(loaded.get("analog", "inverter", "schematic").is_none());
+        assert_eq!(
+            loaded
+                .get("analog", "inverter", "symbol")
+                .map(|link| link.name.as_str()),
+            Some("amp"),
+            "external link preserved across the post-lock fresh load"
+        );
+    }
+
+    #[test]
+    fn hierarchy_link_current_design_waits_for_commit_lock() {
+        let root = view_link_root();
+        let (holder, acquired_rx, release_tx) = spawn_commit_lock_holder(root.path().to_path_buf());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("holder acquired the commit lock");
+
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<(Option<String>, Option<String>, Option<String>)>();
+        let worker_root = root.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut workbench =
+                Workbench::open(&worker_root).expect("open project on worker thread");
+            let view_id = workbench
+                .snapshot
+                .as_ref()
+                .expect("snapshot")
+                .libraries
+                .get("analog")
+                .expect("analog library")
+                .cells
+                .get("inverter")
+                .expect("inverter cell")
+                .views
+                .get("schematic")
+                .expect("schematic view")
+                .id;
+            workbench.selection = Some(Selection {
+                kind: SelectionKind::View,
+                name: "schematic".to_string(),
+                path: "analog/inverter/schematic".to_string(),
+                id: view_id,
+            });
+            workbench
+                .open_stored_schematic("amp")
+                .expect("open stored schematic");
+            workbench.link_current_design();
+            let linked = workbench
+                .view_links
+                .get("analog", "inverter", "schematic")
+                .map(|link| link.name.clone());
+            let _ = result_tx.send((
+                workbench.view_link_error.clone(),
+                workbench.last_error.clone(),
+                linked,
+            ));
+        });
+
+        assert!(
+            matches!(
+                result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "link_current_design completed while the commit lock was held"
+        );
+
+        // An external link landing during the contention window must
+        // survive the link's post-lock fresh load (see the unlink
+        // contention test for the synchronization rationale).
+        let snapshot =
+            icstudio_project::ProjectStore::open_snapshot(root.path()).expect("snapshot");
+        let mut external = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        external
+            .link(
+                &snapshot,
+                "digital",
+                "nand2",
+                "layout",
+                icstudio_project::ViewLink::new(icstudio_project::LinkKind::Layout, "chip")
+                    .expect("external view link"),
+            )
+            .expect("store external link");
+        icstudio_project::ViewLinks::save(root.path(), &external).expect("save external links");
+
+        release_tx.send(()).expect("release holder");
+        let (view_link_error, last_error, linked) = result_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("link completes after the holder releases");
+        assert_eq!(view_link_error, None);
+        assert_eq!(last_error, None);
+        assert_eq!(linked.as_deref(), Some("amp"));
+        holder.join().expect("holder thread");
+        worker.join().expect("worker thread");
+
+        let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+        assert_eq!(
+            loaded
+                .get("analog", "inverter", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("amp")
+        );
+        assert_eq!(
+            loaded
+                .get("digital", "nand2", "layout")
+                .map(|link| link.name.as_str()),
+            Some("chip"),
+            "external link preserved across the post-lock fresh load"
+        );
+    }
+
     #[gpui_kit::test]
     fn hierarchy_manager_rename_library_rekeys_links_and_follows_selection(
         cx: &mut TestAppContext,
@@ -79870,6 +80164,74 @@ END LIBRARY
         );
     }
 
+    #[test]
+    fn hierarchy_library_technology_toggle_waits_for_commit_lock() {
+        let root = view_link_root();
+        let (holder, acquired_rx, release_tx) = spawn_commit_lock_holder(root.path().to_path_buf());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("holder acquired the commit lock");
+
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<(Result<String, String>, Option<String>)>();
+        let worker_root = root.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut workbench =
+                Workbench::open(&worker_root).expect("open project on worker thread");
+            workbench.technology_selected = Some("tech1".to_string());
+            let outcome = workbench.toggle_library_technology("analog");
+            let cached = workbench
+                .library_technologies
+                .get("analog")
+                .map(|name| name.to_string());
+            let _ = result_tx.send((outcome, cached));
+        });
+
+        // While the holder owns the lock the toggle stays pending in
+        // its lock acquisition (bounded wait; see
+        // `spawn_commit_lock_holder` for the synchronization design).
+        assert!(
+            matches!(
+                result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "toggle_library_technology completed while the commit lock was held"
+        );
+
+        // A registry entry landing during the contention window
+        // (direct save stands in for a writer completed before the
+        // GUI's post-lock load) must survive the toggle's fresh
+        // load; a stale pre-lock load saved back would clobber it.
+        let mut external =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        external
+            .set("digital", "techX")
+            .expect("seed external library technology");
+        icstudio_project::LibraryTechnologies::save(root.path(), &external)
+            .expect("save external registry");
+
+        release_tx.send(()).expect("release holder");
+        let (outcome, cached) = result_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("toggle completes after the holder releases");
+        assert_eq!(
+            outcome,
+            Ok("attached technology 'tech1' to library 'analog'".to_string())
+        );
+        assert_eq!(cached.as_deref(), Some("tech1"));
+        holder.join().expect("holder thread");
+        worker.join().expect("worker thread");
+
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get("analog"), Some("tech1"));
+        assert_eq!(
+            registry.get("digital"),
+            Some("techX"),
+            "external entry preserved across the post-lock fresh load"
+        );
+    }
+
     #[gpui_kit::test]
     fn hierarchy_cell_technology_toggle_round_trips_via_controls(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -80035,6 +80397,74 @@ END LIBRARY
             icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
         assert_eq!(registry.get_cell("analog", "nosuchcell"), None);
         assert_eq!(registry.get("analog"), Some("techLib"));
+    }
+
+    #[test]
+    fn hierarchy_cell_technology_toggle_waits_for_commit_lock() {
+        let root = view_link_root();
+        let (holder, acquired_rx, release_tx) = spawn_commit_lock_holder(root.path().to_path_buf());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("holder acquired the commit lock");
+
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<(Result<String, String>, Option<String>)>();
+        let worker_root = root.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut workbench =
+                Workbench::open(&worker_root).expect("open project on worker thread");
+            workbench.technology_selected = Some("tech1".to_string());
+            let outcome = workbench.toggle_cell_technology("analog", "inverter");
+            let cached = workbench
+                .library_technologies
+                .get_cell("analog", "inverter")
+                .map(|name| name.to_string());
+            let _ = result_tx.send((outcome, cached));
+        });
+
+        // While the holder owns the lock the toggle stays pending in
+        // its lock acquisition (bounded wait; see
+        // `spawn_commit_lock_holder` for the synchronization design).
+        assert!(
+            matches!(
+                result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "toggle_cell_technology completed while the commit lock was held"
+        );
+
+        // A library-rung entry landing during the contention window
+        // (direct save stands in for a writer completed before the
+        // GUI's post-lock load) must survive the cell toggle's fresh
+        // load; a stale pre-lock load saved back would clobber it.
+        let mut external =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        external
+            .set("analog", "techLib")
+            .expect("seed external library technology");
+        icstudio_project::LibraryTechnologies::save(root.path(), &external)
+            .expect("save external registry");
+
+        release_tx.send(()).expect("release holder");
+        let (outcome, cached) = result_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("toggle completes after the holder releases");
+        assert_eq!(
+            outcome,
+            Ok("attached technology 'tech1' to cell 'analog/inverter'".to_string())
+        );
+        assert_eq!(cached.as_deref(), Some("tech1"));
+        holder.join().expect("holder thread");
+        worker.join().expect("worker thread");
+
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get_cell("analog", "inverter"), Some("tech1"));
+        assert_eq!(
+            registry.get("analog"),
+            Some("techLib"),
+            "external entry preserved across the post-lock fresh load"
+        );
     }
 
     #[gpui_kit::test]
