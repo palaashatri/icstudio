@@ -581,6 +581,13 @@ const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
 /// [`ROUTE_VIA_COST`], [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]). They apply
 /// to the single probed net "Route net" routes, on the multi-layer
 /// stack from [`routing_stack`] with a via for each consecutive pair.
+/// The typed width/clearance are the global values: a stack layer
+/// without a per-layer override uses them, while an attached LEF
+/// library's per-layer `WIDTH`/`SPACING` (scaled to DBU by the open
+/// layout's DBU-per-micron; see [`route_options_for_stack_with_lef`])
+/// replaces them on that layer of a multi-layer stack. With no
+/// technology attached they are the only values and routing is
+/// byte-identical to the legacy behaviour.
 ///
 /// Rip-up semantics, verified against `icstudio-project`'s router:
 /// `max_ripup_iterations` is read only by the batch entry point
@@ -956,7 +963,12 @@ fn route_all_summary(
 /// returns; that alternation is the baseline the attached-technology
 /// LEF overrides replace per stack index (including index 0) when a
 /// technology is attached — see [`route_options_for_stack_with_lef`]
-/// and [`Workbench::route_selected_net`]. This derivation itself
+/// and [`Workbench::route_selected_net`]. The returned entries carry
+/// `width: None` / `clearance: None` (the legacy global fallback in
+/// `RouterOptions`); attached LEF `WIDTH`/`SPACING` values replace
+/// those per stack index in the builder when a technology is
+/// attached, scaled by the open layout's DBU-per-micron (see
+/// [`route_options_for_stack_with_lef`]). This derivation itself
 /// (membership, order, cap, active-first) is unchanged by any
 /// attachment.
 ///
@@ -1068,7 +1080,31 @@ fn route_options_for_stack_with(
     stack: &[RoutingLayer],
     options: &RouteNetOptions,
 ) -> RouterOptions {
-    route_options_for_stack_with_lef(active, stack, options, None)
+    route_options_for_stack_with_lef(active, stack, options, None, None)
+}
+
+/// DBU-per-micron for scaling attached-LEF per-layer widths/clearances
+/// into the open `layout`'s database units, or `None` when no LEF
+/// library is attached.
+///
+/// This is derived *only* when a library is present: with no
+/// attachment the routing actions never consult the layout's DBU, so
+/// a layout whose `dbu_in_meters` gives no exact integer
+/// DBU-per-micron (see `icstudio_project::layout_dbu_per_micron`)
+/// routes exactly as before. With an attachment that derivation
+/// failing is the named `{action}: …` error the caller records in
+/// `last_error`, and nothing is routed.
+fn attached_lef_dbu_per_micron(
+    layout: &Layout,
+    library: Option<&LefLibrary>,
+    action: &str,
+) -> Result<Option<i64>, String> {
+    if library.is_none() {
+        return Ok(None);
+    }
+    icstudio_project::layout_dbu_per_micron(layout)
+        .map(Some)
+        .map_err(|error| format!("{action}: {error}"))
 }
 
 /// Router options for one `stack` from [`routing_stack`], with `active`
@@ -1076,32 +1112,55 @@ fn route_options_for_stack_with(
 /// optional attached-technology LEF `library` (the layer mappings and
 /// soft-preference / CUT-via-size evidence come from
 /// [`LefLibrary::preferred_directions_for_stack`] /
-/// [`LefLibrary::via_sizes_for_stack`]).
+/// [`LefLibrary::via_sizes_for_stack`]), plus the layout's
+/// `dbu_per_micron` for scaling that library's per-layer
+/// `WIDTH`/`SPACING` evidence
+/// ([`LefLibrary::widths_for_stack`] /
+/// [`LefLibrary::clearances_for_stack`]). Production callers derive
+/// the DBU value through [`attached_lef_dbu_per_micron`] — `Some`
+/// exactly when a library is present, with a non-integer layout DBU
+/// as their named error before this builder runs.
 ///
 /// With `library: None` this is byte-identical to the historical
 /// builder above: preferred directions keep [`routing_stack`]'s
-/// alternation and each via's `size` is the synthesized typed width.
-/// With `Some(library)` only two things change, per stack position:
+/// alternation, each via's `size` is the synthesized typed width,
+/// and every layer keeps `width: None` / `clearance: None` (the
+/// typed globals). With `Some(library)` the LEF evidence changes
+/// three things, per stack position:
 ///
 /// - a `Some` preferred-direction override replaces the alternation
 ///   at that stack index, including index 0 (`stack[0]`); `None`
 ///   keeps the alternation entry;
 /// - a `Some` via-size override (aligned with `stack.windows(2)`)
 ///   replaces the synthesized via `size`; its `spacing` stays the
-///   typed clearance. `None` keeps the typed width as the size.
+///   typed clearance. `None` keeps the typed width as the size;
+/// - when `dbu_per_micron` is also `Some`, a `Some` width resp.
+///   clearance override (the routed LEF layer's `WIDTH` resp.
+///   `SPACING` minimum, scaled to DBU at that value) replaces the
+///   stack entry's `width` resp. `clearance`, including index 0;
+///   `None` (unmapped pair, CUT layer, absent or unscalable field)
+///   keeps the entry's `None`, so the typed global applies for that
+///   layer. Per-layer widths change only the emitted wire width and
+///   that layer's centreline margin, never via squares (which keep
+///   the via `size` above); per-layer clearances apply to
+///   track-to-obstacle geometry only, never to via `spacing`.
 ///
 /// Stack membership, order, cap and active-first are whatever the
 /// caller derived with [`routing_stack`] and are not re-decided here;
 /// typed [`RouteNetOptions`] resolution (width, clearance, grid, via
-/// cost, rip-up) is likewise unchanged — only the two LEF-sourced
-/// fields above are overridden. The one-layer legacy mapping (empty
-/// `layers`, `vias: []`, `via_cost: 0`) is kept exactly, so a
-/// one-layer stack routes bit-identically with or without a library.
+/// cost, rip-up) is likewise unchanged — only the LEF-sourced fields
+/// above are overridden, and the global `width`/`clearance` carried
+/// into `RouterOptions` stay the typed values. The one-layer legacy
+/// mapping (empty `layers`, `vias: []`, `via_cost: 0`) is kept
+/// exactly, so a one-layer stack routes bit-identically with or
+/// without a library (its overrides are discarded with the stack,
+/// exactly as direction overrides already were).
 fn route_options_for_stack_with_lef(
     active: (u16, u16),
     stack: &[RoutingLayer],
     options: &RouteNetOptions,
     library: Option<&LefLibrary>,
+    dbu_per_micron: Option<i64>,
 ) -> RouterOptions {
     let pairs: Vec<(u16, u16)> = stack
         .iter()
@@ -1119,6 +1178,24 @@ fn route_options_for_stack_with_lef(
             }
         }
         via_sizes = library.via_sizes_for_stack(&pairs);
+        if let Some(dbu_per_micron) = dbu_per_micron {
+            for (entry, width) in effective_stack
+                .iter_mut()
+                .zip(library.widths_for_stack(&pairs, dbu_per_micron))
+            {
+                if let Some(width) = width {
+                    entry.width = Some(width);
+                }
+            }
+            for (entry, clearance) in effective_stack
+                .iter_mut()
+                .zip(library.clearances_for_stack(&pairs, dbu_per_micron))
+            {
+                if let Some(clearance) = clearance {
+                    entry.clearance = Some(clearance);
+                }
+            }
+        }
     }
     let vias: Vec<ViaSpec> = effective_stack
         .windows(2)
@@ -12198,17 +12275,27 @@ impl Workbench {
     /// loaded once via that resolver before the router runs and
     /// consumed through [`route_options_for_stack_with_lef`]: a
     /// `Some` preferred direction replaces [`routing_stack`]'s
-    /// alternation at that stack index (including `stack[0]`) and a
+    /// alternation at that stack index (including `stack[0]`), a
     /// `Some` CUT via size replaces the synthesized via size (via
-    /// `spacing` stays the typed clearance). Stack
+    /// `spacing` stays the typed clearance), and `Some` per-layer
+    /// widths/clearances from the LEF layers' `WIDTH`/`SPACING`
+    /// minima — scaled to DBU by
+    /// `icstudio_project::layout_dbu_per_micron` of the open layout,
+    /// derived only because a library is present (see
+    /// [`attached_lef_dbu_per_micron`]) — replace the stack entries'
+    /// `None` width/clearance, so only layers without LEF evidence
+    /// fall back to the typed globals. Stack
     /// membership/order/cap/active-first and the typed
     /// [`RouteNetOptions`] resolution are unchanged. With no
-    /// effective attachment the library is `None` and routing is
-    /// byte-identical to the legacy behaviour. A broken effective
-    /// attachment (corrupt sidecar, or a technology that no longer
-    /// opens) is a named error recorded in `last_error` (the inspector
-    /// slot): nothing is routed and the layout revision is unchanged
-    /// — it never falls back to the other rung silently.
+    /// effective attachment the library is `None`, no DBU is derived,
+    /// and routing is byte-identical to the legacy behaviour
+    /// (including on a layout with a non-integer DBU-per-micron). A
+    /// broken effective attachment (corrupt sidecar, or a technology
+    /// that no longer opens), or an attached layout whose DBU gives
+    /// no exact integer DBU-per-micron, is a named error recorded in
+    /// `last_error` (the inspector slot): nothing is routed and the
+    /// layout revision is unchanged — it never falls back to the
+    /// other rung silently.
     ///
     /// Every segment is committed by one
     /// [`LayoutOperation::AddShapes`] through
@@ -12301,11 +12388,19 @@ impl Workbench {
             // effective attachment is the named error above and routes
             // nothing (see `attached_lef_library`).
             let attached_library = self.attached_lef_library()?;
+            // Layout DBU scaling for the LEF widths/clearances, derived
+            // only when a library is present: a non-integer DBU layout
+            // with an attachment is the named error above (nothing
+            // routed), while no attachment never consults the DBU and
+            // keeps the legacy options byte-identically.
+            let attached_dbu_per_micron =
+                attached_lef_dbu_per_micron(layout, attached_library.as_ref(), "route net")?;
             let options = route_options_for_stack_with_lef(
                 (layer, datatype),
                 &stack,
                 &self.route_net_options,
                 attached_library.as_ref(),
+                attached_dbu_per_micron,
             );
             // Previously routed geometry already lives in the routing
             // cell, so it is an obstacle through the cell itself.
@@ -12402,14 +12497,19 @@ impl Workbench {
     /// as in single-net routing (direction overrides replace the
     /// alternation per stack index including `stack[0]`; via-size
     /// overrides replace the synthesized size while `spacing` stays
-    /// the typed clearance; stack derivation and typed
-    /// [`RouteNetOptions`] resolution are unchanged). With no
-    /// effective attachment the batch is byte-identical to before. A
-    /// broken effective attachment (corrupt sidecar, or a technology
-    /// that no longer opens) is a whole-action pre-flight named
-    /// error: recorded in `last_error`, no net is routed (no partial
-    /// batch is routed and then failed), nothing is committed and the
-    /// layout revision is unchanged.
+    /// the typed clearance; per-layer width/clearance overrides from
+    /// the LEF `WIDTH`/`SPACING` minima, scaled by the open layout's
+    /// DBU-per-micron derived only because a library is present,
+    /// replace the stack entries' `None` values; stack derivation
+    /// and typed [`RouteNetOptions`] resolution are unchanged). With
+    /// no effective attachment no DBU is derived and the batch is
+    /// byte-identical to before (including on a non-integer-DBU
+    /// layout). A broken effective attachment (corrupt sidecar, or
+    /// a technology that no longer opens), or an attached layout
+    /// whose DBU gives no exact integer DBU-per-micron, is a
+    /// whole-action pre-flight named error: recorded in `last_error`,
+    /// no net is routed (no partial batch is routed and then failed),
+    /// nothing is committed and the layout revision is unchanged.
     ///
     /// # Commit and reporting
     ///
@@ -12537,11 +12637,21 @@ impl Workbench {
             // never a partial batch followed by failure. No
             // attachment keeps the legacy options byte-identically.
             let attached_library = self.attached_lef_library()?;
+            // Layout DBU scaling for the LEF widths/clearances, derived
+            // only when a library is present, before the batch call
+            // routes any net: a non-integer DBU layout with an
+            // attachment is this action's pre-flight named error
+            // (nothing routed or committed), while no attachment
+            // never consults the DBU and keeps the legacy options
+            // byte-identically.
+            let attached_dbu_per_micron =
+                attached_lef_dbu_per_micron(layout, attached_library.as_ref(), "route all nets")?;
             let options = route_options_for_stack_with_lef(
                 (layer, datatype),
                 &stack,
                 &self.route_net_options,
                 attached_library.as_ref(),
+                attached_dbu_per_micron,
             );
             let nets: Vec<Vec<(i64, i64)>> = enumeration
                 .attempted
@@ -67797,6 +67907,59 @@ END LIBRARY
     /// The CUT-derived via size of [`ROUTE_LEF_OVERRIDES_B`] in DBU.
     const ROUTE_LEF_VIA_SIZE_B_DBU: i64 = 50;
 
+    /// LEF fixture for the per-layer width/clearance tests: identical
+    /// numbering, directions and CUT via to [`ROUTE_LEF_OVERRIDES`]
+    /// (so the CUT-derived via size stays
+    /// [`ROUTE_LEF_VIA_SIZE_DBU`]), plus differing per-layer
+    /// `WIDTH`/`SPACING` minima: `metal1` (1, 0) declares WIDTH
+    /// 0.04 um and SPACING 0.03 um, `metal2` (3, 2) declares WIDTH
+    /// 0.06 um and SPACING 0.07 um. At the diagonal fixture layout's
+    /// 1000 DBU/um those scale to the `ROUTE_LEF_*_DBU` constants
+    /// below — all distinct from each other and from the typed
+    /// defaults (width 20, clearance 20).
+    const ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.04 ;
+  SPACING 0.03 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.06 ;
+  SPACING 0.07 ;
+END metal2
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.05 -0.04 0.05 0.04 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+    /// `metal1` WIDTH of [`ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES`] at
+    /// 1000 DBU/um (0.04 um), in DBU.
+    const ROUTE_LEF_METAL1_WIDTH_DBU: i64 = 40;
+    /// `metal1` SPACING of [`ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES`]
+    /// at 1000 DBU/um (0.03 um), in DBU.
+    const ROUTE_LEF_METAL1_CLEARANCE_DBU: i64 = 30;
+    /// `metal2` WIDTH of [`ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES`] at
+    /// 1000 DBU/um (0.06 um), in DBU.
+    const ROUTE_LEF_METAL2_WIDTH_DBU: i64 = 60;
+    /// `metal2` SPACING of [`ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES`]
+    /// at 1000 DBU/um (0.07 um), in DBU.
+    const ROUTE_LEF_METAL2_CLEARANCE_DBU: i64 = 70;
+
     /// The exact-pair names [`ROUTE_LEF_OVERRIDES_B`] attaches under.
     fn expected_route_lef_names_b() -> BTreeMap<(u16, u16), String> {
         [
@@ -67814,6 +67977,17 @@ END LIBRARY
     fn write_and_attach_route_lef(workbench: &mut Workbench, root: &TempRoot) {
         std::fs::write(root.path().join("design.lef"), ROUTE_LEF_OVERRIDES)
             .expect("write routing LEF fixture");
+        store_show_and_attach_tech1(workbench);
+    }
+
+    /// Writes [`ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES`] as `design.lef`
+    /// under the project root and stores/shows/attaches it as `tech1`.
+    fn write_and_attach_route_lef_with_widths(workbench: &mut Workbench, root: &TempRoot) {
+        std::fs::write(
+            root.path().join("design.lef"),
+            ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES,
+        )
+        .expect("write routing LEF width fixture");
         store_show_and_attach_tech1(workbench);
     }
 
@@ -67938,7 +68112,8 @@ END LIBRARY
             via_cost: 7,
             max_ripup_iterations: 3,
         };
-        let options = route_options_for_stack_with_lef((1, 0), &stack, &custom, Some(&library));
+        let options =
+            route_options_for_stack_with_lef((1, 0), &stack, &custom, Some(&library), Some(1000));
         // Direction overrides replace the alternation at both
         // indices, including stack[0]; the typed width/clearance/grid
         // resolution is unchanged and the via spacing stays the
@@ -67960,6 +68135,16 @@ END LIBRARY
                 spacing: 30,
             }]
         );
+        // This fixture declares no WIDTH/SPACING, so the per-layer
+        // width/clearance entries stay None (the typed globals apply).
+        assert!(
+            options
+                .layers
+                .iter()
+                .all(|entry| entry.width.is_none() && entry.clearance.is_none()),
+            "no WIDTH/SPACING evidence in this fixture: {:?}",
+            options.layers
+        );
         assert_eq!(options.width, 40, "typed width is not the via size");
         assert_eq!(options.clearance, 30);
         assert_eq!(options.grid, 25);
@@ -67967,7 +68152,7 @@ END LIBRARY
 
         // No library is exactly the historical builder.
         assert_eq!(
-            route_options_for_stack_with_lef((1, 0), &stack, &custom, None),
+            route_options_for_stack_with_lef((1, 0), &stack, &custom, None, None),
             route_options_for_stack_with((1, 0), &stack, &custom)
         );
 
@@ -67990,8 +68175,14 @@ END LIBRARY
             },
         ];
         assert_eq!(
-            route_options_for_stack_with_lef((68, 20), &foreign, &custom, Some(&library)),
-            route_options_for_stack_with_lef((68, 20), &foreign, &custom, None)
+            route_options_for_stack_with_lef(
+                (68, 20),
+                &foreign,
+                &custom,
+                Some(&library),
+                Some(1000)
+            ),
+            route_options_for_stack_with_lef((68, 20), &foreign, &custom, None, None)
         );
 
         // One layer stays on the legacy mapping with or without a
@@ -68004,7 +68195,185 @@ END LIBRARY
             clearance: None,
         }];
         assert_eq!(
-            route_options_for_stack_with_lef((1, 0), &single, &custom, Some(&library)),
+            route_options_for_stack_with_lef((1, 0), &single, &custom, Some(&library), Some(1000)),
+            route_options_for_stack_with((1, 0), &single, &custom)
+        );
+    }
+
+    #[test]
+    fn lef_route_overrides_replace_widths_and_clearances_in_options() {
+        let library =
+            parse_lef(ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES).expect("parse routing LEF fixture");
+        // The core-API evidence at the layout's 1000 DBU/um, differing
+        // per layer (metal1 40/30, metal2 60/70).
+        assert_eq!(
+            library.widths_for_stack(&[(1, 0), (3, 2)], 1000),
+            vec![
+                Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+                Some(ROUTE_LEF_METAL2_WIDTH_DBU)
+            ]
+        );
+        assert_eq!(
+            library.clearances_for_stack(&[(1, 0), (3, 2)], 1000),
+            vec![
+                Some(ROUTE_LEF_METAL1_CLEARANCE_DBU),
+                Some(ROUTE_LEF_METAL2_CLEARANCE_DBU)
+            ]
+        );
+
+        // Baseline alternation entries carrying the legacy Nones.
+        let stack = vec![
+            RoutingLayer {
+                layer: 1,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
+            },
+            RoutingLayer {
+                layer: 3,
+                datatype: 2,
+                preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
+            },
+        ];
+        // Typed globals deliberately distinct from every LEF value, so
+        // fallback and override cannot be confused.
+        let custom = RouteNetOptions {
+            width: 25,
+            clearance: 15,
+            grid: 25,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        let options =
+            route_options_for_stack_with_lef((1, 0), &stack, &custom, Some(&library), Some(1000));
+        // Per-layer widths/clearances replace the Nones at both stack
+        // indices, including stack[0]; the direction and via-size
+        // overrides from the same library still apply, the via
+        // spacing stays the typed clearance (never a per-layer
+        // clearance), and the global width/clearance stay typed.
+        assert_eq!(
+            options
+                .layers
+                .iter()
+                .map(|entry| (entry.width, entry.clearance))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+                    Some(ROUTE_LEF_METAL1_CLEARANCE_DBU)
+                ),
+                (
+                    Some(ROUTE_LEF_METAL2_WIDTH_DBU),
+                    Some(ROUTE_LEF_METAL2_CLEARANCE_DBU)
+                ),
+            ]
+        );
+        assert_eq!(
+            options
+                .layers
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![PreferredDirection::Vertical, PreferredDirection::Horizontal]
+        );
+        assert_eq!(
+            options.vias,
+            vec![ViaSpec {
+                from_layer: 1,
+                to_layer: 3,
+                size: ROUTE_LEF_VIA_SIZE_DBU,
+                spacing: 15,
+            }],
+            "via size stays the LEF CUT size and spacing the typed clearance"
+        );
+        assert_eq!(options.width, 25, "typed global width unchanged");
+        assert_eq!(options.clearance, 15, "typed global clearance unchanged");
+        assert_eq!(options.grid, 25);
+        assert_eq!(options.via_cost, 7);
+        assert_eq!(options.max_ripup_iterations, 3);
+
+        // Scaling follows the caller-supplied layout DBU: at
+        // 2000 DBU/um every override doubles.
+        let scaled =
+            route_options_for_stack_with_lef((1, 0), &stack, &custom, Some(&library), Some(2000));
+        assert_eq!(
+            scaled
+                .layers
+                .iter()
+                .map(|entry| (entry.width, entry.clearance))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some(2 * ROUTE_LEF_METAL1_WIDTH_DBU),
+                    Some(2 * ROUTE_LEF_METAL1_CLEARANCE_DBU)
+                ),
+                (
+                    Some(2 * ROUTE_LEF_METAL2_WIDTH_DBU),
+                    Some(2 * ROUTE_LEF_METAL2_CLEARANCE_DBU)
+                ),
+            ]
+        );
+
+        // No library is exactly the historical builder, entries still
+        // carrying None (the typed globals apply per layer).
+        let legacy = route_options_for_stack_with_lef((1, 0), &stack, &custom, None, None);
+        assert_eq!(
+            legacy,
+            route_options_for_stack_with((1, 0), &stack, &custom)
+        );
+        assert!(
+            legacy
+                .layers
+                .iter()
+                .all(|entry| entry.width.is_none() && entry.clearance.is_none()),
+            "legacy layers keep None width/clearance: {:?}",
+            legacy.layers
+        );
+
+        // Foreign pairs map to no LEF evidence: the library (at any
+        // DBU) changes nothing at all, including widths/clearances.
+        let foreign = vec![
+            RoutingLayer {
+                layer: 68,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
+            },
+            RoutingLayer {
+                layer: 69,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
+            },
+        ];
+        assert_eq!(
+            route_options_for_stack_with_lef(
+                (68, 20),
+                &foreign,
+                &custom,
+                Some(&library),
+                Some(1000)
+            ),
+            route_options_for_stack_with_lef((68, 20), &foreign, &custom, None, None)
+        );
+
+        // One layer stays on the legacy mapping with or without a
+        // library, widths/clearances included (empty layers/vias,
+        // zero via cost), exactly as for directions/via sizes.
+        let single = vec![RoutingLayer {
+            layer: 1,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: None,
+        }];
+        assert_eq!(
+            route_options_for_stack_with_lef((1, 0), &single, &custom, Some(&library), Some(1000)),
             route_options_for_stack_with((1, 0), &single, &custom)
         );
     }
@@ -68151,6 +68520,264 @@ END LIBRARY
         assert!(points.contains(&(50, 50)), "first terminal: {points:?}");
         assert!(points.contains(&(450, 350)), "second terminal: {points:?}");
         assert!(points.contains(&(450, 50)), "the bend corner: {points:?}");
+    }
+
+    /// Through the Route-net button: an attached LEF whose layers
+    /// declare differing `WIDTH`/`SPACING` commits wire paths at each
+    /// layer's own LEF width (scaled by the layout's 1000 DBU/um),
+    /// while the via squares keep the LEF CUT size unchanged.
+    #[gpui_kit::test]
+    fn route_net_with_attached_lef_widths_through_button(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        write_and_attach_route_lef_with_widths(&mut workbench, &root);
+        // Seeded into the Routing fields on first render, so the
+        // button click re-parses via cost 0 and (as in the direct
+        // diagonal test) the router switches layers at the bend,
+        // exercising both stack layers' widths.
+        workbench.route_net_options.via_cost = 0;
+
+        // The taller window: the Route-net click needs the headroom
+        // (see `route_net_sidecar_attachment_beats_workspace_through_button`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            // The panel status text is unchanged by the LEF overrides:
+            // it names the stack pairs (and typed numbers) only.
+            let status = window
+                .find("layout-route-net-status")
+                .value()
+                .expect("route status")
+                .to_string();
+            assert!(
+                status.contains("route: layers 1/0 -> 3/2, vias allowed"),
+                "{status}"
+            );
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2"),
+                "routing commits exactly one revision"
+            );
+        })
+        .unwrap();
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        let mut paths_on_active = 0usize;
+        let mut paths_on_second = 0usize;
+        for shape in routed {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_rectangles += 1;
+                    // The via squares are unchanged by the per-layer
+                    // widths: still the LEF CUT size (100 DBU), in
+                    // both extents, on a stack layer.
+                    assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                }
+                Geometry::Path { width, .. } => {
+                    if (shape.layer, shape.datatype) == (1, 0) {
+                        paths_on_active += 1;
+                        assert_eq!(
+                            *width, ROUTE_LEF_METAL1_WIDTH_DBU,
+                            "active-layer wire carries metal1 WIDTH: {shape:?}"
+                        );
+                    } else if (shape.layer, shape.datatype) == (3, 2) {
+                        paths_on_second += 1;
+                        assert_eq!(
+                            *width, ROUTE_LEF_METAL2_WIDTH_DBU,
+                            "second-layer wire carries metal2 WIDTH: {shape:?}"
+                        );
+                    } else {
+                        panic!("routed shape on unexpected layer: {shape:?}");
+                    }
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+        assert!(
+            paths_on_active > 0 && paths_on_second > 0,
+            "both layers' widths are exercised: {routed:?}"
+        );
+    }
+
+    /// "Route all nets" takes the same per-layer widths: on the
+    /// diagonal fixture with a free via the batch commits metal1-width
+    /// wire on 1/0, metal2-width wire on 3/2 and unchanged CUT vias.
+    #[test]
+    fn route_all_with_attached_lef_applies_per_layer_widths() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        write_and_attach_route_lef_with_widths(&mut workbench, &root);
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_all_nets()
+            .expect("route all with LEF per-layer widths");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "the batch commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        let mut paths_on_active = 0usize;
+        let mut paths_on_second = 0usize;
+        for shape in routed {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_rectangles += 1;
+                    assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                }
+                Geometry::Path { width, .. } => {
+                    if (shape.layer, shape.datatype) == (1, 0) {
+                        paths_on_active += 1;
+                        assert_eq!(*width, ROUTE_LEF_METAL1_WIDTH_DBU, "{shape:?}");
+                    } else if (shape.layer, shape.datatype) == (3, 2) {
+                        paths_on_second += 1;
+                        assert_eq!(*width, ROUTE_LEF_METAL2_WIDTH_DBU, "{shape:?}");
+                    } else {
+                        panic!("routed shape on unexpected layer: {shape:?}");
+                    }
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+        assert!(
+            paths_on_active > 0 && paths_on_second > 0,
+            "both layers' widths are exercised: {routed:?}"
+        );
+    }
+
+    /// A layout with a non-integer DBU-per-micron (3e-9 m/DBU) plus an
+    /// attachment: both route actions name the derivation error in
+    /// `last_error` and commit nothing (revision unchanged). The same
+    /// layout with NO attachment routes exactly as before — the DBU
+    /// is never consulted — at the typed width.
+    #[test]
+    fn route_with_attached_lef_and_non_integer_layout_dbu_is_named_error_without_a_commit() {
+        let library =
+            parse_lef(ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES).expect("parse routing LEF fixture");
+        let mut non_integer_layout = route_layout_lef_diagonal();
+        non_integer_layout.dbu_in_meters = 3e-9;
+        // Helper level: derived only when a library is present.
+        let error = attached_lef_dbu_per_micron(&non_integer_layout, Some(&library), "route net")
+            .unwrap_err();
+        assert!(
+            error.starts_with("route net: cannot derive dbu_per_micron for layout 'route'"),
+            "{error}"
+        );
+        assert_eq!(
+            attached_lef_dbu_per_micron(&non_integer_layout, None, "route net")
+                .expect("no library never consults the DBU"),
+            None
+        );
+        assert_eq!(
+            attached_lef_dbu_per_micron(&route_layout_lef_diagonal(), Some(&library), "route net")
+                .expect("integer layout derives"),
+            Some(1000)
+        );
+
+        // Full actions with an attachment: named error, nothing routed.
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &non_integer_layout).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        write_and_attach_route_lef_with_widths(&mut workbench, &root);
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(
+            error.starts_with("route net: cannot derive dbu_per_micron for layout 'route'"),
+            "{error}"
+        );
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(
+            revision, 1,
+            "non-integer DBU with attachment routes nothing"
+        );
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            1,
+            "only the far obstacle"
+        );
+
+        let error = workbench.route_all_nets().unwrap_err();
+        assert!(
+            error.starts_with("route all nets: cannot derive dbu_per_micron for layout 'route'"),
+            "{error}"
+        );
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "the batch also routes nothing");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            1,
+            "only the far obstacle"
+        );
+
+        // Absent attachment on the same non-integer layout: routing is
+        // unchanged legacy behaviour (typed width on every path).
+        let root = TempRoot::new();
+        let mut legacy_layout = route_layout_lef_diagonal();
+        legacy_layout.dbu_in_meters = 3e-9;
+        LayoutStore::save_at(root.path(), 0, &legacy_layout).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_selected_net()
+            .expect("no attachment never consults the layout DBU");
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "legacy routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        for shape in routed {
+            if let Geometry::Path { width, .. } = &shape.geometry {
+                assert_eq!(
+                    *width, ROUTE_WIDTH_DBU,
+                    "typed width without attachment: {shape:?}"
+                );
+            }
+        }
     }
 
     /// Routes the foreign-pair walled fixture (68/20 over 69/20,
