@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use icstudio_netlist::DeviceKind;
-use icstudio_pdk::DevicePackage;
+use icstudio_pdk::{DevicePackage, PrimitiveDeviceKind};
 
 pub use icstudio_pdk::{ParameterDef, ParameterType};
 
@@ -95,6 +95,21 @@ impl Master {
         Err(SchematicError(format!(
             "master '{text}' is not 'primitive:<device>' or 'subckt:<name>'"
         )))
+    }
+}
+
+/// Maps a PDK primitive-device kind to the schematic primitive kind an
+/// instance of that device carries: both MOSFET polarities map to
+/// [`DeviceKind::Mosfet`], resistor to [`DeviceKind::Resistor`], and
+/// capacitor to [`DeviceKind::Capacitor`]. Diode devices map to `None`:
+/// the schematic device kinds have no diode kind, so a diode device can
+/// never be kind-compatible with a schematic primitive instance.
+pub(crate) fn schematic_kind_for_primitive_device(kind: PrimitiveDeviceKind) -> Option<DeviceKind> {
+    match kind {
+        PrimitiveDeviceKind::Nmos | PrimitiveDeviceKind::Pmos => Some(DeviceKind::Mosfet),
+        PrimitiveDeviceKind::Resistor => Some(DeviceKind::Resistor),
+        PrimitiveDeviceKind::Capacitor => Some(DeviceKind::Capacitor),
+        PrimitiveDeviceKind::Diode => None,
     }
 }
 
@@ -2285,15 +2300,29 @@ impl Schematic {
     /// default parameters are merged under the instance's parameters (instance
     /// values win). Subcircuit instances are skipped. The receiver is not
     /// mutated: the bound schematic is returned.
+    ///
+    /// The device kind must also be compatible with the instance's
+    /// primitive kind (see `schematic_kind_for_primitive_device`): since
+    /// this tightening, a `Capacitor` instance resolving to a `res`
+    /// (resistor) device is rejected on kind rather than passing on
+    /// terminal count alone, and a diode device is always an error (there
+    /// is no schematic diode kind). No production callers relied on the
+    /// looser behaviour. The merged parameters (device defaults under
+    /// instance parameters) are then validated against the device's
+    /// `parameter_defs` with the same messages as
+    /// [`validate_instance_parameters`]: parameters with no definition
+    /// pass through, and hidden definitions are validated exactly like
+    /// visible ones.
     pub fn bind_package(&self, package: &DevicePackage) -> Result<Schematic, SchematicError> {
         package
             .validate()
             .map_err(|error| SchematicError(error.0))?;
         let mut bound = self.clone();
         for (name, instance) in &self.instances {
-            if !matches!(instance.master(), Master::Primitive(_)) {
+            let Master::Primitive(instance_kind) = instance.master() else {
                 continue;
-            }
+            };
+            let instance_kind = *instance_kind;
             let model = instance.model_or_value();
             let Some(device) = package.device(model) else {
                 return Err(SchematicError(format!(
@@ -2301,6 +2330,34 @@ impl Schematic {
                     package.name()
                 )));
             };
+            match schematic_kind_for_primitive_device(device.kind) {
+                None => {
+                    return Err(SchematicError(format!(
+                        "instance '{name}' model '{model}' resolves to diode device '{}' \
+                         but the schematic has no primitive kind for diode devices",
+                        device.name
+                    )));
+                }
+                Some(expected) if expected != instance_kind => {
+                    let mut message = format!(
+                        "instance '{name}' of kind '{}' does not match device '{}' of kind '{}' \
+                         in package '{}'",
+                        instance_kind.canonical_name(),
+                        device.name,
+                        device.kind.canonical_name(),
+                        package.name()
+                    );
+                    if instance.terminals().len() != device.terminals.len() {
+                        message.push_str(&format!(
+                            ": instance has {} terminals but device has {} pins",
+                            instance.terminals().len(),
+                            device.terminals.len()
+                        ));
+                    }
+                    return Err(SchematicError(message));
+                }
+                _ => {}
+            }
             if instance.terminals().len() != device.terminals.len() {
                 return Err(SchematicError(format!(
                     "instance '{name}' has {} terminals but device '{model}' has {} pins",
@@ -2311,6 +2368,27 @@ impl Schematic {
             let mut parameters = device.parameters.clone();
             for (key, value) in instance.parameters() {
                 parameters.insert(key.clone(), value.clone());
+            }
+            for (parameter, value) in &parameters {
+                let Some(def) = device
+                    .parameter_defs
+                    .iter()
+                    .find(|definition| &definition.name == parameter)
+                else {
+                    continue;
+                };
+                if let Err(expected) = def.check_value(value) {
+                    // Mirror `validate_instance_parameters` exactly: an
+                    // unparseable persisted bound is reported as the full
+                    // parameter-definition message, unchanged.
+                    if expected.starts_with("parameter definition '") {
+                        return Err(SchematicError(expected));
+                    }
+                    return Err(SchematicError(format!(
+                        "instance '{name}' parameter '{parameter}': expected {expected}, \
+                         found '{value}'"
+                    )));
+                }
             }
             bound
                 .instances

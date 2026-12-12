@@ -1,11 +1,17 @@
 //! Symbol IR, codec, store, patch, binding, and geometry tests.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use icstudio_pdk::{
+    DevicePackage, ParameterDef, ParameterType, PrimitiveDevice, PrimitiveDeviceKind,
+    PrimitiveTerminal, Technology, default_direction,
+};
 use icstudio_schematic::{
-    Instance, PinDirection, PinShape, Schematic, Symbol, SymbolCodec, SymbolPatch, SymbolPatchOp,
-    SymbolPin, SymbolSaveError, SymbolShape, SymbolStore,
+    DeviceKind, Instance, PinDirection, PinShape, Schematic, Symbol, SymbolCodec, SymbolPatch,
+    SymbolPatchOp, SymbolPin, SymbolSaveError, SymbolShape, SymbolStore,
+    validate_instance_parameters,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -502,4 +508,433 @@ fn pin_endpoints_and_symbol_bounds_are_exact_integers() {
     assert_eq!(bounds.width(), 150);
     assert_eq!(bounds.height(), 100);
     assert!(Symbol::new("empty").unwrap().bounds().is_none());
+}
+
+// --- Primitive binding (S7 phase 2) ---
+
+fn primitive_symbol(name: &str, pins: &[&str]) -> Symbol {
+    let mut symbol = Symbol::new(name).unwrap();
+    for (index, pin_name) in pins.iter().enumerate() {
+        symbol = symbol
+            .with_pin(pin(pin_name, 0, index as i64 * 100))
+            .unwrap();
+    }
+    symbol
+}
+
+fn primitive_device(
+    name: &str,
+    kind: PrimitiveDeviceKind,
+    terminals: &[&str],
+    parameters: BTreeMap<String, String>,
+    defs: Vec<ParameterDef>,
+) -> PrimitiveDevice {
+    let terminals = terminals
+        .iter()
+        .enumerate()
+        .map(|(index, terminal_name)| PrimitiveTerminal {
+            name: (*terminal_name).to_string(),
+            direction: default_direction(kind, index, terminal_name),
+        })
+        .collect();
+    PrimitiveDevice::new(name, kind, terminals, name, parameters, defs).unwrap()
+}
+
+fn mosfet_device(name: &str, kind: PrimitiveDeviceKind) -> PrimitiveDevice {
+    primitive_device(
+        name,
+        kind,
+        &["d", "g", "s", "b"],
+        BTreeMap::new(),
+        Vec::new(),
+    )
+}
+
+fn mosfet_instance(name: &str, model: &str) -> Instance {
+    Instance::primitive(
+        name,
+        DeviceKind::Mosfet,
+        nets(&["dnet", "gnet", "snet", "bnet"]),
+        model,
+    )
+    .unwrap()
+}
+
+fn mosfet_instance_with_params(name: &str, model: &str, parameters: &[(&str, &str)]) -> Instance {
+    let mut instance = mosfet_instance(name, model);
+    for (key, value) in parameters {
+        instance = instance.with_parameter(*key, *value).unwrap();
+    }
+    instance
+}
+
+#[test]
+fn primitive_binding_maps_nmos_positionally() {
+    let symbol = primitive_symbol("nmos", &["d", "g", "s", "b"]);
+    let device = mosfet_device("nmos", PrimitiveDeviceKind::Nmos);
+    let instance = mosfet_instance("M1", "nmos");
+
+    let binding = symbol.bind_primitive(&instance, &device).unwrap();
+    assert_eq!(binding.len(), 4);
+    let pairs: Vec<(&str, &str)> = binding
+        .assignments()
+        .iter()
+        .map(|assignment| (assignment.pin(), assignment.terminal()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [("d", "dnet"), ("g", "gnet"), ("s", "snet"), ("b", "bnet")]
+    );
+
+    // The schematic helper resolves the instance by name.
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(instance)
+        .unwrap();
+    assert_eq!(
+        schematic
+            .bind_primitive_symbol(&symbol, "M1", &device)
+            .unwrap(),
+        binding
+    );
+    let error = schematic
+        .bind_primitive_symbol(&symbol, "missing", &device)
+        .unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("instance 'missing' does not exist in schematic 'top'"),
+        "{}",
+        error.0
+    );
+}
+
+#[test]
+fn primitive_binding_rejects_pmos_symbol_with_nmos_model() {
+    let symbol = primitive_symbol("pmos", &["d", "g", "s", "b"]);
+    let device = mosfet_device("pmos", PrimitiveDeviceKind::Pmos);
+    let instance = mosfet_instance("M1", "nmos");
+
+    let error = symbol.bind_primitive(&instance, &device).unwrap_err();
+    assert!(error.0.contains("instance 'M1'"), "{}", error.0);
+    assert!(error.0.contains("model or value 'nmos'"), "{}", error.0);
+    assert!(error.0.contains("device 'pmos'"), "{}", error.0);
+}
+
+#[test]
+fn primitive_binding_rejects_mosfet_named_symbol_for_nmos_device() {
+    let symbol = primitive_symbol("mosfet", &["d", "g", "s", "b"]);
+    let device = mosfet_device("nmos", PrimitiveDeviceKind::Nmos);
+    let instance = mosfet_instance("M1", "nmos");
+
+    let error = symbol.bind_primitive(&instance, &device).unwrap_err();
+    assert!(error.0.contains("symbol 'mosfet'"), "{}", error.0);
+    assert!(error.0.contains("device 'nmos'"), "{}", error.0);
+    assert!(error.0.contains("instance 'M1'"), "{}", error.0);
+}
+
+#[test]
+fn primitive_binding_rejects_pin_order_swap_naming_the_index() {
+    let symbol = primitive_symbol("nmos", &["d", "s", "g", "b"]);
+    let device = mosfet_device("nmos", PrimitiveDeviceKind::Nmos);
+    let instance = mosfet_instance("M1", "nmos");
+
+    let error = symbol.bind_primitive(&instance, &device).unwrap_err();
+    assert!(error.0.contains("pin 's'"), "{}", error.0);
+    assert!(error.0.contains("terminal 'g'"), "{}", error.0);
+    assert!(error.0.contains("at index 1"), "{}", error.0);
+    assert!(error.0.contains("instance 'M1'"), "{}", error.0);
+}
+
+#[test]
+fn primitive_binding_rejects_count_mismatch() {
+    let symbol = primitive_symbol("nmos", &["d", "g", "s"]);
+    let device = mosfet_device("nmos", PrimitiveDeviceKind::Nmos);
+    let instance = mosfet_instance("M1", "nmos");
+
+    let error = symbol.bind_primitive(&instance, &device).unwrap_err();
+    assert!(
+        error.0.contains("instance 'M1' has 4 terminals"),
+        "{}",
+        error.0
+    );
+    assert!(error.0.contains("symbol 'nmos' has 3 pins"), "{}", error.0);
+    assert!(
+        error.0.contains("device 'nmos' has 4 terminals"),
+        "{}",
+        error.0
+    );
+}
+
+#[test]
+fn primitive_binding_resistor_ok_and_capacitor_kind_mismatch() {
+    let symbol = primitive_symbol("res", &["p", "n"]);
+    let device = primitive_device(
+        "res",
+        PrimitiveDeviceKind::Resistor,
+        &["p", "n"],
+        BTreeMap::new(),
+        Vec::new(),
+    );
+    // A resistor instance's model-or-value is a value token, not a device
+    // name, so `1k` binds without a model check.
+    let instance =
+        Instance::primitive("R1", DeviceKind::Resistor, nets(&["a", "b"]), "1k").unwrap();
+    let binding = symbol.bind_primitive(&instance, &device).unwrap();
+    let pairs: Vec<(&str, &str)> = binding
+        .assignments()
+        .iter()
+        .map(|assignment| (assignment.pin(), assignment.terminal()))
+        .collect();
+    assert_eq!(pairs, [("p", "a"), ("n", "b")]);
+
+    let capacitor =
+        Instance::primitive("C1", DeviceKind::Capacitor, nets(&["a", "b"]), "1p").unwrap();
+    let error = symbol.bind_primitive(&capacitor, &device).unwrap_err();
+    assert!(error.0.contains("of kind 'capacitor'"), "{}", error.0);
+    assert!(
+        error.0.contains("device 'res' of kind 'resistor'"),
+        "{}",
+        error.0
+    );
+}
+
+#[test]
+fn primitive_binding_rejects_diode_device() {
+    let symbol = primitive_symbol("diode", &["p", "n"]);
+    let device = primitive_device(
+        "diode",
+        PrimitiveDeviceKind::Diode,
+        &["p", "n"],
+        BTreeMap::new(),
+        Vec::new(),
+    );
+    let instance = mosfet_instance("M1", "diode");
+
+    let error = symbol.bind_primitive(&instance, &device).unwrap_err();
+    assert!(error.0.contains("diode"), "{}", error.0);
+    assert!(error.0.contains("device 'diode'"), "{}", error.0);
+    assert!(error.0.contains("instance 'M1'"), "{}", error.0);
+}
+
+#[test]
+fn primitive_binding_rejects_subcircuit_instance_directing_to_bind_instance() {
+    let symbol = primitive_symbol("nmos", &["d", "g", "s", "b"]);
+    let device = mosfet_device("nmos", PrimitiveDeviceKind::Nmos);
+    let instance =
+        Instance::subcircuit("X1", "nmos", nets(&["dnet", "gnet", "snet", "bnet"])).unwrap();
+
+    let error = symbol.bind_primitive(&instance, &device).unwrap_err();
+    assert!(error.0.contains("bind_instance"), "{}", error.0);
+    assert!(error.0.contains("bind_primitive"), "{}", error.0);
+    assert!(error.0.contains("instance 'X1'"), "{}", error.0);
+}
+
+#[test]
+fn bind_instance_on_primitive_directs_to_bind_primitive() {
+    let symbol = primitive_symbol("nmos", &["d", "g", "s", "b"]);
+    let instance = mosfet_instance("M1", "nmos");
+
+    let error = symbol.bind_instance(&instance).unwrap_err();
+    assert!(error.0.contains("bind_primitive"), "{}", error.0);
+    assert!(error.0.contains("primitive 'mosfet'"), "{}", error.0);
+    assert!(error.0.contains("instance 'M1'"), "{}", error.0);
+    assert!(error.0.contains("symbol 'nmos'"), "{}", error.0);
+}
+
+// --- bind_package kind and merged-parameter validation ---
+
+fn package_with(device: PrimitiveDevice) -> DevicePackage {
+    let mut package = DevicePackage::create(
+        "testpkg",
+        Technology::create("testtech", 1000).unwrap(),
+        false,
+    )
+    .unwrap();
+    package.add_device(device).unwrap();
+    package
+}
+
+fn number_def(name: &str) -> ParameterDef {
+    ParameterDef::new(name, ParameterType::Number).unwrap()
+}
+
+#[test]
+fn bind_package_banana_number_matches_validate_instance_parameters() {
+    // Both paths must produce the identical error string for the same
+    // definition and value.
+    let master = Schematic::new("nmosdev")
+        .unwrap()
+        .with_parameter("w", "1u")
+        .unwrap()
+        .with_parameter_def(number_def("w"))
+        .unwrap();
+    let instance = mosfet_instance_with_params("MN", "nmos", &[("w", "banana")]);
+    let expected = validate_instance_parameters(&instance, &master).unwrap_err();
+
+    let device = primitive_device(
+        "nmos",
+        PrimitiveDeviceKind::Nmos,
+        &["d", "g", "s", "b"],
+        BTreeMap::from([("w".to_string(), "1u".to_string())]),
+        vec![number_def("w")],
+    );
+    let package = package_with(device);
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(instance)
+        .unwrap();
+    let error = schematic.bind_package(&package).unwrap_err();
+    assert_eq!(error.0, expected.0);
+    assert_eq!(
+        error.0,
+        "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'banana'"
+    );
+}
+
+#[test]
+fn bind_package_rejects_out_of_bounds_parameter() {
+    let mut def = ParameterDef::new("w", ParameterType::Integer).unwrap();
+    def.min = Some("1".to_string());
+    def.max = Some("10".to_string());
+    let device = primitive_device(
+        "nmos",
+        PrimitiveDeviceKind::Nmos,
+        &["d", "g", "s", "b"],
+        BTreeMap::from([("w".to_string(), "5".to_string())]),
+        vec![def],
+    );
+    let package = package_with(device);
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(mosfet_instance_with_params("MN", "nmos", &[("w", "0")]))
+        .unwrap();
+    let error = schematic.bind_package(&package).unwrap_err();
+    assert!(
+        error.0.contains(
+            "instance 'MN' parameter 'w': expected an integer value >= '1' \
+             (min bound of parameter definition 'w'), found '0'"
+        ),
+        "{}",
+        error.0
+    );
+}
+
+#[test]
+fn bind_package_undefined_parameter_passes_through() {
+    let device = primitive_device(
+        "nmos",
+        PrimitiveDeviceKind::Nmos,
+        &["d", "g", "s", "b"],
+        BTreeMap::from([("w".to_string(), "1u".to_string())]),
+        vec![number_def("w")],
+    );
+    let package = package_with(device);
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(mosfet_instance_with_params(
+            "MN",
+            "nmos",
+            &[("ghost", "anything")],
+        ))
+        .unwrap();
+    let bound = schematic.bind_package(&package).unwrap();
+    let parameters = bound.instances()["MN"].parameters();
+    assert_eq!(
+        parameters.get("ghost").map(String::as_str),
+        Some("anything")
+    );
+    assert_eq!(parameters.get("w").map(String::as_str), Some("1u"));
+}
+
+#[test]
+fn bind_package_validates_hidden_definition() {
+    let mut def = number_def("w");
+    def.visible = false;
+    let device = primitive_device(
+        "nmos",
+        PrimitiveDeviceKind::Nmos,
+        &["d", "g", "s", "b"],
+        BTreeMap::from([("w".to_string(), "1u".to_string())]),
+        vec![def],
+    );
+    let package = package_with(device);
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(mosfet_instance_with_params(
+            "MN",
+            "nmos",
+            &[("w", "banana")],
+        ))
+        .unwrap();
+    let error = schematic.bind_package(&package).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("instance 'MN' parameter 'w': expected a finite number"),
+        "{}",
+        error.0
+    );
+    assert!(error.0.contains("found 'banana'"), "{}", error.0);
+}
+
+#[test]
+fn bind_package_merged_device_default_is_validated() {
+    let device = primitive_device(
+        "nmos",
+        PrimitiveDeviceKind::Nmos,
+        &["d", "g", "s", "b"],
+        BTreeMap::from([("w".to_string(), "banana".to_string())]),
+        vec![number_def("w")],
+    );
+    let package = package_with(device);
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(mosfet_instance("MN", "nmos"))
+        .unwrap();
+    let error = schematic.bind_package(&package).unwrap_err();
+    assert!(
+        error.0.contains("instance 'MN' parameter 'w'"),
+        "{}",
+        error.0
+    );
+    assert!(error.0.contains("found 'banana'"), "{}", error.0);
+}
+
+#[test]
+fn bind_package_capacitor_instance_res_device_kind_error() {
+    let package = DevicePackage::sky130_style();
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("C1", DeviceKind::Capacitor, nets(&["a", "b"]), "res").unwrap(),
+        )
+        .unwrap();
+    let error = schematic.bind_package(&package).unwrap_err();
+    assert!(error.0.contains("of kind 'capacitor'"), "{}", error.0);
+    assert!(
+        error.0.contains("device 'res' of kind 'resistor'"),
+        "{}",
+        error.0
+    );
+    assert!(error.0.contains("instance 'C1'"), "{}", error.0);
+}
+
+#[test]
+fn bind_package_diode_device_is_named_error() {
+    let device = primitive_device(
+        "diode1",
+        PrimitiveDeviceKind::Diode,
+        &["p", "n"],
+        BTreeMap::new(),
+        Vec::new(),
+    );
+    let package = package_with(device);
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(mosfet_instance("MN", "diode1"))
+        .unwrap();
+    let error = schematic.bind_package(&package).unwrap_err();
+    assert!(error.0.contains("diode"), "{}", error.0);
+    assert!(error.0.contains("instance 'MN'"), "{}", error.0);
 }
