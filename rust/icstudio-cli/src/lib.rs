@@ -1711,8 +1711,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
 /// PSS member. Alternatively, the paired `--pss-auto-period S
-/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
-/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair,
+/// decided after the driven pair's pairing and values; see
+/// [`optional_pss`]) selects autonomous PSS: every measure and
 /// `--persist` re-run passes `Analysis::PssAutonomous` with the
 /// initial period guess and the step count derived by the shared
 /// `simulate pss-auto` helper, the same endpoint extraction reads the
@@ -2340,38 +2341,50 @@ enum ExperimentPssMeasure {
 /// neither pair is present (the legacy operating-point measure on
 /// every arm).
 ///
-/// Mutual exclusion is decided first, by flag presence alone: any
-/// driven flag present together with any autonomous flag is the
-/// named usage error `{command} --pss-period/--pss-auto-period are
-/// mutually exclusive; --pss-period/--pss-time-step and
-/// --pss-auto-period/--pss-auto-time-step must not be given
-/// together`, before either pair's pairing, values, or the
-/// autonomous ratio are inspected (and before `take_option` can
-/// report a missing flag value) -- so a mixed invocation is refused
-/// as mixed even when one of its values is also invalid. This
-/// presence-before-values precedence is the direct-arm rule; the
-/// saved-spec validator applies its own documented ordering at
-/// save/open (driven pair first, then the mutual exclusion), and
-/// saved-spec synthesis mirrors the validator.
+/// Error precedence matches the store validator
+/// (`experiment_validate_optional_pss_pair`, then
+/// `experiment_validate_optional_pss_auto_pair` in icstudio-project;
+/// the saved-spec synthesis and the MCP/GUI handlers mirror it) --
+/// recorded deviation #32, now aligned on the direct arms:
 ///
-/// Within the one pair present, both flags are required together:
-/// presence is checked before either value is inspected (mirroring
-/// [`optional_supply`] and the saved-spec validator's pairing
-/// check), so exactly one present is a named usage error echoing the
-/// missing partner (`--pss-period requires --pss-time-step; ...`,
-/// the mirrored wording, and the autonomous analogues). A present
-/// pair must carry finite, strictly positive seconds values -- the
-/// `required_positive_number` discipline the `simulate --analysis
-/// pss`/`pss-auto` arms enforce (a missing value is the shared
-/// `--pss-period requires a value` error from `take_option`; an
-/// unparseable text names the flag and echoes the input; a
-/// non-finite or `<= 0` text likewise). The autonomous pair's step
-/// count is then derived by the shared
-/// [`pss_autonomous_steps_per_period_named`] helper (raw ratio must
-/// be finite and `>= 2`, `round(period / time_step)` steps) -- the
-/// same rounding the `simulate --analysis pss-auto` arm uses, never
-/// a second copy. Every rejection is reported before any schematic
-/// load or simulation.
+/// 1. Driven pair: pairing first -- exactly one driven flag present
+///    is a named usage error echoing the missing partner
+///    (`--pss-period requires --pss-time-step; ...`, the mirrored
+///    wording), before either driven value is inspected (mirroring
+///    [`optional_supply`] and the validator's pairing check). A
+///    present pair must then carry finite, strictly positive
+///    seconds values -- the `required_positive_number` discipline
+///    the `simulate --analysis pss`/`pss-auto` arms enforce (an
+///    unparseable text names the flag and echoes the input; a
+///    non-finite or `<= 0` text likewise).
+/// 2. Mutual exclusion: any driven flag present together with any
+///    autonomous flag is the named usage error `{command}
+///    --pss-period/--pss-auto-period are mutually exclusive;
+///    --pss-period/--pss-time-step and
+///    --pss-auto-period/--pss-auto-time-step must not be given
+///    together`. Any driven presence reaching this step has already
+///    survived step 1, so the mutual exclusion wins over the
+///    autonomous pair's pairing, values, and steps, and loses to
+///    the driven pair's pairing and value errors.
+/// 3. Autonomous pair: pairing (the mirrored named errors), then
+///    finite, strictly positive values as in step 1, then the step
+///    count derived by the shared
+///    [`pss_autonomous_steps_per_period_named`] helper (raw ratio
+///    must be finite and `>= 2`, `round(period / time_step)` steps)
+///    -- the same rounding the `simulate --analysis pss-auto` arm
+///    uses, never a second copy. Steps validation lives here, after
+///    autonomous positivity: the store validator has no steps
+///    concept (it validates the saved pair's values only), but the
+///    direct flags must derive the count, as `simulate` does.
+///
+/// A flag present without a value (at the end of argv, or followed
+/// by another option) is reported by `take_option` when its flag
+/// is consumed: the driven flags are consumed in step 1, so a
+/// driven missing value beats the mutual exclusion, while the
+/// autonomous flags are consumed in step 3, so an autonomous
+/// missing value loses to the mutual exclusion when a valid
+/// driven pair is present. Every rejection is reported before any
+/// schematic load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
 /// usage error wins when several flags are wrong at once): the pairs
@@ -2380,27 +2393,21 @@ enum ExperimentPssMeasure {
 /// `--pdk-registry requires --device-package` check -- and before
 /// `--persist` is taken and `require_empty` runs. Absent is exactly the
 /// legacy behaviour byte-for-byte (see [`experiment_measure_analysis`]).
+///
+/// One remaining deviation (recorded #32): structural pack
+/// *resolution* (`selected_structural_device_package`) still
+/// happens after schematic open on the direct arms, after this
+/// parse, so a bad pack name still loses to a bad PSS pair here --
+/// the GUI/MCP surfaces and the canonical saved-spec/store order
+/// (temperature, model package, supply, device-package pair, driven
+/// PSS pair, autonomous PSS pair, then `persist`) differ. This
+/// parse now matches the canonical PSS internal order; moving pack
+/// resolution is deliberately not attempted here, and PSS parsing
+/// stays where it is in every arm.
 fn optional_pss(
     args: &mut Vec<String>,
     command: &str,
 ) -> Result<Option<ExperimentPssMeasure>, CliError> {
-    let driven_present = args
-        .iter()
-        .any(|arg| arg == "--pss-period" || arg == "--pss-time-step");
-    let autonomous_present = args
-        .iter()
-        .any(|arg| arg == "--pss-auto-period" || arg == "--pss-auto-time-step");
-    if driven_present && autonomous_present {
-        return Err(usage(format!(
-            "{command} --pss-period/--pss-auto-period are mutually exclusive; \
-             --pss-period/--pss-time-step and --pss-auto-period/--pss-auto-time-step \
-             must not be given together"
-        )));
-    }
-    let period_text = take_option(args, "--pss-period")?;
-    let time_step_text = take_option(args, "--pss-time-step")?;
-    let auto_period_text = take_option(args, "--pss-auto-period")?;
-    let auto_time_step_text = take_option(args, "--pss-auto-time-step")?;
     let positive_seconds = |flag: &str, text: &str| -> Result<f64, CliError> {
         let value = text
             .parse::<f64>()
@@ -2417,13 +2424,15 @@ fn optional_pss(
         }
         Ok(value)
     };
-    match (&period_text, &time_step_text) {
-        (Some(period_text), Some(time_step_text)) => {
-            return Ok(Some(ExperimentPssMeasure::Driven {
-                period: positive_seconds("--pss-period", period_text)?,
-                time_step: positive_seconds("--pss-time-step", time_step_text)?,
-            }));
-        }
+    // Step 1: the driven pair -- pairing, then values. Missing-value
+    // errors from `take_option` fire here for the driven flags.
+    let period_text = take_option(args, "--pss-period")?;
+    let time_step_text = take_option(args, "--pss-time-step")?;
+    let driven = match (&period_text, &time_step_text) {
+        (Some(period_text), Some(time_step_text)) => Some(ExperimentPssMeasure::Driven {
+            period: positive_seconds("--pss-period", period_text)?,
+            time_step: positive_seconds("--pss-time-step", time_step_text)?,
+        }),
         (Some(_), None) => {
             return Err(usage(format!(
                 "{command} --pss-period requires --pss-time-step; \
@@ -2436,18 +2445,42 @@ fn optional_pss(
                  --pss-period and --pss-time-step must be given together"
             )));
         }
-        (None, None) => {}
+        (None, None) => None,
+    };
+    // Step 2: mutual exclusion, by flag presence. Any driven flag
+    // still standing here is a valid pair (step 1 returned on every
+    // unpaired or invalid driven invocation), so this is the store
+    // validator's driven-present check; the autonomous side is only
+    // peeked at, not yet consumed.
+    let autonomous_present = args
+        .iter()
+        .any(|arg| arg == "--pss-auto-period" || arg == "--pss-auto-time-step");
+    if driven.is_some() && autonomous_present {
+        return Err(usage(format!(
+            "{command} --pss-period/--pss-auto-period are mutually exclusive; \
+             --pss-period/--pss-time-step and --pss-auto-period/--pss-auto-time-step \
+             must not be given together"
+        )));
     }
-    match (&auto_period_text, &auto_time_step_text) {
-        (None, None) => Ok(None),
-        (Some(_), None) => Err(usage(format!(
-            "{command} --pss-auto-period requires --pss-auto-time-step; \
-             --pss-auto-period and --pss-auto-time-step must be given together"
-        ))),
-        (None, Some(_)) => Err(usage(format!(
-            "{command} --pss-auto-time-step requires --pss-auto-period; \
-             --pss-auto-period and --pss-auto-time-step must be given together"
-        ))),
+    // Step 3: the autonomous pair -- pairing, then values, then the
+    // derived step count. Missing-value errors from `take_option`
+    // fire here for the autonomous flags.
+    let auto_period_text = take_option(args, "--pss-auto-period")?;
+    let auto_time_step_text = take_option(args, "--pss-auto-time-step")?;
+    let autonomous = match (&auto_period_text, &auto_time_step_text) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(usage(format!(
+                "{command} --pss-auto-period requires --pss-auto-time-step; \
+                 --pss-auto-period and --pss-auto-time-step must be given together"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(usage(format!(
+                "{command} --pss-auto-time-step requires --pss-auto-period; \
+                 --pss-auto-period and --pss-auto-time-step must be given together"
+            )));
+        }
         (Some(period_text), Some(time_step_text)) => {
             let initial_period = positive_seconds("--pss-auto-period", period_text)?;
             let time_step = positive_seconds("--pss-auto-time-step", time_step_text)?;
@@ -2458,13 +2491,14 @@ fn optional_pss(
                 "--pss-auto-period",
                 "--pss-auto-time-step",
             )?;
-            Ok(Some(ExperimentPssMeasure::Autonomous {
+            Some(ExperimentPssMeasure::Autonomous {
                 initial_period,
                 time_step,
                 steps_per_period,
-            }))
+            })
         }
-    }
+    };
+    Ok(driven.or(autonomous))
 }
 
 /// The spice analysis every measure (and `--persist` re-run) of an
@@ -2836,8 +2870,9 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
 /// PSS member. Alternatively, the paired `--pss-auto-period S
-/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
-/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair,
+/// decided after the driven pair's pairing and values; see
+/// [`optional_pss`]) selects autonomous PSS: every measure and
 /// `--persist` re-run passes `Analysis::PssAutonomous` with the
 /// initial period guess and the step count derived by the shared
 /// `simulate pss-auto` helper, the same endpoint extraction reads the
@@ -3523,8 +3558,9 @@ fn experiment_montecarlo_json(
 /// (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
 /// PSS member. Alternatively, the paired `--pss-auto-period S
-/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
-/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair,
+/// decided after the driven pair's pairing and values; see
+/// [`optional_pss`]) selects autonomous PSS: every measure and
 /// `--persist` re-run passes `Analysis::PssAutonomous` with the
 /// initial period guess and the step count derived by the shared
 /// `simulate pss-auto` helper, the same endpoint extraction reads the
@@ -4202,8 +4238,9 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
 /// PSS member. Alternatively, the paired `--pss-auto-period S
-/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
-/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair,
+/// decided after the driven pair's pairing and values; see
+/// [`optional_pss`]) selects autonomous PSS: every measure and
 /// `--persist` re-run passes `Analysis::PssAutonomous` with the
 /// initial period guess and the step count derived by the shared
 /// `simulate pss-auto` helper, the same endpoint extraction reads the
@@ -4981,8 +5018,9 @@ fn experiment_optimize_json(
 /// appended LAST (after the supply pair when present; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains no
 /// PSS member. Alternatively, the paired `--pss-auto-period S
-/// --pss-auto-time-step S` (mutually exclusive with the driven pair;
-/// see [`optional_pss`]) selects autonomous PSS: every measure and
+/// --pss-auto-time-step S` (mutually exclusive with the driven pair,
+/// decided after the driven pair's pairing and values; see
+/// [`optional_pss`]) selects autonomous PSS: every measure and
 /// `--persist` re-run passes `Analysis::PssAutonomous` with the
 /// initial period guess and the step count derived by the shared
 /// `simulate pss-auto` helper, the same endpoint extraction reads the
@@ -25044,23 +25082,28 @@ mod tests {
         assert!(err.contains(mutual), "{err}");
         assert!(err.contains("Usage: icstudio"), "{err}");
 
-        // Presence decides before values: a mixed invocation is
-        // refused as mixed even when the driven period is also
-        // unparseable, and even when each side contributes only one
-        // flag of its pair.
+        // Driven pairing decides before the mutual exclusion and
+        // before values (the store order): a driven-unpaired mixed
+        // invocation names the missing driven partner, even when the
+        // driven period is also unparseable, and even when each side
+        // contributes only one flag of its pair.
+        let driven_pairing = "experiment corners \
+                              --pss-period requires --pss-time-step";
         let mut args = base.clone();
         args.extend(["--pss-period", "abc"]);
         args.extend(autonomous.iter().copied());
         let (status, out, err) = run_capture(&args);
         assert_eq!(status, 1);
         assert!(out.is_empty(), "{out}");
-        assert!(err.contains(mutual), "{err}");
+        assert!(err.contains(driven_pairing), "{err}");
+        assert!(!err.contains(mutual), "{err}");
         let mut args = base.clone();
         args.extend(["--pss-period", "1e-3", "--pss-auto-time-step", "4e-11"]);
         let (status, out, err) = run_capture(&args);
         assert_eq!(status, 1);
         assert!(out.is_empty(), "{out}");
-        assert!(err.contains(mutual), "{err}");
+        assert!(err.contains(driven_pairing), "{err}");
+        assert!(!err.contains(mutual), "{err}");
 
         // Unpaired autonomous flags name the missing partner.
         for (extra, needle) in [
@@ -25146,6 +25189,164 @@ mod tests {
                  --pss-period/--pss-auto-period are mutually exclusive"
             ),
             "{err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pss_precedence_matches_store_order() {
+        let root = pss_auto_ring_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "ring", "load", "10p", "n1");
+        let mutual = "experiment corners \
+                      --pss-period/--pss-auto-period are mutually exclusive";
+
+        // The store order on the direct arms: driven pairing, driven
+        // values, mutual exclusion (any presence), autonomous
+        // pairing, autonomous values, autonomous steps. Each row
+        // pins the winning error and (where it distinguishes the
+        // order) the losing error that must not appear.
+        for (label, extra, needle, forbidden) in [
+            (
+                "(a) both pairs present, driven period 0: driven value error wins",
+                vec![
+                    "--pss-period",
+                    "0",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pss-auto-period",
+                    "8e-9",
+                    "--pss-auto-time-step",
+                    "4e-11",
+                ],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(b) driven valid, autonomous unpaired: mutual exclusion wins",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pss-auto-period",
+                    "8e-9",
+                ],
+                mutual,
+                "--pss-auto-period requires --pss-auto-time-step",
+            ),
+            (
+                "(c) autonomous only, unpaired: autonomous pairing error",
+                vec!["--pss-auto-period", "8e-9"],
+                "experiment corners --pss-auto-period requires --pss-auto-time-step",
+                "mutually exclusive",
+            ),
+            (
+                "(c) autonomous only, unpaired (mirrored): autonomous pairing error",
+                vec!["--pss-auto-time-step", "4e-11"],
+                "experiment corners --pss-auto-time-step requires --pss-auto-period",
+                "mutually exclusive",
+            ),
+            (
+                "(d) driven unpaired with autonomous present: driven pairing wins",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-auto-period",
+                    "8e-9",
+                    "--pss-auto-time-step",
+                    "4e-11",
+                ],
+                "experiment corners --pss-period requires --pss-time-step",
+                "mutually exclusive",
+            ),
+            (
+                "(d) driven unpaired (unparseable) with autonomous present: pairing before values",
+                vec![
+                    "--pss-period",
+                    "abc",
+                    "--pss-auto-period",
+                    "8e-9",
+                    "--pss-auto-time-step",
+                    "4e-11",
+                ],
+                "experiment corners --pss-period requires --pss-time-step",
+                "mutually exclusive",
+            ),
+            (
+                "(d) driven unpaired (mirrored) with autonomous present: driven pairing wins",
+                vec!["--pss-time-step", "5e-6", "--pss-auto-time-step", "4e-11"],
+                "experiment corners --pss-time-step requires --pss-period",
+                "mutually exclusive",
+            ),
+            (
+                "(e) both pairs fully valid: mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pss-auto-period",
+                    "8e-9",
+                    "--pss-auto-time-step",
+                    "4e-11",
+                ],
+                mutual,
+                "--pss-period requires --pss-time-step",
+            ),
+            (
+                "(f) autonomous ratio below 2, driven absent: steps error",
+                vec!["--pss-auto-period", "8e-9", "--pss-auto-time-step", "1e-8"],
+                "experiment corners requires a finite \
+                 --pss-auto-period/--pss-auto-time-step ratio >= 2",
+                "mutually exclusive",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        }
+
+        // Spot-check another arm through the shared parser: case (a)
+        // on montecarlo names that arm and still beats the mutual
+        // exclusion.
+        let mut mc_args = experiment_montecarlo_args(
+            &path,
+            "ring",
+            "n1",
+            "42",
+            "2",
+            &["load=uniform(9.5e-12,1.05e-11)"],
+        );
+        mc_args.extend([
+            "--pss-period",
+            "0",
+            "--pss-time-step",
+            "5e-6",
+            "--pss-auto-period",
+            "8e-9",
+            "--pss-auto-time-step",
+            "4e-11",
+        ]);
+        let (status, out, err) = run_capture(&mc_args);
+        assert_eq!(status, 1, "montecarlo spot-check (a)");
+        assert!(out.is_empty(), "montecarlo spot-check (a): {out}");
+        assert!(
+            err.contains("--pss-period must be finite and positive (seconds), found '0'"),
+            "montecarlo spot-check (a): {err}"
+        );
+        assert!(
+            !err.contains("mutually exclusive"),
+            "montecarlo spot-check (a): {err}"
         );
 
         // Nothing was measured, persisted, or recorded on any arm.
