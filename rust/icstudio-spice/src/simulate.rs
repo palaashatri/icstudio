@@ -25,7 +25,7 @@ use icstudio_schematic::{Schematic, SchematicError, SchematicStore, netlist};
 
 use crate::{
     AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, SimError,
-    SolverKind, TransientSolution, from_netlist, from_netlist_with_model_package,
+    SolverKind, TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -1088,6 +1088,8 @@ pub fn run_simulation_with_accuracy(
         // The stored-schematic request path carries no supply override;
         // corners thread one through the netlist entry points below.
         None,
+        // ...and no Verilog-A registry (empty folds nothing).
+        &BTreeMap::new(),
     )
 }
 
@@ -1140,9 +1142,38 @@ fn apply_supply(circuit: &mut Circuit, supply: Option<(&str, f64)>) -> Result<()
     Ok(())
 }
 
+/// The Verilog-A module identity lines folded into the run identity: one
+/// line per registry module, sorted by module name, rendering the module
+/// from its `Debug` (AST) form.
+///
+/// Empty registry adds nothing (byte-identical legacy text). A parsed
+/// [`VerilogAModule`] retains no source text, so this `Debug` rendering is
+/// conservative and whitespace-sensitive (source positions are part of
+/// the AST): it is an identity distinguisher only, explicitly not a
+/// stable serialisation contract -- two sources that parse to the same
+/// AST at different positions get different identities, never the
+/// reverse (same identity must never hide different behaviour).
+fn verilog_a_identity_text(registry: &BTreeMap<String, VerilogAModule>) -> String {
+    if registry.is_empty() {
+        return String::new();
+    }
+    let mut modules: Vec<(&String, &VerilogAModule)> = registry.iter().collect();
+    modules.sort_by(|(left_key, left), (right_key, right)| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left_key.cmp(right_key))
+    });
+    let mut text = String::new();
+    for (key, module) in modules {
+        text.push_str(&format!("verilog-a: {key}={module:?}\n"));
+    }
+    text
+}
+
 /// The run-identity input text: canonical netlist, model package, accuracy,
 /// solver, the adaptive flag, an optional temperature line, an optional
-/// supply line, and the analysis parameters (see [`Analysis::identity_text`]).
+/// supply line, an optional Verilog-A registry block, and the analysis
+/// parameters (see [`Analysis::identity_text`]).
 ///
 /// With no temperature requested the text is byte-identical to the format
 /// used before temperature corners existed, so historical run ids are
@@ -1153,7 +1184,10 @@ fn apply_supply(circuit: &mut Circuit, supply: Option<(&str, f64)>) -> Result<()
 /// same `Some`-only way: absent adds nothing (byte-identical legacy text,
 /// even if a volts value is carried alongside), while a present override
 /// always adds its line -- an explicit `0.0` is a real 0 V rail and must
-/// not collide with the absent-override run.
+/// not collide with the absent-override run. A Verilog-A registry folds
+/// in the same way (see [`verilog_a_identity_text`]): empty adds nothing,
+/// non-empty always adds its lines, so a run bound against a companion
+/// module never collides with the registry-free run.
 #[allow(clippy::too_many_arguments)]
 fn run_input_text(
     canonical: &str,
@@ -1163,6 +1197,7 @@ fn run_input_text(
     adaptive: bool,
     temperature_k: Option<f64>,
     supply: Option<(&str, f64)>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
     analysis: &Analysis,
 ) -> String {
     let temperature = match temperature_k {
@@ -1173,8 +1208,9 @@ fn run_input_text(
         Some((source, volts)) => format!("supply: {source}={}\n", canonical_number(volts)),
         None => String::new(),
     };
+    let verilog_a = verilog_a_identity_text(verilog_a_registry);
     format!(
-        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{supply}{}",
+        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{supply}{verilog_a}{}",
         accuracy.name(),
         solver.name(),
         adaptive,
@@ -1327,12 +1363,59 @@ pub fn run_netlist_simulation_with_supply(
     supply_source: Option<&str>,
     supply_volts: f64,
 ) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_and_verilog_a(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply_source,
+        supply_volts,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`run_netlist_simulation_with_supply`] additionally binding
+/// companion-file Verilog-A modules from `registry`.
+///
+/// Exactly the supply wrapper's signature plus the registry: every other
+/// knob (temperature, supply override, solver, adaptive) behaves and
+/// folds into the run identity as there, and the netlist is bound with
+/// [`crate::from_netlist_with_verilog_a`] instead of
+/// [`crate::from_netlist_with_model_package`], so an `X`-spelling
+/// instance whose last token names a registry module becomes a
+/// Verilog-A element (see that function's precedence and bounds; an
+/// absent name keeps the flatten-first error). A non-empty registry
+/// folds its module identity into the run identity (see
+/// `run_input_text`); an empty registry is byte-identical to
+/// [`run_netlist_simulation_with_supply`], which delegates here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply_and_verilog_a(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+    registry: &BTreeMap<String, VerilogAModule>,
+) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
     let supply = supply_source.map(|source| (source, supply_volts));
     validate_supply(supply)?;
     let canonical = SpiceWriter::canonical_text(netlist)?;
-    let mut circuit = crate::netlist::from_netlist_with_model_package(netlist, models)?;
+    let mut circuit = crate::netlist::from_netlist_with_verilog_a(netlist, models, registry)?;
     circuit.set_solver(solver);
     apply_temperature(&mut circuit, temperature_k);
     apply_supply(&mut circuit, supply)?;
@@ -1350,6 +1433,7 @@ pub fn run_netlist_simulation_with_supply(
         adaptive,
         temperature_k,
         supply,
+        registry,
     )
 }
 
@@ -1369,6 +1453,7 @@ fn run_bound(
     adaptive: bool,
     temperature_k: Option<f64>,
     supply: Option<(&str, f64)>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
@@ -1382,7 +1467,8 @@ fn run_bound(
     // that consume it and is folded in the same way, but only when present:
     // absent adds nothing, preserving historical run ids byte-identically
     // (see `run_input_text`). A supply override changes the result by
-    // construction and folds in the same `Some`-only way.
+    // construction and folds in the same `Some`-only way, as does a
+    // non-empty Verilog-A registry.
     let run_input = run_input_text(
         canonical,
         model_package_name,
@@ -1391,6 +1477,7 @@ fn run_bound(
         adaptive,
         temperature_k,
         supply,
+        verilog_a_registry,
         analysis,
     );
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
@@ -2055,6 +2142,7 @@ mod tests {
             false,
             None,
             None,
+            &BTreeMap::new(),
             &analysis,
         );
         // The exact format in force before temperature corners existed.
@@ -2076,6 +2164,7 @@ mod tests {
                 false,
                 Some(temperature_k),
                 None,
+                &BTreeMap::new(),
                 &analysis,
             );
             assert_ne!(corner, absent, "temperature {temperature_k} K");
@@ -2132,6 +2221,7 @@ mod tests {
             false,
             None,
             None,
+            &BTreeMap::new(),
             &analysis,
         );
         // The exact format in force before supply corners existed (and
@@ -2155,6 +2245,7 @@ mod tests {
                 false,
                 None,
                 Some(("VDD", volts)),
+                &BTreeMap::new(),
                 &analysis,
             );
             assert_ne!(corner, absent, "supply {volts} V");
@@ -2173,12 +2264,77 @@ mod tests {
             false,
             Some(350.0),
             Some(("VDD", 0.9)),
+            &BTreeMap::new(),
             &analysis,
         );
         assert!(
             both.contains("temperature: 350\nsupply: VDD=0.9\n"),
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn absent_verilog_a_registry_keeps_the_legacy_run_input_and_present_folds() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Op;
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &analysis,
+        );
+        // The exact format in force before Verilog-A registry binding.
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        assert_eq!(verilog_a_identity_text(&BTreeMap::new()), "");
+
+        // A non-empty registry folds a deterministic line: the same module
+        // gives the same identity, a different module source a different
+        // one, and insertion order never matters (sorted by module name).
+        let source_1k = "module va_resistor(p, n);\n parameter real r = 1k;\n analog begin\n I(p,n) <+ V(p,n) / r;\n end\nendmodule\n";
+        let source_2k = "module va_resistor(p, n);\n parameter real r = 2k;\n analog begin\n I(p,n) <+ V(p,n) / r;\n end\nendmodule\n";
+        let mut registry_1k = BTreeMap::new();
+        registry_1k.insert(
+            "va_resistor".to_string(),
+            crate::parse_verilog_a(source_1k).unwrap(),
+        );
+        let mut registry_2k = BTreeMap::new();
+        registry_2k.insert(
+            "va_resistor".to_string(),
+            crate::parse_verilog_a(source_2k).unwrap(),
+        );
+        let identity = |registry: &BTreeMap<String, VerilogAModule>| {
+            run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                None,
+                None,
+                registry,
+                &analysis,
+            )
+        };
+        let one = identity(&registry_1k);
+        assert_eq!(one, identity(&registry_1k), "deterministic folding");
+        assert_ne!(one, absent, "a bound module must not collide with absent");
+        assert_ne!(
+            one,
+            identity(&registry_2k),
+            "a different module source must fold differently"
+        );
+        assert!(one.contains("verilog-a: va_resistor="), "{one:?}");
     }
 
     #[test]

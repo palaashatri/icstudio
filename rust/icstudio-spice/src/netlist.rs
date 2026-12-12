@@ -8,14 +8,16 @@
 //! Two bindings are provided: [`from_netlist`] with explicit Level-1 MOSFET
 //! cards (the historical signature), and [`from_netlist_with_model_package`]
 //! with an [`icstudio_models::DeviceModelPackage`] that may mix Level-1 and
-//! BSIM4-subset cards.
+//! BSIM4-subset cards. [`from_netlist_with_verilog_a`] additionally binds
+//! `X`-spelling instances to companion Verilog-A modules from a registry;
+//! see its documentation for the (exact) precedence and bounds.
 
 use std::collections::BTreeMap;
 
 use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Instance, Netlist};
 
-use crate::{Circuit, DiodeModel, MosfetModel, SimError, Waveform};
+use crate::{Circuit, DiodeModel, MosfetModel, SimError, VerilogAModule, Waveform};
 
 /// Parses a SPICE numeric literal with an optional scale suffix.
 ///
@@ -262,9 +264,11 @@ pub fn from_netlist(
     diode_models: &BTreeMap<String, DiodeModel>,
 ) -> Result<Circuit, SimError> {
     let _ = diode_models;
-    build_circuit(netlist, |circuit, instance| {
-        bind_level1_mosfet(circuit, instance, mosfet_models)
-    })
+    build_circuit(
+        netlist,
+        |circuit, instance| bind_level1_mosfet(circuit, instance, mosfet_models),
+        &BTreeMap::new(),
+    )
 }
 
 /// Binds a validated structural netlist to a [`DeviceModelPackage`].
@@ -279,14 +283,58 @@ pub fn from_netlist_with_model_package(
     netlist: &Netlist,
     models: &DeviceModelPackage,
 ) -> Result<Circuit, SimError> {
-    build_circuit(netlist, |circuit, instance| {
-        bind_package_mosfet(circuit, instance, models)
-    })
+    build_circuit(
+        netlist,
+        |circuit, instance| bind_package_mosfet(circuit, instance, models),
+        &BTreeMap::new(),
+    )
+}
+
+/// Binds a validated structural netlist to a [`DeviceModelPackage`] plus a
+/// companion Verilog-A module registry: the
+/// [`from_netlist_with_model_package`] binding extended for `X`-spelling
+/// instances.
+///
+/// The structural parser has no `A` designator: a Verilog-A instance is
+/// written with the ordinary subcircuit spelling
+/// (`X1 in out va_resistor`), so the parser yields a
+/// [`DeviceKind::Subcircuit`] instance whose last (and only non-terminal)
+/// token -- `model_or_value` -- names the module. The binder first looks
+/// that name up in `registry`:
+///
+/// - present: the instance's terminal count must equal the module's
+///   terminal count (a named error echoing the instance, the module, and
+///   both counts otherwise), the nets are mapped in order through the same
+///   terminal resolution as every other device, and the instance is bound
+///   with [`Circuit::verilog_a`] and no parameter overrides. The registry
+///   wins over any structural subcircuit of the same name: an unflattened
+///   netlist already errors today, so no previously bindable netlist
+///   changes meaning.
+/// - absent: the historical flatten-first error, byte-identical.
+///
+/// Bounds of v1: instance parameter overrides are not supported. The
+/// `X`-spelling last-token rule leaves no slot for them (any `name=value`
+/// token before the module name would be read as a terminal by the
+/// structural parser), so a bound Verilog-A instance always uses the
+/// module's declared parameter defaults. An empty registry reproduces
+/// [`from_netlist_with_model_package`] exactly; both existing entry
+/// points delegate with an empty registry.
+pub fn from_netlist_with_verilog_a(
+    netlist: &Netlist,
+    models: &DeviceModelPackage,
+    registry: &BTreeMap<String, VerilogAModule>,
+) -> Result<Circuit, SimError> {
+    build_circuit(
+        netlist,
+        |circuit, instance| bind_package_mosfet(circuit, instance, models),
+        registry,
+    )
 }
 
 fn build_circuit(
     netlist: &Netlist,
     bind_mosfet: impl Fn(&mut Circuit, &Instance) -> Result<(), SimError>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<Circuit, SimError> {
     netlist
         .validate()
@@ -297,7 +345,7 @@ fn build_circuit(
         .ok_or_else(|| SimError(format!("top circuit '{}' does not exist", netlist.top())))?;
     let mut circuit = Circuit::new();
     for instance in top.instances().values() {
-        bind_instance(&mut circuit, instance, &bind_mosfet)?;
+        bind_instance(&mut circuit, instance, &bind_mosfet, verilog_a_registry)?;
     }
     Ok(circuit)
 }
@@ -306,6 +354,7 @@ fn bind_instance(
     circuit: &mut Circuit,
     instance: &Instance,
     bind_mosfet: &impl Fn(&mut Circuit, &Instance) -> Result<(), SimError>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<(), SimError> {
     let mut terminal = |index: usize| -> Result<usize, SimError> {
         instance
@@ -376,10 +425,31 @@ fn bind_instance(
         }
         DeviceKind::Mosfet => bind_mosfet(circuit, instance)?,
         DeviceKind::Subcircuit => {
-            return Err(SimError(format!(
-                "instance '{}' is a subcircuit; flatten the netlist before simulation",
-                instance.name
-            )));
+            // Companion-file binding (see `from_netlist_with_verilog_a`):
+            // the registry is consulted first and wins over any structural
+            // subcircuit of the same name. Absent, the flatten-first error
+            // below is the historical one, byte-identical.
+            if let Some(module) = verilog_a_registry.get(&instance.model_or_value) {
+                if instance.terminals.len() != module.terminals.len() {
+                    return Err(SimError(format!(
+                        "instance '{}' connects {} terminal(s) to Verilog-A module '{}', which has {} terminal(s)",
+                        instance.name,
+                        instance.terminals.len(),
+                        module.name,
+                        module.terminals.len()
+                    )));
+                }
+                let mut mapped = Vec::with_capacity(instance.terminals.len());
+                for index in 0..instance.terminals.len() {
+                    mapped.push((index, terminal(index)?));
+                }
+                circuit.verilog_a(&instance.name, module, &mapped, &BTreeMap::new())?;
+            } else {
+                return Err(SimError(format!(
+                    "instance '{}' is a subcircuit; flatten the netlist before simulation",
+                    instance.name
+                )));
+            }
         }
     }
     Ok(())

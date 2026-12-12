@@ -10,6 +10,36 @@
 //! scrubbed environment and the temporary directory as its working directory,
 //! and the directory is removed afterwards. Engines are located through
 //! `NGSPICE_BIN`/`XYCE_BIN` or a manual `PATH` search.
+//!
+//! # Bounds
+//!
+//! - Operating point only: decks carry DC source values (transient
+//!   waveforms are ignored) and [`run_operating_point`] parses operating-
+//!   point node voltages; this is corroboration, never a corner run.
+//! - No oracle card exists for the clean-room BSIM4 subset or for
+//!   Verilog-A instances: decks containing either are refused by name
+//!   rather than silently approximated.
+//! - Card temperature coefficients are unrepresented: no `KT1`/`UTE`
+//!   (Level-1) or `XTI` (diode) card parameter is emitted, because the
+//!   native subset laws behind those fields differ from the full SPICE
+//!   laws an external engine would apply to the same spelling. A circuit
+//!   temperature instead travels as one deck-global temperature line
+//!   (see [`Circuit::to_spice_deck`]) and each engine applies its own
+//!   laws; that is a deliberate, documented divergence from the native
+//!   temperature-aware evaluators, not an equivalence claim.
+//! - The recorded M1 conformance corpus is M1 evidence, not corner
+//!   evidence: it says nothing about temperature or supply corners, and
+//!   nothing here promotes an oracle cross-check at one temperature to
+//!   corner evidence.
+//! - A supply override reaches a deck only as a caller-side circuit
+//!   mutation ([`Circuit::set_named_source_dc`]) applied before deck
+//!   generation, so the overridden DC value is simply the element value
+//!   in the deck. [`OracleReport`] deliberately carries no supply echo:
+//!   which source was overridden (versus natively carrying that value)
+//!   is caller intent the report cannot recover from the circuit, and
+//!   echoing a guessed rail would be fabrication. The circuit
+//!   temperature, by contrast, is a circuit property
+//!   ([`Circuit::temperature_k`]) and is echoed faithfully.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -143,6 +173,12 @@ pub struct OracleReport {
     pub engine: OracleEngine,
     /// Keyed by the circuit's own node names (not the sanitised SPICE names).
     pub node_voltages: BTreeMap<String, f64>,
+    /// The circuit temperature (kelvin) the oracle deck ran at, copied
+    /// from [`Circuit::temperature_k`] when the report was built: `Some`
+    /// exactly when the deck carried a deck-global temperature line, and
+    /// `None` (the engine default) otherwise. There is deliberately no
+    /// supply field (see the module-level bounds).
+    pub temperature_k: Option<f64>,
 }
 
 /// Sanitises every circuit node into a valid, unique SPICE identifier.
@@ -251,6 +287,18 @@ impl Circuit {
     /// Xyce gets `.print dc v(<node>)` for every non-ground node. Only DC
     /// source values are emitted (transient waveforms are ignored), so this
     /// deck is meant for operating-point (and simple DC) corroboration.
+    ///
+    /// Temperature: when [`Circuit::temperature_k`] is `Some(t)`, exactly
+    /// one deck-global temperature line is emitted, converted to Celsius
+    /// because both engines document their deck temperature in Celsius:
+    /// ngspice gets `.temp <celsius>` (ngspice manual §2.14 `.TEMP`, and
+    /// §1.3.2/§11.1.1 for the equivalent `.options temp=` form) and Xyce
+    /// gets `.OPTIONS DEVICE TEMP=<celsius>` (Xyce Reference Guide,
+    /// `.OPTIONS DEVICE` package table: `TEMP`, default 27.0 °C; a
+    /// `.TEMP` line is explicitly not recognised by Xyce). No card-level
+    /// `KT1`/`UTE`/`XTI` is emitted (see the module-level bounds). With
+    /// no temperature set, nothing is emitted and the deck is
+    /// byte-identical to the historical deck.
     pub fn to_spice_deck(&self, engine: OracleEngine, analysis: &str) -> Result<String, SimError> {
         let nodes = sanitized_node_names(self);
         let mut names = NameAllocator::default();
@@ -271,6 +319,21 @@ impl Circuit {
         }
         for card in model_cards {
             let _ = writeln!(deck, "{card}");
+        }
+        // One deck-global temperature line, iff a circuit temperature is
+        // set (kelvin here, Celsius in the engines; see the doc above for
+        // the verified spellings and citations). Absent: no line, so
+        // legacy decks stay byte-identical.
+        if let Some(temperature_k) = self.temperature_k() {
+            let celsius = spice_number(temperature_k - 273.15);
+            match engine {
+                OracleEngine::Ngspice => {
+                    let _ = writeln!(deck, ".temp {celsius}");
+                }
+                OracleEngine::Xyce => {
+                    let _ = writeln!(deck, ".OPTIONS DEVICE TEMP={celsius}");
+                }
+            }
         }
         let analysis = analysis.trim();
         let analysis = if analysis.is_empty() {
@@ -642,6 +705,7 @@ pub fn run_operating_point(
     Ok(OracleReport {
         engine,
         node_voltages,
+        temperature_k: circuit.temperature_k(),
     })
 }
 
