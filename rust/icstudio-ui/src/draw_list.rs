@@ -10,12 +10,12 @@
 //! No gpui type is involved, so the harness runs headless and the golden
 //! files diff cleanly in review.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use icstudio_pdk::{DisplayResources, Layer, Technology};
-use icstudio_project::Layout;
+use icstudio_project::{Layout, LefLayerType, LefLibrary};
 
 use crate::layout_scene::{FlightLine, LayoutScene, SceneGeometry};
 use crate::schematic_scene::{PIN_RADIUS, SchematicScene, SymbolShape};
@@ -83,6 +83,10 @@ pub fn synthesized_display_name(layer: u16, datatype: u16) -> String {
 
 /// Display name of a layer/datatype pair: the matching display-resources
 /// entry when one is loaded, else the [`synthesized_display_name`].
+///
+/// This is the display-resources-or-synthesized leg only; it consults no
+/// LEF names. The workbench's LSW uses [`layer_display_name_with_lef`],
+/// which inserts the attached-technology LEF tier between the two.
 pub fn layer_display_name(
     resources: Option<&DisplayResources>,
     layer: u16,
@@ -94,6 +98,64 @@ pub fn layer_display_name(
         .unwrap_or_else(|| synthesized_display_name(layer, datatype))
 }
 
+/// Exact-pair LEF layer names of an attached technology, keyed by
+/// `(gds_layer, gds_datatype)`.
+///
+/// The numbering is the attached-technology convention shared with
+/// `LefLibrary::to_technology` and the LEF routing helpers in
+/// `icstudio_project`: MASTERSLICE layers are excluded before indexing,
+/// included index `i` (in LEF file order) denotes layer `i + 1` with
+/// datatype `i`, and ROUTING and CUT layers are both named (CUT layers
+/// count in the index). Values are the LEF layer names verbatim, with no
+/// purpose suffix added. A pair matches only on an exact
+/// `(layer, datatype)` match, so a layout pair from another numbering
+/// (for example a foreign `(68, 20)`) simply has no entry.
+///
+/// Exact-pair matching reduces but cannot eliminate mislabelling: a
+/// coincidental foreign-layout pair can match a LEF layer it does not
+/// denote. See the conversion documentation in `icstudio_project`'s
+/// LEF/DEF module for that caveat and the provenance condition under
+/// which the numbering is truthful; this map inherits it unchanged.
+pub fn lef_layer_names_exact_pairs(library: &LefLibrary) -> BTreeMap<(u16, u16), String> {
+    let mut names = BTreeMap::new();
+    let mut index = 0usize;
+    for layer in &library.layers {
+        if layer.layer_type == LefLayerType::Masterslice {
+            continue;
+        }
+        if let (Ok(gds_layer), Ok(gds_datatype)) = (u16::try_from(index + 1), u16::try_from(index))
+        {
+            names.insert((gds_layer, gds_datatype), layer.name.clone());
+        }
+        index += 1;
+    }
+    names
+}
+
+/// LSW display name of a layer/datatype pair under the decided precedence:
+/// matching display-resources entry, else attached-technology LEF name
+/// for the exact pair in `lef_names` (see
+/// [`lef_layer_names_exact_pairs`]), else the
+/// [`synthesized_display_name`].
+///
+/// Display resources still own the name (including its purpose suffix)
+/// and the colour where they map a pair; LEF supplies bare layer names
+/// only, with no purpose suffix added and no colour effect. An empty
+/// `lef_names` (nothing attached, or the cached names could not be
+/// refreshed) reproduces [`layer_display_name`] exactly.
+pub fn layer_display_name_with_lef(
+    resources: Option<&DisplayResources>,
+    lef_names: &BTreeMap<(u16, u16), String>,
+    layer: u16,
+    datatype: u16,
+) -> String {
+    resources
+        .and_then(|resources| resources.get(i32::from(layer), i32::from(datatype)))
+        .map(|display| display.name.clone())
+        .or_else(|| lef_names.get(&(layer, datatype)).cloned())
+        .unwrap_or_else(|| synthesized_display_name(layer, datatype))
+}
+
 /// Synthesized default display resources for a layout's distinct pairs.
 ///
 /// The pairs are the distinct `(layer, datatype)` of every shape in every
@@ -101,10 +163,11 @@ pub fn layer_display_name(
 /// synthesized technology documented on [`SYNTHESIZED_TECHNOLOGY_NAME`]
 /// (layer name `layer{layer}`, purpose `datatype{datatype}`), and
 /// `DisplayResources::for_technology` assigns each pair its deterministic
-/// name, palette colour, stipple, outline, and priority. The workbench
-/// takes the names from this set (so the LSW always shows one) while colours
-/// stay on the token cycle until a display file is loaded; see
-/// [`layer_color_with_display`].
+/// name, palette colour, stipple, outline, and priority. The synthesized
+/// names are the LSW's last-resort tier (see
+/// [`layer_display_name_with_lef`]: display-resources, then attached LEF,
+/// then synthesized) while colours stay on the token cycle until a
+/// display file is loaded; see [`layer_color_with_display`].
 pub fn synthesized_display_resources(layout: &Layout) -> DisplayResources {
     synthesized_display_resources_for_pairs(layout.cells.values().flat_map(|cell| {
         cell.shapes
@@ -890,6 +953,98 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), 3, "every pair gets a distinct name");
         assert_eq!(resources, synthesized_display_resources(&layout));
+    }
+
+    #[test]
+    fn lef_layer_names_exact_pairs_skip_masterslice_and_count_cut() {
+        let library = icstudio_project::parse_lef(
+            "VERSION 5.8 ;\n\
+             UNITS\n\
+               DATABASE MICRONS 1000 ;\n\
+             END UNITS\n\
+             LAYER metal1\n\
+               TYPE ROUTING ;\n\
+             END metal1\n\
+             LAYER via1\n\
+               TYPE CUT ;\n\
+             END via1\n\
+             LAYER OVERLAP\n\
+               TYPE MASTERSLICE ;\n\
+             END OVERLAP\n\
+             LAYER metal2\n\
+               TYPE ROUTING ;\n\
+             END metal2\n\
+             END LIBRARY\n",
+        )
+        .expect("parse LEF fixture");
+
+        // Included order: metal1 (1, 0), via1 CUT (2, 1), metal2 (3, 2);
+        // the interleaved MASTERSLICE layer is excluded before indexing,
+        // so it consumes no pair.
+        let expected: BTreeMap<(u16, u16), String> = [
+            ((1, 0), "metal1".to_string()),
+            ((2, 1), "via1".to_string()),
+            ((3, 2), "metal2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(lef_layer_names_exact_pairs(&library), expected);
+    }
+
+    #[test]
+    fn layer_display_name_with_lef_applies_display_then_lef_then_synthesized() {
+        use icstudio_pdk::DisplayCodec;
+        let resources = DisplayCodec::deserialize(
+            "ICSTUDIO_DISPLAY\t1\n\
+             layer\t1\t0\tcustom:drawing\t255\t0\t128\tsolid\tfalse\t0\n",
+        )
+        .expect("fixture display resources");
+        let lef_names: BTreeMap<(u16, u16), String> = [
+            ((1, 0), "metal1".to_string()),
+            ((2, 1), "via1".to_string()),
+            ((3, 2), "metal2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        // Display resources win (name and purpose suffix theirs) over LEF.
+        assert_eq!(
+            layer_display_name_with_lef(Some(&resources), &lef_names, 1, 0),
+            "custom:drawing"
+        );
+        // LEF exact pairs where display resources do not map (CUT included).
+        assert_eq!(
+            layer_display_name_with_lef(Some(&resources), &lef_names, 2, 1),
+            "via1"
+        );
+        assert_eq!(
+            layer_display_name_with_lef(Some(&resources), &lef_names, 3, 2),
+            "metal2"
+        );
+        assert_eq!(
+            layer_display_name_with_lef(None, &lef_names, 1, 0),
+            "metal1"
+        );
+        // Foreign and wrong-datatype pairs keep synthesized names.
+        assert_eq!(
+            layer_display_name_with_lef(Some(&resources), &lef_names, 68, 20),
+            "layer68:datatype20"
+        );
+        assert_eq!(
+            layer_display_name_with_lef(Some(&resources), &lef_names, 3, 1),
+            "layer3:datatype1"
+        );
+        // An empty LEF map reproduces the display-or-synthesized leg exactly.
+        for pair in [(1, 0), (2, 1), (68, 20)] {
+            assert_eq!(
+                layer_display_name_with_lef(Some(&resources), &BTreeMap::new(), pair.0, pair.1),
+                layer_display_name(Some(&resources), pair.0, pair.1)
+            );
+            assert_eq!(
+                layer_display_name_with_lef(None, &BTreeMap::new(), pair.0, pair.1),
+                layer_display_name(None, pair.0, pair.1)
+            );
+        }
     }
 
     #[test]

@@ -27,8 +27,9 @@ pub use cross_probe::{
 };
 pub use draw_list::{
     DrawList, DrawPrimitive, check_golden, layer_color_with_display, layer_display_name,
-    layout_draw_list, layout_draw_list_with_display, layout_draw_list_with_flight_lines,
-    layout_draw_list_with_flight_lines_and_display, schematic_draw_list, synthesized_display_name,
+    layer_display_name_with_lef, layout_draw_list, layout_draw_list_with_display,
+    layout_draw_list_with_flight_lines, layout_draw_list_with_flight_lines_and_display,
+    lef_layer_names_exact_pairs, schematic_draw_list, synthesized_display_name,
     synthesized_display_resources, synthesized_display_resources_for_pairs,
 };
 pub use layout_edit::{LayoutOperation, apply_layout_operation};

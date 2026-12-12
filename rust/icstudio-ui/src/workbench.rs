@@ -63,7 +63,10 @@ use crate::design_system::{
     self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
     TYPOGRAPHY as type_, ink, wash,
 };
-use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color_with_display, layer_display_name};
+use crate::draw_list::{
+    FLIGHT_LINE_WIDTH, layer_color_with_display, layer_display_name_with_lef,
+    lef_layer_names_exact_pairs,
+};
 use crate::layout_edit::{
     ChopAxis, LayoutOperation, StretchEdge, apply_layout_operation as edit_layout,
     first_touching_neighbor, instance_transform, mirrored_transform, path_shape, pcell_top_bounds,
@@ -7451,8 +7454,11 @@ pub struct Workbench {
     /// Workspace name input, created on first render.
     workspace_name: Option<Entity<InputState>>,
     /// Explicitly loaded display resources, when a display file was opened
-    /// successfully. `None` means the token colour cycle plus synthesized
-    /// layer names (see `crate::draw_list::synthesized_display_resources`).
+    /// successfully. `None` means the token colour cycle, with LSW names
+    /// from the attached LEF layer names when available and otherwise
+    /// synthesized (see `crate::draw_list::synthesized_display_resources`
+    /// and `attached_lef_layer_names`); a loaded entry still wins the
+    /// name (with its purpose suffix) and the colour for its pair.
     display_resources: Option<DisplayResources>,
     /// Path of the display file above, remembered in the workspace session
     /// state so reopening the workbench restores it. Kept even when the
@@ -7735,7 +7741,7 @@ pub struct Workbench {
     /// shown technology's name here and persists it through the
     /// existing workspace save flow; it is NOT a per-library or
     /// per-cell attachment (that remains #29). Its consumers are
-    /// precisely bounded to two GUI paths: DEF layout import with a
+    /// precisely bounded to three GUI paths: DEF layout import with a
     /// blank LEF field, which opens this stored technology in place
     /// of a typed LEF path (see [`Workbench::import_layout`]; `oasis|gds`
     /// import ignores it), and the GUI "Route net" / "Route all nets"
@@ -7747,15 +7753,36 @@ pub struct Workbench {
     /// [`Workbench::route_selected_net`]: no attachment routes
     /// byte-identically to before, and an attached-but-deleted
     /// technology is a named error that routes nothing rather than a
-    /// silent fallback). No DRC, display-resource or
-    /// simulation/engine consumer reads this record. Seeded on
-    /// workspace restore; cleared only by attaching toggling the same
-    /// shown technology off (see [`Workbench::attach_technology`]) or
-    /// by attaching a different
+    /// silent fallback), and the LSW row labels, which read the cached
+    /// exact-pair LEF names in `attached_lef_layer_names` (names only,
+    /// refreshed at attach/restore -- never opened per render). No DRC
+    /// or simulation/engine consumer reads this record, and display
+    /// resources still own colours and purpose suffixes where they map
+    /// a pair. Seeded on workspace restore; cleared only by attaching
+    /// toggling the same shown technology off (see
+    /// [`Workbench::attach_technology`]) or by attaching a different
     /// shown technology in its place -- a name that later disappears
     /// from the store list renders as `(missing)` and is kept (no
     /// auto-detach).
     technology_attached: Option<String>,
+    /// Cached LEF layer names of the attached technology, keyed by the
+    /// exact `(gds_layer, gds_datatype)` pair under the included-order
+    /// convention (MASTERSLICE excluded, CUT counted; see
+    /// [`lef_layer_names_exact_pairs`]).
+    ///
+    /// Names only: values are bare LEF layer names, consumed solely as
+    /// the middle LSW label tier (display-resources name, else this
+    /// LEF name, else synthesized; see
+    /// [`layer_display_name_with_lef`]). Refreshed only at attach-toggle
+    /// and session-restore points
+    /// ([`Workbench::refresh_attached_lef_layer_names`]), never per
+    /// render. Staleness bound: a technology deleted externally after
+    /// a successful refresh leaves these names in place until the next
+    /// attach toggle or restore (a failed refresh there empties the
+    /// map); routing is unaffected because it re-opens the attached
+    /// library per action and errors by name. The label is cosmetic,
+    /// so that bound is documented rather than revalidated per frame.
+    attached_lef_layer_names: BTreeMap<(u16, u16), String>,
     /// Last successful attach/detach confirmation (`attached
     /// technology '<name>'` / `detached technology '<name>'`),
     /// rendered in the `technology-attach-confirmation` label;
@@ -8286,6 +8313,7 @@ impl Workbench {
             technology_selected_library: None,
             technology_selected_revision: None,
             technology_attached: None,
+            attached_lef_layer_names: BTreeMap::new(),
             technology_attach_confirmation: None,
             experiment_show_confirmation: None,
             experiment_delete_confirmation: None,
@@ -11771,6 +11799,28 @@ impl Workbench {
             .map_err(|error| {
                 format!("attached technology '{name}' cannot be opened for routing: {error}")
             })
+    }
+
+    /// Refreshes the cached attached-LEF LSW names
+    /// (`attached_lef_layer_names`) from the currently attached
+    /// technology, opened once through
+    /// [`Workbench::attached_lef_library`].
+    ///
+    /// Called only at attach-toggle and session-restore points --
+    /// never per render, so rendering opens no store. Any failure to
+    /// open (no attachment, no project root, or an externally deleted
+    /// technology) empties the map: routing still re-opens the library
+    /// per action and names that error, but these cosmetic labels fall
+    /// back to synthesized names until a later successful refresh. A
+    /// technology deleted externally *after* a successful refresh
+    /// leaves the cached names stale until the next attach toggle or
+    /// restore; see the field documentation on
+    /// `attached_lef_layer_names`.
+    fn refresh_attached_lef_layer_names(&mut self) {
+        self.attached_lef_layer_names = match self.attached_lef_library() {
+            Ok(Some(library)) => lef_layer_names_exact_pairs(&library),
+            _ => BTreeMap::new(),
+        };
     }
 
     /// Routes the probed net with the project maze router and commits the
@@ -18548,9 +18598,14 @@ impl Workbench {
     /// against the store on restore: a name whose file was deleted
     /// externally stays attached and renders `(missing)` (see
     /// [`Workbench::attached_technology_label`]) rather than being
-    /// dropped or failing the open.
+    /// dropped or failing the open. The cached LSW names are refreshed
+    /// here (once per restore): a surviving technology repopulates
+    /// them, a deleted one leaves them empty until a later successful
+    /// attach -- the documented staleness bound on
+    /// `attached_lef_layer_names`.
     fn restore_attached_technology(&mut self, remembered: Option<String>) {
         self.technology_attached = remembered.filter(|name| !name.trim().is_empty());
+        self.refresh_attached_lef_layer_names();
     }
 
     /// Opens a display-resources file and drives the LSW and canvas colours
@@ -18558,8 +18613,9 @@ impl Workbench {
     ///
     /// The file is parsed with [`DisplayCodec`]. On success, shapes and LSW
     /// rows whose `(layer, datatype)` matches an entry take that entry's
-    /// name and `color_rgb`; unmatched pairs keep the synthesized name and
-    /// the design token colour cycle, and the path is remembered in the
+    /// name and `color_rgb`; unmatched pairs keep the attached LEF name
+    /// where one is cached (else the synthesized name) and the design
+    /// token colour cycle, and the path is remembered in the
     /// workspace session state so reopening the workbench restores it. On
     /// any read or parse failure the error is shown as `error: <message>`
     /// (inspector banner and LSW), the previously loaded resources (if any)
@@ -20574,18 +20630,24 @@ impl Workbench {
     /// per-library/per-cell attachment (that remains #29), it never
     /// enters the authoritative project model, and no
     /// DRC/LVS/SPICE/PEX/simulation engine consumes it. Its consumers
-    /// are precisely bounded to two GUI paths: DEF layout import
+    /// are precisely bounded to three GUI paths: DEF layout import
     /// with a blank LEF field, which opens this stored technology in
     /// place of a typed LEF path (see [`Workbench::import_layout`];
-    /// `oasis|gds` import ignores it), and the GUI routing actions,
+    /// `oasis|gds` import ignores it), the GUI routing actions,
     /// which open it at route time for preferred-direction and
     /// CUT via-size overrides only (see
-    /// [`Workbench::route_selected_net`]).
-    /// The stored technology itself is not read again here: the name is
-    /// the selection [`Workbench::show_technology`] remembered (as
-    /// export/update trust their selection), so attaching a
-    /// technology deleted externally since it was shown records the
-    /// now-missing name and the indicator renders it `(missing)`.
+    /// [`Workbench::route_selected_net`]), and the LSW row labels,
+    /// which use LEF names cached at this toggle (and at restore) as
+    /// the middle tier below display-resources names -- names only,
+    /// exact-pair, no colour or purpose effect (see
+    /// `attached_lef_layer_names`).
+    /// The recorded name is the selection
+    /// [`Workbench::show_technology`] remembered (as export/update
+    /// trust their selection), so attaching a technology deleted
+    /// externally since it was shown still records the now-missing
+    /// name and the indicator renders it `(missing)`; the cached-name
+    /// refresh at this toggle then simply leaves the LSW map empty
+    /// (and a detach empties it) without failing the toggle.
     ///
     /// Toggle: with no technology shown this is the named error
     /// `no technology is selected to attach` (the Attach button stays
@@ -20644,9 +20706,11 @@ impl Workbench {
             .ok_or_else(|| "no technology is selected to attach".to_string())?;
         if self.technology_attached.as_deref() == Some(selected.as_str()) {
             self.technology_attached = None;
+            self.refresh_attached_lef_layer_names();
             Ok(format!("detached technology '{selected}'"))
         } else {
             self.technology_attached = Some(selected.clone());
+            self.refresh_attached_lef_layer_names();
             Ok(format!("attached technology '{selected}'"))
         }
     }
@@ -20657,10 +20721,13 @@ impl Workbench {
     /// name is restored from the workspace file and persisted back
     /// through the workspace save flow. DEF layout import with a
     /// blank LEF field falls back to this name (see
-    /// [`Workbench::import_layout`]), and the GUI routing actions
-    /// open it at route time for LEF preferred-direction / via-size
-    /// overrides (see [`Workbench::route_selected_net`]); no
-    /// DRC/display/engine consumer reads it.
+    /// [`Workbench::import_layout`]), the GUI routing actions open
+    /// it at route time for LEF preferred-direction / via-size
+    /// overrides (see [`Workbench::route_selected_net`]), and the
+    /// LSW labels use its cached exact-pair LEF names at attach/
+    /// restore (see `attached_lef_layer_names`); no
+    /// DRC/engine consumer reads it, and colours stay with display
+    /// resources / the token cycle.
     pub fn attached_technology(&self) -> Option<&str> {
         self.technology_attached.as_deref()
     }
@@ -23189,6 +23256,9 @@ struct HierarchyPanels<'a> {
     experiment_controls: StoredExperimentControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
+    /// Cached attached-LEF exact-pair layer names: the LSW's middle
+    /// name tier below display resources (names only, no colours).
+    attached_lef_layer_names: &'a BTreeMap<(u16, u16), String>,
     /// Last display-resources load or restore error, shown in the LSW.
     display_error: Option<&'a str>,
     /// Net most recently probed; enables the layout panel's Route net button.
@@ -23219,6 +23289,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         technology_controls,
         experiment_controls,
         display_resources,
+        attached_lef_layer_names,
         display_error,
         probed_net,
     } = panels;
@@ -23350,6 +23421,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         content = content.child(layout_tree(
             layout,
             display_resources,
+            attached_lef_layer_names,
             display_error,
             probed_net,
             schematic,
@@ -24548,12 +24620,14 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// and that record's consumers are precisely bounded to DEF layout
 /// import with a blank LEF field, which opens the attached stored
 /// technology in place of a typed LEF path (see
-/// [`Workbench::import_layout`]), and the GUI routing actions, which
+/// [`Workbench::import_layout`]), the GUI routing actions, which
 /// apply its preferred-direction / CUT via-size overrides at route
-/// time (see [`Workbench::route_selected_net`]). It is NOT a
-/// per-library/per-cell attachment (that remains #29), it never
-/// enters the project model, and no DRC/display/engine consumer
-/// reads it.
+/// time (see [`Workbench::route_selected_net`]), and the LSW row
+/// labels, which use the exact-pair LEF names cached at attach/restore
+/// as the middle tier under display-resources names (names only; see
+/// `attached_lef_layer_names`). It is NOT a per-library/per-cell
+/// attachment (that remains #29), it never enters the project model,
+/// and no DRC/engine consumer reads it; canvas colours are unchanged.
 ///
 /// Element ids: name input `technology-name-input`, Import button
 /// `technology-import-button` (imports the LEF library named in the
@@ -28870,6 +28944,7 @@ fn dock_content(
                             error: workbench.experiment_error.as_deref(),
                         },
                         display_resources: workbench.display_resources.as_ref(),
+                        attached_lef_layer_names: &workbench.attached_lef_layer_names,
                         display_error: workbench.display_error.as_deref(),
                         probed_net: workbench.probed_net.as_deref(),
                     },
@@ -29253,6 +29328,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
 fn layout_tree(
     canvas: &LayoutCanvas,
     display_resources: Option<&DisplayResources>,
+    attached_lef_layer_names: &BTreeMap<(u16, u16), String>,
     display_error: Option<&str>,
     probed_net: Option<&str>,
     schematic: Option<&SchematicCanvas>,
@@ -29506,11 +29582,22 @@ fn layout_tree(
                 )
                 .child(
                     // Display-file name for a matching pair, else the
-                    // synthesized name, so a row always shows a name.
-                    Label::new(layer_display_name(display_resources, *layer, *datatype))
-                        .id(format!("{row_id}-label"))
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(if active { palette.accent } else { palette.text })),
+                    // cached attached-LEF name for an exact pair, else
+                    // the synthesized name, so a row always shows a name.
+                    // Colours stay on the display/token resolution above.
+                    Label::new(layer_display_name_with_lef(
+                        display_resources,
+                        attached_lef_layer_names,
+                        *layer,
+                        *datatype,
+                    ))
+                    .id(format!("{row_id}-label"))
+                    .text_size(gpui_kit::px(type_.label))
+                    .text_color(ink(if active {
+                        palette.accent
+                    } else {
+                        palette.text
+                    })),
                 )
                 .child(
                     Label::new(format!("{count}"))
@@ -70735,6 +70822,231 @@ END LIBRARY
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no primitive labelled *{suffix}"))
+    }
+
+    /// Layout on the attached-LEF convention pairs of
+    /// [`ROUTE_LEF_OVERRIDES`] (`metal1` (1, 0), `via1` CUT (2, 1),
+    /// `metal2` (3, 2)) plus one foreign pair (68, 20) with no LEF
+    /// counterpart, for the attached-LEF LSW label tests.
+    fn lef_lsw_layout() -> Layout {
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 0, 0, 10, 10),
+                rectangle(2, 1, 20, 0, 30, 10),
+                rectangle(3, 2, 40, 0, 50, 10),
+                rectangle(68, 20, 60, 0, 70, 10),
+            ],
+            instances: Vec::new(),
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "leflsw".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Saves [`lef_lsw_layout`] at revision 1 and returns its temp root.
+    fn root_with_lef_lsw_layout() -> TempRoot {
+        let root = TempRoot::new();
+        let revision =
+            LayoutStore::save_at(root.path(), 0, &lef_lsw_layout()).expect("save LEF LSW layout");
+        assert_eq!(revision, 1);
+        root
+    }
+
+    /// The exact-pair names [`ROUTE_LEF_OVERRIDES`] attaches under:
+    /// `metal1` routing (1, 0), `via1` CUT (2, 1), `metal2` routing (3, 2).
+    fn expected_route_lef_names() -> BTreeMap<(u16, u16), String> {
+        [
+            ((1, 0), "metal1".to_string()),
+            ((2, 1), "via1".to_string()),
+            ((3, 2), "metal2".to_string()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[gpui_kit::test]
+    fn attached_lef_names_label_lsw_rows_on_convention_pairs(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_lef_lsw_layout();
+        let mut workbench = Workbench::open_layout(root.path(), "leflsw").expect("open layout");
+        write_and_attach_route_lef(&mut workbench, &root);
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names()
+        );
+        // Names only: with no display file the colours stay on the token
+        // cycle even where an LEF name now labels the row.
+        assert_eq!(
+            layer_color_with_display(workbench.display_resources(), 1, 0),
+            crate::draw_list::layer_color(1, 0)
+        );
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("metal1")
+            );
+            assert_eq!(window.find("layout-layer-2-1-label").value(), Some("via1"));
+            assert_eq!(
+                window.find("layout-layer-3-2-label").value(),
+                Some("metal2")
+            );
+            // The foreign pair has no exact LEF counterpart: synthesized.
+            assert_eq!(
+                window.find("layout-layer-68-20-label").value(),
+                Some("layer68:datatype20")
+            );
+            assert!(window.try_find("layout-display-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn display_resources_name_wins_over_attached_lef_for_mapped_pair(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_lef_lsw_layout();
+        let mut workbench = Workbench::open_layout(root.path(), "leflsw").expect("open layout");
+        write_and_attach_route_lef(&mut workbench, &root);
+        let display_path = write_display_file(
+            &root,
+            "ICSTUDIO_DISPLAY\t1\n\
+             layer\t1\t0\tcustom:drawing\t255\t0\t128\tsolid\tfalse\t0\n",
+        );
+        workbench.open_display_resources(&display_path);
+        assert_eq!(workbench.display_error, None);
+        // Display resources still own the colour where they map a pair;
+        // the LEF-named pair keeps the token colour.
+        assert_eq!(
+            layer_color_with_display(workbench.display_resources(), 1, 0),
+            0xff0080
+        );
+        assert_eq!(
+            layer_color_with_display(workbench.display_resources(), 2, 1),
+            crate::draw_list::layer_color(2, 1)
+        );
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The mapped pair takes the display name (purpose suffix
+            // included); the other convention pairs still take LEF.
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("custom:drawing")
+            );
+            assert_eq!(window.find("layout-layer-2-1-label").value(), Some("via1"));
+            assert_eq!(
+                window.find("layout-layer-3-2-label").value(),
+                Some("metal2")
+            );
+            assert_eq!(
+                window.find("layout-layer-68-20-label").value(),
+                Some("layer68:datatype20")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn lsw_rows_keep_synthesized_names_without_attachment(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_lef_lsw_layout();
+        let workbench = Workbench::open_layout(root.path(), "leflsw").expect("open layout");
+        assert!(workbench.attached_technology().is_none());
+        assert!(workbench.attached_lef_layer_names.is_empty());
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("layer1:datatype0")
+            );
+            assert_eq!(
+                window.find("layout-layer-2-1-label").value(),
+                Some("layer2:datatype1")
+            );
+            assert_eq!(
+                window.find("layout-layer-3-2-label").value(),
+                Some("layer3:datatype2")
+            );
+            assert_eq!(
+                window.find("layout-layer-68-20-label").value(),
+                Some("layer68:datatype20")
+            );
+        })
+        .unwrap();
+    }
+
+    /// Staleness bound for the cached LEF names, pinned: the attach
+    /// toggle refreshes them (detach empties, re-attach repopulates),
+    /// an external deletion afterwards leaves them in place within the
+    /// session (routing meanwhile re-opens per action and errors by
+    /// name), and a session restore refreshes again -- a deleted
+    /// technology then leaves the map empty while its attachment name
+    /// is kept as `(missing)`.
+    #[test]
+    fn attached_lef_names_stay_after_external_delete_until_toggle_or_restore() {
+        let root = root_with_lef_lsw_layout();
+        let mut workbench = Workbench::open_layout(root.path(), "leflsw").expect("open layout");
+        write_and_attach_route_lef(&mut workbench, &root);
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names()
+        );
+
+        // Detach toggle empties the cache; re-attaching repopulates it.
+        let confirmation = workbench.attach_technology().expect("detach technology");
+        assert_eq!(confirmation, "detached technology 'tech1'");
+        assert!(workbench.attached_lef_layer_names.is_empty());
+        let confirmation = workbench.attach_technology().expect("reattach technology");
+        assert_eq!(confirmation, "attached technology 'tech1'");
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names()
+        );
+
+        // External deletion + refresh: the attachment and the cached
+        // (now stale) names remain; routing re-opens and names the error.
+        let stored_path =
+            TechnologyStore::path(root.path(), "tech1").expect("stored technology path");
+        std::fs::remove_file(&stored_path).expect("delete stored technology externally");
+        workbench.refresh_stored();
+        assert_eq!(
+            workbench.attached_technology_label().as_deref(),
+            Some("attached: tech1 (missing)")
+        );
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names(),
+            "cached names remain until the next attach toggle or restore"
+        );
+        let error = workbench.attached_lef_library().unwrap_err();
+        assert!(
+            error.contains("attached technology 'tech1' cannot be opened for routing"),
+            "{error}"
+        );
+
+        // Restore refreshes again: the name is kept `(missing)`, the
+        // failed refresh leaves the name cache empty.
+        let reopened = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert_eq!(reopened.attached_technology(), Some("tech1"));
+        assert_eq!(
+            reopened.attached_technology_label().as_deref(),
+            Some("attached: tech1 (missing)")
+        );
+        assert!(reopened.attached_lef_layer_names.is_empty());
     }
 
     #[gpui_kit::test]
