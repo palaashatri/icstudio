@@ -96,9 +96,11 @@ impl McpServer {
     /// `kind` (one of corners/montecarlo/optimize/sensitivity/yield) and
     /// an object `spec`, and that inner spec passes the store's shallow
     /// validation ([`experiment_validate_spec`]: required keys with the
-    /// right JSON types, exactly one distribution per variation, and an
+    /// right JSON types, exactly one distribution per variation, an
     /// optional boolean `persist` on every kind — a wrong-typed `persist`
-    /// is refused by name as `'persist' must be a boolean`).
+    /// is refused by name as `'persist' must be a boolean` — and the
+    /// paired optional `supplySource`/`supplyVolts` on every kind,
+    /// refused by name when unpaired or wrong-typed).
     /// With no
     /// active project the tool reports `-32003`. The store then saves
     /// create-only: a clobber (`experiment '<name>' already exists`), an
@@ -107,7 +109,8 @@ impl McpServer {
     /// result is the CLI save shape `{"name":...,"kind":...}`; the stored
     /// bytes are the canonical re-emission (extra spec keys preserved and
     /// ignored at run time, except a validated `persist` boolean on any
-    /// kind, which `experiment.run` threads through).
+    /// kind and the validated supply pair, which `experiment.run`
+    /// threads through).
     pub(crate) fn experiment_save_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -440,12 +443,11 @@ impl McpServer {
     /// `modelPackage` passes through in its stored source text when
     /// present (absent stays absent), so a saved BSIM4 run measures,
     /// persists, and records history exactly like the direct BSIM4
-    /// call. A corners spec's paired `supplySource`/`supplyVolts`
-    /// likewise passes through in its stored source text when
-    /// present (absent stays absent), so a saved supply-override run
+    /// call. A spec's paired `supplySource`/`supplyVolts` likewise
+    /// passes through in its stored source text when present (absent
+    /// stays absent) on every kind, so a saved supply-override run
     /// measures, persists, and records history exactly like the
-    /// direct call; every other kind's synthesis is untouched, and
-    /// the project validator refuses either supply key there.
+    /// direct call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -619,10 +621,9 @@ fn experiment_optional_model_package(
 }
 
 /// The `,"supplySource":"<name>","supplyVolts":<exact stored source
-/// text>` fragment for a stored corners spec, when the pair is
-/// present (absent stays absent); this synthesis is corners-only --
-/// the project validator refuses either supply key on every other
-/// kind, so no other branch passes them through. Exactly one present
+/// text>` fragment for a stored spec, when the pair is
+/// present (absent stays absent); every kind's synthesis passes
+/// them through. Exactly one present
 /// (a present `null` counts as present) is an invalid-spec synthesis
 /// failure naming the missing partner, checked before either value,
 /// mirroring the validator; when both are present, a wrong-typed or
@@ -679,14 +680,13 @@ fn experiment_optional_supply(
 /// `modelPackage` likewise passes through when present (absent stays
 /// absent); a wrong-typed or unknown stored value is an invalid-spec
 /// synthesis failure naming `modelPackage` (in practice the store's
-/// open-time validation reports it first). A corners spec's paired
+/// open-time validation reports it first). Every kind's paired
 /// `supplySource`/`supplyVolts` likewise passes through in its exact
 /// stored source text when present (absent stays absent); exactly
 /// one present, or a wrong-typed/empty `supplySource` or
 /// wrong-typed/non-finite `supplyVolts`, is an invalid-spec synthesis
 /// failure (in practice the store's open-time validation reports it
-/// first). No other kind's synthesis passes supply keys through: the
-/// project validator refuses either key on every other kind.
+/// first, as a corrupt stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -720,14 +720,11 @@ fn experiment_run_arguments(
             if let Some(model_package) = experiment_optional_model_package(spec)? {
                 text.push_str(&model_package);
             }
-            // A stored corners supply pair passes through in its exact
+            // A stored supply pair passes through in its exact
             // stored source text when present (absent stays absent, so
             // the dispatched call keeps the legacy byte-identical
             // shape); the dispatched handler re-validates it (`-32602`
-            // naming the argument or the missing partner). This is the
-            // only kind whose synthesis passes supply keys through:
-            // the project validator refuses either key on every other
-            // kind, so their branches stay untouched.
+            // naming the argument or the missing partner).
             if let Some(supply) = experiment_optional_supply(spec)? {
                 text.push_str(&supply);
             }
@@ -770,6 +767,13 @@ fn experiment_run_arguments(
             }
             if let Some(model_package) = experiment_optional_model_package(spec)? {
                 text.push_str(&model_package);
+            }
+            // A stored supply pair passes through in its exact stored
+            // source text when present (absent stays absent); the
+            // dispatched handler re-validates it (`-32602` naming the
+            // argument or the missing partner).
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -828,6 +832,9 @@ fn experiment_run_arguments(
             if let Some(model_package) = experiment_optional_model_package(spec)? {
                 text.push_str(&model_package);
             }
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
+            }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
             {
@@ -860,6 +867,9 @@ fn experiment_run_arguments(
             }
             if let Some(model_package) = experiment_optional_model_package(spec)? {
                 text.push_str(&model_package);
+            }
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?

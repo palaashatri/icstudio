@@ -1512,14 +1512,14 @@ fn corners_supply_history_descriptor_appends_last_after_model_package() {
 }
 
 #[test]
-fn experiment_save_refuses_supply_keys_on_other_kinds_and_unpaired_on_corners() {
+fn experiment_save_accepts_the_supply_pair_on_other_kinds_and_refuses_unpaired_on_corners() {
     let root = supply_divider_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));
     let responses = serve(
         &server,
         &[
-            // The supply pair is corners-only: the validator refuses
-            // it by name on montecarlo (even the full pair).
+            // The supply pair is valid on every kind: the shared
+            // validator accepts the full pair on montecarlo.
             tool_call(
                 1,
                 "experiment.save",
@@ -1541,20 +1541,28 @@ fn experiment_save_refuses_supply_keys_on_other_kinds_and_unpaired_on_corners() 
             ),
         ],
     );
-    assert_eq!(error_code(&responses[0]), -32602, "{responses:?}");
-    assert!(
-        error_message(&responses[0]).contains("'supplySource' is only valid for kind 'corners'"),
-        "{}",
-        error_message(&responses[0])
+    let saved = structured(&responses[0]);
+    assert_eq!(
+        saved.get("name").and_then(JsonValue::as_str),
+        Some("mc-supply")
+    );
+    assert_eq!(
+        saved.get("kind").and_then(JsonValue::as_str),
+        Some("montecarlo")
     );
     assert_eq!(error_code(&responses[1]), -32602, "{responses:?}");
     assert!(error_message(&responses[1]).contains("supplyVolts"));
-    // Neither refused save stored anything.
+    // Only the accepted montecarlo save stored anything; the unpaired
+    // corners save was refused and stored nothing.
     let responses = serve(&server, &[tool_call(3, "experiment.list", "{}")]);
     let experiments = structured(&responses[0])
         .get("experiments")
         .and_then(JsonValue::as_array)
         .expect("experiments array");
-    assert!(experiments.is_empty(), "{experiments:?}");
+    assert_eq!(experiments.len(), 1, "{experiments:?}");
+    assert_eq!(
+        experiments[0].get("name").and_then(JsonValue::as_str),
+        Some("mc-supply")
+    );
     let _ = std::fs::remove_dir_all(root);
 }

@@ -1474,6 +1474,15 @@ impl McpServer {
     /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
     /// unknown value is `-32602` naming `modelPackage` (unknown
     /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
     /// Each variation is exactly
     /// `{parameter, uniform:{low,high}}`
     /// or `{parameter, normal:{mean,stddev}}` — one distribution object
@@ -1494,12 +1503,18 @@ impl McpServer {
     /// the project library with the named schematic replaced by its
     /// overridden copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_temperature` at
+    /// `run_netlist_simulation_with_supply` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
     /// `run_netlist_simulation_with_solver` behaviour and run identity,
-    /// byte-identical output included), and node-voltage extraction with
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction with
     /// per-sample errors naming the measure node and the available
     /// nodes. A present temperature is electrically real only for models
     /// that consume one (BSIM4-subset cards, Verilog-A); with the
@@ -1509,7 +1524,12 @@ impl McpServer {
     /// not Level-1 measured values, while the optional `modelPackage`
     /// argument selects `open_demo_bsim4`, for which both the package
     /// and the temperature are electrically real (absent/explicit
-    /// level1 is byte-identical legacy). The measure
+    /// level1 is byte-identical legacy). A present supply pair overrides
+    /// the named voltage source's DC value in every measure and
+    /// persisted re-run; an unknown, non-voltage-source, or waveform
+    /// source surfaces the spice refusal as-is in each sample's error
+    /// slot before any persist re-run for that sample, so a failing
+    /// sample stores no run. The measure
     /// is taken from a first non-persisted run; only when `persist` is
     /// true and the measure succeeded is the identical operating point
     /// re-run through the same entry point with `persist=true` (the
@@ -1556,7 +1576,12 @@ impl McpServer {
     /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
     /// the temperature field when present (see
     /// [`with_optional_model_package`]); absent/explicit
-    /// `open_demo_level1` leaves the descriptor byte-identical.
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
     pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_montecarlo_tool_with_setup(id, arguments, None)
     }
@@ -1613,6 +1638,14 @@ impl McpServer {
         // temperature threaded above.
         let model_package_name = match optional_model_package(arguments) {
             Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -1679,18 +1712,21 @@ impl McpServer {
         }
         // Canonical descriptor for the history `inputHash`, built
         // before the variations move into the Monte Carlo run.
-        let descriptor = with_optional_model_package(
-            with_optional_temperature_celsius(
-                experiment_history_montecarlo_descriptor(
-                    &schematic_name,
-                    &measure,
-                    seed,
-                    samples_count,
-                    &experiment_history_variations(&variations),
+        let descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_montecarlo_descriptor(
+                        &schematic_name,
+                        &measure,
+                        seed,
+                        samples_count,
+                        &experiment_history_variations(&variations),
+                    ),
+                    temperature_celsius_argument,
                 ),
-                temperature_celsius_argument,
+                &model_package_name,
             ),
-            &model_package_name,
+            supply.as_ref(),
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -1740,6 +1776,14 @@ impl McpServer {
                     .circuits()
                     .get(flattened.top())
                     .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                // The caller's supply name addresses a schematic
+                // instance; resolve it to the flattened bound element
+                // name the spice entry point matches on (see
+                // `resolve_bound_supply_source`). Unresolved names pass
+                // through verbatim so spice's named refusal surfaces.
+                let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                    resolve_bound_supply_source(top_circuit.instances().keys(), source)
+                });
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -1759,11 +1803,11 @@ impl McpServer {
                     }
                 }
                 // First run never persists: it reproduces the legacy measure
-                // exactly in the absent-temperature case, and only a
-                // successful measure is persisted below, so a failing
+                // exactly in the absent-temperature/absent-supply case, and
+                // only a successful measure is persisted below, so a failing
                 // sample stores no run (see the method docs).
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_temperature(
+                    let run_summary = run_netlist_simulation_with_supply(
                         active,
                         &flattened,
                         &schematic_name,
@@ -1774,6 +1818,8 @@ impl McpServer {
                         SolverKind::Dense,
                         false,
                         temperature_k,
+                        bound_supply_source.as_deref(),
+                        supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
                     )
                     .map_err(|error| error.message().to_string())?;
                     match run_summary
@@ -1801,10 +1847,11 @@ impl McpServer {
                 match measured {
                     Ok(voltage) if persist => {
                         // The same entry point with `persist=true` — the path
-                        // `simulate --persist` uses. A persistence failure
+                        // `simulate --persist` uses, including this call's
+                        // supply pair. A persistence failure
                         // fails this sample rather than reporting an unstored
                         // value.
-                        let persisted = run_netlist_simulation_with_temperature(
+                        let persisted = run_netlist_simulation_with_supply(
                             active,
                             &flattened,
                             &schematic_name,
@@ -1815,6 +1862,8 @@ impl McpServer {
                             SolverKind::Dense,
                             false,
                             temperature_k,
+                            bound_supply_source.as_deref(),
+                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
                         )
                         .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
@@ -1931,6 +1980,15 @@ impl McpServer {
     /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
     /// unknown value is `-32602` naming `modelPackage` (unknown
     /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
     /// `low == high` is allowed and
     /// means an exact-value pass.
     /// With no active project the
@@ -1952,13 +2010,25 @@ impl McpServer {
     /// replaced by its overridden copy, MOSFET model checks against the
     /// default device package and the selected model package,
     /// operating point via
-    /// `run_netlist_simulation_with_temperature` at
+    /// `run_netlist_simulation_with_supply` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
     /// `run_netlist_simulation_with_solver` behaviour and run identity,
-    /// byte-identical output included), and node-voltage extraction with
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction with
     /// per-draw errors naming the measure node and the available nodes.
+    /// A present supply pair overrides the named voltage source's DC
+    /// value in every measure and persisted re-run; an unknown,
+    /// non-voltage-source, or waveform source surfaces the spice
+    /// refusal as-is as that draw's failed measure (counted in
+    /// `failedMeasures`, not passing, `persistedRuns` entry `null`)
+    /// before any persist re-run for that draw, so it stores no run.
     /// A present temperature is electrically real only for models that
     /// consume one (BSIM4-subset cards, Verilog-A); with the default
     /// `open_demo_level1` model package, whose card has no temperature
@@ -2036,7 +2106,12 @@ impl McpServer {
     /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
     /// the temperature field when present (see
     /// [`with_optional_model_package`]); absent/explicit
-    /// `open_demo_level1` leaves the descriptor byte-identical.
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
     /// Numbers are rendered
     /// exactly as `experiment.corners` renders them
     /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
@@ -2103,6 +2178,14 @@ impl McpServer {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         if schematic_name.is_empty() {
             return error_response(
                 id,
@@ -2167,20 +2250,23 @@ impl McpServer {
         }
         // Canonical descriptor for the history `inputHash`, built
         // before the variations move into the Monte Carlo run.
-        let descriptor = with_optional_model_package(
-            with_optional_temperature_celsius(
-                experiment_history_yield_descriptor(
-                    &schematic_name,
-                    &measure,
-                    seed,
-                    samples_count,
-                    &experiment_history_variations(&variations),
-                    spec_low,
-                    spec_high,
+        let descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_yield_descriptor(
+                        &schematic_name,
+                        &measure,
+                        seed,
+                        samples_count,
+                        &experiment_history_variations(&variations),
+                        spec_low,
+                        spec_high,
+                    ),
+                    temperature_celsius_argument,
                 ),
-                temperature_celsius_argument,
+                &model_package_name,
             ),
-            &model_package_name,
+            supply.as_ref(),
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -2230,6 +2316,14 @@ impl McpServer {
                     .circuits()
                     .get(flattened.top())
                     .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                // The caller's supply name addresses a schematic
+                // instance; resolve it to the flattened bound element
+                // name the spice entry point matches on (see
+                // `resolve_bound_supply_source`). Unresolved names pass
+                // through verbatim so spice's named refusal surfaces.
+                let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                    resolve_bound_supply_source(top_circuit.instances().keys(), source)
+                });
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -2249,11 +2343,11 @@ impl McpServer {
                     }
                 }
                 // First run never persists: it reproduces the legacy measure
-                // exactly in the absent-temperature case, and only a
-                // successful measure is persisted below, so a failing
+                // exactly in the absent-temperature/absent-supply case, and
+                // only a successful measure is persisted below, so a failing
                 // measure stores no run (see the method docs).
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_temperature(
+                    let run_summary = run_netlist_simulation_with_supply(
                         active,
                         &flattened,
                         &schematic_name,
@@ -2264,6 +2358,8 @@ impl McpServer {
                         SolverKind::Dense,
                         false,
                         temperature_k,
+                        bound_supply_source.as_deref(),
+                        supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
                     )
                     .map_err(|error| error.message().to_string())?;
                     match run_summary
@@ -2291,10 +2387,11 @@ impl McpServer {
                 match measured {
                     Ok(voltage) if persist => {
                         // The same entry point with `persist=true` — the path
-                        // `simulate --persist` uses. A persistence failure
+                        // `simulate --persist` uses, including this call's
+                        // supply pair. A persistence failure
                         // fails this measure rather than reporting an unstored
                         // value.
-                        let persisted = run_netlist_simulation_with_temperature(
+                        let persisted = run_netlist_simulation_with_supply(
                             active,
                             &flattened,
                             &schematic_name,
@@ -2305,6 +2402,8 @@ impl McpServer {
                             SolverKind::Dense,
                             false,
                             temperature_k,
+                            bound_supply_source.as_deref(),
+                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
                         )
                         .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
@@ -2407,6 +2506,15 @@ impl McpServer {
     /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
     /// unknown value is `-32602` naming `modelPackage` (unknown
     /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
     /// With no active project
     /// the tool reports `-32003`.
     /// An unknown schematic is a named `-32001`
@@ -2446,12 +2554,24 @@ impl McpServer {
     /// the project library with the named schematic replaced by its
     /// overridden copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_temperature` at
+    /// `run_netlist_simulation_with_supply` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
     /// `run_netlist_simulation_with_solver` behaviour and run identity,
-    /// byte-identical output included), and node-voltage extraction. A
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction. A present supply pair overrides the
+    /// named voltage source's DC value in every objective evaluation
+    /// and the persisted re-run; an unknown, non-voltage-source, or
+    /// waveform source is an objective `Err` surfaced as-is, so
+    /// `minimize` stops keeping the accepted state (a `null` objective
+    /// when it errors before any value was accepted) and, with no
+    /// finite objective, the persisted re-run stores nothing. A
     /// present temperature is electrically real only for models that
     /// consume one (BSIM4-subset cards, Verilog-A); with the default
     /// `open_demo_level1` model package, whose card has no temperature
@@ -2521,7 +2641,12 @@ impl McpServer {
     /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
     /// the temperature field when present (see
     /// [`with_optional_model_package`]); absent/explicit
-    /// `open_demo_level1` leaves the descriptor byte-identical.
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
     pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_optimize_tool_with_setup(id, arguments, None)
     }
@@ -2584,6 +2709,14 @@ impl McpServer {
         // temperature threaded above.
         let model_package_name = match optional_model_package(arguments) {
             Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -2658,19 +2791,22 @@ impl McpServer {
         // Canonical descriptor for the history `inputHash`: the
         // parameter specs (sorted by the shared builder) plus the
         // target and tuning values actually run.
-        let descriptor = with_optional_model_package(
-            with_optional_temperature_celsius(
-                experiment_history_optimize_descriptor(
-                    &schematic_name,
-                    &measure,
-                    target,
-                    &descriptor_specs,
-                    max_iterations,
-                    tolerance,
+        let descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_optimize_descriptor(
+                        &schematic_name,
+                        &measure,
+                        target,
+                        &descriptor_specs,
+                        max_iterations,
+                        tolerance,
+                    ),
+                    temperature_celsius_argument,
                 ),
-                temperature_celsius_argument,
+                &model_package_name,
             ),
-            &model_package_name,
+            supply.as_ref(),
         );
         let declared: Vec<String> = stored.parameters().keys().cloned().collect();
         for name in actual_bounds.keys() {
@@ -2724,6 +2860,9 @@ impl McpServer {
         let measure_candidate = |candidate: &icstudio_experiment::Parameters,
                                  persist_run: bool|
          -> Result<(f64, Option<String>), String> {
+            // Both the objective evaluations (`persist_run=false`) and
+            // the single persisted re-run (`persist_run=true`) thread
+            // this call's supply pair below.
             // The minimizer works in normalized unit-box coordinates
             // (see the method docs): denormalize each coordinate
             // back to the parameter's absolute base units, whose `{}`
@@ -2747,6 +2886,14 @@ impl McpServer {
                 .circuits()
                 .get(flattened.top())
                 .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            // The caller's supply name addresses a schematic
+            // instance; resolve it to the flattened bound element
+            // name the spice entry point matches on (see
+            // `resolve_bound_supply_source`). Unresolved names pass
+            // through verbatim so spice's named refusal surfaces.
+            let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                resolve_bound_supply_source(top_circuit.instances().keys(), source)
+            });
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -2765,7 +2912,7 @@ impl McpServer {
                     ));
                 }
             }
-            let run_summary = run_netlist_simulation_with_temperature(
+            let run_summary = run_netlist_simulation_with_supply(
                 active,
                 &flattened,
                 &schematic_name,
@@ -2776,6 +2923,8 @@ impl McpServer {
                 SolverKind::Dense,
                 false,
                 temperature_k,
+                bound_supply_source.as_deref(),
+                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
             )
             .map_err(|error| error.message().to_string())?;
             let voltage = match run_summary
@@ -2938,6 +3087,15 @@ impl McpServer {
     /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
     /// unknown value is `-32602` naming `modelPackage` (unknown
     /// echoing the expected set), before the active-project check.
+    /// `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument.
     /// With no active project
     /// the tool reports `-32003`. An
     /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
@@ -2958,13 +3116,23 @@ impl McpServer {
     /// project library with the named schematic replaced by its overridden
     /// copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_temperature`
+    /// `run_netlist_simulation_with_supply`
     /// at [`AccuracyMode::Moderate`] with the dense solver and this
     /// call's temperature (`Some(kelvin)` when `temperatureCelsius` is
     /// present, `None` when absent -- `None` is exactly the legacy
     /// `run_netlist_simulation_with_solver` behaviour and run identity,
-    /// byte-identical output included), and
-    /// node-voltage extraction. A present temperature is electrically
+    /// byte-identical output included) and this call's supply pair
+    /// (the supplied name addresses a schematic instance and is resolved
+    /// to its flattened bound name before the call, see
+    /// [`resolve_bound_supply_source`], with unresolved names passed
+    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// absent -- exactly the legacy behaviour and run identity), and
+    /// node-voltage extraction. A present supply pair overrides the
+    /// named voltage source's DC value in every evaluation (nominal,
+    /// perturbed, and the persisted nominal re-run); an unknown,
+    /// non-voltage-source, or waveform source surfaces the spice
+    /// refusal as-is in the nominal evaluation, failing the whole call
+    /// named `-32001` with nothing persisted. A present temperature is electrically
     /// real only for models that consume one (BSIM4-subset cards,
     /// Verilog-A); with the default `open_demo_level1` model package,
     /// whose card has no temperature coefficient, a present temperature
@@ -3031,7 +3199,12 @@ impl McpServer {
     /// non-default `modelPackage` appends `,"modelPackage":"<name>"`
     /// last, after the temperature field when present (see
     /// [`with_optional_model_package`]); absent/explicit
-    /// `open_demo_level1` leaves the descriptor byte-identical.
+    /// `open_demo_level1` leaves the descriptor byte-identical. A
+    /// present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical.
     /// Numbers are rendered exactly as `experiment.corners` renders
     /// them ([`experiment_corner_number`]).
     pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -3086,6 +3259,14 @@ impl McpServer {
         // temperature threaded above.
         let model_package_name = match optional_model_package(arguments) {
             Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -3249,6 +3430,10 @@ impl McpServer {
         let measure_evaluation = |overrides: &BTreeMap<String, String>,
                                   persist_run: bool|
          -> Result<(f64, Option<String>), String> {
+            // Both the nominal/perturbed evaluations
+            // (`persist_run=false`) and the single persisted nominal
+            // re-run (`persist_run=true`) thread this call's supply
+            // pair below.
             let top = stored
                 .with_overridden_parameters(overrides)
                 .map_err(|error| error.to_string())?;
@@ -3259,6 +3444,14 @@ impl McpServer {
                 .circuits()
                 .get(flattened.top())
                 .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            // The caller's supply name addresses a schematic
+            // instance; resolve it to the flattened bound element
+            // name the spice entry point matches on (see
+            // `resolve_bound_supply_source`). Unresolved names pass
+            // through verbatim so spice's named refusal surfaces.
+            let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
+                resolve_bound_supply_source(top_circuit.instances().keys(), source)
+            });
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -3277,7 +3470,7 @@ impl McpServer {
                     ));
                 }
             }
-            let run_summary = run_netlist_simulation_with_temperature(
+            let run_summary = run_netlist_simulation_with_supply(
                 active,
                 &flattened,
                 &schematic_name,
@@ -3288,6 +3481,8 @@ impl McpServer {
                 SolverKind::Dense,
                 false,
                 temperature_k,
+                bound_supply_source.as_deref(),
+                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
             )
             .map_err(|error| error.message().to_string())?;
             let voltage = match run_summary
@@ -3470,17 +3665,20 @@ impl McpServer {
                     "{{\"nominal\":{}}}",
                     experiment_corner_number(nominal_output)
                 )),
-                input_hash: experiment_history_input_hash(&with_optional_model_package(
-                    with_optional_temperature_celsius(
-                        experiment_history_sensitivity_descriptor(
-                            &schematic_name,
-                            &measure,
-                            &nominal_parameters,
-                            step_scale,
+                input_hash: experiment_history_input_hash(&with_optional_supply_descriptor(
+                    with_optional_model_package(
+                        with_optional_temperature_celsius(
+                            experiment_history_sensitivity_descriptor(
+                                &schematic_name,
+                                &measure,
+                                &nominal_parameters,
+                                step_scale,
+                            ),
+                            temperature_celsius_argument,
                         ),
-                        temperature_celsius_argument,
+                        &model_package_name,
                     ),
-                    &model_package_name,
+                    supply.as_ref(),
                 )),
             },
         );
@@ -4821,7 +5019,7 @@ fn with_optional_model_package(descriptor: String, model_package: &str) -> Strin
 }
 
 /// Reads the paired optional `supplySource`/`supplyVolts` arguments of
-/// `experiment.corners`: an explicit named-voltage-source DC override.
+/// the `experiment.*` tools: an explicit named-voltage-source DC override.
 /// Absent pair is `None` (the legacy corner: `supply_source` `None`,
 /// supply volts 0.0, byte-identical behaviour and run identity).
 /// Exactly one present is refused naming the missing partner, and
