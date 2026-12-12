@@ -496,6 +496,172 @@ fn optional_parameter(instance: &Instance, name: &str) -> Result<Option<f64>, Si
     }
 }
 
+/// Splits one `.model` line into `(name, type, parameters)` with parameter
+/// keys upper-cased. Parentheses and commas are mere separators, so both
+/// `.model n NMOS (VTO=0.4 KP=2m)` and the parenthesis-free spelling parse.
+/// Every parameter token must be `key=value` with a SPICE numeric value,
+/// and a repeated key is an error rather than a silent last-wins.
+fn model_card_tokens(
+    line: &str,
+    label: &str,
+) -> Result<(String, String, BTreeMap<String, f64>), SimError> {
+    let cleaned: String = line
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let head = tokens.first().copied().unwrap_or("");
+    if !head.eq_ignore_ascii_case(".model") || tokens.len() < 3 {
+        return Err(SimError(format!(
+            "{label} model card must have the form '.model <name> <type> (<param>=<value> ...)', got '{}'",
+            line.trim()
+        )));
+    }
+    let name = tokens[1].to_string();
+    let model_type = tokens[2].to_string();
+    let mut parameters = BTreeMap::new();
+    for token in tokens.iter().skip(3) {
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(SimError(format!(
+                "invalid {label} model parameter '{token}' in model '{name}' (expected key=value)"
+            )));
+        };
+        let key = key.to_ascii_uppercase();
+        if key.is_empty() || value.is_empty() {
+            return Err(SimError(format!(
+                "invalid {label} model parameter '{token}' in model '{name}' (expected key=value)"
+            )));
+        }
+        let parsed = parse_spice_value(value)?;
+        if parameters.insert(key.clone(), parsed).is_some() {
+            return Err(SimError(format!(
+                "duplicate {label} model parameter '{key}' in model '{name}'"
+            )));
+        }
+    }
+    Ok((name, model_type, parameters))
+}
+
+/// Parses one Level-1 `.model` line,
+/// `.model <name> NMOS|PMOS (LEVEL=1 VTO=.. KP=.. LAMBDA=.. GAMMA=.. PHI=..
+/// KT1=.. UTE=..)`, into its name and [`MosfetModel`] card.
+///
+/// SPICE spelling is case-insensitive, values take the usual SPICE
+/// suffixes ([`parse_spice_value`]), and omitted parameters keep the
+/// [`MosfetModel::nmos`]/[`MosfetModel::pmos`] constructor defaults
+/// (`VTO`/`KP`/`LAMBDA`/`GAMMA`/`KT1`/`UTE` zero, `PHI` 0.6). A PMOS
+/// `VTO` is stored as the positive threshold *magnitude* the card uses,
+/// so the conventional negative SPICE spelling is accepted. `KT1`/`UTE`
+/// are the optional temperature coefficients documented on
+/// [`MosfetModel`]. Only `LEVEL=1` is supported, and any other parameter
+/// is an error naming it: this parser is strict rather than silently
+/// dropping parameters it does not model. The structural
+/// `icstudio-netlist` parser has no `.model` support (it rejects the
+/// directive), so callers extract `.model` lines with this parser and
+/// bind the returned cards by name through [`from_netlist`].
+pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimError> {
+    let (name, model_type, parameters) = model_card_tokens(line, "level-1")?;
+    let mut model = if model_type.eq_ignore_ascii_case("nmos") {
+        MosfetModel::nmos(0.0, 0.0)
+    } else if model_type.eq_ignore_ascii_case("pmos") {
+        MosfetModel::pmos(0.0, 0.0)
+    } else {
+        return Err(SimError(format!(
+            "unsupported level-1 model type '{model_type}' for model '{name}'; expected NMOS or PMOS"
+        )));
+    };
+    for (key, value) in &parameters {
+        match key.as_str() {
+            "LEVEL" => {
+                if *value != 1.0 {
+                    return Err(SimError(format!(
+                        "unsupported LEVEL={value} in level-1 model '{name}'; only LEVEL=1 is supported"
+                    )));
+                }
+            }
+            "VTO" => {
+                model.vto = if model_type.eq_ignore_ascii_case("pmos") {
+                    value.abs()
+                } else {
+                    *value
+                };
+            }
+            "KP" => model.kp = *value,
+            "LAMBDA" => model.lambda = *value,
+            "GAMMA" => model.gamma = *value,
+            "PHI" => model.phi = *value,
+            "KT1" => model.kt1 = *value,
+            "UTE" => model.ute = *value,
+            other => {
+                return Err(SimError(format!(
+                    "unsupported level-1 model parameter '{other}' in model '{name}'"
+                )));
+            }
+        }
+    }
+    if !model.is_valid() {
+        return Err(SimError(format!(
+            "level-1 model '{name}' is not a valid card (check for non-finite or non-physical parameters such as KP<0 or PHI<=0)"
+        )));
+    }
+    Ok((name, model))
+}
+
+/// Parses one diode `.model` line, `.model <name> D (IS=.. N=.. XTI=..)`,
+/// into its name and [`DiodeModel`] card. Omitted parameters keep the
+/// [`DiodeModel::default`] values. `XTI` is the optional
+/// saturation-current temperature exponent in the documented subset
+/// power-law form (see [`DiodeModel::xti`]); the full SPICE `EG`
+/// band-gap factor is not modelled, so `EG` -- like every other
+/// unrecognised parameter -- is an error naming it rather than being
+/// silently dropped.
+pub fn parse_diode_model_card(line: &str) -> Result<(String, DiodeModel), SimError> {
+    let (name, model_type, parameters) = model_card_tokens(line, "diode")?;
+    if !model_type.eq_ignore_ascii_case("D") {
+        return Err(SimError(format!(
+            "unsupported diode model type '{model_type}' for model '{name}'; expected D"
+        )));
+    }
+    let mut model = DiodeModel::default();
+    for (key, value) in &parameters {
+        match key.as_str() {
+            "IS" => model.saturation_current = *value,
+            "N" => model.emission = *value,
+            "XTI" => model.xti = *value,
+            other => {
+                return Err(SimError(format!(
+                    "unsupported diode model parameter '{other}' in model '{name}'"
+                )));
+            }
+        }
+    }
+    if !model.saturation_current.is_finite() || model.saturation_current <= 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' saturation current IS must be finite and positive, got {}",
+            model.saturation_current
+        )));
+    }
+    if !model.emission.is_finite() || model.emission <= 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' emission coefficient N must be finite and positive, got {}",
+            model.emission
+        )));
+    }
+    if !model.xti.is_finite() {
+        return Err(SimError(format!(
+            "diode model '{name}' XTI must be finite, got {}",
+            model.xti
+        )));
+    }
+    Ok((name, model))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +780,79 @@ mod tests {
         assert!(parse_netlist_pwl("PWL 0 0 1n 1").is_err());
         assert!(parse_netlist_pwl("PWL(0 0 1n 1").is_err());
         assert!(parse_netlist_pwl("1.8").is_err());
+    }
+
+    #[test]
+    fn level1_model_card_parses_temperature_parameters_and_defaults() {
+        let (name, card) = parse_level1_model_card(
+            ".model nch NMOS (LEVEL=1 VTO=0.4 KP=2e-3 LAMBDA=0.01 GAMMA=0.3 PHI=0.6 KT1=-1e-3 UTE=-1.5)",
+        )
+        .unwrap();
+        assert_eq!(name, "nch");
+        assert_eq!(card.kind, crate::MosfetKind::Nmos);
+        assert_eq!(card.vto, 0.4);
+        assert_eq!(card.kp, 2.0e-3);
+        assert_eq!(card.lambda, 0.01);
+        assert_eq!(card.gamma, 0.3);
+        assert_eq!(card.phi, 0.6);
+        assert_eq!(card.kt1, -1.0e-3);
+        assert_eq!(card.ute, -1.5);
+        assert!(card.is_valid());
+
+        // Lower-case, parenthesis-free, comma-separated spelling, and a
+        // PMOS VTO in the conventional negative SPICE form (stored as
+        // the card's positive magnitude); omitted params keep the
+        // constructor defaults (temperature coefficients disabled).
+        let (name, card) = parse_level1_model_card(".model pch pmos vto=-0.4, kp=1m").unwrap();
+        assert_eq!(name, "pch");
+        assert_eq!(card.kind, crate::MosfetKind::Pmos);
+        assert_eq!(card.vto, 0.4);
+        assert_eq!(card.kp, 1.0e-3);
+        assert_eq!(card.kt1, 0.0);
+        assert_eq!(card.ute, 0.0);
+        assert_eq!(card.phi, 0.6);
+    }
+
+    #[test]
+    fn level1_model_card_rejects_unknown_parameters_and_levels() {
+        // Unknown parameters stay errors (never silently dropped)...
+        let error = parse_level1_model_card(".model nch NMOS (VTO=0.4 KP=1m FOO=2)").unwrap_err();
+        assert!(error.0.contains("FOO"), "{error}");
+        // ...as do levels other than 1, wrong device types, malformed
+        // tokens, duplicates, and non-physical values.
+        let error = parse_level1_model_card(".model nch NMOS (LEVEL=2 VTO=0.4 KP=1m)").unwrap_err();
+        assert!(error.0.contains("LEVEL"), "{error}");
+        assert!(parse_level1_model_card(".model bjt NPN (VTO=0.4)").is_err());
+        assert!(parse_level1_model_card(".model nch NMOS (VTO)").is_err());
+        assert!(parse_level1_model_card(".model nch NMOS (VTO=0.4 VTO=0.5)").is_err());
+        assert!(parse_level1_model_card(".model nch NMOS (VTO=0.4 KP=-1m)").is_err());
+        assert!(parse_level1_model_card("nch NMOS (VTO=0.4)").is_err());
+    }
+
+    #[test]
+    fn diode_model_card_parses_xti_and_rejects_unknown_parameters() {
+        let (name, card) = parse_diode_model_card(".model dmod D (IS=1e-14 N=1.2 XTI=2)").unwrap();
+        assert_eq!(name, "dmod");
+        assert_eq!(card.saturation_current, 1e-14);
+        assert_eq!(card.emission, 1.2);
+        assert_eq!(card.xti, 2.0);
+        assert_eq!(card.thermal_voltage, DiodeModel::default().thermal_voltage);
+
+        // Defaults: XTI disabled.
+        let (_, card) = parse_diode_model_card(".model dmod D (IS=5f)").unwrap();
+        assert!(
+            (card.saturation_current - 5.0e-15).abs() <= 1e-12 * 5.0e-15,
+            "IS=5f parsed as {}",
+            card.saturation_current
+        );
+        assert_eq!(card.xti, 0.0);
+
+        // EG belongs to the full SPICE formulation this subset omits:
+        // it is rejected by name, like any unknown parameter.
+        let error = parse_diode_model_card(".model dmod D (IS=1e-14 EG=1.11 XTI=2)").unwrap_err();
+        assert!(error.0.contains("EG"), "{error}");
+        assert!(parse_diode_model_card(".model dmod NPN (IS=1e-14)").is_err());
+        assert!(parse_diode_model_card(".model dmod D (IS=-1e-14)").is_err());
+        assert!(parse_diode_model_card(".model dmod D (N=0)").is_err());
     }
 }

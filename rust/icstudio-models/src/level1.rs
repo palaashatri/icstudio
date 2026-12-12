@@ -86,10 +86,23 @@
 //! `Cox·W·L` (intrinsic), `CGSO·W`/`CGDO·W` (overlaps) and
 //! `CJ·W·junction_length` (junctions) with the instance `W`/`L` in
 //! metres, as bound from a netlist (`w=1u` ⇒ `1e-6`).
+//!
+//! # Optional temperature coefficients
+//!
+//! The card carries two subset temperature parameters mirroring the
+//! BSIM4-subset `KT1`/`UTE` concepts in the crate root: `kt1` (V/K,
+//! default 0) shifts the threshold magnitude linearly,
+//! `Vth(T) = Vth(TNOM) + kt1 (T - TNOM)`, and `ute` (default 0) scales
+//! the conduction `kp` by `(T / TNOM)^ute`. There is no card temperature
+//! field, so `TNOM` is [`crate::NOMINAL_TEMPERATURE_K`] (300.15 K) and
+//! the temperature is supplied by the evaluating engine. Both factors
+//! are exactly neutral at `TNOM` or with a zero coefficient, so the
+//! demo cards (explicit zeroes from the constructors) evaluate
+//! bit-identically at any temperature.
 
 use crate::{
-    DERIVATIVE_RELATIVE_STEP, DERIVATIVE_STEP_FLOOR, OXIDE_RELATIVE_PERMITTIVITY,
-    VACUUM_PERMITTIVITY,
+    DERIVATIVE_RELATIVE_STEP, DERIVATIVE_STEP_FLOOR, NOMINAL_TEMPERATURE_K,
+    OXIDE_RELATIVE_PERMITTIVITY, VACUUM_PERMITTIVITY,
 };
 
 /// Demo oxide thickness behind the default `Cox` (m).
@@ -301,6 +314,21 @@ pub struct MosfetModel {
     /// Junction length per terminal in m, defining the junction area
     /// `W · junction_length` used with `cj`.
     pub junction_length: f64,
+    /// Linear threshold-temperature coefficient in V/K (the BSIM-subset
+    /// `KT1` concept documented on [`crate::Bsim4Subset`]):
+    /// `Vth(T) = Vth(TNOM) + kt1 (T - TNOM)`, applied to the threshold
+    /// *magnitude* `vto` (positive for both polarities, so a p-channel
+    /// card's user sets the sign on the magnitude). The level-1 card has
+    /// no temperature field of its own, so `TNOM` here is
+    /// [`NOMINAL_TEMPERATURE_K`] (300.15 K); the shipped demo cards carry
+    /// `kt1 = 0.0`, which disables the shift entirely.
+    pub kt1: f64,
+    /// Mobility temperature exponent (the BSIM-subset `UTE` concept):
+    /// the conduction `kp` scales as `kp (T / TNOM)^ute` with
+    /// [`NOMINAL_TEMPERATURE_K`] as `TNOM`. `ute = 0.0` (the demo
+    /// default) disables it. It does not scale the charge parameters
+    /// (`cox`/overlaps/junctions), which are temperature-independent.
+    pub ute: f64,
 }
 
 impl MosfetModel {
@@ -321,6 +349,8 @@ impl MosfetModel {
             cj: 0.0,
             pb: DEMO_PB,
             junction_length: DEMO_JUNCTION_LENGTH,
+            kt1: 0.0,
+            ute: 0.0,
         }
     }
 
@@ -339,6 +369,8 @@ impl MosfetModel {
             cj: 0.0,
             pb: DEMO_PB,
             junction_length: DEMO_JUNCTION_LENGTH,
+            kt1: 0.0,
+            ute: 0.0,
         }
     }
 
@@ -361,10 +393,51 @@ impl MosfetModel {
         self.cox > 0.0 || self.cgso > 0.0 || self.cgdo > 0.0 || self.cj > 0.0
     }
 
+    /// Threshold-magnitude shift `kt1 (T - TNOM)` in V at `temperature_k`
+    /// (K), with `TNOM = `[`NOMINAL_TEMPERATURE_K`]. Exactly `0.0` when
+    /// `kt1 = 0.0` or `T = TNOM`, so a default card (or a nominal
+    /// evaluation) is bit-identical to the pre-temperature card.
+    pub fn threshold_temperature_shift(&self, temperature_k: f64) -> f64 {
+        if self.kt1 == 0.0 || temperature_k == NOMINAL_TEMPERATURE_K {
+            0.0
+        } else {
+            self.kt1 * (temperature_k - NOMINAL_TEMPERATURE_K)
+        }
+    }
+
+    /// Mobility (conduction-`kp`) temperature factor `(T / TNOM)^ute` at
+    /// `temperature_k` (K). Exactly `1.0` when `ute = 0.0` or `T = TNOM`;
+    /// the ratio is floored at `1e-6` (mirroring the BSIM4-subset
+    /// `effective_mobility`) so a non-positive temperature cannot produce
+    /// a NaN through a fractional power.
+    pub fn mobility_temperature_factor(&self, temperature_k: f64) -> f64 {
+        if self.ute == 0.0 || temperature_k == NOMINAL_TEMPERATURE_K {
+            1.0
+        } else {
+            (temperature_k / NOMINAL_TEMPERATURE_K)
+                .max(1.0e-6)
+                .powf(self.ute)
+        }
+    }
+
+    /// Conduction transconductance parameter at `temperature_k` (K):
+    /// `kp` scaled by [`Self::mobility_temperature_factor`]. Bit-identical
+    /// to `kp` whenever the factor is exactly one.
+    pub fn kp_at_temperature(&self, temperature_k: f64) -> f64 {
+        let factor = self.mobility_temperature_factor(temperature_k);
+        if factor == 1.0 {
+            self.kp
+        } else {
+            self.kp * factor
+        }
+    }
+
     /// Terminal charges (C) and capacitance matrix (F) in the forward
     /// frame for `(Vgs, Vds, Vbs)` at instance width/length in metres;
     /// see the module documentation for the formulation and the frame
     /// convention (the card `kind` does not change the forward frame).
+    /// Evaluated at the nominal temperature, exactly as before optional
+    /// temperature coefficients existed.
     pub fn terminal_charges(
         &self,
         vgs: f64,
@@ -372,6 +445,24 @@ impl MosfetModel {
         vbs: f64,
         width: f64,
         length: f64,
+    ) -> MosfetCharges {
+        self.terminal_charges_at_temperature(vgs, vds, vbs, width, length, NOMINAL_TEMPERATURE_K)
+    }
+
+    /// [`Self::terminal_charges`] at device temperature `temperature_k`
+    /// (K): the charge threshold carries the `kt1` shift
+    /// ([`Self::threshold_temperature_shift`]); `ute` scales only the
+    /// conduction `kp`, never the charges, so it does not enter here.
+    /// At `TNOM`, or with `kt1 = 0.0`, the result is bit-identical to
+    /// [`Self::terminal_charges`].
+    pub fn terminal_charges_at_temperature(
+        &self,
+        vgs: f64,
+        vds: f64,
+        vbs: f64,
+        width: f64,
+        length: f64,
+        temperature_k: f64,
     ) -> MosfetCharges {
         let parameters = ChargeParameters {
             cox: self.cox,
@@ -381,8 +472,10 @@ impl MosfetModel {
             pb: self.pb,
             junction_length: self.junction_length,
         };
+        let shift = self.threshold_temperature_shift(temperature_k);
         let vth_of = |_vds: f64, vbs: f64| {
             self.vto
+                + shift
                 + if self.gamma == 0.0 {
                     0.0
                 } else {
@@ -413,6 +506,8 @@ impl MosfetModel {
             && self.pb > 0.0
             && self.junction_length.is_finite()
             && self.junction_length >= 0.0
+            && self.kt1.is_finite()
+            && self.ute.is_finite()
     }
 }
 
@@ -558,5 +653,110 @@ mod tests {
         // The clamped-forward branch stays finite far beyond PB.
         let forward = card.terminal_charges(0.0, 0.0, 5.0, 1.0e-6, 1.0e-6);
         assert!(forward.qb.is_finite() && forward.qb > 0.0);
+    }
+
+    #[test]
+    fn temperature_defaults_are_exactly_the_historical_card() {
+        // Demo constructors carry explicit zero coefficients...
+        for card in [
+            MosfetModel::nmos(0.4, 2.0e-3),
+            MosfetModel::pmos(0.4, 1.0e-3),
+            MosfetModel::nmos(0.4, 2.0e-3).with_demo_capacitances(),
+        ] {
+            assert_eq!(card.kt1, 0.0);
+            assert_eq!(card.ute, 0.0);
+            assert_eq!(card.threshold_temperature_shift(350.0), 0.0);
+            assert_eq!(card.mobility_temperature_factor(350.0), 1.0);
+            assert_eq!(card.kp_at_temperature(350.0), card.kp);
+            // ...so charges at any temperature are bit-identical.
+            assert_eq!(
+                card.terminal_charges_at_temperature(1.4, 0.9, -0.2, 2.0e-6, 1.0e-6, 350.0),
+                card.terminal_charges(1.4, 0.9, -0.2, 2.0e-6, 1.0e-6)
+            );
+        }
+        // Even a card with coefficients set is unchanged at TNOM, and a
+        // non-finite coefficient is rejected.
+        let dressed = MosfetModel {
+            kt1: -1.0e-3,
+            ute: -1.5,
+            ..MosfetModel::nmos(0.4, 1.0e-3).with_demo_capacitances()
+        };
+        assert!(dressed.is_valid());
+        assert_eq!(
+            dressed.terminal_charges_at_temperature(
+                1.4,
+                0.9,
+                -0.2,
+                2.0e-6,
+                1.0e-6,
+                NOMINAL_TEMPERATURE_K
+            ),
+            dressed.terminal_charges(1.4, 0.9, -0.2, 2.0e-6, 1.0e-6)
+        );
+        assert_eq!(
+            dressed.mobility_temperature_factor(NOMINAL_TEMPERATURE_K),
+            1.0
+        );
+        assert!(
+            !MosfetModel {
+                kt1: f64::NAN,
+                ..dressed
+            }
+            .is_valid()
+        );
+        assert!(
+            !MosfetModel {
+                ute: f64::INFINITY,
+                ..dressed
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn kt1_shifts_the_charge_threshold_and_ute_scales_only_kp() {
+        let card = MosfetModel {
+            kt1: -1.0e-3,
+            ute: -1.5,
+            ..MosfetModel::nmos(0.4, 2.0e-3).with_demo_capacitances()
+        };
+        // +98 K from nominal: shift is KT1 * 98 K = -98 mV exactly as the
+        // documented linear law gives (computed here from the card).
+        let hot_k = NOMINAL_TEMPERATURE_K + 98.0;
+        let shift = card.threshold_temperature_shift(hot_k);
+        assert!((shift - (-1.0e-3 * 98.0)).abs() <= 1e-15, "shift {shift}");
+        // A lowered threshold raises the intrinsic gate charge at fixed
+        // bias (more overdrive), by the Cox·W·L·|shift|/2 saturation
+        // amount (Vgs = 1.4, Vds = 1.8 is saturation for both thresholds).
+        let nominal = card.terminal_charges(1.4, 1.8, 0.0, 2.0e-6, 1.0e-6);
+        let hot = card.terminal_charges_at_temperature(1.4, 1.8, 0.0, 2.0e-6, 1.0e-6, hot_k);
+        let expected_qg_increase = card.cox * 2.0e-6 * 1.0e-6 * (-shift) / 2.0;
+        assert!(
+            hot.qg > nominal.qg,
+            "hot Qg {} must exceed nominal {}",
+            hot.qg,
+            nominal.qg
+        );
+        assert!(
+            (hot.qg - nominal.qg - expected_qg_increase).abs() <= 1e-12 * expected_qg_increase,
+            "Qg increase {} vs {expected_qg_increase}",
+            hot.qg - nominal.qg
+        );
+        // UTE: kp scales by (T/TNOM)^UTE, and never touches the charges.
+        let factor = (hot_k / NOMINAL_TEMPERATURE_K).powf(-1.5);
+        assert!(
+            (card.mobility_temperature_factor(hot_k) - factor).abs() <= 1e-12 * factor,
+            "mobility factor {} vs {factor}",
+            card.mobility_temperature_factor(hot_k)
+        );
+        assert!(
+            (card.kp_at_temperature(hot_k) - card.kp * factor).abs() <= 1e-12 * card.kp * factor
+        );
+        let ute_only = MosfetModel { kt1: 0.0, ..card };
+        assert_eq!(
+            ute_only.terminal_charges_at_temperature(1.4, 1.8, 0.0, 2.0e-6, 1.0e-6, hot_k),
+            ute_only.terminal_charges(1.4, 1.8, 0.0, 2.0e-6, 1.0e-6),
+            "UTE must not change terminal charges"
+        );
     }
 }

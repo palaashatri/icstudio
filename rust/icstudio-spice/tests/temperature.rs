@@ -1,8 +1,10 @@
 //! Temperature corners: a circuit/request temperature reaches only the
 //! evaluators that consume one (BSIM4-subset card, Verilog-A
-//! `$temperature`/`$vt`, noise thermal terms), is absent by default with
-//! historical results and run ids preserved, and is rejected when invalid.
-//! Level-1, diode, and linear elements define no temperature dependence
+//! `$temperature`/`$vt`, noise thermal terms, the Level-1 card's optional
+//! `kt1`/`ute` coefficients, and the diode's optional `xti` exponent),
+//! is absent by default with historical results and run ids preserved,
+//! and is rejected when invalid. Default (zero-coefficient) Level-1 and
+//! diode cards, and linear elements, define no temperature dependence
 //! and must not move.
 
 use std::collections::BTreeMap;
@@ -10,9 +12,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_models::{BOLTZMANN_CONSTANT, Bsim4Subset, ELECTRON_CHARGE, NOMINAL_TEMPERATURE_K};
+use icstudio_netlist::SpiceParser;
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 use icstudio_spice::{
-    Circuit, DiodeModel, MosfetModel, SimulationRequest, parse_verilog_a, run_simulation,
+    Circuit, DiodeModel, MosfetModel, SimulationRequest, from_netlist, parse_diode_model_card,
+    parse_level1_model_card, parse_verilog_a, run_simulation,
 };
 
 const HOT_K: f64 = 350.0;
@@ -236,6 +240,200 @@ fn level1_and_diode_ignore_the_circuit_temperature_exactly() {
         circuit.operating_point().unwrap().voltage("out").unwrap()
     };
     assert_eq!(diode(Some(HOT_K)), diode(None));
+}
+
+/// Level-1 card with the given temperature coefficients (everything else
+/// the constructor defaults: `lambda = gamma = 0`, `phi = 0.6`).
+fn level1_card(kt1: f64, ute: f64) -> MosfetModel {
+    MosfetModel {
+        kt1,
+        ute,
+        ..MosfetModel::nmos(0.4, 2.0e-3)
+    }
+}
+
+/// Drain current magnitude of a diode-connected Level-1 device
+/// (`Vgs = Vds = 1.4 V`, `W = L = 1`, bulk/source grounded) from the
+/// bias source's branch current. With `lambda = 0` and `Vds` beyond
+/// overdrive the card equation is the saturation square law
+/// `Id = kp (Vgs - Vth)^2 / 2`, so every expectation below is computed
+/// from the card fields alone.
+fn level1_id_at(card: MosfetModel, temperature_k: Option<f64>) -> f64 {
+    let mut circuit = Circuit::new();
+    let node = circuit.node("n");
+    let ground = circuit.ground();
+    circuit.voltage_source("V1", node, ground, 1.4);
+    circuit.mosfet("M1", node, node, ground, ground, 1.0, 1.0, card);
+    circuit.set_temperature_k(temperature_k).unwrap();
+    -circuit.operating_point().unwrap().branch_current(0)
+}
+
+#[test]
+fn level1_kt1_shifts_the_drain_current_by_the_documented_amount() {
+    // +98 K over nominal with KT1 = -1 mV/K: the threshold magnitude
+    // falls by 98 mV (0.400 -> 0.302 V), so at fixed 1.4 V bias the
+    // saturation current rises by ((1.4-0.302)/(1.4-0.4))^2.
+    let card = level1_card(-1.0e-3, 0.0);
+    let hot_k = NOMINAL_TEMPERATURE_K + 98.0;
+    let vth_hot = card.vto + card.kt1 * 98.0;
+    let expected_cold = 0.5 * card.kp * (1.4 - card.vto).powi(2);
+    let expected_hot = 0.5 * card.kp * (1.4 - vth_hot).powi(2);
+
+    let cold = level1_id_at(card, None);
+    close(cold, expected_cold, 1e-6, "nominal level-1 Id");
+    let hot = level1_id_at(card, Some(hot_k));
+    close(hot, expected_hot, 1e-6, "KT1-shifted level-1 Id");
+    assert!(
+        hot > cold,
+        "a lowered threshold must raise Id: {hot} vs {cold}"
+    );
+    let ratio = hot / cold;
+    let expected_ratio = expected_hot / expected_cold;
+    assert!(
+        (1.15..1.26).contains(&ratio),
+        "current ratio {ratio} outside the analytic magnitude band around {expected_ratio}"
+    );
+    close(ratio, expected_ratio, 1e-6, "KT1 current ratio");
+
+    // The same card with the coefficients disabled is bit-identical at
+    // the hot corner (covered for voltages above; here for the current).
+    let plain = level1_card(0.0, 0.0);
+    assert_eq!(level1_id_at(plain, Some(hot_k)), level1_id_at(plain, None));
+}
+
+#[test]
+fn level1_ute_scales_the_drain_current_by_the_mobility_factor() {
+    // KT1 = 0 isolates UTE: threshold fixed, kp scales by
+    // (T/TNOM)^UTE, and in saturation Id is proportional to kp.
+    let card = level1_card(0.0, -1.5);
+    let hot_k = NOMINAL_TEMPERATURE_K + 98.0;
+    let factor = (hot_k / NOMINAL_TEMPERATURE_K).powf(card.ute);
+    let expected_cold = 0.5 * card.kp * (1.4 - card.vto).powi(2);
+
+    let cold = level1_id_at(card, None);
+    close(cold, expected_cold, 1e-6, "nominal level-1 Id (UTE card)");
+    let hot = level1_id_at(card, Some(hot_k));
+    close(hot, expected_cold * factor, 1e-6, "UTE-scaled level-1 Id");
+    assert!(
+        hot < cold,
+        "negative UTE must lower Id when hot: {hot} vs {cold}"
+    );
+    close(hot / cold, factor, 1e-6, "UTE current ratio");
+}
+
+/// Diode current magnitude at a fixed 0.5 V forward bias (the legacy
+/// junction-voltage limiting is inactive there: `vcrit` is ~0.73 V for
+/// the default card). The expectation is the card's own Shockley law
+/// with the subset power-law saturation current.
+fn diode_id_at(card: DiodeModel, temperature_k: Option<f64>) -> f64 {
+    let mut circuit = Circuit::new();
+    let node = circuit.node("n");
+    let ground = circuit.ground();
+    circuit.voltage_source("V1", node, ground, 0.5);
+    circuit.diode("D1", node, ground, card);
+    circuit.set_temperature_k(temperature_k).unwrap();
+    -circuit.operating_point().unwrap().branch_current(0)
+}
+
+fn expected_diode_id(card: &DiodeModel, temperature_k: f64) -> f64 {
+    let isat = card.saturation_current_at_temperature(temperature_k);
+    isat * ((0.5 / (card.emission * card.thermal_voltage)).exp() - 1.0)
+}
+
+#[test]
+fn diode_xti_scales_the_saturation_current_by_the_power_law() {
+    let card = DiodeModel {
+        xti: 2.0,
+        ..DiodeModel::default()
+    };
+    let cold = diode_id_at(card, None);
+    close(
+        cold,
+        expected_diode_id(&card, NOMINAL_TEMPERATURE_K),
+        1e-6,
+        "nominal diode Id",
+    );
+    let hot = diode_id_at(card, Some(HOT_K));
+    close(
+        hot,
+        expected_diode_id(&card, HOT_K),
+        1e-6,
+        "XTI-scaled diode Id",
+    );
+    let expected_ratio = (HOT_K / NOMINAL_TEMPERATURE_K).powf(2.0);
+    assert!(
+        hot > cold,
+        "XTI > 0 must raise Id when hot: {hot} vs {cold}"
+    );
+    close(hot / cold, expected_ratio, 1e-6, "XTI current ratio");
+
+    // Disabled (the default): bit-identical at any circuit temperature.
+    let plain = DiodeModel::default();
+    assert_eq!(diode_id_at(plain, Some(HOT_K)), diode_id_at(plain, None));
+}
+
+#[test]
+fn parsed_model_cards_take_effect_end_to_end() {
+    // Level-1: parse the `.model` line, bind the card by name into a
+    // structural netlist, and simulate hot. (The structural parser
+    // itself has no `.model` support -- it still rejects the directive,
+    // unchanged -- so the line is extracted with the card parser here;
+    // the structural IR also has no diode kind, so the diode card is
+    // bound through `Circuit::diode`, the existing diode pathway.)
+    let (name, card) = parse_level1_model_card(
+        ".model nch NMOS (LEVEL=1 VTO=0.4 KP=2e-3 LAMBDA=0 KT1=-1e-3 UTE=0)",
+    )
+    .unwrap();
+    assert_eq!(name, "nch");
+    assert_eq!((card.kt1, card.ute), (-1.0e-3, 0.0));
+    let text = "level1 bias\n.subckt top n 0\nV1 n 0 1.4\nM1 n n 0 0 nch\n.ends top\n";
+    assert!(
+        SpiceParser::parse(
+            "level1 bias\n.model nch NMOS (LEVEL=1 VTO=0.4 KP=2e-3 KT1=-1e-3)\n.subckt top n 0\nV1 n 0 1.4\nM1 n n 0 0 nch\n.ends top\n"
+        )
+        .is_err(),
+        "structural parser behaviour for .model must be unchanged"
+    );
+    let netlist = SpiceParser::parse(text).unwrap();
+    let mut models = BTreeMap::new();
+    models.insert(name, card);
+    let mut circuit = from_netlist(&netlist, &models, &BTreeMap::new()).unwrap();
+    let hot_k = NOMINAL_TEMPERATURE_K + 98.0;
+    circuit.set_temperature_k(Some(hot_k)).unwrap();
+    let hot = -circuit.operating_point().unwrap().branch_current(0);
+    let vth_hot: f64 = 0.4 + (-1.0e-3) * 98.0;
+    close(
+        hot,
+        0.5 * 2.0e-3 * (1.4 - vth_hot).powi(2),
+        1e-6,
+        "netlist level-1 Id from parsed .model card",
+    );
+
+    // Diode: parse the `.model` line and bind the card directly.
+    let (name, dcard) = parse_diode_model_card(".model dmod D (IS=1e-14 N=1 XTI=2)").unwrap();
+    assert_eq!(name, "dmod");
+    assert_eq!(dcard.xti, 2.0);
+    let hot = diode_id_at(dcard, Some(HOT_K));
+    close(
+        hot,
+        expected_diode_id(&dcard, HOT_K),
+        1e-6,
+        "diode Id from parsed .model card",
+    );
+
+    // Unknown parameters remain errors in both parsers.
+    assert!(
+        parse_level1_model_card(".model nch NMOS (VTO=0.4 KP=2e-3 BOGUS=1)")
+            .unwrap_err()
+            .0
+            .contains("BOGUS")
+    );
+    assert!(
+        parse_diode_model_card(".model dmod D (IS=1e-14 BOGUS=1)")
+            .unwrap_err()
+            .0
+            .contains("BOGUS")
+    );
 }
 
 #[test]

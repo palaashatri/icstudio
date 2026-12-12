@@ -252,13 +252,17 @@ pub struct SimulationRequest {
     /// Simulation (device) temperature in kelvin, when a temperature corner
     /// is requested. `None` (the default) reproduces the historical
     /// behaviour and run ids exactly: BSIM4-subset cards evaluate at their
-    /// own card temperature, and Verilog-A `$temperature`/`$vt` and the
-    /// noise thermal terms evaluate at the nominal 300.15 K.
+    /// own card temperature, and Verilog-A `$temperature`/`$vt`, the noise
+    /// thermal terms, and the optional Level-1 `kt1`/`ute` and diode
+    /// `xti` coefficients evaluate at the nominal 300.15 K.
     ///
     /// When set, the temperature is threaded only to evaluators that
-    /// consume one (BSIM4-subset cards, Verilog-A, noise); the Level-1
-    /// card, the diode's explicit `thermal_voltage`, and linear elements
-    /// are unaffected (see [`Circuit::set_temperature_k`]). A set
+    /// consume one (BSIM4-subset cards, Verilog-A, noise, the Level-1
+    /// card's optional `kt1`/`ute` coefficients, and the diode's optional
+    /// `xti` saturation-current exponent); the diode's explicit
+    /// `thermal_voltage` field and linear elements are unaffected, and
+    /// default (zero-coefficient) Level-1/diode cards are unchanged
+    /// (see [`Circuit::set_temperature_k`]). A set
     /// temperature is folded into the run identity, so a corner run never
     /// collides with the nominal run; absent (`None`) adds nothing to the
     /// identity text.

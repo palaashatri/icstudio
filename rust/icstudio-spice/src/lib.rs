@@ -21,15 +21,17 @@
 //! the evaluators that consume one: the BSIM4-subset card (its `KT1`/`UTE`
 //! threshold and mobility shifts and its thermal voltage, evaluated at the
 //! circuit temperature instead of the card's own `temperature_k` for the
-//! run), Verilog-A `$temperature`/`$vt`, and the default noise thermal terms
-//! (`4 k T`). With no circuit temperature set, BSIM cards keep their own
-//! card temperature and the other evaluators use the nominal 300.15 K
+//! run), Verilog-A `$temperature`/`$vt`, the default noise thermal terms
+//! (`4 k T`), the Level-1 card's optional `kt1`/`ute` coefficients, and
+//! the Shockley diode's optional `xti` saturation-current exponent. With
+//! no circuit temperature set, BSIM cards keep their own card temperature
+//! and the other evaluators use the nominal 300.15 K
 //! (`NOMINAL_TEMPERATURE_K` in `icstudio-models`), exactly as before. The
-//! Level-1 MOSFET card has no temperature coefficient, the Shockley diode
-//! carries an explicit `thermal_voltage` card field, and linear elements
-//! have no temperature coefficients, so those models are unaffected by a
-//! circuit temperature by construction: no temperature effect is applied
-//! where a model does not define one.
+//! Level-1 and diode coefficients default to zero (disabled), the diode's
+//! explicit `thermal_voltage` card field is never rescaled, and linear
+//! elements have no temperature coefficients, so a default card is
+//! unaffected by a circuit temperature by construction: no temperature
+//! effect is applied where a model does not define one.
 //!
 //! External ngspice/Xyce engines are available through [`oracle`] as optional,
 //! process-isolated corroboration only: the native engine here is authoritative
@@ -63,7 +65,8 @@ pub use fastspice::{
     RepeatedInstances,
 };
 pub use netlist::{
-    from_netlist, from_netlist_with_model_package, parse_spice_value, parse_waveform,
+    from_netlist, from_netlist_with_model_package, parse_diode_model_card, parse_level1_model_card,
+    parse_spice_value, parse_waveform,
 };
 pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
@@ -142,6 +145,15 @@ pub struct DiodeModel {
     pub saturation_current: f64,
     pub emission: f64,
     pub thermal_voltage: f64,
+    /// Saturation-current temperature exponent (the SPICE `XTI`
+    /// concept, in a documented subset power-law form):
+    /// `Isat(T) = Isat(TNOM) (T / TNOM)^xti` with
+    /// `TNOM = `[`icstudio_models::NOMINAL_TEMPERATURE_K`] (300.15 K).
+    /// This subset form deliberately omits the full SPICE
+    /// band-gap (`EG`) exponential factor; `xti = 0.0` (the default)
+    /// disables the temperature scaling entirely. The explicit
+    /// `thermal_voltage` field is *not* rescaled with temperature.
+    pub xti: f64,
 }
 
 impl Default for DiodeModel {
@@ -150,6 +162,25 @@ impl Default for DiodeModel {
             saturation_current: 1e-14,
             emission: 1.0,
             thermal_voltage: 0.025_852,
+            xti: 0.0,
+        }
+    }
+}
+
+impl DiodeModel {
+    /// Saturation current at device temperature `temperature_k` (K):
+    /// `Isat (T / TNOM)^xti`. Exactly `saturation_current` when
+    /// `xti = 0.0` or `T = TNOM`; the ratio is floored at `1e-6` so a
+    /// non-positive temperature cannot produce a NaN (circuit
+    /// temperatures are validated positive before they reach here).
+    pub fn saturation_current_at_temperature(&self, temperature_k: f64) -> f64 {
+        if self.xti == 0.0 || temperature_k == icstudio_models::NOMINAL_TEMPERATURE_K {
+            self.saturation_current
+        } else {
+            self.saturation_current
+                * (temperature_k / icstudio_models::NOMINAL_TEMPERATURE_K)
+                    .max(1.0e-6)
+                    .powf(self.xti)
         }
     }
 }
@@ -622,8 +653,9 @@ impl Circuit {
     /// Simulation (device) temperature in kelvin, when one has been set
     /// with [`Circuit::set_temperature_k`]. `None` (the default) is the
     /// historical behaviour: BSIM4-subset cards evaluate at their own card
-    /// `temperature_k`, and Verilog-A and the default noise terms evaluate
-    /// at the nominal 300.15 K.
+    /// `temperature_k`, and Verilog-A, the default noise terms, and the
+    /// optional Level-1 `kt1`/`ute` and diode `xti` coefficients evaluate
+    /// at the nominal 300.15 K (neutral for those coefficients).
     pub fn temperature_k(&self) -> Option<f64> {
         self.temperature_k
     }
@@ -634,12 +666,16 @@ impl Circuit {
     /// The temperature is threaded only to evaluators that consume one:
     /// BSIM4-subset cards (evaluated at this temperature instead of their
     /// card `temperature_k`; the stored cards are not mutated), Verilog-A
-    /// `$temperature`/`$vt`, and the default [`Circuit::noise`] thermal
-    /// terms. The Level-1 card has no temperature coefficient, the diode's
-    /// `thermal_voltage` is an explicit card field, and linear elements
-    /// have no temperature coefficients, so those evaluations are unchanged
-    /// at any circuit temperature. Clearing with `None` restores the
-    /// historical behaviour exactly.
+    /// `$temperature`/`$vt`, the default [`Circuit::noise`] thermal
+    /// terms, Level-1 cards through their optional `kt1`/`ute`
+    /// coefficients, and Shockley diodes through their optional `xti`
+    /// saturation-current exponent (the diode's `thermal_voltage` card
+    /// field itself is not rescaled). The Level-1 and diode coefficients
+    /// default to zero/disabled and linear elements have no temperature
+    /// coefficients, so default cards evaluate unchanged at any circuit
+    /// temperature. Clearing with `None` restores the historical
+    /// behaviour exactly (the temperature-aware evaluators then run at
+    /// the nominal 300.15 K, which is neutral for every coefficient).
     ///
     /// A set temperature must be finite and positive.
     pub fn set_temperature_k(&mut self, temperature_k: Option<f64>) -> Result<&mut Self, SimError> {
@@ -1493,7 +1529,8 @@ impl Circuit {
                 } => {
                     let v =
                         operating_point.voltage_at(*anode) - operating_point.voltage_at(*cathode);
-                    let (_, g) = diode_current(v, model);
+                    let (_, g) =
+                        diode_current_at_temperature(v, model, self.effective_temperature_k());
                     complex_g(&mut matrix, *anode, *cathode, nodes, Complex::real(g));
                 }
                 Element::Mosfet {
@@ -1512,8 +1549,15 @@ impl Circuit {
                         operating_point.voltage_at(*source),
                         operating_point.voltage_at(*bulk),
                     );
-                    let point = mosfet_operating_point(
-                        voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
+                    let point = mosfet_operating_point_at_temperature(
+                        voltages.0,
+                        voltages.1,
+                        voltages.2,
+                        voltages.3,
+                        *width,
+                        *length,
+                        model,
+                        self.effective_temperature_k(),
                     );
                     complex_mosfet(
                         &mut matrix,
@@ -2304,7 +2348,8 @@ impl Circuit {
                     ..
                 } => {
                     let v = node_voltage(x, nodes, *anode) - node_voltage(x, nodes, *cathode);
-                    let (current, conductance) = diode_current(v, model);
+                    let (current, conductance) =
+                        diode_current_at_temperature(v, model, self.effective_temperature_k());
                     let equivalent = current - conductance * v;
                     system.add_g(*anode, *cathode, conductance);
                     system.add_i(*anode, -equivalent);
@@ -2324,8 +2369,15 @@ impl Circuit {
                         terminal_voltages(x, *drain, *gate, *source, *bulk),
                         previous.map(|old| terminal_voltages(old, *drain, *gate, *source, *bulk)),
                     );
-                    let point = mosfet_operating_point(
-                        voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
+                    let point = mosfet_operating_point_at_temperature(
+                        voltages.0,
+                        voltages.1,
+                        voltages.2,
+                        voltages.3,
+                        *width,
+                        *length,
+                        model,
+                        self.effective_temperature_k(),
                     );
                     stamp_mosfet(
                         system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
@@ -2348,6 +2400,7 @@ impl Circuit {
                             *length,
                             model,
                             state.time_step,
+                            self.effective_temperature_k(),
                         );
                     }
                 }
@@ -2756,16 +2809,31 @@ fn complex_mosfet(
     }
 }
 
-/// Diode current and conductance with a junction-voltage-limited exponential.
+/// Diode current and conductance with a junction-voltage-limited exponential,
+/// at the nominal temperature (the historical evaluation). Retained as
+/// the nominal-temperature entry point; circuit stamps use
+/// [`diode_current_at_temperature`] with the circuit temperature.
+#[allow(dead_code)]
 fn diode_current(v: f64, model: &DiodeModel) -> (f64, f64) {
+    diode_current_at_temperature(v, model, icstudio_models::NOMINAL_TEMPERATURE_K)
+}
+
+/// [`diode_current`] at device temperature `temperature_k` (K): only the
+/// saturation current moves, through the card's `xti` power law
+/// ([`DiodeModel::saturation_current_at_temperature`]); the explicit
+/// `thermal_voltage` field and the limiting are unchanged. At the nominal
+/// temperature, or with `xti = 0.0`, this is bit-identical to
+/// [`diode_current`].
+fn diode_current_at_temperature(v: f64, model: &DiodeModel, temperature_k: f64) -> (f64, f64) {
+    let saturation_current = model.saturation_current_at_temperature(temperature_k);
     let vt = model.emission * model.thermal_voltage;
     // The critical voltage bounds the exponential so Newton stays finite.
-    let vcrit = vt * (vt / (2.0_f64.sqrt() * model.saturation_current)).ln();
+    let vcrit = vt * (vt / (2.0_f64.sqrt() * saturation_current)).ln();
     let effective = v.min(vcrit);
     let x = (effective / vt).clamp(-100.0, vcrit / vt);
     let exponential = x.exp();
-    let current = model.saturation_current * (exponential - 1.0);
-    let conductance = model.saturation_current / vt * exponential;
+    let current = saturation_current * (exponential - 1.0);
+    let conductance = saturation_current / vt * exponential;
     (current, conductance)
 }
 
@@ -2786,12 +2854,46 @@ fn mosfet_operating_point(
     length: f64,
     model: &MosfetModel,
 ) -> MosfetPoint {
-    let beta = model.kp * width / length;
+    mosfet_operating_point_at_temperature(
+        drain,
+        gate,
+        source,
+        bulk,
+        width,
+        length,
+        model,
+        icstudio_models::NOMINAL_TEMPERATURE_K,
+    )
+}
+
+/// [`mosfet_operating_point`] at device temperature `temperature_k` (K):
+/// the conduction `kp` (hence `beta`) scales by the card's `ute` mobility
+/// factor and the primitive's threshold magnitude carries the `kt1`
+/// shift. At the nominal temperature, or with `kt1 = ute = 0.0`, this is
+/// bit-identical to [`mosfet_operating_point`]. The noise path keeps
+/// calling the nominal form (its temperature behaviour is unchanged).
+#[allow(clippy::too_many_arguments)]
+fn mosfet_operating_point_at_temperature(
+    drain: f64,
+    gate: f64,
+    source: f64,
+    bulk: f64,
+    width: f64,
+    length: f64,
+    model: &MosfetModel,
+    temperature_k: f64,
+) -> MosfetPoint {
+    let factor = model.mobility_temperature_factor(temperature_k);
+    let beta = if factor == 1.0 {
+        model.kp * width / length
+    } else {
+        model.kp * width / length * factor
+    };
     let (vgs, vds, vbs, polarity) = match model.kind {
         MosfetKind::Nmos => (gate - source, drain - source, bulk - source, 1.0),
         MosfetKind::Pmos => (source - gate, source - drain, source - bulk, -1.0),
     };
-    let (id, gm, gds, gmb) = primitive_with_swap(vgs, vds, vbs, model, beta);
+    let (id, gm, gds, gmb) = primitive_with_swap(vgs, vds, vbs, model, beta, temperature_k);
     MosfetPoint {
         current: polarity * id,
         gm,
@@ -2831,22 +2933,36 @@ fn primitive_with_swap(
     vbs: f64,
     model: &MosfetModel,
     beta: f64,
+    temperature_k: f64,
 ) -> (f64, f64, f64, f64) {
     if vds >= 0.0 {
-        return primitive(vgs, vds, vbs, model, beta);
+        return primitive(vgs, vds, vbs, model, beta, temperature_k);
     }
-    let (id, gm, gds, gmb) = primitive(vgs - vds, -vds, vbs - vds, model, beta);
+    let (id, gm, gds, gmb) = primitive(vgs - vds, -vds, vbs - vds, model, beta, temperature_k);
     (-id, -gm, gm + gds + gmb, -gmb)
 }
 
 /// Drain current and its derivatives with respect to `vgs`, `vds`, and `vbs`.
-fn primitive(vgs: f64, vds: f64, vbs: f64, model: &MosfetModel, beta: f64) -> (f64, f64, f64, f64) {
+///
+/// `beta` already carries the `ute` mobility factor (see
+/// [`mosfet_operating_point_at_temperature`]); the threshold magnitude
+/// additionally carries the card's `kt1` shift at `temperature_k` (K),
+/// which is exactly zero at the nominal temperature or for `kt1 = 0.0`.
+fn primitive(
+    vgs: f64,
+    vds: f64,
+    vbs: f64,
+    model: &MosfetModel,
+    beta: f64,
+    temperature_k: f64,
+) -> (f64, f64, f64, f64) {
     let body_argument = match model.kind {
         MosfetKind::Nmos => model.phi - vbs,
         MosfetKind::Pmos => model.phi + vbs,
     }
     .max(0.0);
     let threshold = model.vto
+        + model.threshold_temperature_shift(temperature_k)
         + if model.gamma == 0.0 {
             0.0
         } else {
@@ -2948,10 +3064,14 @@ fn stamp_level1_charges(
     length: f64,
     model: &MosfetModel,
     time_step: f64,
+    temperature_k: f64,
 ) {
     let forward = |v: (f64, f64, f64, f64)| {
         let (sign, vgs, vds, vbs) = forward_frame(model.kind, v);
-        (sign, model.terminal_charges(vgs, vds, vbs, width, length))
+        (
+            sign,
+            model.terminal_charges_at_temperature(vgs, vds, vbs, width, length, temperature_k),
+        )
     };
     let (sign, now) = forward(voltages);
     let (_, before) = forward(previous);
