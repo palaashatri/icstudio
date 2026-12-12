@@ -56,10 +56,11 @@ use icstudio_results::{
     write_csv, write_fst, write_png, write_vcd,
 };
 use icstudio_schematic::{
-    DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, PatchOp, PinBinding,
-    PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicCodec, SchematicError,
-    SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin,
-    SymbolShape, SymbolStore, Wire, generate_symbol,
+    DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, ParameterDef,
+    ParameterType, PatchOp, PinBinding, PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic,
+    SchematicCodec, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
+    SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire, generate_symbol,
+    validate_instance_parameters,
 };
 use icstudio_spice::{MAX_SUMMARY_NODES, SimulationRequest, SimulationSummary, SolverKind};
 
@@ -7481,6 +7482,90 @@ struct MergePlan {
     warning: Option<String>,
 }
 
+/// One typed instance-parameter field, rendered for one *visible*
+/// master [`ParameterDef`] of the single selected subcircuit instance
+/// (CDF S6b).
+///
+/// The field is a plain text [`InputState`] in this slice: even an
+/// `enum` definition gets no picker widget, only the hint text
+/// ([`parameter_def_hint`]) listing its allowed values, and the typed
+/// text is checked by `validate_instance_parameters` on apply. The
+/// field starts at the instance's current value when it has one, else
+/// at the master's declared default (`master.parameters`); see
+/// `Workbench::ensure_parameter_def_fields` for when fields are
+/// recreated.
+struct InstanceParameterDefField {
+    /// The parameter definition name (also the field label).
+    name: String,
+    /// The editable text state.
+    state: Entity<InputState>,
+    /// Hint text under the field (see [`parameter_def_hint`]).
+    hint: String,
+}
+
+/// Hint text for one typed parameter field (CDF S6b; the format is
+/// pinned by `parameter_def_hints_document_type_bounds_and_enum_values`):
+///
+/// * `token` definitions: `token`
+/// * `integer`/`number` definitions: the type token (`integer` or
+///   `number`), followed by the declared bounds in brackets when any
+///   bound exists: `[min..max]` for both bounds, `[min..]` for a min
+///   only, `[..max]` for a max only, and nothing for no bounds (e.g.
+///   `integer [1..10]`)
+/// * `enum` definitions: `enum: ` followed by the allowed values in
+///   declaration order joined with `, ` (e.g. `enum: a, b`). The enum
+///   field is a plain text field listing the allowed values here;
+///   there is no picker widget in this slice.
+fn parameter_def_hint(def: &ParameterDef) -> String {
+    match def.param_type {
+        ParameterType::Enum => format!("enum: {}", def.values.join(", ")),
+        ParameterType::Integer | ParameterType::Number => {
+            let bounds = match (&def.min, &def.max) {
+                (Some(min), Some(max)) => format!(" [{min}..{max}]"),
+                (Some(min), None) => format!(" [{min}..]"),
+                (None, Some(max)) => format!(" [..{max}]"),
+                (None, None) => String::new(),
+            };
+            format!("{}{bounds}", def.param_type.text())
+        }
+        ParameterType::Token => def.param_type.text().to_string(),
+    }
+}
+
+/// The master schematic carrying typed parameter definitions for
+/// `target`, when `target` is a subcircuit instance whose master
+/// schematic loads from `root` with a non-empty `parameter_defs`.
+///
+/// `None` covers every legacy case uniformly: a primitive instance, a
+/// master that does not load, and a def-less master. Callers treat
+/// `None` as "no typed validation" (the historical free-form path).
+fn load_parameter_def_master(root: &Path, target: &Instance) -> Option<Schematic> {
+    let Master::Subcircuit(master_name) = target.master() else {
+        return None;
+    };
+    let master = SchematicStore::open(root, master_name).ok()?;
+    (!master.parameter_defs().is_empty()).then_some(master)
+}
+
+/// A copy of `target` with `updates` applied to its parameters
+/// (insert-or-replace per name, in the copy's map).
+fn instance_with_updated_parameters(
+    target: &Instance,
+    updates: &BTreeMap<String, String>,
+) -> Result<Instance, SchematicError> {
+    let mut parameters = target.parameters().clone();
+    for (name, value) in updates {
+        parameters.insert(name.clone(), value.clone());
+    }
+    Instance::from_parts(
+        target.name(),
+        target.master().clone(),
+        target.terminals().to_vec(),
+        target.model_or_value(),
+        parameters,
+    )
+}
+
 /// Text fields backing the editing forms.
 ///
 /// They are created on the first render (an [`InputState`] needs a window) and
@@ -7492,6 +7577,32 @@ struct SchematicForm {
     add_model: Entity<InputState>,
     parameter_key: Entity<InputState>,
     parameter_value: Entity<InputState>,
+    /// Typed parameter fields for the single selected subcircuit
+    /// instance: one per *visible* definition of its master (hidden
+    /// definitions get no field but are still validated on apply).
+    /// Empty for primitive instances, def-less or unloadable masters,
+    /// and every multi-instance selection. Created/recreated by
+    /// `Workbench::ensure_parameter_def_fields` (the multi-edit input
+    /// precedent), never at form creation, because the definitions
+    /// depend on the selection. The free-form key/value pair above
+    /// stays alongside them and is the only parameter editing surface
+    /// for the legacy cases.
+    parameter_def_fields: Vec<InstanceParameterDefField>,
+    /// Signature of the typed fields above: instance, master, every
+    /// visible definition (type, values, bounds), and each field's
+    /// initial value (current instance value else master default).
+    /// User typing does not change it (so edits survive re-renders);
+    /// a successful apply does (the committed values become the new
+    /// initials), as does a selection or master change.
+    parameter_def_signature: String,
+    /// Cached master schematic for the typed fields, keyed by
+    /// `(root, master name)`: loaded from the store when the key
+    /// changes (selection or master change), so renders do not
+    /// re-read the master file every frame. Apply-time validation
+    /// always re-reads the master fresh (see
+    /// `Workbench::parameter_def_master`), so a stale cache can only
+    /// affect the hints shown, never what validates.
+    parameter_def_master_cache: Option<(String, Schematic)>,
     /// Run-only simulation parameter overrides (`name=value;name=value`),
     /// read by every Simulate run and never applied to the schematic.
     simulate_params: Entity<InputState>,
@@ -14375,14 +14486,75 @@ impl Workbench {
     }
 
     /// Sets or replaces one instance parameter and saves it.
+    ///
+    /// When the instance is a subcircuit whose master loads with
+    /// parameter definitions, the resulting instance is validated
+    /// against the master ([`validate_instance_parameters`], hidden
+    /// definitions included) before any patch commits: a failure
+    /// records the validator's wording verbatim in the error slot and
+    /// changes neither memory nor disk. Def-less and primitive
+    /// masters take the legacy path unchanged.
     pub fn set_instance_parameter(
         &mut self,
         instance: &str,
         key: &str,
         value: &str,
     ) -> Result<(), SchematicError> {
-        let operation = PatchOp::set_instance_parameter(instance, key, value)?;
-        self.apply_patch(vec![operation])
+        self.set_instance_parameters(
+            instance,
+            &BTreeMap::from([(key.to_string(), value.to_string())]),
+        )
+    }
+
+    /// Sets or replaces several instance parameters in one revision.
+    ///
+    /// The typed-definitions gate (CDF S6b): when the instance's
+    /// master schematic loads with a non-empty `parameter_defs`, the
+    /// master is re-read fresh from the store, the resulting instance
+    /// (current parameters with `updates` applied) is built, and
+    /// [`validate_instance_parameters`] runs on it *before* any patch
+    /// op is constructed or committed. Validation iterates the whole
+    /// resulting parameter map, so hidden definitions and
+    /// not-yet-visible values are checked exactly like visible ones,
+    /// and undefined names pass through (the validator's documented
+    /// passthrough). A failure records the validator's message
+    /// verbatim, spends no revision, and commits nothing -- the
+    /// batch is atomic. Without master definitions (primitive
+    /// instance, def-less or unloadable master, or no such instance
+    /// in the session) this is the legacy path: one
+    /// `set_instance_parameter` patch op per entry, in map order,
+    /// through [`apply_patch`](Workbench::apply_patch), whose errors
+    /// (unknown instance, stale revision) name the failure as before.
+    fn set_instance_parameters(
+        &mut self,
+        instance: &str,
+        updates: &BTreeMap<String, String>,
+    ) -> Result<(), SchematicError> {
+        if let Some(target) = self
+            .schematic_in_session()
+            .and_then(|schematic| schematic.instances().get(instance))
+            .cloned()
+            && let Some(master) = self.parameter_def_master(&target)
+        {
+            let resulting = instance_with_updated_parameters(&target, updates)
+                .map_err(|error| record_error(&mut self.last_error, error))?;
+            validate_instance_parameters(&resulting, &master)
+                .map_err(|error| record_error(&mut self.last_error, error))?;
+        }
+        let mut operations = Vec::with_capacity(updates.len());
+        for (key, value) in updates {
+            operations.push(PatchOp::set_instance_parameter(instance, key, value)?);
+        }
+        self.apply_patch(operations)
+    }
+
+    /// The typed-definition master for `target` in the open session,
+    /// re-read fresh from the store on every call (apply-time
+    /// validation must never trust the render cache), or `None` for
+    /// the legacy cases (see [`load_parameter_def_master`]).
+    fn parameter_def_master(&self, target: &Instance) -> Option<Schematic> {
+        let root = self.schematic.as_ref()?.session.as_ref()?.root.clone();
+        load_parameter_def_master(&root, target)
     }
 
     /// Removes one instance parameter and saves it.
@@ -14420,6 +14592,19 @@ impl Workbench {
             target.model_or_value(),
             parameters,
         )?;
+        // Same typed-definitions gate as
+        // [`set_instance_parameters`](Workbench::set_instance_parameters):
+        // when the master carries definitions, the resulting instance
+        // (with this parameter removed) must still validate before
+        // the remove/re-add patch commits. Removing a parameter can
+        // only fail this through a pre-existing invalid value on the
+        // instance, which the error names verbatim; removing the
+        // invalid parameter itself always passes and stays the escape
+        // hatch. Def-less masters keep the legacy swap unchanged.
+        if let Some(master) = self.parameter_def_master(target) {
+            validate_instance_parameters(&rebuilt, &master)
+                .map_err(|error| record_error(&mut self.last_error, error))?;
+        }
         self.apply_patch(vec![
             PatchOp::remove_instance(instance)?,
             PatchOp::AddInstance(rebuilt),
@@ -17250,6 +17435,9 @@ impl Workbench {
             add_model: cx.new(|cx| InputState::new(window, cx)),
             parameter_key: cx.new(|cx| InputState::new(window, cx)),
             parameter_value: cx.new(|cx| InputState::new(window, cx)),
+            parameter_def_fields: Vec::new(),
+            parameter_def_signature: String::new(),
+            parameter_def_master_cache: None,
             simulate_params: cx.new(|cx| InputState::new(window, cx)),
             // The temperature field starts blank: blank means absent
             // (legacy nominal behaviour and run ids), so it must not
@@ -17387,6 +17575,162 @@ impl Workbench {
         }
     }
 
+    /// Drops the typed parameter fields (and their signature) without
+    /// touching the master cache: the cache is keyed by root and
+    /// master name, so it is simply replaced when a different master
+    /// is selected, and reused when the same master comes back.
+    fn clear_parameter_def_fields(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.parameter_def_fields.clear();
+            form.parameter_def_signature.clear();
+        }
+    }
+
+    /// Creates (and recreates) the typed instance-parameter fields
+    /// for the current selection, following the
+    /// [`ensure_multi_inputs`](Workbench::ensure_multi_inputs)
+    /// precedent: called from `Render` after `ensure_form`, it loads
+    /// what it needs from the selection and only rebuilds the field
+    /// states when their signature changes.
+    ///
+    /// The typed context exists only for a *single* selected
+    /// subcircuit instance whose master schematic loads with a
+    /// non-empty `parameter_defs` (multi-instance selections keep the
+    /// legacy path: `selected_one` is `None` there, so they never
+    /// reach the parameter form at all, and a primitive or def-less
+    /// master yields no fields). One field is created per *visible*
+    /// definition, initialised to the instance's current value when
+    /// it has one and otherwise to the master's declared default
+    /// (`master.parameters`); hidden definitions get no field.
+    ///
+    /// The signature covers the instance, the master, every visible
+    /// definition, and those initials -- but not the user's typing,
+    /// so in-progress edits survive re-renders. A successful apply
+    /// changes the committed values and therefore the initials, so
+    /// the fields are recreated once with the new values (which are
+    /// exactly what was just applied); a validation failure changes
+    /// nothing in the schematic, so the signature is unchanged and
+    /// the invalid typed text stays for correction.
+    ///
+    /// The master schematic comes from the form's cache keyed by
+    /// `(root, master name)`, reloaded only when that key changes --
+    /// renders do not re-read the master file every frame. An
+    /// unloadable master clears the fields (legacy form) and is not
+    /// cached, so it is retried on the next render. Apply-time
+    /// validation re-reads the master fresh regardless (see
+    /// `Workbench::set_instance_parameters`).
+    fn ensure_parameter_def_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(instance_name) = self.selected_instance_name() else {
+            self.clear_parameter_def_fields();
+            return;
+        };
+        let Some(session) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        else {
+            self.clear_parameter_def_fields();
+            return;
+        };
+        let root = session.root.clone();
+        let Some(target) = session.schematic.instances().get(&instance_name).cloned() else {
+            self.clear_parameter_def_fields();
+            return;
+        };
+        let Master::Subcircuit(master_name) = target.master().clone() else {
+            self.clear_parameter_def_fields();
+            return;
+        };
+        let cache_key = format!("{}::{master_name}", root.display());
+        let cached = self
+            .form()
+            .and_then(|form| form.parameter_def_master_cache.as_ref())
+            .filter(|(key, _)| *key == cache_key)
+            .map(|(_, master)| master.clone());
+        let master = match cached {
+            Some(master) => master,
+            None => match SchematicStore::open(&root, &master_name) {
+                Ok(master) => {
+                    if let Some(form) = self
+                        .schematic
+                        .as_mut()
+                        .and_then(|canvas| canvas.session.as_mut())
+                        .and_then(|session| session.form.as_mut())
+                    {
+                        form.parameter_def_master_cache = Some((cache_key, master.clone()));
+                    }
+                    master
+                }
+                Err(_) => {
+                    self.clear_parameter_def_fields();
+                    return;
+                }
+            },
+        };
+        if master.parameter_defs().is_empty() {
+            self.clear_parameter_def_fields();
+            return;
+        }
+        let mut signature = format!("{instance_name}\u{1f}{master_name}");
+        let mut visible: Vec<(ParameterDef, String)> = Vec::new();
+        for def in master.parameter_defs().iter().filter(|def| def.visible) {
+            let initial = target
+                .parameters()
+                .get(&def.name)
+                .or_else(|| master.parameters().get(&def.name))
+                .cloned()
+                .unwrap_or_default();
+            signature.push_str(&format!(
+                "\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                def.name,
+                def.param_type.text(),
+                def.values.join(","),
+                def.min.as_deref().unwrap_or_default(),
+                def.max.as_deref().unwrap_or_default(),
+                initial,
+            ));
+            visible.push((def.clone(), initial));
+        }
+        let current = self.form().map(|form| {
+            (
+                form.parameter_def_signature.clone(),
+                form.parameter_def_fields.len(),
+            )
+        });
+        if current == Some((signature.clone(), visible.len())) {
+            return;
+        }
+        let fields = visible
+            .iter()
+            .map(|(def, initial)| {
+                let state = if initial.is_empty() {
+                    cx.new(|cx| InputState::new(window, cx))
+                } else {
+                    cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()))
+                };
+                InstanceParameterDefField {
+                    name: def.name.clone(),
+                    state,
+                    hint: parameter_def_hint(def),
+                }
+            })
+            .collect();
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.parameter_def_fields = fields;
+            form.parameter_def_signature = signature;
+        }
+    }
+
     fn form(&self) -> Option<&SchematicForm> {
         self.schematic.as_ref()?.session.as_ref()?.form.as_ref()
     }
@@ -17430,6 +17774,33 @@ impl Workbench {
         }
     }
 
+    /// Applies the instance-parameter form (the `Set parameter`
+    /// button).
+    ///
+    /// With no typed fields (primitive instance, def-less or
+    /// unloadable master) this is the historical behaviour verbatim:
+    /// the trimmed free-form key/value go through
+    /// [`set_instance_parameter`](Workbench::set_instance_parameter)
+    /// and both fields clear on success.
+    ///
+    /// With typed fields (single subcircuit instance whose master
+    /// carries definitions), one click applies the whole form as a
+    /// single batch through
+    /// [`set_instance_parameters`](Workbench::set_instance_parameters):
+    /// every non-blank typed field (trimmed) sets its parameter --
+    /// blank typed fields are skipped, so a cleared field leaves any
+    /// existing instance value in place and an unset one keeps
+    /// relying on the master default -- and a non-blank free-form
+    /// key (trimmed) sets its parameter last, overriding a typed
+    /// field of the same name in this click. Undefined free-form
+    /// names pass through untouched (the validator's documented
+    /// passthrough), and a hidden definition named free-form is
+    /// validated like any other: the whole resulting instance must
+    /// pass `validate_instance_parameters` or nothing commits and
+    /// both the typed text and the free-form pair stay for
+    /// correction. On success the free-form pair clears (the typed
+    /// fields are recreated by `ensure_parameter_def_fields` with
+    /// the committed values as their new initials).
     fn apply_parameter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(instance) = self.selected_instance_name() else {
             self.last_error = Some("no instance selected".to_string());
@@ -17442,10 +17813,41 @@ impl Workbench {
         let value = form.parameter_value.read(cx).value().to_string();
         let key_state = form.parameter_key.clone();
         let value_state = form.parameter_value.clone();
-        if self
-            .set_instance_parameter(&instance, key.trim(), value.trim())
-            .is_ok()
-        {
+        let typed: Vec<(String, String)> = form
+            .parameter_def_fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.clone(),
+                    field.state.read(cx).value().trim().to_string(),
+                )
+            })
+            .collect();
+        if typed.is_empty() {
+            if self
+                .set_instance_parameter(&instance, key.trim(), value.trim())
+                .is_ok()
+            {
+                for state in [key_state, value_state] {
+                    state.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            return;
+        }
+        let mut updates: BTreeMap<String, String> = BTreeMap::new();
+        for (name, typed_value) in typed {
+            if !typed_value.is_empty() {
+                updates.insert(name, typed_value);
+            }
+        }
+        if !key.trim().is_empty() {
+            updates.insert(key.trim().to_string(), value.trim().to_string());
+        }
+        if updates.is_empty() {
+            self.last_error = Some("no parameter values to apply".to_string());
+            return;
+        }
+        if self.set_instance_parameters(&instance, &updates).is_ok() {
             for state in [key_state, value_state] {
                 state.update(cx, |state, cx| state.set_value("", window, cx));
             }
@@ -24840,6 +25242,7 @@ fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicEr
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_form(window, cx);
+        self.ensure_parameter_def_fields(window, cx);
         self.ensure_layout_form(window, cx);
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
@@ -40922,8 +41325,56 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
         );
 
     if let Some(selected) = selected {
+        section = section.child(Label::new(format!("editing: {selected}")).id("inspector-editing"));
+        // Typed parameter fields (CDF S6b): one plain text field per
+        // *visible* master ParameterDef of the single selected
+        // subcircuit instance, in declaration order, label = the
+        // parameter name, hint = [`parameter_def_hint`] (an enum's
+        // allowed values are listed there; there is no picker widget
+        // in this slice, and its text is checked on apply). Hidden
+        // definitions get no field here -- they still validate on
+        // apply and still appear in the read-only `parameters:` line
+        // above from the instance's value map. Placement extends the
+        // existing parameter form in place at the 288 px inspector
+        // width: the fields stack in this same column between the
+        // `editing:` label and the free-form row (which stays, so
+        // undefined names still add/remove free-form), with the one
+        // existing `Set parameter` button below applying typed and
+        // free-form values together. Multi-instance selections never
+        // reach this branch (`selected_one` is `None` there), so they
+        // keep the legacy free-form/multi-edit surface only -- the
+        // documented bound. The extra rows push the buttons down in
+        // this column, so the headless tests for this form click in
+        // the tall window (see `open_tall_workbench`); the inspector
+        // width and every assertion are unchanged.
+        for field in &form.parameter_def_fields {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(gpui_kit::px(space.hairline))
+                    .child(
+                        Label::new(field.name.clone())
+                            .id(format!("parameter-def-{}-label", field.name))
+                            .text_size(gpui_kit::px(type_.caption))
+                            .text_color(ink(palette.muted)),
+                    )
+                    .child(
+                        div().h(gpui_kit::px(metrics.field_height)).child(
+                            Input::new(&field.state)
+                                .id(format!("parameter-def-{}", field.name))
+                                .aria_label(field.name.clone()),
+                        ),
+                    )
+                    .child(
+                        Label::new(field.hint.clone())
+                            .id(format!("parameter-def-{}-hint", field.name))
+                            .text_size(gpui_kit::px(type_.caption))
+                            .text_color(ink(palette.muted)),
+                    ),
+            );
+        }
         section = section
-            .child(Label::new(format!("editing: {selected}")).id("inspector-editing"))
             .child(field_row([
                 text_field("parameter-key", "parameter", &form.parameter_key),
                 text_field("parameter-value", "value", &form.parameter_value),
@@ -45498,8 +45949,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use icstudio_schematic::{
-        DeviceKind, Instance, PatchOp, PinDirection, PinShape, Schematic, SchematicPatch,
-        SchematicStore, Symbol, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore,
+        DeviceKind, Instance, ParameterDef, ParameterType, PatchOp, PinDirection, PinShape,
+        Schematic, SchematicPatch, SchematicStore, Symbol, SymbolPatch, SymbolPatchOp, SymbolPin,
+        SymbolShape, SymbolStore,
     };
 
     static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -57001,6 +57453,470 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Master schematic "cell" for the typed parameter-form tests:
+    /// declared parameters `count` (default `5`), `mode` (default
+    /// `a`) and `hidden_gain` (default `1`), with definitions -- an
+    /// Integer `count` in `[1..10]`, an Enum `mode` in `{a, b}`, and
+    /// a hidden Number `hidden_gain` in `[0..2]`.
+    fn parameter_def_master_fixture() -> Schematic {
+        let count = ParameterDef {
+            name: "count".to_string(),
+            param_type: ParameterType::Integer,
+            values: Vec::new(),
+            min: Some("1".to_string()),
+            max: Some("10".to_string()),
+            visible: true,
+        };
+        let mode = ParameterDef {
+            name: "mode".to_string(),
+            param_type: ParameterType::Enum,
+            values: vec!["a".to_string(), "b".to_string()],
+            min: None,
+            max: None,
+            visible: true,
+        };
+        let hidden_gain = ParameterDef {
+            name: "hidden_gain".to_string(),
+            param_type: ParameterType::Number,
+            values: Vec::new(),
+            min: Some("0".to_string()),
+            max: Some("2".to_string()),
+            visible: false,
+        };
+        Schematic::new("cell")
+            .expect("cell")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("count", "5")
+            .expect("count default")
+            .with_parameter("mode", "a")
+            .expect("mode default")
+            .with_parameter("hidden_gain", "1")
+            .expect("hidden_gain default")
+            .with_parameter_def(count)
+            .expect("count def")
+            .with_parameter_def(mode)
+            .expect("mode def")
+            .with_parameter_def(hidden_gain)
+            .expect("hidden_gain def")
+    }
+
+    /// Parent schematic "top" with two `cell` subcircuit instances:
+    /// `X1` with no parameters (typed fields must show the master
+    /// defaults) and `X2` with `count=3`/`mode=b` (typed fields must
+    /// show the instance's current values).
+    fn parameter_def_parent_fixture() -> Schematic {
+        let x1 = Instance::subcircuit("X1", "cell", vec!["in".into(), "out".into()]).expect("X1");
+        let x2 = Instance::subcircuit("X2", "cell", vec!["in".into(), "out".into()])
+            .expect("X2")
+            .with_parameter("count", "3")
+            .expect("X2 count")
+            .with_parameter("mode", "b")
+            .expect("X2 mode");
+        Schematic::new("top")
+            .expect("top")
+            .with_instance(x1)
+            .expect("add X1")
+            .with_instance(x2)
+            .expect("add X2")
+    }
+
+    /// Stores the `cell`/`top` fixtures (each at revision 1) and
+    /// returns the temp root.
+    fn root_with_parameter_def_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let saved_cell = SchematicStore::save(root.path(), 0, &parameter_def_master_fixture())
+            .expect("save cell");
+        assert_eq!(saved_cell.revision(), 1);
+        let saved_top = SchematicStore::save(root.path(), 0, &parameter_def_parent_fixture())
+            .expect("save top");
+        assert_eq!(saved_top.revision(), 1);
+        root
+    }
+
+    /// The `plaincell` master (a declared parameter but no
+    /// definitions) and its parent `plaintop` with instance `Y1`, for
+    /// the def-less legacy pin.
+    fn root_with_plain_cell_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let plaincell = Schematic::new("plaincell")
+            .expect("plaincell")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("note", "x")
+            .expect("note default");
+        let y1 =
+            Instance::subcircuit("Y1", "plaincell", vec!["in".into(), "out".into()]).expect("Y1");
+        let plaintop = Schematic::new("plaintop")
+            .expect("plaintop")
+            .with_instance(y1)
+            .expect("add Y1");
+        assert_eq!(
+            SchematicStore::save(root.path(), 0, &plaincell)
+                .expect("save plaincell")
+                .revision(),
+            1
+        );
+        assert_eq!(
+            SchematicStore::save(root.path(), 0, &plaintop)
+                .expect("save plaintop")
+                .revision(),
+            1
+        );
+        root
+    }
+
+    /// The typed-field state for `name` in the open session form
+    /// (fetched after a render with the instance selected, mirroring
+    /// `simulate_params_state`; the states are recreated when the
+    /// typed signature changes, so callers re-fetch after a commit).
+    fn parameter_def_field_state(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+        name: &str,
+    ) -> Entity<InputState> {
+        cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .parameter_def_fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("typed field for '{name}'"))
+                .state
+                .clone()
+        })
+    }
+
+    /// The current text of the typed field for `name`.
+    fn parameter_def_field_value(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+        name: &str,
+    ) -> String {
+        let state = parameter_def_field_state(cx, content, name);
+        cx.update(|app| state.read(app).value().to_string())
+    }
+
+    #[test]
+    fn parameter_def_hints_document_type_bounds_and_enum_values() {
+        let bare = |param_type| ParameterDef {
+            name: "p".to_string(),
+            param_type,
+            values: Vec::new(),
+            min: None,
+            max: None,
+            visible: true,
+        };
+        assert_eq!(parameter_def_hint(&bare(ParameterType::Token)), "token");
+        assert_eq!(parameter_def_hint(&bare(ParameterType::Integer)), "integer");
+        let mut integer = bare(ParameterType::Integer);
+        integer.min = Some("1".to_string());
+        integer.max = Some("10".to_string());
+        assert_eq!(parameter_def_hint(&integer), "integer [1..10]");
+        let mut min_only = bare(ParameterType::Integer);
+        min_only.min = Some("1".to_string());
+        assert_eq!(parameter_def_hint(&min_only), "integer [1..]");
+        let mut max_only = bare(ParameterType::Number);
+        max_only.max = Some("2".to_string());
+        assert_eq!(parameter_def_hint(&max_only), "number [..2]");
+        let mut enum_def = bare(ParameterType::Enum);
+        enum_def.values = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(parameter_def_hint(&enum_def), "enum: a, b");
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_form_shows_visible_fields_and_validates_on_apply(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_parameter_def_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "top").expect("open top");
+        // Tall-window rationale: the two visible typed fields stack
+        // above the free-form row and the Set button in the same
+        // inspector column, pushing the button below the default
+        // window's fold; the tall helper (see its docs) keeps the
+        // clicks landing. The inspector width stays 288 px and every
+        // assertion below is the default-height one.
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        // Phase 1: selecting an instance with current values shows
+        // typed fields initialised from the instance, then an
+        // instance without values shows the master defaults. The
+        // hidden definition gets no field in either case.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-X2", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: X2")
+            );
+            assert_eq!(
+                window.find("parameter-def-count-label").value(),
+                Some("count")
+            );
+            assert_eq!(
+                window.find("parameter-def-count-hint").value(),
+                Some("integer [1..10]")
+            );
+            assert_eq!(
+                window.find("parameter-def-mode-label").value(),
+                Some("mode")
+            );
+            assert_eq!(
+                window.find("parameter-def-mode-hint").value(),
+                Some("enum: a, b")
+            );
+            assert!(window.try_find("parameter-def-hidden_gain").is_none());
+            assert!(window.try_find("parameter-def-hidden_gain-hint").is_none());
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: count=3, mode=b")
+            );
+
+            window.click("schematic-instance-X1", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: X1")
+            );
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: none")
+            );
+        })
+        .unwrap();
+        assert_eq!(parameter_def_field_value(cx, &content, "count"), "5");
+        assert_eq!(parameter_def_field_value(cx, &content, "mode"), "a");
+
+        // Phase 2: an out-of-range integer is rejected with the
+        // validator's wording verbatim, no revision is spent, and
+        // neither memory nor disk changes.
+        let count_state = parameter_def_field_state(cx, &content, "count");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &count_state, "99");
+            window.click("set-parameter-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "instance 'X1' parameter 'count': expected an integer \
+                     value <= '10' (max bound of parameter definition \
+                     'count'), found '99'"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: none")
+            );
+            let on_disk = SchematicStore::open(root.path(), "top").expect("reopen top");
+            assert_eq!(on_disk.revision(), 1);
+            assert!(on_disk.instances()["X1"].parameters().is_empty());
+        })
+        .unwrap();
+        // The invalid typed text is retained for correction.
+        assert_eq!(parameter_def_field_value(cx, &content, "count"), "99");
+
+        // Phase 3: a valid integer + enum apply commits both in one
+        // revision and updates the instance on disk.
+        let mode_state = parameter_def_field_state(cx, &content, "mode");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &count_state, "7");
+            set_input_value(window, cx, &mode_state, "b");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: count=7, mode=b")
+            );
+            let on_disk = SchematicStore::open(root.path(), "top").expect("reopen top");
+            assert_eq!(on_disk.revision(), 2);
+            assert_eq!(
+                on_disk.instances()["X1"]
+                    .parameters()
+                    .get("count")
+                    .map(String::as_str),
+                Some("7")
+            );
+            assert_eq!(
+                on_disk.instances()["X1"]
+                    .parameters()
+                    .get("mode")
+                    .map(String::as_str),
+                Some("b")
+            );
+        })
+        .unwrap();
+
+        // Phase 4: a free-form undefined parameter name still applies
+        // (passthrough) through the same button.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(window, cx, "parameter-key", "extra");
+            type_into(window, cx, "parameter-value", "xyz");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            let on_disk = SchematicStore::open(root.path(), "top").expect("reopen top");
+            assert_eq!(on_disk.revision(), 3);
+            assert_eq!(
+                on_disk.instances()["X1"]
+                    .parameters()
+                    .get("extra")
+                    .map(String::as_str),
+                Some("xyz")
+            );
+            assert_eq!(
+                on_disk.instances()["X1"]
+                    .parameters()
+                    .get("count")
+                    .map(String::as_str),
+                Some("7")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_hidden_parameter_still_validates_on_free_form_apply(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_parameter_def_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "top").expect("open top");
+        // Tall window: same rationale as
+        // `parameter_def_form_shows_visible_fields_and_validates_on_apply`.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-X1", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The hidden definition has no typed field...
+            assert!(window.try_find("parameter-def-hidden_gain").is_none());
+            // ...but naming it free-form still validates: the whole
+            // batch (typed defaults included) is rejected atomically.
+            type_into(window, cx, "parameter-key", "hidden_gain");
+            type_into(window, cx, "parameter-value", "99");
+            window.click("set-parameter-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "instance 'X1' parameter 'hidden_gain': expected a \
+                     number <= '2' (max bound of parameter definition \
+                     'hidden_gain'), found '99'"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            let on_disk = SchematicStore::open(root.path(), "top").expect("reopen top");
+            assert_eq!(on_disk.revision(), 1);
+            assert!(
+                on_disk.instances()["X1"].parameters().is_empty(),
+                "the rejected batch must not commit the typed defaults either"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_less_master_keeps_legacy_parameter_form(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_plain_cell_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "plaintop").expect("open plaintop");
+        // Tall window: the legacy parameter rows sit at the same
+        // inspector depth as in the existing parameter test.
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-Y1", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: Y1")
+            );
+            assert!(window.try_find("parameter-def-note").is_none());
+            type_into(window, cx, "parameter-key", "note");
+            type_into(window, cx, "parameter-value", "hello");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            let on_disk = SchematicStore::open(root.path(), "plaintop").expect("reopen plaintop");
+            assert_eq!(on_disk.revision(), 2);
+            assert_eq!(
+                on_disk.instances()["Y1"]
+                    .parameters()
+                    .get("note")
+                    .map(String::as_str),
+                Some("hello")
+            );
+        })
+        .unwrap();
+
+        // No typed fields were ever created for the def-less master.
+        let field_count = cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .parameter_def_fields
+                .len()
+        });
+        assert_eq!(field_count, 0);
     }
 
     #[gpui_kit::test]
