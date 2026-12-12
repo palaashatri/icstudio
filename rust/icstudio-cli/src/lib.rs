@@ -47,7 +47,7 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise [options] [--param NAME=VALUE]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
@@ -887,6 +887,25 @@ fn commit_manager_mutation(
 /// A name the schematic does not declare is added as a parameter; because
 /// the netlister only substitutes parameters that are referenced, an unused
 /// new parameter leaves the result unchanged.
+///
+/// `--verilog-a PATH` (repeatable, netlist runs only) supplies companion
+/// Verilog-A module files -- one module per file in this version -- bound
+/// through the spice binder's X-spelling registry: a netlist instance
+/// `X1 <node>... <module-name>` whose model name matches a loaded module
+/// binds as that Verilog-A module (instance parameters on the X line are
+/// not supported in v1; the module's declared parameter defaults apply).
+/// The flag is refused with a plain `--schematic` run (the stored-schematic
+/// entry point has no module binder); it is allowed with `--netlist`, and
+/// with the `--param` overridden path, which also runs through the netlist
+/// binder, so the same registry threads into both the execution run and
+/// the DC/noise source-circuit bind. Each file is read and parsed before
+/// any simulation (a missing/unreadable file, a parse error, or a duplicate
+/// module name across files is a named error echoing the path/name), in the
+/// bounded subset the parser accepts -- see the `icstudio-spice` `veriloga`
+/// module docs: no loops, `case`, voltage contributions, or system
+/// functions beyond the parser grammar (`$temperature`/`$vt` only). Absent
+/// the flag the registry is empty and every run is the legacy behaviour
+/// byte-for-byte.
 fn simulate_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -937,6 +956,21 @@ fn simulate_command(
             "simulate --param requires --schematic; it cannot be used with --netlist",
         ));
     }
+    let verilog_a_specs = take_all_options(args, "--verilog-a")?;
+    // A plain stored-schematic run has no netlist binder to thread a
+    // Verilog-A registry through, so refuse it there (mirroring the
+    // --param refusal above). The `--param` overridden path flattens to a
+    // netlist and shares the binder, so it is netlist-mode here too.
+    if !verilog_a_specs.is_empty() && schematic.is_some() && param_overrides.is_empty() {
+        return Err(usage(
+            "simulate --verilog-a cannot be used with --schematic; \
+             use --netlist (or --schematic with --param)",
+        ));
+    }
+    // Loaded (and duplicate-checked) before any analysis construction or
+    // simulation, so a bad companion file never starts a run. Empty when
+    // the flag is absent: every path below then keeps its legacy behaviour.
+    let verilog_a_modules = load_verilog_a_registry(root, &path, &verilog_a_specs)?;
     let mut dc_context: Option<DcContext> = None;
     let analysis = match analysis_name.as_str() {
         "op" => icstudio_spice::Analysis::Op,
@@ -954,6 +988,7 @@ fn simulate_command(
                 netlist_arg.as_deref(),
                 &package,
                 &param_overrides,
+                &verilog_a_modules,
             )?;
             circuit.set_solver(solver);
             let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
@@ -993,6 +1028,7 @@ fn simulate_command(
                         netlist_arg.as_deref(),
                         &package,
                         &param_overrides,
+                        &verilog_a_modules,
                     )?;
                     Some(resolve_independent_source(&circuit, &requested)?.0)
                 }
@@ -1031,18 +1067,36 @@ fn simulate_command(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            icstudio_spice::run_netlist_simulation_with_temperature(
-                &path,
-                &flattened,
-                name,
-                &models,
-                &analysis,
-                icstudio_spice::AccuracyMode::Moderate,
-                persist,
-                solver,
-                adaptive,
-                temperature_k,
-            )
+            if verilog_a_modules.is_empty() {
+                icstudio_spice::run_netlist_simulation_with_temperature(
+                    &path,
+                    &flattened,
+                    name,
+                    &models,
+                    &analysis,
+                    icstudio_spice::AccuracyMode::Moderate,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                )
+            } else {
+                icstudio_spice::run_netlist_simulation_with_supply_and_verilog_a(
+                    &path,
+                    &flattened,
+                    name,
+                    &models,
+                    &analysis,
+                    icstudio_spice::AccuracyMode::Moderate,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                    None,
+                    0.0,
+                    &verilog_a_modules,
+                )
+            }
         }
         (Some(name), None, None) => {
             let request = icstudio_spice::SimulationRequest {
@@ -1066,18 +1120,36 @@ fn simulate_command(
                 ))
             })?;
             let top = netlist.top().to_string();
-            icstudio_spice::run_netlist_simulation_with_temperature(
-                &path,
-                &netlist,
-                &top,
-                &models,
-                &analysis,
-                icstudio_spice::AccuracyMode::Moderate,
-                persist,
-                solver,
-                adaptive,
-                temperature_k,
-            )
+            if verilog_a_modules.is_empty() {
+                icstudio_spice::run_netlist_simulation_with_temperature(
+                    &path,
+                    &netlist,
+                    &top,
+                    &models,
+                    &analysis,
+                    icstudio_spice::AccuracyMode::Moderate,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                )
+            } else {
+                icstudio_spice::run_netlist_simulation_with_supply_and_verilog_a(
+                    &path,
+                    &netlist,
+                    &top,
+                    &models,
+                    &analysis,
+                    icstudio_spice::AccuracyMode::Moderate,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                    None,
+                    0.0,
+                    &verilog_a_modules,
+                )
+            }
         }
         _ => {
             return Err(usage(
@@ -5858,6 +5930,40 @@ fn load_netlist_file(path: &Path, display: &str) -> Result<icstudio_netlist::Net
         .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))
 }
 
+/// Loads every `--verilog-a PATH` companion file into the X-spelling
+/// registry the spice binder consumes, keyed by module name.
+///
+/// Paths resolve exactly like `--netlist` ([`resolve_netlist_path`]): an
+/// absolute path as given, else under the project (`--path`) when it exists
+/// there, then under `--project-root`. Error messages name the path as the
+/// user gave it. Each file holds one module in this version (the parser's
+/// grammar); a missing/unreadable file, a parse error (reported verbatim
+/// after the path), or a duplicate module name across files is a named
+/// error raised before any simulation. Absent specs give an empty registry.
+fn load_verilog_a_registry(
+    root: &Path,
+    project: &Path,
+    specs: &[String],
+) -> Result<std::collections::BTreeMap<String, icstudio_spice::VerilogAModule>, CliError> {
+    let mut registry = std::collections::BTreeMap::new();
+    for spec in specs {
+        let resolved = resolve_netlist_path(root, project, spec);
+        let text = std::fs::read_to_string(&resolved).map_err(|error| {
+            CliError::Failure(format!("cannot read Verilog-A file '{spec}': {error}"))
+        })?;
+        let module = icstudio_spice::parse_verilog_a(&text).map_err(|error| {
+            CliError::Failure(format!("invalid Verilog-A file '{spec}': {error}"))
+        })?;
+        let name = module.name.clone();
+        if registry.insert(name.clone(), module).is_some() {
+            return Err(CliError::Failure(format!(
+                "duplicate Verilog-A module '{name}' in file '{spec}'"
+            )));
+        }
+    }
+    Ok(registry)
+}
+
 /// Parses SPICE netlist text, ignoring inline `;` comments.
 ///
 /// The structural parser takes the first non-directive line as the netlist
@@ -5892,7 +5998,12 @@ fn parse_netlist_text(
 /// resolution: a stored schematic (with any `--param` overrides applied to
 /// an in-memory copy), or a `--netlist` file bound to the model package.
 /// Binding failures carry the same message `run_netlist_simulation`
-/// would report, so resolution and execution agree.
+/// would report, so resolution and execution agree. A non-empty
+/// `--verilog-a` registry threads into both netlist binds (the `--netlist`
+/// file and the `--param` flattened copy alike) through
+/// `from_netlist_with_verilog_a`, so DC/noise source resolution binds the
+/// same X instances the execution run binds; an empty registry keeps the
+/// legacy `from_netlist_with_model_package` bind byte-for-byte.
 fn source_circuit(
     project: &Path,
     schematic: Option<&str>,
@@ -5900,9 +6011,18 @@ fn source_circuit(
     netlist_display: Option<&str>,
     package: &str,
     param_overrides: &[(String, String)],
+    verilog_a_modules: &std::collections::BTreeMap<String, icstudio_spice::VerilogAModule>,
 ) -> Result<icstudio_spice::Circuit, CliError> {
     match (schematic, netlist_path) {
-        (Some(name), None) if param_overrides.is_empty() => load_circuit(project, name, package),
+        (Some(name), None) if param_overrides.is_empty() => {
+            if !verilog_a_modules.is_empty() {
+                return Err(usage(
+                    "simulate --verilog-a cannot be used with --schematic; \
+                     use --netlist (or --schematic with --param)",
+                ));
+            }
+            load_circuit(project, name, package)
+        }
         (Some(name), None) => {
             let flattened = overridden_flattened(project, name, param_overrides, package)?;
             let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
@@ -5910,8 +6030,12 @@ fn source_circuit(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            icstudio_spice::from_netlist_with_model_package(&flattened, &models)
-                .map_err(|error| CliError::Failure(error.to_string()))
+            if verilog_a_modules.is_empty() {
+                icstudio_spice::from_netlist_with_model_package(&flattened, &models)
+            } else {
+                icstudio_spice::from_netlist_with_verilog_a(&flattened, &models, verilog_a_modules)
+            }
+            .map_err(|error| CliError::Failure(error.to_string()))
         }
         (None, Some(file)) => {
             let display = netlist_display
@@ -5923,8 +6047,12 @@ fn source_circuit(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            icstudio_spice::from_netlist_with_model_package(&netlist, &models)
-                .map_err(|error| CliError::Failure(error.to_string()))
+            if verilog_a_modules.is_empty() {
+                icstudio_spice::from_netlist_with_model_package(&netlist, &models)
+            } else {
+                icstudio_spice::from_netlist_with_verilog_a(&netlist, &models, verilog_a_modules)
+            }
+            .map_err(|error| CliError::Failure(error.to_string()))
         }
         _ => Err(usage(
             "simulate accepts either --schematic or --netlist, not both",
@@ -12583,6 +12711,7 @@ mod tests {
             "--adaptive",
             "[--temperature-celsius CELSIUS]",
             "[--param NAME=VALUE]...",
+            "[--verilog-a PATH]...",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
             "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
@@ -23973,6 +24102,302 @@ mod tests {
             "icstudio: unknown model package 'acme'; \
              expected 'open_demo_level1' or 'open_demo_bsim4'\n"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Writes a Verilog-A resistor module (`va_resistor`, 1 kohm) and the
+    /// divider netlist that binds it through the X spelling
+    /// (`X1 in out va_resistor` between `V1` at 10 V and a native 1 kohm
+    /// `R2`), so `out` sits at the analytic 5 V. Returns `(netlist, module)`.
+    fn verilog_a_divider_files(root: &Path) -> (PathBuf, PathBuf) {
+        let module = root.join("va_resistor.va");
+        std::fs::write(
+            &module,
+            "module va_resistor(p, n);\n\
+             \x20 parameter real r = 1k;\n\
+             \x20 analog begin\n\
+             \x20   I(p,n) <+ V(p,n) / r;\n\
+             \x20 end\n\
+             endmodule\n",
+        )
+        .expect("write Verilog-A module");
+        let netlist = root.join("va_divider.spice");
+        std::fs::write(
+            &netlist,
+            "va divider\n\
+             .subckt top in out 0\n\
+             V1 in 0 10\n\
+             X1 in out va_resistor\n\
+             R2 out 0 1k\n\
+             .ends top\n",
+        )
+        .expect("write divider netlist");
+        (netlist, module)
+    }
+
+    #[test]
+    fn simulate_netlist_verilog_a_op_and_dc_match_the_analytic_divider() {
+        let root = inverter_project();
+        let (netlist, module) = verilog_a_divider_files(&root);
+        let path = root.to_string_lossy().to_string();
+        let netlist = netlist.to_string_lossy().to_string();
+        let module = module.to_string_lossy().to_string();
+
+        // OP: the X instance binds the companion module, giving the same
+        // 5 V divider output as the native resistor test in icstudio-spice.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--verilog-a",
+            &module,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("op")
+        );
+        assert!((node_voltage(&parsed, "in") - 10.0).abs() < 1e-6, "{out}");
+        assert!((node_voltage(&parsed, "out") - 5.0).abs() < 1e-6, "{out}");
+
+        // DC: source resolution binds the same X instance through
+        // `source_circuit`, so the sweep runs (and stays linear: the
+        // transfer ends at the 5 V divider point for a 10 V sweep stop).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--verilog-a",
+            &module,
+            "--analysis",
+            "dc",
+            "--source",
+            "V1",
+            "--start",
+            "0",
+            "--stop",
+            "10",
+            "--step",
+            "10",
+            "--output-node",
+            "out",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("dc")
+        );
+        assert_eq!(
+            parsed
+                .get("transfer")
+                .and_then(|transfer| transfer.get("samples"))
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_verilog_a_with_schematic_is_refused_and_writes_nothing() {
+        let root = inverter_project();
+        let (_, module) = verilog_a_divider_files(&root);
+        let path = root.to_string_lossy().to_string();
+        let module = module.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--verilog-a",
+            &module,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--verilog-a"), "{err}");
+        assert!(err.contains("--schematic"), "{err}");
+        assert!(err.contains("cannot be used with --schematic"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        // A missing value is the sibling named usage error.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "va_divider.spice",
+            "--analysis",
+            "op",
+            "--verilog-a",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--verilog-a requires a value"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_verilog_a_missing_duplicate_and_parse_errors_are_named() {
+        let root = inverter_project();
+        let (netlist, module) = verilog_a_divider_files(&root);
+        let path = root.to_string_lossy().to_string();
+        let netlist = netlist.to_string_lossy().to_string();
+        let module = module.to_string_lossy().to_string();
+
+        // Missing companion file names the path as given.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--verilog-a",
+            "nope.va",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot read Verilog-A file 'nope.va'"),
+            "{err}"
+        );
+
+        // The same module name from a second file is a duplicate error
+        // naming the module (and the second path), before any simulation.
+        let second = root.join("va_resistor_again.va");
+        std::fs::write(
+            &second,
+            "module va_resistor(p, n);\n\
+             \x20 analog begin\n\
+             \x20   I(p,n) <+ V(p,n) / 2000;\n\
+             \x20 end\n\
+             endmodule\n",
+        )
+        .expect("write second Verilog-A module");
+        let second = second.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--verilog-a",
+            &module,
+            "--verilog-a",
+            &second,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("duplicate Verilog-A module 'va_resistor'"),
+            "{err}"
+        );
+        assert!(err.contains("va_resistor_again.va"), "{err}");
+
+        // A parse error is reported verbatim with the file path as context.
+        std::fs::write(
+            root.join("bad.va"),
+            "module bad(p, n);\n\
+             \x20 analog begin\n\
+             \x20   I(p,n) <+ ;\n\
+             \x20 end\n\
+             endmodule\n",
+        )
+        .expect("write bad Verilog-A module");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--verilog-a",
+            "bad.va",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid Verilog-A file 'bad.va'"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_verilog_a_temperature_follows_dollar_temperature() {
+        let root = inverter_project();
+        // Constant sink `I = $temperature * 1e-6 + $vt * 1e-2` (mirroring
+        // the icstudio-spice temperature test): 1 mA into the node through
+        // a 1 kohm load, so `V(out) = 1k * (1e-3 - I_sink(T))` exactly.
+        let module = root.join("temp_sink.va");
+        std::fs::write(
+            &module,
+            "module temp_sink(p, n);\n\
+             \x20 analog begin\n\
+             \x20   I(p,n) <+ $temperature * 0.000001 + $vt * 0.01;\n\
+             \x20 end\n\
+             endmodule\n",
+        )
+        .expect("write temperature module");
+        let netlist = root.join("temp_sink.spice");
+        std::fs::write(
+            &netlist,
+            "temp sink\n\
+             .subckt top out 0\n\
+             I1 out 0 1m\n\
+             X1 out 0 temp_sink\n\
+             R1 out 0 1k\n\
+             .ends top\n",
+        )
+        .expect("write temperature netlist");
+        let path = root.to_string_lossy().to_string();
+        let netlist = netlist.to_string_lossy().to_string();
+        let module = module.to_string_lossy().to_string();
+        let expected = |temperature_k: f64| {
+            let vt = 1.380649e-23 * temperature_k / 1.602176634e-19;
+            1000.0 * (1e-3 - (temperature_k * 1e-6 + vt * 0.01))
+        };
+
+        // Absent temperature is the nominal 300.15 K; 76.85 C is 350 K.
+        for (extra, temperature_k) in [
+            (Vec::new(), 300.15),
+            (vec!["--temperature-celsius", "76.85"], 350.0),
+        ] {
+            let mut args = vec![
+                "simulate",
+                "--path",
+                &path,
+                "--netlist",
+                &netlist,
+                "--verilog-a",
+                &module,
+                "--analysis",
+                "op",
+            ];
+            args.extend(extra);
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 0, "{err}");
+            let parsed = summary(&out);
+            let actual = node_voltage(&parsed, "out");
+            assert!(
+                (actual - expected(temperature_k)).abs() < 1e-5,
+                "T={temperature_k} K: expected {}, got {actual} ({out})",
+                expected(temperature_k)
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
