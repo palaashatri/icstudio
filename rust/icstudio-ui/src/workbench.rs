@@ -40829,6 +40829,49 @@ mod tests {
             .expect("add R2")
     }
 
+    /// Like [`vdd_parameterized_divider_fixture`], but the named `VDD`
+    /// source carries a `waveform` instance parameter (`spec`, in the
+    /// spice `pulse:`/`sine:`/`pwl:` grammar): the corners supply
+    /// refusal fixture for waveform-carrying sources. The source's
+    /// model-or-value (`0`) is the placeholder the existing schematic
+    /// waveform fixtures carry -- the spice binder binds the
+    /// `waveform` parameter when present and ignores the value field
+    /// (see `icstudio-spice`'s netlist binder), so the bound source is
+    /// a waveform source whatever the placeholder says. Every spec the
+    /// refusal tests use reads 1.8 V at `t = 0`, so a blank-pair sweep
+    /// measures the same analytic divider values as the plain `VDD`
+    /// fixture (0.9/0.6/0.45 at `rval` 1k/2k/3k).
+    fn waveform_vdd_parameterized_divider_fixture(spec: &str) -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("divider")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_parameter("r2val", "1k")
+            .expect("r2val")
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .expect("VDD")
+                    .with_parameter("waveform", spec)
+                    .expect("VDD waveform"),
+            )
+            .expect("add VDD")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val")
+                    .expect("R2"),
+            )
+            .expect("add R2")
+    }
+
     /// NMOS common-source stage with a resistive load: VDD (1.8 V) feeds
     /// `out` through RD (the declared parameter `rval`, 10k), M1 (`nmos`)
     /// pulls `out` down from a 0.6 V gate bias. The `nmos` model name
@@ -42765,6 +42808,45 @@ mod tests {
         (root, window, content)
     }
 
+    /// Temp project holding the [`waveform_vdd_parameterized_divider_fixture`]
+    /// for `spec` (the named `VDD` source carries that waveform), opened
+    /// with its session form created in the taller window, for the
+    /// waveform corners supply refusal tests.
+    ///
+    /// Tall-window rationale: the same one as [`vdd_corners_workbench`]
+    /// (the corners Persist micro-row above the readout, with the
+    /// supply pair's micro-row below the corners row within the taller
+    /// window's existing headroom), so no further growth is needed and
+    /// no assertion changes.
+    fn waveform_corners_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+        spec: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(
+            root.path(),
+            0,
+            &waveform_vdd_parameterized_divider_fixture(spec),
+        )
+        .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
     #[gpui_kit::test]
     fn simulate_corners_sweeps_rval_and_reports_analytic_lines_and_summary(
         cx: &mut TestAppContext,
@@ -43302,6 +43384,218 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Shared headless scenario for the waveform corners supply refusal
+    /// tests below (one per waveform kind): on the waveform-`VDD`
+    /// divider fixture ([`waveform_vdd_parameterized_divider_fixture`]
+    /// with `spec`; every spec used reads 1.8 V at `t = 0`), a
+    /// blank-pair Corners sweep first establishes the analytic readout
+    /// (0.9/0.6/0.45 at `rval` 1k/2k/3k) and exactly one history line.
+    /// Typing the supply pair (`VDD`, 0.9) and clicking Corners then
+    /// lands the spice named refusal in the inspector error slot
+    /// (never a per-corner slot: the runner's pre-flight binds the
+    /// nominal circuit and attempts the override before the sweep),
+    /// identifying the bound element (`V_VDD`, the flattened name the
+    /// resolver maps the schematic instance name `VDD` to) and the
+    /// waveform kind (`kind`, the spice wording). The previous readout
+    /// (corner lines and summary) is kept byte-identically, no new
+    /// history line is recorded, and the stored schematic is untouched
+    /// (same bytes, same revision): nothing is computed or persisted.
+    ///
+    /// Tall-window rationale: [`waveform_corners_workbench`]'s (the
+    /// same taller window as the supply tests above, whose headroom
+    /// already covers the supply pair's micro-row), so the Corners
+    /// button and both supply fields stay in view at the 288 px
+    /// inspector width asserted below.
+    fn assert_waveform_supply_override_refused(
+        cx: &mut TestAppContext,
+        project: &str,
+        spec: &str,
+        kind: &str,
+    ) {
+        let (root, window, content) = waveform_corners_workbench(cx, project, spec);
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let revision_before = SchematicStore::open(root.path(), "divider")
+            .expect("stored divider")
+            .revision();
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let expected_head = format!(
+            "cannot override the DC value of voltage source 'V_VDD': \
+             it carries a {kind} waveform"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            for id in [
+                "inspector-simulate-corners-supply-source-input",
+                "inspector-simulate-corners-supply-volts-input",
+                "inspector-simulate-corners-button",
+            ] {
+                assert!(window.find(id).visible(), "{id} must be in view");
+            }
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Blank pair: the legacy sweep on the waveform source's
+            // t = 0 value (1.8 V for every spec used here) establishes
+            // the readout and the one history line the refusal must keep.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, (value, expected)) in
+                ["1k", "2k", "3k"].iter().zip([0.9, 0.6, 0.45]).enumerate()
+            {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                let measured: f64 = line
+                    .strip_prefix(&format!("rval={value} = "))
+                    .unwrap_or_else(|| panic!("line {index} names its corner: {line}"))
+                    .split(" \u{00b7} ")
+                    .next()
+                    .expect("value part")
+                    .parse()
+                    .unwrap_or_else(|_| panic!("line {index} shows a number: {line}"));
+                assert!(
+                    (measured - expected).abs() < 1e-6,
+                    "{kind} blank-pair corner {index}: got {measured}, expected {expected} \
+                     (line: {line})"
+                );
+            }
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read blank-pair history")
+                    .len(),
+                1,
+                "{kind}: the blank-pair sweep records one history line"
+            );
+            let kept_lines: Vec<String> = (0..3)
+                .map(|index| {
+                    window
+                        .find(format!("inspector-simulate-corners-{index}"))
+                        .value()
+                        .expect("kept corner line")
+                        .to_string()
+                })
+                .collect();
+            let kept_summary = window
+                .find("inspector-simulate-corners-summary")
+                .value()
+                .expect("kept summary line")
+                .to_string();
+
+            // The typed pair against the waveform-carrying `VDD`: the
+            // spice named refusal, whole-action, in the inspector
+            // error slot -- readout kept, no history line recorded.
+            set_input_value(window, cx, &supply_source_state, "VDD");
+            set_input_value(window, cx, &supply_volts_state, "0.9");
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .unwrap_or_else(|| panic!("{kind}: inspector error"))
+                .to_string();
+            assert!(
+                error.contains(&expected_head),
+                "{kind}: error {error:?} must contain {expected_head:?}"
+            );
+            assert!(
+                error.contains("overriding waveform sources is refused"),
+                "{kind}: error {error:?} must carry the spice refusal wording"
+            );
+            for (index, kept) in kept_lines.iter().enumerate() {
+                assert_eq!(
+                    window
+                        .find(format!("inspector-simulate-corners-{index}"))
+                        .value()
+                        .map(|value| value.to_string()),
+                    Some(kept.clone()),
+                    "{kind}: corner {index} readout kept after the refusal"
+                );
+            }
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_summary),
+                "{kind}: summary readout kept after the refusal"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history after refused waveform supply run")
+                    .len(),
+                1,
+                "{kind}: no history line recorded for the refused run"
+            );
+        })
+        .unwrap();
+
+        // Nothing persisted: the stored schematic is byte-identical at
+        // the same revision.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes after refusal"),
+            bytes_before,
+            "{kind}: stored schematic untouched by the refused run"
+        );
+        assert_eq!(
+            SchematicStore::open(root.path(), "divider")
+                .expect("reopen stored divider")
+                .revision(),
+            revision_before,
+            "{kind}: stored schematic revision unchanged"
+        );
+    }
+
+    /// Through-button corners supply refusal on a pulse-carrying
+    /// `VDD`: `pulse:1.8,0,0,1n,1n,1u,2u` reads its 1.8 V initial value
+    /// at `t = 0` (so the blank-pair sweep measures the analytic
+    /// divider values), and the typed (`VDD`, 0.9) pair is refused by
+    /// name as a pulse waveform source. See
+    /// [`assert_waveform_supply_override_refused`] for the scenario and
+    /// the tall-window rationale.
+    #[gpui_kit::test]
+    fn simulate_corners_supply_override_refuses_pulse_vdd_by_name(cx: &mut TestAppContext) {
+        assert_waveform_supply_override_refused(
+            cx,
+            "simulate-corners-supply-pulse-demo",
+            "pulse:1.8,0,0,1n,1n,1u,2u",
+            "pulse",
+        );
+    }
+
+    /// Through-button corners supply refusal on a sine-carrying `VDD`:
+    /// `sine:1.8,0.9,1meg,0,0` reads its 1.8 V offset at `t = 0`, and
+    /// the typed (`VDD`, 0.9) pair is refused by name as a sine
+    /// waveform source. See [`assert_waveform_supply_override_refused`].
+    #[gpui_kit::test]
+    fn simulate_corners_supply_override_refuses_sine_vdd_by_name(cx: &mut TestAppContext) {
+        assert_waveform_supply_override_refused(
+            cx,
+            "simulate-corners-supply-sine-demo",
+            "sine:1.8,0.9,1meg,0,0",
+            "sine",
+        );
+    }
+
+    /// Through-button corners supply refusal on a PWL-carrying `VDD`:
+    /// `pwl:0,1.8,1u,0` reads its first point (1.8 V) at `t = 0`, and
+    /// the typed (`VDD`, 0.9) pair is refused by name as a pwl waveform
+    /// source. See [`assert_waveform_supply_override_refused`].
+    #[gpui_kit::test]
+    fn simulate_corners_supply_override_refuses_pwl_vdd_by_name(cx: &mut TestAppContext) {
+        assert_waveform_supply_override_refused(
+            cx,
+            "simulate-corners-supply-pwl-demo",
+            "pwl:0,1.8,1u,0",
+            "pwl",
+        );
     }
 
     /// Headless Corners click path for the shared temperature field
