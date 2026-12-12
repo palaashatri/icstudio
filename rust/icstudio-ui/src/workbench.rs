@@ -8433,9 +8433,11 @@ struct SchematicForm {
 /// [`Workbench::show_waveform_stats`]), but every included signal was
 /// summarised and validated before that display bound was applied,
 /// so `total` is the exact summarised count (stored plus included
-/// derived) the displayed rows were truncated from. Session-only UI
-/// state: the readout itself is never persisted (the expression
-/// stack it may have summarised is, in the workspace session file).
+/// derived) the displayed rows were truncated from. Family rows (see
+/// [`WaveformFamilyStats`]) are a separate section after the primary
+/// rows and are not counted in `total`. Session-only UI state: the
+/// readout itself is never persisted (the expression stack it may
+/// have summarised is, in the workspace session file).
 #[derive(Debug, Clone, PartialEq)]
 struct WaveformStatsReadout {
     /// Displayed `(signal name, summary)` pairs, at most
@@ -8443,6 +8445,82 @@ struct WaveformStatsReadout {
     signals: Vec<(String, Summary)>,
     /// Total signals of the open results that were summarised.
     total: usize,
+    /// Family aggregate section, present only when the waveform
+    /// family list is non-empty (`None` is the legacy readout,
+    /// byte-identical to the pre-family computation).
+    family: Option<WaveformFamilyStats>,
+}
+
+/// Family aggregation over the waveform family for one primary
+/// stored signal.
+///
+/// Definitions (invented for this GUI readout and documented here
+/// and in the panel copy; no claim is made that they match any
+/// external tool): `runs` is the number of loaded family runs
+/// containing the signal, `min` is `min(per-run min)`, `max` is
+/// `max(per-run max)`, `mean` is `mean(per-run means)`, and
+/// `stddev` is the population standard deviation of the per-run
+/// means (`sqrt(sum((per-run mean - mean)^2) / runs)` — divide by
+/// `runs`, not `runs - 1`, and over the per-run *means*, not over
+/// the pooled samples; this differs from [`Summary`]'s sample
+/// standard deviation over one run's samples).
+#[derive(Debug, Clone, PartialEq)]
+struct WaveformFamilySignalAggregate {
+    /// Primary stored signal name (derived signals are excluded
+    /// from family aggregation; see [`Workbench::show_waveform_stats`]).
+    signal: String,
+    /// Number of loaded family runs containing `signal`.
+    runs: usize,
+    /// `min(per-run min)` over those runs.
+    min: f64,
+    /// `max(per-run max)` over those runs.
+    max: f64,
+    /// `mean(per-run means)` over those runs.
+    mean: f64,
+    /// Population standard deviation of the per-run means.
+    stddev: f64,
+}
+
+impl WaveformFamilySignalAggregate {
+    /// One compact readout line mirroring the primary row shape
+    /// with the family prefix: `<signal> family: runs=N · mean X ·
+    /// stddev X · min X · max X`, numbers through the GUI's
+    /// [`metric`] formatting helper.
+    fn line(&self) -> String {
+        format!(
+            "{} family: runs={} \u{00b7} mean {} \u{00b7} stddev {} \u{00b7} min {} \
+             \u{00b7} max {}",
+            self.signal,
+            self.runs,
+            metric(self.mean),
+            metric(self.stddev),
+            metric(self.min),
+            metric(self.max),
+        )
+    }
+}
+
+/// The "Family aggregate" section appended after the primary rows
+/// of [`WaveformStatsReadout`] when the waveform family list is
+/// non-empty (see [`Workbench::show_waveform_stats`] for the full
+/// scope, resolution, and failure rules).
+#[derive(Debug, Clone, PartialEq)]
+struct WaveformFamilyStats {
+    /// One row per primary stored signal contained in at least one
+    /// loaded family run, in primary stored order. A primary signal
+    /// contained in no loaded family run has no defined aggregate
+    /// over an empty set and gets no row. Rows are not bounded by
+    /// [`MAX_WAVEFORM_STATS_SIGNALS`] (that cap bounds the primary
+    /// rows displayed from the included set; the family scope is
+    /// exactly the primary stored signals).
+    signals: Vec<WaveformFamilySignalAggregate>,
+    /// Number of distinct family runs actually loaded for the
+    /// aggregation (view-loaded runs plus recorded runs resolved
+    /// from the result store).
+    loaded: usize,
+    /// Number of distinct recorded family ids in the union of the
+    /// remembered session list and the open view's family runs.
+    recorded: usize,
 }
 
 impl WaveformStatsReadout {
@@ -23311,6 +23389,47 @@ impl Workbench {
     /// stored-only by design and this action writes nothing to the
     /// result store.
     ///
+    /// Family aggregate (GUI only, appended after the primary rows):
+    /// when the waveform family list is non-empty — loaded runs on
+    /// the view and/or recorded session ids (`waveformFamilyRuns`)
+    /// resolvable from the result store under the project root —
+    /// a "Family aggregate" section follows the primary rows. With
+    /// no family the readout is byte-identical to the primary-only
+    /// computation above (no family section at all).
+    ///
+    /// - Scope is the primary *stored* signals only, in stored
+    ///   (`ResultSet`) order; derived signals are excluded from
+    ///   family aggregation (family scope is stored signals only).
+    ///   For each such signal, every loaded family run whose result
+    ///   set contains it contributes one per-run summary through
+    ///   [`summarize_waveform_signal`]; a run missing the signal is
+    ///   excluded from that signal's count. Per-run visibility
+    ///   toggles affect overlay painting only and do not exclude a
+    ///   loaded run here. The primary run itself participates only
+    ///   when it is in the family (its "Add to family" snapshot),
+    ///   exactly as in the overlay.
+    /// - Per signal: `runs=N` (runs containing it),
+    ///   `min=min(per-run min)`, `max=max(per-run max)`,
+    ///   `mean=mean(per-run means)`, and
+    ///   `stddev=population stddev of per-run means` (divide by
+    ///   `runs`). These are invented-but-documented aggregate
+    ///   definitions for this GUI readout — no claim is made that
+    ///   they match any external tool — and they are stated verbatim
+    ///   in the panel copy. A primary signal contained in no loaded
+    ///   family run gets no family row (no aggregate over an empty
+    ///   set is defined).
+    /// - Resolution (read-only, no view mutation): loaded runs are
+    ///   taken from the view in insertion order; recorded ids not
+    ///   already loaded on the view are then resolved from the
+    ///   result store in recorded order, skipping invalid ids and
+    ///   ids that no longer load silently (the
+    ///   [`load_waveform_family_runs`] restore precedent). Aggregates
+    ///   cover loaded runs only. When the loaded count differs from
+    ///   the distinct recorded count, the panel carries the exact
+    ///   note `family: loaded X of Y recorded runs`. Resolving a
+    ///   recorded run does not add it to the view or its overlay
+    ///   cap, and this action still writes nothing to the store.
+    ///
     /// Bounds and failure (whole-failure, never partial):
     ///
     /// - Every included signal (stored, plus each successfully
@@ -23324,6 +23443,16 @@ impl Workbench {
     ///   computed statistic (finite inputs can still overflow) names
     ///   the signal and the statistic. All three use the CLI/MCP
     ///   wording `cannot compute stats for run '<runId>': ...`.
+    /// - The same guard covers the family section: every included
+    ///   per-run family signal is summarised/validated through
+    ///   [`summarize_waveform_signal`] (naming that family run) before
+    ///   any family row is emitted, and a non-finite family aggregate
+    ///   (finite per-run means can still overflow their mean) names
+    ///   the primary signal and the family statistic. A bad family
+    ///   signal therefore fails the whole action exactly like a bad
+    ///   primary signal — including clearing any previous readout
+    ///   (the existing primary-guard semantics; no partial family
+    ///   section and no stale primary rows survive).
     /// - On any failure the message is recorded in `waveform_error`
     ///   (the existing waveform error slot, rendered as
     ///   `error: <message>`), returned as `Err`, and any previous
@@ -23339,19 +23468,40 @@ impl Workbench {
     /// `name: count · mean · stddev · min/max · p05 · p50 · p95`, plus
     /// an exact `showing first 16 of N signals` note when truncated;
     /// `N` counts the included stored-plus-derived set) replaces the
-    /// previous one. Clicking "Stats" again simply recomputes over the
+    /// previous one, followed by the family section when a family is
+    /// present. Clicking "Stats" again simply recomputes over the
     /// open results.
     pub fn show_waveform_stats(&mut self) -> Result<(), String> {
         let result = match self.waveform.as_ref() {
             Some(view) => {
                 let expressions = self.waveform_expression_stack();
-                if expressions.is_empty() {
+                let primary = if expressions.is_empty() {
                     // No derived stack: the stored-only computation,
                     // byte-identical to the historical readout.
                     compute_waveform_stats(view.results())
                 } else {
                     compute_waveform_stats_with_derived(view.results(), &expressions)
-                }
+                };
+                primary.and_then(|mut readout| {
+                    let recorded_ids = self.waveform_family_run_ids();
+                    if recorded_ids.is_empty() {
+                        // No family: the legacy readout, unchanged.
+                        return Ok(readout);
+                    }
+                    let (family_runs, recorded) = resolve_waveform_family_runs_for_stats(
+                        view,
+                        &recorded_ids,
+                        self.project_root.as_deref(),
+                    );
+                    let loaded = family_runs.len();
+                    let signals = compute_waveform_family_aggregate(view.results(), &family_runs)?;
+                    readout.family = Some(WaveformFamilyStats {
+                        signals,
+                        loaded,
+                        recorded,
+                    });
+                    Ok(readout)
+                })
             }
             None => Err("no waveform results to compute statistics for".to_string()),
         };
@@ -38481,6 +38631,7 @@ fn compute_waveform_stats(results: &ResultSet) -> Result<WaveformStatsReadout, S
     Ok(WaveformStatsReadout {
         signals: computed,
         total,
+        family: None,
     })
 }
 
@@ -38580,7 +38731,134 @@ fn compute_waveform_stats_with_derived(
     Ok(WaveformStatsReadout {
         signals: computed,
         total,
+        family: None,
     })
+}
+
+/// Resolves the family runs to aggregate for the statistics readout:
+/// the view's loaded family runs in insertion order, then recorded
+/// ids (in `recorded_ids` order) that are not already loaded on the
+/// view, loaded read-only from the result store under `root`.
+/// Returns the runs in aggregation order (each keyed by its family
+/// id, the name per-run error wording uses) plus the distinct
+/// recorded count (the union of `recorded_ids` and the view's ids).
+///
+/// Invalid ids and ids that no longer load are skipped silently —
+/// the [`load_waveform_family_runs`] restore precedent — so the
+/// aggregates cover loaded runs only and the caller can report
+/// `loaded` (the returned vec's length) against `recorded` when
+/// they differ. With no `root`, recorded-but-not-loaded ids cannot
+/// resolve and are skipped the same way. Resolution never mutates
+/// the view (in particular it does not consume overlay-cap room)
+/// and never writes to the store. `#[inline(never)]` keeps this
+/// new resolution work out of the caller's frame (the frame-size
+/// discipline for the waveform panel render paths).
+#[inline(never)]
+fn resolve_waveform_family_runs_for_stats(
+    view: &WaveformView,
+    recorded_ids: &[String],
+    root: Option<&Path>,
+) -> (Vec<(String, ResultSet)>, usize) {
+    let mut recorded: Vec<String> = Vec::new();
+    for id in recorded_ids {
+        if !recorded.contains(id) {
+            recorded.push(id.clone());
+        }
+    }
+    for run in view.family_runs() {
+        if !recorded.contains(&run.id) {
+            recorded.push(run.id.clone());
+        }
+    }
+    let recorded_count = recorded.len();
+    let mut runs: Vec<(String, ResultSet)> = view
+        .family_runs()
+        .iter()
+        .map(|run| (run.id.clone(), run.results.clone()))
+        .collect();
+    if let Some(root) = root {
+        for id in &recorded {
+            if runs.iter().any(|(existing, _)| existing == id) {
+                continue;
+            }
+            if !valid_run_id(id) {
+                continue;
+            }
+            if let Ok(loaded) = ResultStore::open(&results_directory(root).join(id)) {
+                runs.push((id.clone(), loaded));
+            }
+        }
+    }
+    (runs, recorded_count)
+}
+
+/// Family aggregates over `primary`'s stored signals from
+/// `family_runs` (in aggregation order; see
+/// [`resolve_waveform_family_runs_for_stats`] and
+/// [`Workbench::show_waveform_stats`] for the scope and the
+/// verbatim definitions). Every included per-run signal is
+/// summarised/validated through [`summarize_waveform_signal`]
+/// before any row is emitted, so a bad family signal fails the
+/// whole computation; a non-finite aggregate likewise fails naming
+/// the primary run, the signal, and the family statistic.
+/// `#[inline(never)]` per the frame-size discipline noted on the
+/// resolver.
+#[inline(never)]
+fn compute_waveform_family_aggregate(
+    primary: &ResultSet,
+    family_runs: &[(String, ResultSet)],
+) -> Result<Vec<WaveformFamilySignalAggregate>, String> {
+    let primary_run = primary.manifest().run_id.as_str();
+    let mut rows: Vec<WaveformFamilySignalAggregate> = Vec::new();
+    for signal_name in primary.signals().keys() {
+        let mut summaries: Vec<Summary> = Vec::new();
+        for (run_id, run_results) in family_runs {
+            if let Some(signal) = run_results.signals().get(signal_name) {
+                summaries.push(summarize_waveform_signal(run_id, signal)?);
+            }
+        }
+        if summaries.is_empty() {
+            continue;
+        }
+        let runs = summaries.len();
+        let min = summaries
+            .iter()
+            .map(|summary| summary.min)
+            .fold(f64::INFINITY, f64::min);
+        let max = summaries
+            .iter()
+            .map(|summary| summary.max)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mean = summaries.iter().map(|summary| summary.mean).sum::<f64>() / runs as f64;
+        let stddev = (summaries
+            .iter()
+            .map(|summary| (summary.mean - mean) * (summary.mean - mean))
+            .sum::<f64>()
+            / runs as f64)
+            .sqrt();
+        for (field, value) in [
+            ("family min", min),
+            ("family max", max),
+            ("family mean", mean),
+            ("family stddev", stddev),
+        ] {
+            if !value.is_finite() {
+                return Err(format!(
+                    "cannot compute stats for run '{primary_run}': signal '{signal_name}' \
+                     produces a non-finite {field} ({value})"
+                ));
+            }
+        }
+        rows.push(WaveformFamilySignalAggregate {
+            signal: signal_name.clone(),
+            runs,
+            min,
+            max,
+            mean,
+            stddev,
+        });
+    }
+    Ok(rows)
 }
 
 /// Labelled waveform statistics readout under the controls row: a
@@ -38592,6 +38870,9 @@ fn compute_waveform_stats_with_derived(
 /// An empty result set reads `stats: no signals`. Rendered only after
 /// a successful [`Workbench::show_waveform_stats`]; failures clear the
 /// readout and report through the existing `waveform_error` slot.
+/// When a family section is present it is appended after the primary
+/// rows (and their truncation note) via
+/// [`waveform_stats_family_section`].
 fn waveform_stats_readout(stats: &WaveformStatsReadout) -> impl IntoElement {
     let mut readout = div()
         .id("waveform-stats-readout")
@@ -38626,7 +38907,71 @@ fn waveform_stats_readout(stats: &WaveformStatsReadout) -> impl IntoElement {
             .text_color(ink(palette.muted)),
         );
     }
+    if let Some(family) = &stats.family {
+        readout = readout.child(waveform_stats_family_section(family));
+    }
     readout
+}
+
+/// The "Family aggregate" section of the statistics readout, appended
+/// after the primary rows: its header, the verbatim aggregate
+/// definitions (`runs=N runs containing the signal ·
+/// min=min(per-run min) · max=max(per-run max) ·
+/// mean=mean(per-run means) · stddev=population stddev of per-run
+/// means`; invented-but-documented for this GUI readout — no claim
+/// they match any external tool), one
+/// [`WaveformFamilySignalAggregate::line`] row per aggregated signal
+/// (`waveform-stats-family-<signal>`), and — only when the loaded
+/// count differs from the recorded count — the exact note
+/// `family: loaded X of Y recorded runs`
+/// (`waveform-stats-family-note`).
+///
+/// `#[inline(never)]` helper outside the inspector/render call chain
+/// (the frame-size lesson: new render code stays out of the large
+/// panel builders so their frames do not grow).
+#[inline(never)]
+fn waveform_stats_family_section(family: &WaveformFamilyStats) -> impl IntoElement {
+    let mut section = div()
+        .id("waveform-stats-family-section")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(
+            Label::new("Family aggregate")
+                .id("waveform-stats-family-header")
+                .text_size(gpui_kit::px(type_.caption))
+                .font_weight(type_.weight_semibold.into())
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Label::new(
+                "runs=N runs containing the signal \u{00b7} min=min(per-run min) \
+                 \u{00b7} max=max(per-run max) \u{00b7} mean=mean(per-run means) \
+                 \u{00b7} stddev=population stddev of per-run means",
+            )
+            .id("waveform-stats-family-definitions")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+        );
+    for aggregate in &family.signals {
+        section = section.child(info_row(
+            format!("waveform-stats-family-{}", aggregate.signal),
+            aggregate.line(),
+        ));
+    }
+    if family.loaded != family.recorded {
+        section = section.child(
+            Label::new(format!(
+                "family: loaded {} of {} recorded runs",
+                family.loaded, family.recorded
+            ))
+            .id("waveform-stats-family-note")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+        );
+    }
+    section
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
@@ -47151,6 +47496,363 @@ mod tests {
                 Some(WaveformStatsReadout::line("v(in)", &stored).as_str())
             );
             assert!(window.try_find("waveform-stats-truncation").is_none());
+            assert!(window.try_find("waveform-error").is_none());
+        })
+        .unwrap();
+    }
+
+    /// One signal with axis `0..len` for the family-stats fixtures.
+    fn family_stats_signal(name: &str, values: &[f64]) -> icstudio_results::Signal {
+        icstudio_results::Signal {
+            name: name.to_string(),
+            unit: "V".to_string(),
+            axis: (0..values.len()).map(|index| index as f64).collect(),
+            values: values.to_vec(),
+        }
+    }
+
+    /// A result set with manifest id `run_id` from `signals`, for
+    /// the family-stats fixtures.
+    fn family_stats_results(
+        run_id: &str,
+        signals: Vec<icstudio_results::Signal>,
+    ) -> icstudio_results::ResultSet {
+        let mut manifest = waveform_manifest();
+        manifest.run_id = run_id.to_string();
+        icstudio_results::ResultSet::new(manifest, signals).expect("family stats fixture")
+    }
+
+    /// Primary for the family-stats tests: `v(in) = [0, 10, 20, 30]`
+    /// and `v(out) = [0, 2]`.
+    fn family_stats_primary() -> icstudio_results::ResultSet {
+        family_stats_results(
+            "run-primary",
+            vec![
+                family_stats_signal("v(in)", &[0.0, 10.0, 20.0, 30.0]),
+                family_stats_signal("v(out)", &[0.0, 2.0]),
+            ],
+        )
+    }
+
+    /// Primary plus two view-loaded family runs: run-a has
+    /// `v(in) = [0, 10]` (mean 5, min 0, max 10) and
+    /// `v(out) = [10, 20]` (mean 15, min 10, max 20); run-b has
+    /// `v(in) = [20, 30, 40]` (mean 30, min 20, max 40) and no
+    /// `v(out)`.
+    fn family_stats_workbench() -> Workbench {
+        let mut workbench = Workbench::new(None, None).with_results(family_stats_primary());
+        workbench
+            .add_waveform_family_run(family_stats_results(
+                "run-a",
+                vec![
+                    family_stats_signal("v(in)", &[0.0, 10.0]),
+                    family_stats_signal("v(out)", &[10.0, 20.0]),
+                ],
+            ))
+            .expect("add run-a");
+        workbench
+            .add_waveform_family_run(family_stats_results(
+                "run-b",
+                vec![family_stats_signal("v(in)", &[20.0, 30.0, 40.0])],
+            ))
+            .expect("add run-b");
+        workbench
+    }
+
+    #[test]
+    fn waveform_stats_family_aggregate_rows_match_analytic_per_run_summaries() {
+        let mut workbench = family_stats_workbench();
+        // A derived signal joins the primary rows but is excluded
+        // from family aggregation (stored signals only).
+        workbench
+            .add_waveform_expression("v(in)*2")
+            .expect("add derived");
+        // Visibility toggles affect overlay painting only: hiding
+        // run-b does not exclude it from the family aggregate.
+        workbench.toggle_waveform_family_run("run-b");
+        assert!(
+            !workbench
+                .waveform
+                .as_ref()
+                .expect("view")
+                .is_family_run_visible("run-b")
+        );
+        workbench.show_waveform_stats().expect("stats");
+
+        let readout = workbench.waveform_stats.as_ref().expect("readout");
+        assert_eq!(workbench.waveform_error, None);
+        // Primary rows/total are exactly the primary computation
+        // (2 stored + 1 derived); family rows are not in `total`.
+        let expressions = workbench.waveform_expression_stack();
+        let expected_primary =
+            compute_waveform_stats_with_derived(&family_stats_primary(), &expressions)
+                .expect("primary stats");
+        assert_eq!(readout.signals, expected_primary.signals);
+        assert_eq!(readout.total, expected_primary.total);
+        assert_eq!(readout.total, 3);
+
+        let family = readout.family.as_ref().expect("family section");
+        assert_eq!(family.loaded, 2);
+        assert_eq!(family.recorded, 2);
+        // Stored order, derived name absent.
+        let names: Vec<&str> = family
+            .signals
+            .iter()
+            .map(|aggregate| aggregate.signal.as_str())
+            .collect();
+        assert_eq!(names, vec!["v(in)", "v(out)"]);
+
+        // Analytic expectation computed in-test from the per-run
+        // values: v(in) per-run summaries have means 5 and 30, so
+        // mean=17.5 and population stddev of [5, 30] is 12.5.
+        let run_a_in = Summary::from_measurements(&[0.0, 10.0]).expect("run-a v(in)");
+        let run_b_in = Summary::from_measurements(&[20.0, 30.0, 40.0]).expect("run-b v(in)");
+        let expected_mean = (run_a_in.mean + run_b_in.mean) / 2.0;
+        let expected_stddev = (((run_a_in.mean - expected_mean).powi(2)
+            + (run_b_in.mean - expected_mean).powi(2))
+            / 2.0)
+            .sqrt();
+        let in_aggregate = &family.signals[0];
+        assert_eq!(in_aggregate.runs, 2);
+        assert_eq!(in_aggregate.min, run_a_in.min.min(run_b_in.min));
+        assert_eq!(in_aggregate.max, run_a_in.max.max(run_b_in.max));
+        assert_eq!(in_aggregate.mean, expected_mean);
+        assert_eq!(in_aggregate.stddev, expected_stddev);
+        assert_eq!(
+            in_aggregate.line(),
+            "v(in) family: runs=2 \u{00b7} mean 17.5 \u{00b7} stddev 12.5 \
+             \u{00b7} min 0 \u{00b7} max 40"
+        );
+    }
+
+    #[test]
+    fn waveform_stats_family_run_missing_signal_is_excluded_from_that_signals_runs() {
+        let mut workbench = family_stats_workbench();
+        workbench.show_waveform_stats().expect("stats");
+        let family = workbench
+            .waveform_stats
+            .as_ref()
+            .expect("readout")
+            .family
+            .as_ref()
+            .expect("family section");
+        // run-b has no v(out): v(out) aggregates over run-a alone.
+        let out_aggregate = &family.signals[1];
+        assert_eq!(out_aggregate.signal, "v(out)");
+        assert_eq!(out_aggregate.runs, 1);
+        assert_eq!(out_aggregate.min, 10.0);
+        assert_eq!(out_aggregate.max, 20.0);
+        assert_eq!(out_aggregate.mean, 15.0);
+        assert_eq!(out_aggregate.stddev, 0.0);
+        assert_eq!(
+            out_aggregate.line(),
+            "v(out) family: runs=1 \u{00b7} mean 15 \u{00b7} stddev 0 \
+             \u{00b7} min 10 \u{00b7} max 20"
+        );
+        assert_eq!(family.signals[0].runs, 2);
+    }
+
+    #[test]
+    fn waveform_stats_without_family_readout_has_no_family_section() {
+        let mut workbench = Workbench::new(None, None).with_results(family_stats_primary());
+        workbench.show_waveform_stats().expect("stats");
+        let readout = workbench.waveform_stats.as_ref().expect("readout");
+        assert_eq!(readout.family, None);
+        // Byte-identical legacy readout: same rows and total as the
+        // primary-only computation.
+        let stored_only = compute_waveform_stats(&family_stats_primary()).expect("stored stats");
+        assert_eq!(readout.signals, stored_only.signals);
+        assert_eq!(readout.total, stored_only.total);
+    }
+
+    #[test]
+    fn waveform_stats_family_unloadable_recorded_run_is_skipped_with_loaded_recorded_counts() {
+        let root = TempRoot::new();
+        for (run_id, run) in [
+            (
+                "run-a",
+                family_stats_results(
+                    "run-a",
+                    vec![
+                        family_stats_signal("v(in)", &[0.0, 10.0]),
+                        family_stats_signal("v(out)", &[10.0, 20.0]),
+                    ],
+                ),
+            ),
+            (
+                "run-b",
+                family_stats_results(
+                    "run-b",
+                    vec![family_stats_signal("v(in)", &[20.0, 30.0, 40.0])],
+                ),
+            ),
+        ] {
+            ResultStore::save(&results_directory(root.path()).join(run_id), &run)
+                .expect("store family run");
+        }
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()))
+            .with_results(family_stats_primary());
+        // Recorded but not loaded on the view; `gone-run` no longer
+        // exists in the store and is skipped silently.
+        workbench.waveform_family_runs = vec![
+            "run-a".to_string(),
+            "run-b".to_string(),
+            "gone-run".to_string(),
+        ];
+        workbench.show_waveform_stats().expect("stats");
+
+        let readout = workbench.waveform_stats.as_ref().expect("readout");
+        assert_eq!(workbench.waveform_error, None);
+        let family = readout.family.as_ref().expect("family section");
+        assert_eq!(family.loaded, 2);
+        assert_eq!(family.recorded, 3);
+        // Aggregates cover the two loaded runs only.
+        assert_eq!(family.signals[0].runs, 2);
+        assert_eq!(family.signals[0].mean, 17.5);
+        assert_eq!(family.signals[1].runs, 1);
+        // Resolution is read-only: nothing was added to the view.
+        assert!(
+            workbench
+                .waveform
+                .as_ref()
+                .expect("view")
+                .family_runs()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn waveform_stats_family_bad_signal_fails_whole_action_and_clears_readout() {
+        let mut workbench = family_stats_workbench();
+        workbench.show_waveform_stats().expect("good stats");
+        assert!(workbench.waveform_stats.is_some());
+
+        // Swap run-b for a run whose v(in) holds a NaN at index 1.
+        assert!(workbench.remove_waveform_family_run("run-b"));
+        workbench
+            .add_waveform_family_run(family_stats_results(
+                "run-b",
+                vec![family_stats_signal("v(in)", &[20.0, f64::NAN, 40.0])],
+            ))
+            .expect("add bad run-b");
+
+        let error = workbench.show_waveform_stats().unwrap_err();
+        assert_eq!(
+            error,
+            "cannot compute stats for run 'run-b': \
+             signal 'v(in)' has a non-finite sample at index 1 (NaN)"
+        );
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        // Mirror of the primary guard: whole-failure clears any
+        // previous readout (no partial, no stale).
+        assert_eq!(workbench.waveform_stats, None);
+    }
+
+    #[test]
+    fn waveform_stats_family_aggregate_non_finite_mean_fails_whole_action() {
+        // Each per-run mean (1e308) is finite, but their sum
+        // overflows: the family aggregate guard fails the action.
+        let mut workbench = Workbench::new(None, None).with_results(family_stats_primary());
+        for run_id in ["run-a", "run-b"] {
+            workbench
+                .add_waveform_family_run(family_stats_results(
+                    run_id,
+                    vec![family_stats_signal("v(in)", &[1e308])],
+                ))
+                .expect("add extreme run");
+        }
+        let error = workbench.show_waveform_stats().unwrap_err();
+        assert!(
+            error.contains("signal 'v(in)' produces a non-finite family mean"),
+            "{error}"
+        );
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(workbench.waveform_stats, None);
+    }
+
+    #[gpui_kit::test]
+    fn waveform_stats_family_section_renders_rows_definitions_and_loaded_note(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        for (run_id, run) in [
+            (
+                "run-a",
+                family_stats_results(
+                    "run-a",
+                    vec![
+                        family_stats_signal("v(in)", &[0.0, 10.0]),
+                        family_stats_signal("v(out)", &[10.0, 20.0]),
+                    ],
+                ),
+            ),
+            (
+                "run-b",
+                family_stats_results(
+                    "run-b",
+                    vec![family_stats_signal("v(in)", &[20.0, 30.0, 40.0])],
+                ),
+            ),
+        ] {
+            ResultStore::save(&results_directory(root.path()).join(run_id), &run)
+                .expect("store family run");
+        }
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()))
+            .with_results(family_stats_primary());
+        workbench.waveform_family_runs = vec![
+            "run-a".to_string(),
+            "run-b".to_string(),
+            "gone-run".to_string(),
+        ];
+        // The tall window: the expanded readout (primary rows plus
+        // the family header, definitions, rows, and note) sits
+        // below the plot and controls, outside the wide window's
+        // fold — the same rationale as the 16-row cap test.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("waveform-stats", cx);
+            window.render_frame(cx);
+
+            // Primary rows render as before, before the family section.
+            let primary_in =
+                Summary::from_measurements(&[0.0, 10.0, 20.0, 30.0]).expect("primary v(in)");
+            assert_eq!(
+                window.find("waveform-stats-v(in)").value(),
+                Some(WaveformStatsReadout::line("v(in)", &primary_in).as_str())
+            );
+            assert_eq!(
+                window.find("waveform-stats-family-header").value(),
+                Some("Family aggregate")
+            );
+            assert_eq!(
+                window.find("waveform-stats-family-definitions").value(),
+                Some(
+                    "runs=N runs containing the signal \u{00b7} min=min(per-run min) \
+                     \u{00b7} max=max(per-run max) \u{00b7} mean=mean(per-run means) \
+                     \u{00b7} stddev=population stddev of per-run means"
+                )
+            );
+            assert_eq!(
+                window.find("waveform-stats-family-v(in)").value(),
+                Some(
+                    "v(in) family: runs=2 \u{00b7} mean 17.5 \u{00b7} stddev 12.5 \
+                     \u{00b7} min 0 \u{00b7} max 40"
+                )
+            );
+            assert_eq!(
+                window.find("waveform-stats-family-v(out)").value(),
+                Some(
+                    "v(out) family: runs=1 \u{00b7} mean 15 \u{00b7} stddev 0 \
+                     \u{00b7} min 10 \u{00b7} max 20"
+                )
+            );
+            assert_eq!(
+                window.find("waveform-stats-family-note").value(),
+                Some("family: loaded 2 of 3 recorded runs")
+            );
             assert!(window.try_find("waveform-error").is_none());
         })
         .unwrap();
