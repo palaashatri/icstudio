@@ -731,7 +731,7 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(tools.len(), 76);
+    assert_eq!(tools.len(), 77);
     let mut mutating: Vec<&str> = tools
         .iter()
         .filter(|tool| {
@@ -743,7 +743,7 @@ fn tools_list_advertises_the_nine_new_tools_with_honest_annotations() {
         .filter_map(JsonValue::as_str)
         .collect();
     mutating.sort();
-    assert_eq!(mutating.len(), 31);
+    assert_eq!(mutating.len(), 32);
 
     let find = |name: &str| {
         tools

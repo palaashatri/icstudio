@@ -21,7 +21,8 @@ use icstudio_results::{
     read_vcd, write_csv, write_fst, write_png, write_vcd,
 };
 use icstudio_schematic::{
-    Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
+    Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, SymbolStore,
+    generate_symbol, netlist,
 };
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
@@ -476,6 +477,126 @@ impl McpServer {
             }
             Err(error) => error_response(id, -32001, &error.0),
         }
+    }
+
+    /// `symbol.generate`: generate a symbol for a stored schematic from
+    /// its ports (via [`generate_symbol`]) and store it as a symbol
+    /// artifact under the active project (`.icstudio/symbols/<name>.icsym`
+    /// through [`SymbolStore`]), mirroring the CLI `symbol generate`
+    /// semantics. Artifact only: no view link is created or changed and
+    /// the stored schematic is unchanged.
+    ///
+    /// Arguments are validated before the active-project check: a missing
+    /// or mistyped `schematic` string, a non-boolean `overwrite`, or an
+    /// `expectedRevision` that is not a non-negative integer are invalid
+    /// parameters (`-32602`), checked before `-32003`. An unknown
+    /// schematic surfaces the schematic store's wording verbatim
+    /// (`-32001`, from [`SchematicStore::open`]), as do generation errors
+    /// (for example a schematic with no ports: `schematic '<name>' has no
+    /// ports`, verbatim from [`generate_symbol`]). The schematic is
+    /// opened and the symbol generated before the collision check, so a
+    /// generation error precedes an already-exists refusal.
+    ///
+    /// Collision and revision semantics follow the [`SymbolStore`]
+    /// contract precisely (a save commits at `expected + 1` only when the
+    /// stored revision -- 0 when no symbol file exists -- equals the
+    /// expectation, otherwise `revision conflict: expected N, current M`
+    /// verbatim, `-32001`):
+    ///
+    /// * A symbol of the same name already exists and `overwrite` is
+    ///   false or absent: refused with `symbol '<name>' already exists`
+    ///   (`-32001`) and nothing is written. No CLI `symbol generate`
+    ///   precedent has landed in this tree yet (neither `icstudio-cli`
+    ///   nor `icstudio-ui` has a generate path), so this wording mirrors
+    ///   the store/GUI style of `schematic.create` (`schematic '<name>'
+    ///   already exists`) and the technology store.
+    /// * `overwrite: true` with a given `expectedRevision`: that value is
+    ///   passed to the store unchanged, so a stale expectation -- including
+    ///   `0` against an existing symbol -- is the store's revision-conflict
+    ///   message verbatim and writes nothing.
+    /// * `overwrite: true` with `expectedRevision` omitted: the current
+    ///   stored revision is read and used as the expectation (the CLI
+    ///   `--overwrite` read-then-save shape). The bound on that race is
+    ///   the store lock: a concurrent writer who commits between the read
+    ///   and the save makes the save conflict verbatim instead of
+    ///   clobbering.
+    /// * No existing symbol: omitted `expectedRevision` means create at
+    ///   expectation 0 (stored at revision 1), an explicit `0` is the same
+    ///   create, and any other value conflicts against the absent
+    ///   revision 0 through the store.
+    ///
+    /// On success the structured result is
+    /// `{name, revision, pins:[{name, direction}]}`: `revision` is the
+    /// newly stored revision, pins are in generated (port declaration)
+    /// order, and `direction` is [`PinDirection::text`](icstudio_schematic::PinDirection::text)
+    /// -- the lowercase codec encoding also used for the schematic
+    /// codec's `portdir` records (`schematic.inspect` carries port names
+    /// only and has no direction field to mirror).
+    pub(crate) fn symbol_generate_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let overwrite = match optional_bool(arguments, "overwrite") {
+            Ok(overwrite) => overwrite,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match optional_u64(arguments, "expectedRevision") {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let schematic = match SchematicStore::open(active, &schematic_name) {
+            Ok(schematic) => schematic,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let generated = match generate_symbol(&schematic) {
+            Ok(symbol) => symbol,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let name = generated.name().to_string();
+        let available = match SymbolStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let exists = available.iter().any(|candidate| candidate == &name);
+        if exists && !overwrite {
+            return error_response(id, -32001, &format!("symbol '{name}' already exists"));
+        }
+        let expected = match expected_revision {
+            Some(revision) => revision,
+            None if exists => match SymbolStore::open(active, &name) {
+                Ok(current) => current.revision(),
+                Err(error) => return error_response(id, -32001, &error.0),
+            },
+            None => 0,
+        };
+        let saved = match SymbolStore::save(active, expected, &generated) {
+            Ok(saved) => saved,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let pins = saved
+            .pins()
+            .iter()
+            .map(|pin| {
+                format!(
+                    "{{\"name\":{},\"direction\":{}}}",
+                    json_string(pin.name()),
+                    json_string(pin.direction().text())
+                )
+            })
+            .collect::<Vec<_>>();
+        tool_result(
+            id,
+            &format!(
+                "{{\"name\":{},\"revision\":{},\"pins\":[{}]}}",
+                json_string(saved.name()),
+                saved.revision(),
+                pins.join(",")
+            ),
+        )
     }
 
     /// `simulate`: run a stored schematic (`name`) or a SPICE netlist file
@@ -5191,6 +5312,20 @@ pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String>
             None => Err("JSON value is not an integer".to_string()),
         },
         None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+/// Reads an optional non-negative integer member: absent is `None`; a
+/// present value (including `null`) must be a non-negative integer, with
+/// the same refusals as [`required_u64`].
+fn optional_u64(object: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+    match object.get(key) {
+        Some(value) => match value.as_i64() {
+            Some(number) if number >= 0 => Ok(Some(number as u64)),
+            Some(_) => Err(format!("field '{key}' must be a non-negative integer")),
+            None => Err("JSON value is not an integer".to_string()),
+        },
+        None => Ok(None),
     }
 }
 

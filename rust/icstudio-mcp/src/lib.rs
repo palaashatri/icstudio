@@ -221,6 +221,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Export a stored schematic, flattened (subcircuit boundaries lost, schematic parameters substituted into the generated devices, no graphical data carried), to a project-relative CDL or Spectre file, creating parent directories and truncating/replacing any existing file. Returns {name, format, path, bytes, top, devices} with bytes the written text length, top the flattened top circuit name, and devices the total flattened instance count.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"format\":{\"type\":\"string\",\"enum\":[\"cdl\",\"spectre\"],\"description\":\"Export format\"},\"path\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. netlists/top.cdl ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"symbol.generate\",\"title\":\"Generate symbol from stored schematic\",\
+\"description\":\"Generate a symbol for a stored schematic from its ports (one pin per port, in declaration order, each pin's direction the port's effective direction) and store it as a symbol artifact under the active project (.icstudio/symbols/<schematic>.icsym), mirroring the CLI symbol generate semantics. Artifact only: no view link is created or changed and the stored schematic is unchanged. Create-only by default: when a symbol of the same name already exists and overwrite is false or absent, the call is refused with a named already-exists error and nothing is written. With overwrite:true, expectedRevision when given must equal the stored symbol's current revision (a stale value is a revision-conflict error and nothing is written); when expectedRevision is omitted with overwrite:true the current revision is read and used (a concurrent writer between that read and the save surfaces as the same revision-conflict error from the store). For a new symbol expectedRevision must be absent or 0 (any other value conflicts against the absent revision 0). Returns {name, revision, pins:[{name,direction}]} with direction the lowercase PinDirection text (input, output, bidirectional, passive, or power) and revision the newly stored revision (1 for a new symbol).\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"overwrite\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Replace an existing symbol of the same name at the expected revision (default false: refuse an existing symbol)\"},\"expectedRevision\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Expected current revision of the stored symbol; absent with overwrite:true reads the current revision, absent or 0 creates a new symbol at revision 1\"}},\"required\":[\"schematic\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"lef.inspect\",\"title\":\"Inspect LEF library\",\
 \"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and return the same bounded summary as the CLI lef inspect: version, busbitchars, dividerchar, dbuPerMicron, layerCount and at most 64 layers, viaCount and at most 64 vias, and macroCount and at most 64 macros, with exact counts.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
@@ -710,6 +714,7 @@ impl McpServer {
             | "schematic.import"
             | "schematic.export"
             | "schematic.patch"
+            | "symbol.generate"
             | "simulate"
             | "experiment.corners"
             | "experiment.montecarlo"
@@ -782,6 +787,7 @@ impl McpServer {
                     "schematic.import" => self.schematic_import_tool(id, &arguments),
                     "schematic.export" => self.schematic_export_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
+                    "symbol.generate" => self.symbol_generate_tool(id, &arguments),
                     "experiment.corners" => self.experiment_corners_tool(id, &arguments),
                     "experiment.montecarlo" => self.experiment_montecarlo_tool(id, &arguments),
                     "experiment.optimize" => self.experiment_optimize_tool(id, &arguments),

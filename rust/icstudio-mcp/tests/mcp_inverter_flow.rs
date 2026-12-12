@@ -245,6 +245,7 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "layout.detachTechnology",
             "schematic.import",
             "schematic.export",
+            "symbol.generate",
             "lef.inspect",
             "lef.emit",
             "lef.technology",

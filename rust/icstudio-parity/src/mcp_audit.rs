@@ -819,6 +819,7 @@ pub fn authorization() -> Report {
         "schematic.export",
         "schematic.import",
         "schematic.patch",
+        "symbol.generate",
         "technology.attach",
         "technology.detach",
         "technology.export",
