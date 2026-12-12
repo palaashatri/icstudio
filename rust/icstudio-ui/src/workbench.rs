@@ -3144,7 +3144,7 @@ fn parse_experiment_pss_measure(
 /// ignored then), so a run carries at most one mode. Both off is
 /// `None` at every call site and the legacy operating-point path,
 /// byte-identically.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
     /// Driven PSS: the typed pair is the given period and fixed step.
     Driven {
@@ -3180,56 +3180,109 @@ enum ExperimentPssMeasure {
         /// Retained harmonic count.
         harmonics: usize,
     },
+    /// DC sweep: the typed (shared Simulate DC) source/start/stop/step
+    /// quad sweeping one independent source; the measure value is the
+    /// DC endpoint (final sweep sample at `dcStop`) node voltage
+    /// through [`icstudio_spice::dc_endpoint_node_voltage`] (see
+    /// [`measure_op_with_overrides_persisted`]). The `source` half is
+    /// the caller-typed (trimmed) name exactly as the descriptor/store
+    /// carry it; the measure helper resolves it to the bound element
+    /// name per evaluation (the supply-source resolver precedent).
+    Dc {
+        /// Independent source name (schematic instance or bound name).
+        source: String,
+        /// Sweep start in volts (signed finite).
+        start: f64,
+        /// Sweep stop in volts (signed finite, at least `start`).
+        stop: f64,
+        /// Sweep step in volts (finite positive).
+        step: f64,
+    },
 }
 
 impl ExperimentPssMeasure {
     /// The driven `(period, time_step)` pair, or `None` under the
     /// autonomous mode (whose descriptor keys are the auto pair).
-    fn driven_pair(self) -> Option<(f64, f64)> {
+    fn driven_pair(&self) -> Option<(f64, f64)> {
         match self {
-            ExperimentPssMeasure::Driven { period, time_step } => Some((period, time_step)),
-            ExperimentPssMeasure::Autonomous { .. } | ExperimentPssMeasure::Hb { .. } => None,
+            ExperimentPssMeasure::Driven { period, time_step } => Some((*period, *time_step)),
+            ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. } => None,
         }
     }
 
     /// The autonomous `(period, time_step)` pair, or `None` under the
     /// driven mode (whose descriptor keys are the driven pair).
-    fn auto_pair(self) -> Option<(f64, f64)> {
+    fn auto_pair(&self) -> Option<(f64, f64)> {
         match self {
             ExperimentPssMeasure::Autonomous {
                 period, time_step, ..
-            } => Some((period, time_step)),
-            ExperimentPssMeasure::Driven { .. } | ExperimentPssMeasure::Hb { .. } => None,
+            } => Some((*period, *time_step)),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. } => None,
         }
     }
 
     /// The HB `(period, harmonics)` pair, or `None` under either PSS
     /// mode (whose descriptor/store keys are the PSS pairs).
-    fn hb_pair(self) -> Option<(f64, usize)> {
+    fn hb_pair(&self) -> Option<(f64, usize)> {
         match self {
-            ExperimentPssMeasure::Hb { period, harmonics } => Some((period, harmonics)),
-            ExperimentPssMeasure::Driven { .. } | ExperimentPssMeasure::Autonomous { .. } => None,
+            ExperimentPssMeasure::Hb { period, harmonics } => Some((*period, *harmonics)),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Dc { .. } => None,
+        }
+    }
+
+    /// The DC `(source, start, stop, step)` quad, or `None` under any
+    /// PSS/HB mode (whose descriptor/store keys are the PSS/HB pairs).
+    fn dc_quad(&self) -> Option<(String, f64, f64, f64)> {
+        match self {
+            ExperimentPssMeasure::Dc {
+                source,
+                start,
+                stop,
+                step,
+            } => Some((source.clone(), *start, *stop, *step)),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. } => None,
         }
     }
 
     /// The spice analysis this mode runs (probe and persisted re-run
     /// alike, through the same wrapper call).
-    fn analysis(self) -> icstudio_spice::Analysis {
+    fn analysis(&self) -> icstudio_spice::Analysis {
         match self {
-            ExperimentPssMeasure::Driven { period, time_step } => {
-                icstudio_spice::Analysis::Pss { period, time_step }
-            }
+            ExperimentPssMeasure::Driven { period, time_step } => icstudio_spice::Analysis::Pss {
+                period: *period,
+                time_step: *time_step,
+            },
             ExperimentPssMeasure::Autonomous {
                 period,
                 steps_per_period,
                 ..
             } => icstudio_spice::Analysis::PssAutonomous {
-                initial_period: period,
-                steps_per_period,
+                initial_period: *period,
+                steps_per_period: *steps_per_period,
             },
-            ExperimentPssMeasure::Hb { period, harmonics } => {
-                icstudio_spice::Analysis::Hb { period, harmonics }
-            }
+            ExperimentPssMeasure::Hb { period, harmonics } => icstudio_spice::Analysis::Hb {
+                period: *period,
+                harmonics: *harmonics,
+            },
+            ExperimentPssMeasure::Dc {
+                source,
+                start,
+                stop,
+                step,
+            } => icstudio_spice::Analysis::Dc {
+                source: source.clone(),
+                start: *start,
+                stop: *stop,
+                step: *step,
+            },
         }
     }
 }
@@ -3308,6 +3361,165 @@ fn parse_experiment_hb_measure(
     )))
 }
 
+/// Parses the shared Simulate DC source field
+/// (`inspector-simulate-dc-source-input`): a non-empty independent
+/// source name, trimmed (the supply-source precedent; the measure
+/// helper resolves the typed instance name to its bound element name
+/// per evaluation). There is no absent value: a DC sweep has no sane
+/// default source in this panel, so the field is prefilled blank and
+/// a blank field is the named blank-field error, never a silent
+/// default (the PSS-field precedent). Mirrors the CLI
+/// `simulate --analysis dc requires --source` discipline (and the
+/// experiment `--dc-source` non-empty rule) in GUI wording.
+fn parse_simulate_dc_source(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate DC source is required (blank field): enter a non-empty independent source name, found ''"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parses one signed DC sweep bound field (`dc start` / `dc stop`,
+/// volts): a finite number of either sign (the CLI `required_number`
+/// discipline for `--start`/`--stop`, in GUI wording mirroring
+/// [`parse_simulate_pss_seconds`]). A blank field is the named
+/// blank-field error; non-numeric or non-finite text is the named
+/// error echoing the field and the found (trimmed) text.
+fn parse_simulate_dc_signed(field: &str, text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "simulate DC {field} is required (blank field): enter a finite number of volts, found ''"
+        ));
+    }
+    let volts: f64 = trimmed.parse().map_err(|_| {
+        format!("simulate DC {field} must be a finite number of volts, found '{trimmed}'")
+    })?;
+    if !volts.is_finite() {
+        return Err(format!(
+            "simulate DC {field} must be a finite number of volts, found '{trimmed}'"
+        ));
+    }
+    Ok(volts)
+}
+
+/// Parses the DC start field (`inspector-simulate-dc-start-input`):
+/// see [`parse_simulate_dc_signed`].
+fn parse_simulate_dc_start(text: &str) -> Result<f64, String> {
+    parse_simulate_dc_signed("start", text)
+}
+
+/// Parses the DC stop field (`inspector-simulate-dc-stop-input`):
+/// see [`parse_simulate_dc_signed`].
+fn parse_simulate_dc_stop(text: &str) -> Result<f64, String> {
+    parse_simulate_dc_signed("stop", text)
+}
+
+/// Parses the DC step field (`inspector-simulate-dc-step-input`): a
+/// finite positive number of volts (the CLI `required_positive_number`
+/// discipline for `--step`, in GUI wording). A blank field is the
+/// named blank-field error; non-numeric, non-finite, or non-positive
+/// text (zero included) is the named error echoing the found text.
+fn parse_simulate_dc_step(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate DC step is required (blank field): enter a finite positive number of volts, found ''"
+                .to_string(),
+        );
+    }
+    let volts: f64 = trimmed.parse().map_err(|_| {
+        format!("simulate DC step must be a finite positive number of volts, found '{trimmed}'")
+    })?;
+    if !volts.is_finite() || volts <= 0.0 {
+        return Err(format!(
+            "simulate DC step must be a finite positive number of volts, found '{trimmed}'"
+        ));
+    }
+    Ok(volts)
+}
+
+/// The number of points the core DC sweep
+/// (`Circuit::dc_sweep_with_accuracy` in `icstudio-spice`) visits for
+/// `start` to `stop` in `step` increments, counted with the core's
+/// own accumulation-and-clamp loop (advance by `step`, clamped onto
+/// `stop`) so floating-point accumulation matches the sweep that
+/// would run -- never a closed-form `(stop - start) / step` estimate
+/// a rounding edge could slip past. The count stops as soon as it
+/// exceeds the core's 10000-point safety limit (returning 10001).
+/// Callers must first establish `step` finite and positive,
+/// `stop >= start`, and all three finite (the DC measure parser
+/// below checks exactly those first, in that order).
+fn dc_sweep_point_count(start: f64, stop: f64, step: f64) -> usize {
+    let mut value = start;
+    let mut points = 0usize;
+    loop {
+        points += 1;
+        if points > 10_000 {
+            return points;
+        }
+        if value >= stop {
+            break;
+        }
+        value += step;
+        if value > stop {
+            value = stop;
+        }
+    }
+    points
+}
+
+/// Parses the shared Simulate DC fields for one experiment-arm run,
+/// when the DC sweep measure toggle (`inspector-experiment-dc-toggle`,
+/// session-only form state) is on: the source through
+/// [`parse_simulate_dc_source`], start/stop through
+/// [`parse_simulate_dc_start`] / [`parse_simulate_dc_stop`] (signed
+/// finite), and the step through [`parse_simulate_dc_step`] (finite
+/// positive) -- in that field order, source first -- then the
+/// core-mirrored bounds the store validator and the CLI quad parser
+/// apply: `stop >= start` (equal start/stop is the core's valid
+/// single-point sweep) and the sweep point count (counted with
+/// [`dc_sweep_point_count`]) at most the core's 10000-point safety
+/// limit.
+///
+/// Toggle off is absent (`None`) and none of the four field texts is
+/// parsed at all, so every arm takes its legacy (PSS/HB or
+/// operating-point) path byte-identically. Toggle on with a blank or
+/// invalid field is the named shared-parser error: the caller reports
+/// it in the inspector error slot (after temperature/supply/
+/// structural, at the PSS-choice parse site below), simulates and
+/// stores nothing, records no history line, and keeps the previous
+/// readout of that arm.
+fn parse_experiment_dc_measure(
+    dc_on: bool,
+    source_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    step_text: &str,
+) -> Result<Option<(String, f64, f64, f64)>, String> {
+    if !dc_on {
+        return Ok(None);
+    }
+    let source = parse_simulate_dc_source(source_text)?;
+    let start = parse_simulate_dc_start(start_text)?;
+    let stop = parse_simulate_dc_stop(stop_text)?;
+    let step = parse_simulate_dc_step(step_text)?;
+    if stop < start {
+        return Err(format!(
+            "simulate DC stop must be greater than or equal to start for a positive step, found start {start:e} V and stop {stop:e} V"
+        ));
+    }
+    if dc_sweep_point_count(start, stop, step) > 10_000 {
+        return Err(format!(
+            "simulate DC start/stop/step DC sweep must not exceed 10000 points, found start {start:e} V, stop {stop:e} V, step {step:e} V"
+        ));
+    }
+    Ok(Some((source, start, stop, step)))
+}
+
 /// Parses the shared Simulate fields for one experiment-arm run under
 /// ANY of the three mutually exclusive measure toggles (the one parse
 /// site every runner and every kind's save builder shares, called
@@ -3347,6 +3559,63 @@ fn parse_experiment_pss_choice_with_hb(
         return parse_experiment_pss_choice(true, false, period_text, time_step_text);
     }
     Ok(None)
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the four mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): any of the
+/// driven/autonomous/HB toggles on delegates to
+/// [`parse_experiment_pss_choice_with_hb`] verbatim (its landed
+/// precedence autonomous, then HB, then driven -- untouched);
+/// otherwise the DC toggle on reuses [`parse_experiment_dc_measure`]
+/// verbatim (shared DC source/start/stop/step fields); all four
+/// toggles off parses nothing at all (absent -- the legacy
+/// operating-point path byte-identically, and the DC fields are never
+/// parsed). A programmatically multi-on state resolves in the
+/// documented order autonomous > HB > driven > DC: DC is placed LAST
+/// so the legacy PSS/HB precedence is untouched, matching the four
+/// toggles' mutual-exclusion construction (the panel itself can
+/// never produce a multi-on state, and DC is unreachable beside any
+/// PSS/HB toggle from the UI).
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_dc(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
+    if let Some(measure) = parse_experiment_pss_choice_with_hb(
+        driven_on,
+        auto_on,
+        hb_on,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+    )? {
+        return Ok(Some(measure));
+    }
+    Ok(parse_experiment_dc_measure(
+        dc_on,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+    )?
+    .map(|(source, start, stop, step)| ExperimentPssMeasure::Dc {
+        source,
+        start,
+        stop,
+        step,
+    }))
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -3452,6 +3721,48 @@ fn append_hb_to_descriptor(legacy: String, hb: Option<(f64, usize)>) -> String {
             format!(
                 "{body},\"hbPeriod\":{},\"hbHarmonics\":{harmonics}}}",
                 experiment_history_number(period)
+            )
+        }
+    }
+}
+
+/// Appends the presence-keyed
+/// `"dcSource"`/`"dcStart"`/`"dcStop"`/`"dcStep"` members to any
+/// experiment arm's history descriptor, LAST -- after the HB
+/// `hbPeriod`/`hbHarmonics` members when
+/// [`append_hb_to_descriptor`] added them, otherwise after the
+/// autonomous/driven PSS pair, the supply members, or the legacy
+/// final member -- and only when the DC sweep measure toggle was on
+/// (the `(source, start, stop, step)` quad is present). A toggle-off
+/// run (`None`) returns `legacy` byte-identically, so every pre-DC
+/// descriptor and `inputHash` on every arm is unchanged. A sibling
+/// of [`append_hb_to_descriptor`], applied after it at every
+/// experiment runner's history site; the four measure toggles are
+/// mutually exclusive, so at most one of the four appends extends a
+/// descriptor. The source is spelled by [`experiment_json_string`]
+/// (the supply-descriptor escape precedent) and the three voltages by
+/// [`experiment_history_number`], exactly like the sibling appends,
+/// matching the CLI/MCP descriptor for the same quad on every arm.
+/// Replay note: experiment history entries gain NO argv tokens for
+/// DC -- a recorded setup replays through the saved spec, whose
+/// saved-spec synthesis (CLI/MCP) carries the
+/// `dcSource`/`dcStart`/`dcStop`/`dcStep` keys (the `simulate dc`
+/// argv surface is the single-run Simulate surface's, unchanged).
+fn append_dc_to_descriptor(legacy: String, dc: Option<(String, f64, f64, f64)>) -> String {
+    match dc {
+        None => legacy,
+        Some((source, start, stop, step)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the DC members after
+            // the last member (the HB pair when present), before
+            // that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!(
+                "{body},\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}}}",
+                experiment_json_string(&source),
+                experiment_history_number(start),
+                experiment_history_number(stop),
+                experiment_history_number(step)
             )
         }
     }
@@ -6464,7 +6775,7 @@ fn run_simulate_corners(
                 supply.as_ref(),
                 // The shared PSS measure pair, toggle on or off (see
                 // the function docs).
-                pss,
+                pss.clone(),
             )
         })();
         persisted_runs.borrow_mut().push(match &outcome {
@@ -6565,7 +6876,7 @@ fn measure_op_with_overrides(
         false,
         temperature_k,
         supply_override,
-        pss,
+        pss.clone(),
     )
     .map(|(voltage, _)| voltage)
 }
@@ -6730,7 +7041,32 @@ fn measure_op_with_overrides_persisted(
     // so the temperature/supply/package composition is unchanged by
     // the switch and a persisted re-run folds the PSS line into its
     // identity through the shared entry point.
-    let analysis = pss.map_or(icstudio_spice::Analysis::Op, ExperimentPssMeasure::analysis);
+    let analysis = match &pss {
+        Some(ExperimentPssMeasure::Dc {
+            source,
+            start,
+            stop,
+            step,
+        }) => {
+            // The caller-typed source (a schematic instance name, or
+            // the bound name directly) resolves to the bound element
+            // name the spice DC sweep matches on, against this
+            // evaluation's flattened top circuit -- the supply
+            // resolver's rule, shared with the supply override above
+            // (an unresolved name passes through verbatim so spice's
+            // named unknown-source refusal surfaces as this
+            // evaluation's error, routed per-arm unchanged).
+            let bound_source = resolve_simulate_corners_supply_source(top_circuit, source)?;
+            icstudio_spice::Analysis::Dc {
+                source: bound_source,
+                start: *start,
+                stop: *stop,
+                step: *step,
+            }
+        }
+        Some(mode) => mode.analysis(),
+        None => icstudio_spice::Analysis::Op,
+    };
     // One operating-point run of the flattened netlist, at Moderate
     // accuracy with the dense solver (a PSS run when `pss` is
     // present, above). A supply override goes
@@ -6779,6 +7115,10 @@ fn measure_op_with_overrides_persisted(
         // shared spice helper, its named errors verbatim (see the
         // function docs). Operating point: the legacy extraction
         // exactly (finite check and unknown-node wording included).
+        if matches!(pss, Some(ExperimentPssMeasure::Dc { .. })) {
+            return icstudio_spice::dc_endpoint_node_voltage(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         if matches!(pss, Some(ExperimentPssMeasure::Hb { .. })) {
             return icstudio_spice::hb_endpoint_node_voltage(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -6995,7 +7335,7 @@ fn run_simulate_montecarlo(
             supply.as_ref(),
             // The shared PSS measure pair, toggle on or off (see
             // the function docs).
-            pss,
+            pss.clone(),
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -7209,7 +7549,7 @@ fn run_simulate_yield(
             supply.as_ref(),
             // The shared PSS measure pair, toggle on or off (see
             // the function docs).
-            pss,
+            pss.clone(),
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -7431,7 +7771,7 @@ fn run_simulate_optimize(
             supply.as_ref(),
             // The shared PSS measure pair, toggle on or off (see
             // the function docs).
-            pss,
+            pss.clone(),
         )?;
         let error = voltage - target;
         Ok(error * error)
@@ -7477,7 +7817,7 @@ fn run_simulate_optimize(
             supply.as_ref(),
             // The shared PSS measure pair, toggle on or off (see
             // the function docs).
-            pss,
+            pss.clone(),
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -7697,7 +8037,7 @@ fn run_simulate_sensitivity(
         supply.as_ref(),
         // The shared PSS measure pair, toggle on or off (see the
         // function docs).
-        pss,
+        pss.clone(),
     )
     .map_err(|error| {
         format!(
@@ -7744,7 +8084,7 @@ fn run_simulate_sensitivity(
                 supply.as_ref(),
                 // The shared PSS measure pair, toggle on or off (see
                 // the function docs).
-                pss,
+                pss.clone(),
             )
             .map_err(|error| {
                 format!(
@@ -7792,7 +8132,7 @@ fn run_simulate_sensitivity(
             supply.as_ref(),
             // The shared PSS measure pair, toggle on or off (see
             // the function docs).
-            pss,
+            pss.clone(),
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -10124,6 +10464,35 @@ struct SchematicForm {
     /// blank-field error on Simulate, never a silent default (see
     /// [`parse_simulate_hb_harmonics`]).
     simulate_hb_harmonics: Entity<InputState>,
+    /// Run-only DC sweep fields (`inspector-simulate-dc-source-input`,
+    /// `inspector-simulate-dc-start-input`,
+    /// `inspector-simulate-dc-stop-input`, and
+    /// `inspector-simulate-dc-step-input`): rendered only while the
+    /// DC sweep measure toggle ([`Self::experiment_dc_measure`]) is
+    /// on, and parsed by every experiment-arm run only under that
+    /// toggle (the shared PSS/HB fields' precedent: when the toggle
+    /// is off no experiment runner parses these fields at all), never
+    /// applied to the schematic. There is no Simulate DC analysis
+    /// chip in this panel, so these experiment-only fields are their
+    /// own home (their parsers mirror the CLI `simulate --analysis
+    /// dc` `--source`/`--start`/`--stop`/`--step` disciplines). All
+    /// prefilled blank by the PSS precedent's inverse: a DC sweep has
+    /// no sane default source or bounds in this panel, so a blank
+    /// field under the toggle is the named blank-field error, never a
+    /// silent default (see [`parse_simulate_dc_source`] and kin).
+    simulate_dc_source: Entity<InputState>,
+    /// Run-only DC sweep start in volts
+    /// (`inspector-simulate-dc-start-input`): see
+    /// [`Self::simulate_dc_source`] / [`parse_simulate_dc_start`].
+    simulate_dc_start: Entity<InputState>,
+    /// Run-only DC sweep stop in volts
+    /// (`inspector-simulate-dc-stop-input`): see
+    /// [`Self::simulate_dc_source`] / [`parse_simulate_dc_stop`].
+    simulate_dc_stop: Entity<InputState>,
+    /// Run-only DC sweep step in volts
+    /// (`inspector-simulate-dc-step-input`): see
+    /// [`Self::simulate_dc_source`] / [`parse_simulate_dc_step`].
+    simulate_dc_step: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -10188,6 +10557,31 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent pair leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_hb_measure: bool,
+    /// Experiment DC sweep measure toggle
+    /// (`inspector-experiment-dc-toggle`, label "DC sweep measure"):
+    /// session-only form state, off by default, and MUTUALLY
+    /// EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`], and
+    /// [`Self::experiment_hb_measure`] (enabling any of the four
+    /// toggles clears the other three -- see
+    /// [`Workbench::toggle_experiment_dc_measure`]). When on, every
+    /// experiment-arm run (probe and persisted re-runs alike) parses
+    /// the shared DC fields ([`Self::simulate_dc_source`] /
+    /// [`Self::simulate_dc_start`] / [`Self::simulate_dc_stop`] /
+    /// [`Self::simulate_dc_step`]) and measures the DC endpoint (the
+    /// final sweep sample at `dcStop`) node voltage of a DC-sweep run
+    /// instead of the operating point (see
+    /// [`parse_experiment_dc_measure`]); when off none of the DC
+    /// fields is parsed by any experiment runner at all and -- with
+    /// all other measure toggles also off -- every arm is
+    /// byte-identical to its legacy operating-point behaviour. A
+    /// saved-experiment save of any kind stores
+    /// `dcSource`/`dcStart`/`dcStop`/`dcStep` iff this toggle is on
+    /// at save time (see [`experiment_save_spec`]), and showing a
+    /// spec that carries the quad turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent quad leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_dc_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -18326,6 +18720,7 @@ impl Workbench {
             if form.experiment_pss_measure {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
             }
         }
     }
@@ -18361,6 +18756,7 @@ impl Workbench {
             if form.experiment_pss_auto_measure {
                 form.experiment_pss_measure = false;
                 form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
             }
         }
     }
@@ -18397,6 +18793,46 @@ impl Workbench {
             if form.experiment_hb_measure {
                 form.experiment_pss_measure = false;
                 form.experiment_pss_auto_measure = false;
+                form.experiment_dc_measure = false;
+            }
+        }
+    }
+
+    /// Toggles DC sweep measure mode for the experiment arms
+    /// (the "DC sweep measure" chip, `inspector-experiment-dc-toggle`,
+    /// joining the HB measure chip's micro-row -- see
+    /// [`experiment_hb_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_dc_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared Simulate DC fields (source/start/stop/
+    /// step) and measures the DC endpoint (final sweep sample at
+    /// `dcStop`) voltage instead of the operating point (see
+    /// [`parse_experiment_dc_measure`]); when off none of those
+    /// fields is parsed for DC mode at all. MUTUALLY EXCLUSIVE with
+    /// all three PSS/HB toggles: turning DC on clears driven,
+    /// autonomous, and HB (and turning any of those on clears DC --
+    /// see [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`] /
+    /// [`Self::toggle_experiment_hb_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly).
+    fn toggle_experiment_dc_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_dc_measure = !form.experiment_dc_measure;
+            // Mutually exclusive with all three PSS/HB toggles (see
+            // `toggle_experiment_pss_measure`).
+            if form.experiment_dc_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
             }
         }
     }
@@ -19580,6 +20016,11 @@ impl Workbench {
             pss_auto_measure,
             hb_harmonics_text,
             hb_measure,
+            dc_source_text,
+            dc_start_text,
+            dc_stop_text,
+            dc_step_text,
+            dc_measure,
             persist,
             model_package,
             controls,
@@ -19606,6 +20047,11 @@ impl Workbench {
                 form.experiment_pss_auto_measure,
                 form.simulate_hb_harmonics.read(cx).value().to_string(),
                 form.experiment_hb_measure,
+                form.simulate_dc_source.read(cx).value().to_string(),
+                form.simulate_dc_start.read(cx).value().to_string(),
+                form.simulate_dc_stop.read(cx).value().to_string(),
+                form.simulate_dc_step.read(cx).value().to_string(),
+                form.experiment_dc_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -19722,13 +20168,18 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_hb(
+        let pss = match parse_experiment_pss_choice_with_dc(
             pss_measure,
             pss_auto_measure,
             hb_measure,
+            dc_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -19739,9 +20190,10 @@ impl Workbench {
         };
         // The descriptor pairs each mode appends (at most one is
         // present, by the toggles' mutual exclusion).
-        let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
-        let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
-        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
+        let pss_driven = pss.as_ref().and_then(ExperimentPssMeasure::driven_pair);
+        let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
+        let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         match run_simulate_corners(
             &root,
             &name,
@@ -19752,7 +20204,7 @@ impl Workbench {
             persist,
             temperature,
             supply.clone(),
-            pss,
+            pss.clone(),
             model_package,
             structural_devices,
         ) {
@@ -19786,27 +20238,30 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_hb_to_descriptor(
-                        append_pss_auto_to_descriptor(
-                            append_pss_to_descriptor(
-                                append_supply_to_descriptor(
-                                    append_model_package_to_descriptor(
-                                        simulate_corners_descriptor(
-                                            &name,
-                                            parameter,
-                                            &values,
-                                            measure,
-                                            temperature.map(|(celsius, _kelvin)| celsius),
+                    &append_dc_to_descriptor(
+                        append_hb_to_descriptor(
+                            append_pss_auto_to_descriptor(
+                                append_pss_to_descriptor(
+                                    append_supply_to_descriptor(
+                                        append_model_package_to_descriptor(
+                                            simulate_corners_descriptor(
+                                                &name,
+                                                parameter,
+                                                &values,
+                                                measure,
+                                                temperature.map(|(celsius, _kelvin)| celsius),
+                                            ),
+                                            model_package,
                                         ),
-                                        model_package,
+                                        supply.as_ref(),
                                     ),
-                                    supply.as_ref(),
+                                    pss_driven,
                                 ),
-                                pss_driven,
+                                pss_auto,
                             ),
-                            pss_auto,
+                            pss_hb,
                         ),
-                        pss_hb,
+                        pss_dc,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -20003,6 +20458,11 @@ impl Workbench {
             pss_auto_measure,
             hb_harmonics_text,
             hb_measure,
+            dc_source_text,
+            dc_start_text,
+            dc_stop_text,
+            dc_step_text,
+            dc_measure,
             persist,
             model_package,
             controls,
@@ -20032,6 +20492,11 @@ impl Workbench {
                 form.experiment_pss_auto_measure,
                 form.simulate_hb_harmonics.read(cx).value().to_string(),
                 form.experiment_hb_measure,
+                form.simulate_dc_source.read(cx).value().to_string(),
+                form.simulate_dc_start.read(cx).value().to_string(),
+                form.simulate_dc_stop.read(cx).value().to_string(),
+                form.simulate_dc_step.read(cx).value().to_string(),
+                form.experiment_dc_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20183,13 +20648,18 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_hb(
+        let pss = match parse_experiment_pss_choice_with_dc(
             pss_measure,
             pss_auto_measure,
             hb_measure,
+            dc_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20203,9 +20673,10 @@ impl Workbench {
                 return;
             }
         };
-        let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
-        let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
-        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
+        let pss_driven = pss.as_ref().and_then(ExperimentPssMeasure::driven_pair);
+        let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
+        let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -20217,7 +20688,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
-            pss,
+            pss.clone(),
             model_package,
             structural_devices,
         ) {
@@ -20247,30 +20718,33 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_hb_to_descriptor(
-                        append_pss_auto_to_descriptor(
-                            append_pss_to_descriptor(
-                                append_supply_to_descriptor(
-                                    append_model_package_to_descriptor(
-                                        append_temperature_celsius_to_descriptor(
-                                            experiment_history_montecarlo_descriptor(
-                                                &name,
-                                                measure,
-                                                seed,
-                                                samples_count,
-                                                &simulate_history_variations(&variations),
+                    &append_dc_to_descriptor(
+                        append_hb_to_descriptor(
+                            append_pss_auto_to_descriptor(
+                                append_pss_to_descriptor(
+                                    append_supply_to_descriptor(
+                                        append_model_package_to_descriptor(
+                                            append_temperature_celsius_to_descriptor(
+                                                experiment_history_montecarlo_descriptor(
+                                                    &name,
+                                                    measure,
+                                                    seed,
+                                                    samples_count,
+                                                    &simulate_history_variations(&variations),
+                                                ),
+                                                temperature.map(|(celsius, _kelvin)| celsius),
                                             ),
-                                            temperature.map(|(celsius, _kelvin)| celsius),
+                                            model_package,
                                         ),
-                                        model_package,
+                                        supply.as_ref(),
                                     ),
-                                    supply.as_ref(),
+                                    pss_driven,
                                 ),
-                                pss_driven,
+                                pss_auto,
                             ),
-                            pss_auto,
+                            pss_hb,
                         ),
-                        pss_hb,
+                        pss_dc,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -20476,6 +20950,11 @@ impl Workbench {
             pss_auto_measure,
             hb_harmonics_text,
             hb_measure,
+            dc_source_text,
+            dc_start_text,
+            dc_stop_text,
+            dc_step_text,
+            dc_measure,
             persist,
             model_package,
             controls,
@@ -20507,6 +20986,11 @@ impl Workbench {
                 form.experiment_pss_auto_measure,
                 form.simulate_hb_harmonics.read(cx).value().to_string(),
                 form.experiment_hb_measure,
+                form.simulate_dc_source.read(cx).value().to_string(),
+                form.simulate_dc_start.read(cx).value().to_string(),
+                form.simulate_dc_stop.read(cx).value().to_string(),
+                form.simulate_dc_step.read(cx).value().to_string(),
+                form.experiment_dc_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20637,13 +21121,18 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_hb(
+        let pss = match parse_experiment_pss_choice_with_dc(
             pss_measure,
             pss_auto_measure,
             hb_measure,
+            dc_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20652,9 +21141,10 @@ impl Workbench {
                 return;
             }
         };
-        let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
-        let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
-        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
+        let pss_driven = pss.as_ref().and_then(ExperimentPssMeasure::driven_pair);
+        let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
+        let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         match run_simulate_yield(
             &root,
             &name,
@@ -20667,7 +21157,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
-            pss,
+            pss.clone(),
             model_package,
             structural_devices,
         ) {
@@ -20700,32 +21190,35 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_hb_to_descriptor(
-                        append_pss_auto_to_descriptor(
-                            append_pss_to_descriptor(
-                                append_supply_to_descriptor(
-                                    append_model_package_to_descriptor(
-                                        append_temperature_celsius_to_descriptor(
-                                            experiment_history_yield_descriptor(
-                                                &name,
-                                                measure,
-                                                seed,
-                                                samples_count,
-                                                &simulate_history_variations(&variations),
-                                                spec.0,
-                                                spec.1,
+                    &append_dc_to_descriptor(
+                        append_hb_to_descriptor(
+                            append_pss_auto_to_descriptor(
+                                append_pss_to_descriptor(
+                                    append_supply_to_descriptor(
+                                        append_model_package_to_descriptor(
+                                            append_temperature_celsius_to_descriptor(
+                                                experiment_history_yield_descriptor(
+                                                    &name,
+                                                    measure,
+                                                    seed,
+                                                    samples_count,
+                                                    &simulate_history_variations(&variations),
+                                                    spec.0,
+                                                    spec.1,
+                                                ),
+                                                temperature.map(|(celsius, _kelvin)| celsius),
                                             ),
-                                            temperature.map(|(celsius, _kelvin)| celsius),
+                                            model_package,
                                         ),
-                                        model_package,
+                                        supply.as_ref(),
                                     ),
-                                    supply.as_ref(),
+                                    pss_driven,
                                 ),
-                                pss_driven,
+                                pss_auto,
                             ),
-                            pss_auto,
+                            pss_hb,
                         ),
-                        pss_hb,
+                        pss_dc,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -20934,6 +21427,11 @@ impl Workbench {
             pss_auto_measure,
             hb_harmonics_text,
             hb_measure,
+            dc_source_text,
+            dc_start_text,
+            dc_stop_text,
+            dc_step_text,
+            dc_measure,
             persist,
             model_package,
             controls,
@@ -20964,6 +21462,11 @@ impl Workbench {
                 form.experiment_pss_auto_measure,
                 form.simulate_hb_harmonics.read(cx).value().to_string(),
                 form.experiment_hb_measure,
+                form.simulate_dc_source.read(cx).value().to_string(),
+                form.simulate_dc_start.read(cx).value().to_string(),
+                form.simulate_dc_stop.read(cx).value().to_string(),
+                form.simulate_dc_step.read(cx).value().to_string(),
+                form.experiment_dc_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21103,13 +21606,18 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_hb(
+        let pss = match parse_experiment_pss_choice_with_dc(
             pss_measure,
             pss_auto_measure,
             hb_measure,
+            dc_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21118,9 +21626,10 @@ impl Workbench {
                 return;
             }
         };
-        let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
-        let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
-        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
+        let pss_driven = pss.as_ref().and_then(ExperimentPssMeasure::driven_pair);
+        let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
+        let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         match run_simulate_optimize(
             &root,
             &name,
@@ -21132,7 +21641,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
-            pss,
+            pss.clone(),
             model_package,
             structural_devices,
         ) {
@@ -21167,31 +21676,34 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_hb_to_descriptor(
-                        append_pss_auto_to_descriptor(
-                            append_pss_to_descriptor(
-                                append_supply_to_descriptor(
-                                    append_model_package_to_descriptor(
-                                        append_temperature_celsius_to_descriptor(
-                                            experiment_history_optimize_descriptor(
-                                                &name,
-                                                measure,
-                                                target,
-                                                &specs.descriptor_specs,
-                                                max_iterations,
-                                                tolerance,
+                    &append_dc_to_descriptor(
+                        append_hb_to_descriptor(
+                            append_pss_auto_to_descriptor(
+                                append_pss_to_descriptor(
+                                    append_supply_to_descriptor(
+                                        append_model_package_to_descriptor(
+                                            append_temperature_celsius_to_descriptor(
+                                                experiment_history_optimize_descriptor(
+                                                    &name,
+                                                    measure,
+                                                    target,
+                                                    &specs.descriptor_specs,
+                                                    max_iterations,
+                                                    tolerance,
+                                                ),
+                                                temperature.map(|(celsius, _kelvin)| celsius),
                                             ),
-                                            temperature.map(|(celsius, _kelvin)| celsius),
+                                            model_package,
                                         ),
-                                        model_package,
+                                        supply.as_ref(),
                                     ),
-                                    supply.as_ref(),
+                                    pss_driven,
                                 ),
-                                pss_driven,
+                                pss_auto,
                             ),
-                            pss_auto,
+                            pss_hb,
                         ),
-                        pss_hb,
+                        pss_dc,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -21395,6 +21907,11 @@ impl Workbench {
             pss_auto_measure,
             hb_harmonics_text,
             hb_measure,
+            dc_source_text,
+            dc_start_text,
+            dc_stop_text,
+            dc_step_text,
+            dc_measure,
             persist,
             model_package,
             controls,
@@ -21423,6 +21940,11 @@ impl Workbench {
                 form.experiment_pss_auto_measure,
                 form.simulate_hb_harmonics.read(cx).value().to_string(),
                 form.experiment_hb_measure,
+                form.simulate_dc_source.read(cx).value().to_string(),
+                form.simulate_dc_start.read(cx).value().to_string(),
+                form.simulate_dc_stop.read(cx).value().to_string(),
+                form.simulate_dc_step.read(cx).value().to_string(),
+                form.experiment_dc_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21568,13 +22090,18 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_hb(
+        let pss = match parse_experiment_pss_choice_with_dc(
             pss_measure,
             pss_auto_measure,
             hb_measure,
+            dc_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21588,9 +22115,10 @@ impl Workbench {
                 return;
             }
         };
-        let pss_driven = pss.and_then(ExperimentPssMeasure::driven_pair);
-        let pss_auto = pss.and_then(ExperimentPssMeasure::auto_pair);
-        let pss_hb = pss.and_then(ExperimentPssMeasure::hb_pair);
+        let pss_driven = pss.as_ref().and_then(ExperimentPssMeasure::driven_pair);
+        let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
+        let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
+        let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -21601,7 +22129,7 @@ impl Workbench {
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
             supply.clone(),
-            pss,
+            pss.clone(),
             model_package,
             structural_devices,
         ) {
@@ -21631,29 +22159,32 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_hb_to_descriptor(
-                        append_pss_auto_to_descriptor(
-                            append_pss_to_descriptor(
-                                append_supply_to_descriptor(
-                                    append_model_package_to_descriptor(
-                                        append_temperature_celsius_to_descriptor(
-                                            experiment_history_sensitivity_descriptor(
-                                                &name,
-                                                measure,
-                                                &readout.nominal_parameters,
-                                                step_scale,
+                    &append_dc_to_descriptor(
+                        append_hb_to_descriptor(
+                            append_pss_auto_to_descriptor(
+                                append_pss_to_descriptor(
+                                    append_supply_to_descriptor(
+                                        append_model_package_to_descriptor(
+                                            append_temperature_celsius_to_descriptor(
+                                                experiment_history_sensitivity_descriptor(
+                                                    &name,
+                                                    measure,
+                                                    &readout.nominal_parameters,
+                                                    step_scale,
+                                                ),
+                                                temperature.map(|(celsius, _kelvin)| celsius),
                                             ),
-                                            temperature.map(|(celsius, _kelvin)| celsius),
+                                            model_package,
                                         ),
-                                        model_package,
+                                        supply.as_ref(),
                                     ),
-                                    supply.as_ref(),
+                                    pss_driven,
                                 ),
-                                pss_driven,
+                                pss_auto,
                             ),
-                            pss_auto,
+                            pss_hb,
                         ),
-                        pss_hb,
+                        pss_dc,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -22413,6 +22944,14 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulatePssTimeStep);
         let simulate_hb_harmonics =
             experiment_load_text(pending_fields, SimulationPanelField::SimulateHbHarmonics);
+        let simulate_dc_source =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateDcSource);
+        let simulate_dc_start =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateDcStart);
+        let simulate_dc_stop =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateDcStop);
+        let simulate_dc_step =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateDcStep);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -22452,6 +22991,20 @@ impl Workbench {
         let experiment_hb_measure = experiment_hb_measure && !experiment_pss_auto_measure;
         let experiment_pss_measure =
             experiment_pss_measure && !experiment_pss_auto_measure && !experiment_hb_measure;
+        // The queued load's DC sweep measure restoration, the mirror
+        // of the toggles above: `Some(true)` when the spec carried
+        // the `dcSource`/`dcStart`/`dcStop`/`dcStep` quad, `None`
+        // (the off default on a new form) when it did not. DC is
+        // seeded last (the documented programmatic precedence
+        // autonomous > HB > driven > DC), so it turns on only when
+        // no other queued measure toggle did.
+        let experiment_dc_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.dc_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -22516,6 +23069,29 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The DC sweep fields likewise start blank (no sane
+            // default source or bounds; see the form-field docs). A
+            // queued saved-experiment load naming the DC quad
+            // replaces the blanks with their exact stored texts (and
+            // turns the DC measure toggle on, below), exactly as the
+            // immediate `apply_experiment_panel_load` path fills them
+            // with `set_value` on an existing form.
+            simulate_dc_source: cx.new(|cx| match simulate_dc_source {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_dc_start: cx.new(|cx| match simulate_dc_start {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_dc_stop: cx.new(|cx| match simulate_dc_stop {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_dc_step: cx.new(|cx| match simulate_dc_step {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -22532,6 +23108,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_hb_measure,
+            // The DC sweep measure toggle likewise starts off; a
+            // queued load carrying the DC quad turns it on at
+            // creation (see above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_dc_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -29959,6 +30541,7 @@ impl Workbench {
         let pss_measure = experiment_pss_measure(&stored)?;
         let pss_auto_measure = experiment_pss_auto_measure(&stored)?;
         let hb_measure = experiment_hb_measure(&stored)?;
+        let dc_measure = experiment_dc_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -29979,6 +30562,7 @@ impl Workbench {
             pss_measure,
             pss_auto_measure,
             hb_measure,
+            dc_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -30022,6 +30606,7 @@ impl Workbench {
         let pss_measure = load.pss_measure;
         let pss_auto_measure = load.pss_auto_measure;
         let hb_measure = load.hb_measure;
+        let dc_measure = load.dc_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -30029,6 +30614,7 @@ impl Workbench {
         self.apply_loaded_pss_measure(pss_measure);
         self.apply_loaded_pss_auto_measure(pss_auto_measure);
         self.apply_loaded_hb_measure(hb_measure);
+        self.apply_loaded_dc_measure(dc_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -30120,9 +30706,10 @@ impl Workbench {
         {
             form.experiment_pss_measure = value;
             if value {
-                // Mutually exclusive with both other measure modes.
+                // Mutually exclusive with every other measure mode.
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
             }
         }
     }
@@ -30153,6 +30740,7 @@ impl Workbench {
             if value {
                 form.experiment_pss_measure = false;
                 form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
             }
         }
     }
@@ -30183,6 +30771,38 @@ impl Workbench {
             if value {
                 form.experiment_pss_measure = false;
                 form.experiment_pss_auto_measure = false;
+                form.experiment_dc_measure = false;
+            }
+        }
+    }
+
+    /// Sets the DC sweep measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::dc_measure`] and
+    /// [`experiment_dc_measure`]) on the open form: a present quad
+    /// (`Some(true)`) turns the DC toggle on AND all three PSS/HB
+    /// toggles off (the four modes are mutually exclusive; a
+    /// multi-mode spec never reaches application -- it is refused at
+    /// extraction). `None` (the spec carried no DC quad) leaves the
+    /// toggle untouched, exactly as absent optionals leave their
+    /// fields untouched (a PSS/HB-pair load applied just before this
+    /// one has already set its toggle). A no-op with no form open
+    /// (the queued path seeds the toggle at form creation instead;
+    /// see `ensure_form`).
+    fn apply_loaded_dc_measure(&mut self, dc_measure: Option<bool>) {
+        let Some(value) = dc_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_dc_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
             }
         }
     }
@@ -30261,12 +30881,21 @@ impl Workbench {
         let hb_intact = provenance
             .hb_measure
             .is_none_or(|value| form.experiment_hb_measure == value);
+        // A carried DC quad joins the bound exactly like the HB pair
+        // above (its texts already ride `fields` in the DC panel
+        // fields): turning DC measure off after the load invalidates
+        // provenance, restoring it revalidates it. An absent DC quad
+        // (`None`) binds no toggle.
+        let dc_intact = provenance
+            .dc_measure
+            .is_none_or(|value| form.experiment_dc_measure == value);
         (intact
             && package_intact
             && structural_intact
             && pss_intact
             && pss_auto_intact
-            && hb_intact)
+            && hb_intact
+            && dc_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -30521,6 +31150,11 @@ impl Workbench {
             experiment_pss_measure: form.experiment_pss_measure,
             experiment_pss_auto_measure: form.experiment_pss_auto_measure,
             experiment_hb_measure: form.experiment_hb_measure,
+            simulate_dc_source: form.simulate_dc_source.read(cx).value().to_string(),
+            simulate_dc_start: form.simulate_dc_start.read(cx).value().to_string(),
+            simulate_dc_stop: form.simulate_dc_stop.read(cx).value().to_string(),
+            simulate_dc_step: form.simulate_dc_step.read(cx).value().to_string(),
+            experiment_dc_measure: form.experiment_dc_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -34733,6 +35367,22 @@ struct LoadedExperimentProvenance {
     /// `Some` (a multi-pair spec is refused at load); an absent HB
     /// pair binds no toggle, exactly as for any absent optional.
     hb_measure: Option<bool>,
+    /// DC-sweep-measure restoration for application: `Some(true)`
+    /// when a spec of any kind carried the
+    /// `dcSource`/`dcStart`/`dcStop`/`dcStep` quad (see
+    /// [`experiment_dc_measure`]), `None` when it carried none of
+    /// the four keys. Beside `fields` exactly like `hb_measure`
+    /// above and part of the same record bound: the quad's texts
+    /// (when present) are ordinary `fields` entries in the DC panel
+    /// fields, and this toggle is compared against the form's DC
+    /// toggle -- turning it off after application invalidates
+    /// provenance, restoring it revalidates it -- because the
+    /// history descriptor hashes the DC quad for a DC-toggle-on run.
+    /// At most one of `pss_measure` / `pss_auto_measure` /
+    /// `hb_measure` / `dc_measure` is `Some` (a multi-mode spec is
+    /// refused at load); an absent DC quad binds no toggle, exactly
+    /// as for any absent optional.
+    dc_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -34785,6 +35435,15 @@ enum SimulationPanelField {
     /// the paired `hbPeriod`/`hbHarmonics` keys; every kind -- the
     /// period half rides `SimulatePssPeriod`).
     SimulateHbHarmonics,
+    /// Shared Simulate DC source (loaded only when the spec sets the
+    /// `dcSource`/`dcStart`/`dcStop`/`dcStep` quad; every kind).
+    SimulateDcSource,
+    /// Shared Simulate DC start (loaded only with `SimulateDcSource`).
+    SimulateDcStart,
+    /// Shared Simulate DC stop (loaded only with `SimulateDcSource`).
+    SimulateDcStop,
+    /// Shared Simulate DC step (loaded only with `SimulateDcSource`).
+    SimulateDcStep,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -34827,6 +35486,10 @@ impl SimulationPanelField {
             SimulationPanelField::SimulatePssPeriod => form.simulate_pss_period.clone(),
             SimulationPanelField::SimulatePssTimeStep => form.simulate_pss_time_step.clone(),
             SimulationPanelField::SimulateHbHarmonics => form.simulate_hb_harmonics.clone(),
+            SimulationPanelField::SimulateDcSource => form.simulate_dc_source.clone(),
+            SimulationPanelField::SimulateDcStart => form.simulate_dc_start.clone(),
+            SimulationPanelField::SimulateDcStop => form.simulate_dc_stop.clone(),
+            SimulationPanelField::SimulateDcStep => form.simulate_dc_step.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -35326,6 +35989,121 @@ fn experiment_push_pss_load(
             (None, None) => {}
         }
     }
+    // The DC quad, checked after the HB pair exactly as the store
+    // validator calls `experiment_validate_optional_dc_quad` after
+    // `experiment_validate_optional_hb_pair` on every kind: any DC key
+    // beside a driven key is the driven/DC mutual-exclusion error,
+    // beside only an autonomous key the autonomous/DC one, beside
+    // only an HB key the HB/DC one -- all before the DC quad's own
+    // pairing or values are examined. Any DC key present without all
+    // four is the named pairing error naming the first present key
+    // and the first missing key in dcSource/dcStart/dcStop/dcStep
+    // order. When all four are present: dcSource must be a string
+    // ('dcSource' must be a string) and non-empty ('dcSource' must
+    // be a non-empty string, no trimming -- the supply precedent);
+    // dcStart/dcStop/dcStep must be finite numbers ('<key>' must be a
+    // finite number); dcStep must be positive ('dcStep' must be
+    // positive, found '<text>'); dcStop must be at least dcStart for
+    // a positive step ('dcStop' must be greater than or equal to
+    // 'dcStart' for a positive 'dcStep', found dcStart '<text>' and
+    // dcStop '<text>' -- equal start/stop is the core's valid
+    // single-point sweep); and the sweep, counted with
+    // [`dc_sweep_point_count`], must not exceed the core's 10000
+    // points ('dcStart'/'dcStop'/'dcStep' DC sweep must not exceed
+    // 10000 points, found dcStart '<text>', dcStop '<text>', dcStep
+    // '<text>') -- every one the validator's wording, wrapped in
+    // [`experiment_load_error`]. The four texts ride their DC panel
+    // fields verbatim (the exact-stored-text rule; the run-time DC
+    // parsers trim and re-validate).
+    let dc_present = stored.spec.get("dcSource").is_some()
+        || stored.spec.get("dcStart").is_some()
+        || stored.spec.get("dcStop").is_some()
+        || stored.spec.get("dcStep").is_some();
+    if dc_present {
+        if driven_present {
+            return Err(experiment_dc_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_dc_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_dc_both_pairs_error(stored, "hb"));
+        }
+        let keys = ["dcSource", "dcStart", "dcStop", "dcStep"];
+        let present: Vec<bool> = keys
+            .iter()
+            .map(|key| stored.spec.get(key).is_some())
+            .collect();
+        if !present.iter().all(|present| *present) {
+            let first_present = keys[present
+                .iter()
+                .position(|present| *present)
+                .expect("some DC key present")];
+            let first_missing = keys[present
+                .iter()
+                .position(|present| !*present)
+                .expect("some DC key missing")];
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'{first_present}' requires '{first_missing}'; dcSource, dcStart, dcStop and dcStep must be given together"
+                ),
+            ));
+        }
+        let source = experiment_string_value(
+            stored.spec.get("dcSource").expect("checked present above"),
+            "dcSource",
+        )
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+        if source.is_empty() {
+            return Err(experiment_load_error(
+                stored,
+                "'dcSource' must be a non-empty string".to_string(),
+            ));
+        }
+        let mut texts: Vec<String> = Vec::with_capacity(3);
+        let mut values: Vec<f64> = Vec::with_capacity(3);
+        for key in ["dcStart", "dcStop", "dcStep"] {
+            let text =
+                experiment_number_value(stored.spec.get(key).expect("checked present above"), key)
+                    .map_err(|reason| experiment_load_error(stored, reason))?;
+            // `experiment_number_value` already proved the text is a
+            // finite number; the progression, positivity, and
+            // point-count bounds are this quad's own (the
+            // validator's wording).
+            values.push(text.parse::<f64>().unwrap_or(f64::NAN));
+            texts.push(text.to_string());
+        }
+        let (start_value, stop_value, step_value) = (values[0], values[1], values[2]);
+        if !step_value.is_finite() || step_value <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'dcStep' must be positive, found '{}'", texts[2]),
+            ));
+        }
+        if !start_value.is_finite() || !stop_value.is_finite() || stop_value < start_value {
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'dcStop' must be greater than or equal to 'dcStart' for a positive 'dcStep', found dcStart '{}' and dcStop '{}'",
+                    texts[0], texts[1]
+                ),
+            ));
+        }
+        if dc_sweep_point_count(start_value, stop_value, step_value) > 10_000 {
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, found dcStart '{}', dcStop '{}', dcStep '{}'",
+                    texts[0], texts[1], texts[2]
+                ),
+            ));
+        }
+        load.push((SimulationPanelField::SimulateDcSource, source.to_string()));
+        load.push((SimulationPanelField::SimulateDcStart, texts[0].clone()));
+        load.push((SimulationPanelField::SimulateDcStop, texts[1].clone()));
+        load.push((SimulationPanelField::SimulateDcStep, texts[2].clone()));
+    }
     Ok(())
 }
 
@@ -35373,6 +36151,34 @@ fn experiment_hb_both_pairs_error(stored: &StoredExperiment, driven: bool) -> St
              given together"
                 .to_string()
         },
+    )
+}
+
+/// The named load error for a spec carrying a DC quad beside a
+/// PSS/HB pair (`dcSource`/`dcStart`/`dcStop`/`dcStep` beside driven
+/// `pssPeriod`/`pssTimeStep` when `mode` is `"driven"`, beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when `"autonomous"`,
+/// or beside `hbPeriod`/`hbHarmonics` when `"hb"`): the four measure
+/// modes are mutually exclusive, mirroring the project store
+/// validator's wording exactly
+/// (`experiment_validate_optional_dc_quad`, called after the HB pair
+/// validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_dc_measure`] so the
+/// defensive readers name it identically (through the store, `open`
+/// may refuse first).
+fn experiment_dc_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    let (first_keys, second_keys) = match mode {
+        "autonomous" => ("pssAutoPeriod", "pssAutoTimeStep"),
+        "hb" => ("hbPeriod", "hbHarmonics"),
+        _ => ("pssPeriod", "pssTimeStep"),
+    };
+    experiment_load_error(
+        stored,
+        format!(
+            "'{first_keys}'/'dcSource' are mutually exclusive; \
+             {first_keys}/{second_keys} and dcSource/dcStart/dcStop/dcStep must not be \
+             given together"
+        ),
     )
 }
 
@@ -35448,6 +36254,28 @@ struct ExperimentSaveTexts {
     /// above, so at most one measure pair is stored). Shared by
     /// every arm, like the fields it parses.
     experiment_hb_measure: bool,
+    /// Shared Simulate DC source field text: stored as
+    /// `"dcSource":<name>` (with `simulate_dc_start` /
+    /// `simulate_dc_stop` / `simulate_dc_step`) only under the DC
+    /// measure toggle on any kind's save; toggle off never parses it.
+    simulate_dc_source: String,
+    /// Shared Simulate DC start field text (signed finite volts):
+    /// stored as `"dcStart":<num>` only paired under the DC toggle.
+    simulate_dc_start: String,
+    /// Shared Simulate DC stop field text (signed finite volts):
+    /// stored as `"dcStop":<num>` only paired under the DC toggle.
+    simulate_dc_stop: String,
+    /// Shared Simulate DC step field text (finite positive volts):
+    /// stored as `"dcStep":<num>` only paired under the DC toggle.
+    simulate_dc_step: String,
+    /// DC sweep measure toggle state at save time (the form's
+    /// `experiment_dc_measure`, set by the "DC sweep measure" chip):
+    /// a save of any kind stores the
+    /// `dcSource`/`dcStart`/`dcStop`/`dcStep` quad iff this is on
+    /// (mutually exclusive with all three PSS/HB toggles above, so
+    /// at most one measure mode is stored). Shared by every arm,
+    /// like the fields it parses.
+    experiment_dc_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -35788,13 +36616,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_hb(
+        parse_experiment_pss_choice_with_dc(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
+            texts.experiment_dc_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
+            &texts.simulate_dc_source,
+            &texts.simulate_dc_start,
+            &texts.simulate_dc_stop,
+            &texts.simulate_dc_step,
         )
     };
     let text = match kind {
@@ -35885,6 +36718,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
                         experiment_json_number(period)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
+                        experiment_json_string(&source),
+                        experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
                     ));
                 }
                 None => {}
@@ -35979,6 +36826,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
                         experiment_json_number(period)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
+                        experiment_json_string(&source),
+                        experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
                     ));
                 }
                 None => {}
@@ -36077,6 +36938,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
                         experiment_json_number(period)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
+                        experiment_json_string(&source),
+                        experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
                     ));
                 }
                 None => {}
@@ -36211,6 +37086,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(period)
                     ));
                 }
+                Some(ExperimentPssMeasure::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
+                        experiment_json_string(&source),
+                        experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -36317,6 +37206,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"hbPeriod\":{},\"hbHarmonics\":{harmonics}",
                         experiment_json_number(period)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
+                        experiment_json_string(&source),
+                        experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
                     ));
                 }
                 None => {}
@@ -36969,6 +37872,165 @@ fn experiment_hb_measure(stored: &StoredExperiment) -> Result<Option<bool>, Stri
              given together"
                 .to_string(),
         )),
+    }
+}
+
+/// The DC-sweep-measure toggle restoration one stored experiment's
+/// spec carries: `Some(true)` for a spec of any kind carrying the
+/// `dcSource`/`dcStart`/`dcStop`/`dcStep` quad, `None` when it
+/// carries none of the four keys -- the mirror of
+/// [`experiment_hb_measure`] for the DC quad (a present quad turns
+/// the DC toggle on when the load applies, see
+/// [`Workbench::apply_loaded_dc_measure`], and clears all three
+/// PSS/HB toggles by the mutual-exclusion construction; an absent
+/// quad leaves the toggle untouched). The quad's texts ride the
+/// ordinary `fields` through [`experiment_push_pss_load`] (in the DC
+/// panel fields); this helper is the sole reader of the toggle half
+/// on the load path. Its errors mirror the store validator's
+/// ordering (`experiment_validate_optional_dc_quad`, called after
+/// the driven pair, the driven/autonomous mutual exclusion, the
+/// autonomous pair, the PSS/HB mutual exclusion, and the HB pair on
+/// every kind): an unpaired driven or autonomous pair names its own
+/// pairing error first, a whole driven pair beside any DC key the
+/// driven/DC mutual-exclusion error, a whole autonomous pair beside
+/// any DC key the autonomous/DC one, a whole HB pair beside any DC
+/// key the HB/DC one, and only then the DC quad's own pairing error
+/// (first present key requiring the first missing key, in
+/// dcSource/dcStart/dcStop/dcStep order). Through the store a spec
+/// carrying any of those shapes is already refused at `open` by the
+/// project validator before a spec can be shown; this is the
+/// defensive half for direct callers. Value validation (source
+/// string/non-empty, finite numbers, positive step, progression,
+/// point count) is [`experiment_push_pss_load`]'s half, exactly as
+/// the HB pair's values are the push helper's.
+fn experiment_dc_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Driven pair first (its pairing errors, then the
+    // driven/autonomous mutual exclusion), mirroring the validator.
+    match (stored.spec.get("pssPeriod"), stored.spec.get("pssTimeStep")) {
+        (Some(_), None) => {
+            return Err(experiment_load_error(
+                stored,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(experiment_load_error(
+                stored,
+                "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            if stored.spec.get("pssAutoPeriod").is_some()
+                || stored.spec.get("pssAutoTimeStep").is_some()
+            {
+                return Err(experiment_pss_both_pairs_error(stored));
+            }
+        }
+        (None, None) => {}
+    }
+    let driven_present =
+        stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some();
+    let auto_present =
+        stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some();
+    // Autonomous pair next (its pairing errors win over the DC
+    // mutual exclusion, as in the validator).
+    if !driven_present {
+        match (
+            stored.spec.get("pssAutoPeriod"),
+            stored.spec.get("pssAutoTimeStep"),
+        ) {
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    // HB pair next (its mutual exclusion and pairing win over the
+    // DC mutual exclusion, as in the validator).
+    let hb_present =
+        stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some();
+    if hb_present && driven_present {
+        return Err(experiment_hb_both_pairs_error(stored, true));
+    }
+    if hb_present && auto_present {
+        return Err(experiment_hb_both_pairs_error(stored, false));
+    }
+    if !driven_present && !auto_present {
+        match (stored.spec.get("hbPeriod"), stored.spec.get("hbHarmonics")) {
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    // DC mutual exclusion (any DC key beside a driven key wins,
+    // then beside an autonomous key, then beside an HB key, as in
+    // the validator), then the DC quad's own all-or-none pairing.
+    let keys = ["dcSource", "dcStart", "dcStop", "dcStep"];
+    let present: Vec<bool> = keys
+        .iter()
+        .map(|key| stored.spec.get(key).is_some())
+        .collect();
+    if present.iter().any(|present| *present) {
+        if driven_present {
+            return Err(experiment_dc_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_dc_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_dc_both_pairs_error(stored, "hb"));
+        }
+        if !present.iter().all(|present| *present) {
+            let first_present = keys[present
+                .iter()
+                .position(|present| *present)
+                .expect("some DC key present")];
+            let first_missing = keys[present
+                .iter()
+                .position(|present| !*present)
+                .expect("some DC key missing")];
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'{first_present}' requires '{first_missing}'; dcSource, dcStart, \
+                     dcStop and dcStep must be given together"
+                ),
+            ));
+        }
+        Ok(Some(true))
+    } else {
+        Ok(None)
     }
 }
 
@@ -46496,6 +47558,49 @@ fn corners_persist_and_pss_measure_row(
         ))
 }
 
+/// The DC sweep fields, shown only while the DC sweep measure
+/// toggle is on: the source/start pair and the stop/step pair on two
+/// two-field micro-rows (the measured-in-view shape at the 288 px
+/// inspector -- see `pss_fields_row`'s placement note). Blank stays a
+/// named error under the toggle on every experiment arm (see
+/// [`parse_simulate_dc_source`] and kin).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn dc_fields_row(form: &SchematicForm) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-dc-source-input",
+                "dc source",
+                &form.simulate_dc_source,
+            ),
+            text_field(
+                "inspector-simulate-dc-start-input",
+                "dc start (V)",
+                &form.simulate_dc_start,
+            ),
+        ]))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-dc-stop-input",
+                "dc stop (V)",
+                &form.simulate_dc_stop,
+            ),
+            text_field(
+                "inspector-simulate-dc-step-input",
+                "dc step (V)",
+                &form.simulate_dc_step,
+            ),
+        ]))
+}
+
 /// The shared experiment "HB measure" chip
 /// (`inspector-experiment-hb-toggle`) on its own micro-row directly
 /// below [`corners_persist_and_pss_measure_row`]: the joined-row
@@ -46517,7 +47622,11 @@ fn corners_persist_and_pss_measure_row(
 /// caller's stack frame (the chop test at the default stack is the
 /// regressor that pins it).
 #[inline(never)]
-fn experiment_hb_measure_row(hb_measure: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+fn experiment_hb_measure_row(
+    hb_measure: bool,
+    dc_measure: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -46530,6 +47639,15 @@ fn experiment_hb_measure_row(hb_measure: bool, cx: &mut Context<Workbench>) -> i
             true,
             cx,
             |workbench| workbench.toggle_experiment_hb_measure(),
+        ))
+        .child(simulation_chip(
+            "inspector-experiment-dc-toggle",
+            "DC sweep measure",
+            dc_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_dc_measure(),
         ))
 }
 
@@ -46992,8 +48110,22 @@ fn simulation_section(
             // row is the minimum that stays clickable; the experiment
             // tests use the taller window helper for the added
             // height -- see `pss_rc_workbench`).
-            simulation =
-                simulation.child(experiment_hb_measure_row(form.experiment_hb_measure, cx));
+            simulation = simulation.child(experiment_hb_measure_row(
+                form.experiment_hb_measure,
+                form.experiment_dc_measure,
+                cx,
+            ));
+            // DC sweep fields (only while the DC measure toggle is
+            // on -- no Simulate DC chip exists in this panel, so
+            // these experiment-only fields render here): two
+            // two-field micro-rows (source/start, stop/step), the
+            // measured-in-view field-row shape (see `pss_fields_row`).
+            // Construction lives in `dc_fields_row` (`#[inline(never)]`,
+            // outside `inspector`). Toggle off keeps the panel height
+            // byte-identical and no runner parses the fields.
+            if form.experiment_dc_measure {
+                simulation = simulation.child(dc_fields_row(form));
+            }
             simulation = simulation.child(
                 div()
                     .flex()
@@ -60401,6 +61533,1450 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// Temp project holding the stored parameterized divider (V1 DC
+    /// source into rval/r2val, both 1k), opened in a tall workbench:
+    /// the DC divider workbench for the DC-measure tests (the
+    /// `pss_rc_workbench` analogue -- V1 sweeps 0..2 V in the tests,
+    /// so the endpoint `out` at dcStop is the closed-form divider
+    /// value `stop * r2val / (rval + r2val)`).
+    fn dc_divider_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open divider");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    /// The analytic DC endpoint of the parameterized divider at
+    /// `stop` volts on V1 with `rval` ohms (r2val is the declared
+    /// 1k): `stop * 1000 / (rval + 1000)`.
+    fn dc_divider_endpoint_exact(rval_ohms: f64, stop: f64) -> f64 {
+        stop * 1000.0 / (rval_ohms + 1000.0)
+    }
+
+    /// DC choice parse: DC off parses nothing (garbage tolerated);
+    /// DC on parses the shared DC quad (trimmed source, signed
+    /// finite start/stop, positive step) with the core-mirrored
+    /// progression/point-count bounds named; a programmatically
+    /// multi-on state resolves autonomous > HB > driven > DC (DC
+    /// last, so the legacy PSS/HB precedence is untouched -- the
+    /// panel itself can never produce a multi-on state). Accessors,
+    /// analysis mapping, and the descriptor append (absent
+    /// byte-identical, present LAST after the HB pair, escaped
+    /// source, hash-distinct) ride along.
+    #[test]
+    fn experiment_dc_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                false, false, false, false, "abc", "def", "abc", "abc", "def", "ghi", "jkl"
+            ),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                false, false, false, true, "abc", "def", "abc", " V1 ", "0", "2", "0.5"
+            ),
+            Ok(Some(ExperimentPssMeasure::Dc {
+                source: "V1".to_string(),
+                start: 0.0,
+                stop: 2.0,
+                step: 0.5,
+            })),
+            "dc on parses the shared quad (source trimmed, pss fields ignored)"
+        );
+        // Multi-on precedence: dc last.
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                true, false, false, true, "1e-3", "2e-6", "abc", "V1", "0", "2", "0.5"
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven+dc resolves to driven (dc last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                false, false, true, true, "1e-3", "2e-6", "3", "V1", "0", "2", "0.5"
+            ),
+            Ok(Some(ExperimentPssMeasure::Hb {
+                period: 1e-3,
+                harmonics: 3,
+            })),
+            "hb+dc resolves to hb (dc last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                true, true, true, true, "8e-9", "4e-11", "3", "V1", "0", "2", "0.5"
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Named errors, in field order.
+        let error = parse_experiment_dc_measure(true, "  ", "0", "2", "0.5")
+            .expect_err("blank source under dc");
+        assert!(
+            error.contains("simulate DC source is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_dc_measure(true, "V1", "abc", "2", "0.5")
+            .expect_err("non-numeric start under dc");
+        assert!(
+            error.contains("simulate DC start") && error.contains("'abc'"),
+            "{error}"
+        );
+        let error =
+            parse_experiment_dc_measure(true, "V1", "0", "2", "0").expect_err("zero step under dc");
+        assert!(
+            error.contains("simulate DC step")
+                && error.contains("finite positive")
+                && error.contains("'0'"),
+            "{error}"
+        );
+        let error = parse_experiment_dc_measure(true, "V1", "2", "1", "0.5")
+            .expect_err("stop below start under dc");
+        assert!(
+            error.contains("greater than or equal to start") && error.contains("positive step"),
+            "{error}"
+        );
+        let error = parse_experiment_dc_measure(true, "V1", "-1", "1", "0.0001")
+            .expect_err("over-long sweep under dc");
+        assert!(error.contains("10000 points"), "{error}");
+        // Accessors + analysis mapping.
+        let dc = ExperimentPssMeasure::Dc {
+            source: "V1".to_string(),
+            start: -0.5,
+            stop: 2.0,
+            step: 0.25,
+        };
+        assert_eq!(dc.dc_quad(), Some(("V1".to_string(), -0.5, 2.0, 0.25)));
+        assert_eq!(dc.driven_pair(), None);
+        assert_eq!(dc.auto_pair(), None);
+        assert_eq!(dc.hb_pair(), None);
+        assert_eq!(
+            dc.analysis(),
+            icstudio_spice::Analysis::Dc {
+                source: "V1".to_string(),
+                start: -0.5,
+                stop: 2.0,
+                step: 0.25,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // the quad LAST (after an HB pair when chained in runner
+        // order), with the source escaped like the supply source.
+        let legacy = r#"{"schematic":"divider"}"#;
+        assert_eq!(
+            append_dc_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "dc toggle off leaves the descriptor byte-identical"
+        );
+        let extended = append_dc_to_descriptor(
+            append_hb_to_descriptor(legacy.to_string(), Some((1e-3, 3))),
+            Some(("V1".to_string(), 0.0, 2.0, 0.5)),
+        );
+        assert!(
+            extended.ends_with(
+                r#","hbPeriod":0.001,"hbHarmonics":3,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#
+            ),
+            "dc members append last, after the hb pair: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "dc quad hashes distinctly"
+        );
+        let escaped = append_dc_to_descriptor(
+            legacy.to_string(),
+            Some(("V\"1".to_string(), 0.0, 2.0, 0.5)),
+        );
+        assert!(
+            escaped.contains(r#""dcSource":"V\"1""#),
+            "dc source escapes like the supply source: {escaped}"
+        );
+    }
+
+    /// Save-builder DC emission (every kind): toggle on stores the
+    /// quad (after the HB pair's position, before `persist`);
+    /// toggle off stores no keys and never parses the DC fields;
+    /// toggle on with a blank/invalid source/start/stop/step field
+    /// (or a stop below the start) fails the build by the shared
+    /// parser's named error (nothing would be stored).
+    #[test]
+    fn experiment_save_spec_emits_dc_quad_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("dcSource").is_none()
+                    && spec.get("dcStart").is_none()
+                    && spec.get("dcStop").is_none()
+                    && spec.get("dcStep").is_none(),
+                "toggle-off {kind} save stores no dc keys: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field texts: still no keys, no parse.
+        texts.simulate_dc_source = "".to_string();
+        texts.simulate_dc_start = "abc".to_string();
+        texts.simulate_dc_stop = "def".to_string();
+        texts.simulate_dc_step = "0".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec over garbage: {error}"));
+            assert!(
+                spec.get("dcSource").is_none() && spec.get("dcStep").is_none(),
+                "toggle-off {kind} save over garbage stores no dc keys: {spec:?}"
+            );
+        }
+        // Toggle on: all four keys on every kind, no PSS/HB keys.
+        texts.experiment_dc_measure = true;
+        texts.simulate_dc_source = "V1".to_string();
+        texts.simulate_dc_start = "0".to_string();
+        texts.simulate_dc_stop = "2".to_string();
+        texts.simulate_dc_step = "0.5".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} dc spec: {error}"));
+            assert_eq!(
+                spec.get("dcSource").and_then(JsonValue::as_str),
+                Some("V1"),
+                "{kind} dcSource: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("dcStart").and_then(JsonValue::as_f64),
+                Some(0.0),
+                "{kind} dcStart: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("dcStop").and_then(JsonValue::as_f64),
+                Some(2.0),
+                "{kind} dcStop: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("dcStep").and_then(JsonValue::as_f64),
+                Some(0.5),
+                "{kind} dcStep: {spec:?}"
+            );
+            assert!(
+                spec.get("pssPeriod").is_none()
+                    && spec.get("pssAutoPeriod").is_none()
+                    && spec.get("hbPeriod").is_none(),
+                "{kind} dc save stores no pss/hb keys: {spec:?}"
+            );
+        }
+        // Invalid fields under the toggle: named refusal, no spec.
+        for (field, bad, needle) in [
+            ("source", "", "simulate DC source is required"),
+            ("start", "abc", "simulate DC start"),
+            ("step", "0", "simulate DC step"),
+        ] {
+            let saved = texts.clone();
+            match field {
+                "source" => texts.simulate_dc_source = bad.to_string(),
+                "start" => texts.simulate_dc_start = bad.to_string(),
+                _ => texts.simulate_dc_step = bad.to_string(),
+            }
+            let error = experiment_save_spec("corners", &texts)
+                .expect_err("invalid dc field under the dc toggle");
+            assert!(error.contains(needle), "{field} {bad:?}: {error}");
+            texts = saved;
+        }
+        texts.simulate_dc_start = "2".to_string();
+        texts.simulate_dc_stop = "1".to_string();
+        let error = experiment_save_spec("corners", &texts)
+            .expect_err("stop below start under the dc toggle");
+        assert!(error.contains("greater than or equal to start"), "{error}");
+    }
+
+    /// Panel-load DC restoration (every kind's shared
+    /// `experiment_push_pss_load`): a present quad fills the four DC
+    /// fields with their exact stored texts (the source verbatim)
+    /// and restores only the DC toggle; an absent quad assigns
+    /// nothing; an unpaired/wrong-typed/non-positive/reversed DC
+    /// member is the named validator-wording load error; a
+    /// hand-written spec carrying DC beside any PSS/HB pair is the
+    /// named mutual-exclusion error on every load reader. In-memory
+    /// specs bypassing the store (the precedents above): through
+    /// the store, `open` refuses such specs first with the same
+    /// wording.
+    #[test]
+    fn experiment_panel_load_restores_dc_quad_and_refuses_modes_beside_dc() {
+        for (name, kind, spec_text) in [
+            (
+                "c-dc",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+            ),
+            (
+                "m-dc",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+            ),
+            (
+                "o-dc",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+            ),
+            (
+                "s-dc",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+            ),
+            (
+                "y-dc",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateDcSource).as_deref(),
+                Some("V1"),
+                "{kind} dcSource rides its field verbatim"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateDcStart).as_deref(),
+                Some("0"),
+                "{kind} dcStart exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateDcStop).as_deref(),
+                Some("2"),
+                "{kind} dcStop exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateDcStep).as_deref(),
+                Some("0.5"),
+                "{kind} dcStep exact text"
+            );
+            assert_eq!(
+                experiment_dc_measure(&stored).expect("dc toggle"),
+                Some(true),
+                "{kind} dc toggle restoration"
+            );
+            assert_eq!(experiment_pss_measure(&stored).expect("pss toggle"), None);
+            assert_eq!(
+                experiment_pss_auto_measure(&stored).expect("auto toggle"),
+                None
+            );
+            assert_eq!(experiment_hb_measure(&stored).expect("hb toggle"), None);
+        }
+        // DC beside HB (hand-written): the named mutual-exclusion
+        // error on the push reader and the toggle reader alike.
+        let stored = stored_experiment_for_load(
+            "both-hb-dc",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":3,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+        );
+        let needle = "'hbPeriod'/'dcSource' are mutually exclusive; \
+                      hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be \
+                      given together";
+        let error = experiment_panel_load(&stored).expect_err("hb beside dc refused");
+        assert!(error.contains(needle), "{error}");
+        let error = experiment_dc_measure(&stored).expect_err("hb beside dc toggle refused");
+        assert!(error.contains(needle), "{error}");
+        // DC beside driven PSS: the driven wording.
+        let stored = stored_experiment_for_load(
+            "both-pss-dc",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+        );
+        let error = experiment_dc_measure(&stored).expect_err("driven beside dc refused");
+        assert!(
+            error.contains(
+                "'pssPeriod'/'dcSource' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not be \
+                 given together"
+            ),
+            "{error}"
+        );
+        // Unpaired / invalid quad members: validator wordings.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2}"#,
+                "'dcSource' requires 'dcStep'; dcSource, dcStart, dcStop and dcStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+                "'dcSource' must be a non-empty string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0}"#,
+                "'dcStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":2,"dcStop":1,"dcStep":0.5}"#,
+                "'dcStop' must be greater than or equal to 'dcStart' for a positive \
+                 'dcStep', found dcStart '2' and dcStop '1'",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-dc", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid dc quad refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+    }
+
+    /// The four experiment measure toggles are mutually exclusive:
+    /// each chip starts off; enabling any one clears the other
+    /// three (and the form bools mirror the chips); toggling the on
+    /// one off leaves all off.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s (the toggles'
+    /// micro-rows sit below the corners fields). This test is also
+    /// the 288 px row-fit measurement for the fourth chip: joining
+    /// the HB chip's micro-row (two chips: "HB measure" + "DC sweep
+    /// measure") was measured here first -- asserted visible and
+    /// clickable there (a click miss would leave the DC toggle off
+    /// and fail the first DC assertion below, the HB precedent).
+    #[gpui_kit::test]
+    fn experiment_dc_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-dc-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                (
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                    window.find("inspector-experiment-dc-toggle").selected(),
+                )
+            };
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(false), Some(false)),
+                "all four chips off"
+            );
+            assert!(
+                window.find("inspector-experiment-dc-toggle").visible(),
+                "dc chip joins the hb micro-row at 288px (second chip on that row)"
+            );
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(false), Some(true)),
+                "dc on, pss/auto/hb off"
+            );
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(true), Some(false), Some(false), Some(false)),
+                "enabling driven clears dc"
+            );
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(false), Some(true)),
+                "enabling dc clears driven"
+            );
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(true), Some(false)),
+                "enabling hb clears dc"
+            );
+            window.click("inspector-experiment-dc-toggle", cx);
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(true), Some(false), Some(false)),
+                "enabling auto clears dc"
+            );
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (Some(false), Some(false), Some(false), Some(false)),
+                "all off again"
+            );
+            window.click("inspector-experiment-dc-toggle", cx);
+            let (driven, auto, hb, dc) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb, dc),
+                (false, false, false, true),
+                "form bools mirror the chips, four-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with DC sweep measure on: the endpoint differs from
+    /// the operating-point readout (V1 = 1 V divider), matches the
+    /// closed-form divider endpoint at dcStop (V1 swept 0..2 V:
+    /// `out = 2 * 1k / (rval + 1k)`), and the history descriptor
+    /// hashes with the trailing dc quad. Toggle off first proves
+    /// the legacy OP readout.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s (plus the DC
+    /// fields' two micro-rows that render while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_dc_measure_endpoint_differs_from_op_and_hashes_dc(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-dc-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point at
+            // V1 = 1 V (out = 0.5 / 0.25 by the same divider).
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "dc measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for ((name, result), ohms) in baseline.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result.as_ref().expect("baseline corner ok");
+                let op = dc_divider_endpoint_exact(ohms, 1.0);
+                assert!(
+                    (value - op).abs() <= 1e-9,
+                    "baseline OP {name} is {op} V, got {value}"
+                );
+            }
+
+            // DC measure on (shared DC fields; source is the
+            // schematic instance name V1, resolved to its bound
+            // element name per evaluation).
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(true),
+                "dc measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "enabling dc keeps hb off"
+            );
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("dc corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result.as_ref().expect("dc corner ok");
+                let exact = dc_divider_endpoint_exact(ohms, 2.0);
+                assert!(
+                    (value - exact).abs() <= 1e-6,
+                    "dc {name} endpoint {value} vs closed-form divider {exact} (1e-6 band)"
+                );
+                let op = dc_divider_endpoint_exact(ohms, 1.0);
+                assert!(
+                    (value - op).abs() > 0.1,
+                    "dc {name} endpoint {value} differs from the OP readout {op}"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the dc-extended
+            // hash (quad last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let dc_hash = experiment_history_input_hash(&append_dc_to_descriptor(
+                simulate_corners_descriptor(
+                    "divider",
+                    "rval",
+                    &["1k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some(("V1".to_string(), 0.0, 2.0, 0.5)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(dc_hash.as_str()),
+                "dc run hashes with the trailing dc quad"
+            );
+        })
+        .unwrap();
+    }
+
+    /// DC toggle on with blank/invalid DC fields (blank source,
+    /// non-numeric start, zero step, stop below start): the named
+    /// shared-parser error in the inspector slot, the previous
+    /// corners readout kept verbatim, and no history line recorded.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_dc_toggle_on_invalid_fields_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-dc-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (
+                param_state,
+                values_state,
+                measure_state,
+                source_state,
+                start_state,
+                stop_state,
+                step_state,
+            ) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_dc_source.clone(),
+                    form.simulate_dc_start.clone(),
+                    form.simulate_dc_stop.clone(),
+                    form.simulate_dc_step.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // DC on with valid fields; then each invalid text in a
+            // turn: named error, readout kept, no history.
+            window.click("inspector-experiment-dc-toggle", cx);
+            set_input_value(window, cx, &source_state, "V1");
+            set_input_value(window, cx, &start_state, "0");
+            set_input_value(window, cx, &stop_state, "2");
+            set_input_value(window, cx, &step_state, "0.5");
+            for (apply, needle) in [
+                ("source", "simulate DC source is required (blank field)"),
+                ("start", "simulate DC start must be a finite number"),
+                ("step", "simulate DC step must be a finite positive number"),
+                ("order", "greater than or equal to start"),
+            ] {
+                // Restore valid fields first, then break one.
+                set_input_value(window, cx, &source_state, "V1");
+                set_input_value(window, cx, &start_state, "0");
+                set_input_value(window, cx, &stop_state, "2");
+                set_input_value(window, cx, &step_state, "0.5");
+                match apply {
+                    "source" => set_input_value(window, cx, &source_state, ""),
+                    "start" => set_input_value(window, cx, &start_state, "abc"),
+                    "step" => set_input_value(window, cx, &step_state, "0"),
+                    _ => {
+                        set_input_value(window, cx, &start_state, "2");
+                        set_input_value(window, cx, &stop_state, "1");
+                    }
+                }
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid dc field error")
+                    .to_string();
+                assert!(error.contains(needle), "{apply}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid dc field {apply} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid dc field")
+                        .len(),
+                    history_len,
+                    "invalid dc field {apply} records no history"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with DC sweep measure on (spot-check): every
+    /// sample measures the DC endpoint at its drawn resistance,
+    /// matching the closed-form divider endpoint in a 1e-6 band.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_dc_measure_matches_closed_form_endpoints(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-dc-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-dc-toggle", cx);
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("dc monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "dc samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("dc sample ok");
+                let exact = dc_divider_endpoint_exact(draw["rval"], 2.0);
+                assert!(
+                    (value - exact).abs() <= 1e-6,
+                    "draw rval={} endpoint {value} vs closed-form {exact} (1e-6 band)",
+                    draw["rval"]
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with DC sweep measure on: every objective
+    /// evaluation (and the search) runs the DC sweep, reaching a
+    /// finite objective at a finite best point near the analytic
+    /// optimum for the target (the divider endpoint at rval=2000:
+    /// 2*1000/3000). The minimizer is capped at 200 iterations
+    /// in-test (the field default is 1000; the HB precedent's honest
+    /// bound -- the objective/best assertions are the convergence
+    /// evidence).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_dc_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-dc-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10}", dc_divider_endpoint_exact(2000.0, 2.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-dc-toggle", cx);
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("dc optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "dc objective is finite (not the objective-none failure): {readout:?}"
+            );
+            assert!(
+                readout.objective < 1e-6,
+                "dc objective {} reached the target endpoint",
+                readout.objective
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (1800.0..=2200.0).contains(&best),
+                "dc best rval {best} near the analytic 2000 optimum: {readout:?}"
+            );
+            assert!(readout.iterations > 0, "dc optimize iterated: {readout:?}");
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with DC sweep measure on: the nominal output is
+    /// the DC endpoint at the declared rval, and the
+    /// central-difference gradient/sensitivity match the analytic
+    /// divider derivative (sign and magnitude; the endpoint is
+    /// linear-circuit exact here, so the HB test's bands carry with
+    /// wide margin).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_dc_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-dc-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-dc-toggle", cx);
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("dc sensitivity readout");
+            let exact_nominal = dc_divider_endpoint_exact(1000.0, 2.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= 1e-6,
+                "dc nominal {} vs closed-form {exact_nominal} (1e-6 band)",
+                readout.nominal_output
+            );
+            // Analytic central-difference gradient of the endpoint.
+            let h = 1e-3;
+            let analytic_grad = (dc_divider_endpoint_exact(1000.0 + h, 2.0)
+                - dc_divider_endpoint_exact(1000.0 - h, 2.0))
+                / (2.0 * h);
+            let gradient = readout.gradient["rval"];
+            assert!(
+                gradient < 0.0,
+                "endpoint falls with rval: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "dc gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (negative gradient over positive output): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "dc sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted DC corners: each successful corner stores a run
+    /// whose manifest analysis is `dc`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s (the Persist
+    /// chip shares the corners micro-row, the DC chip joins the HB
+    /// micro-row below it, and the DC fields render while on;
+    /// assertions unchanged).
+    #[gpui_kit::test]
+    fn experiment_persisted_dc_corners_manifest_is_dc_and_auto_collects(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-dc-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-dc-toggle", cx);
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("dc corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two dc corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("divider-dc-"),
+                    "persisted dc run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted dc corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "dc",
+                "persisted run {run_id} manifest analysis is dc"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, divider fixture): with the DC
+    /// toggle on, Save stores the quad (builder-emitted last, before
+    /// `persist`); scrambling the fields + toggle off and Showing
+    /// the setup restores the toggle and the stored texts
+    /// (immediate path).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_dc_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-dc-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (
+                param_state,
+                values_state,
+                measure_state,
+                source_state,
+                start_state,
+                stop_state,
+                step_state,
+            ) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_dc_source.clone(),
+                    form.simulate_dc_start.clone(),
+                    form.simulate_dc_stop.clone(),
+                    form.simulate_dc_step.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-dc-toggle", cx);
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "dc-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "dc corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored quad restores all four.
+            set_input_value(window, cx, &source_state, "VX");
+            set_input_value(window, cx, &start_state, "-9");
+            set_input_value(window, cx, &stop_state, "9");
+            set_input_value(window, cx, &step_state, "9");
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-dc-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(true),
+                "shown dc setup restores the toggle on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "shown dc setup keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "shown dc setup keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "shown dc setup keeps the hb toggle off"
+            );
+            assert_eq!(source_state.read(cx).value().to_string(), "V1");
+            assert_eq!(start_state.read(cx).value().to_string(), "0");
+            assert_eq!(stop_state.read(cx).value().to_string(), "2");
+            assert_eq!(step_state.read(cx).value().to_string(), "0.5");
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "dc-corners").expect("open saved dc");
+        assert_eq!(
+            stored.spec.get("dcSource").and_then(JsonValue::as_str),
+            Some("V1"),
+            "saved dcSource: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("dcStart").and_then(JsonValue::as_f64),
+            Some(0.0),
+            "saved dcStart: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("dcStop").and_then(JsonValue::as_f64),
+            Some(2.0),
+            "saved dcStop: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("dcStep").and_then(JsonValue::as_f64),
+            Some(0.5),
+            "saved dcStep: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none(),
+            "dc save stores no pss/hb keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "dc-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""dcSource":"V1""#)
+                && text.contains(r#""dcStart":0"#)
+                && text.contains(r#""dcStop":2"#)
+                && text.contains(r#""dcStep":0.5"#),
+            "stored file carries the dc quad: {text}"
+        );
+    }
+
+    /// Queued-path DC load (one kind is enough -- the queued
+    /// mechanism in `ensure_form` is shared by every kind, and the
+    /// immediate path is covered above): a show clicked with no
+    /// schematic open queues the quad + toggle, and creating the
+    /// next form seeds the four DC fields with the exact stored
+    /// texts and the dc toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_dc_quad(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-dc",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-dc",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-dc", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(true),
+                "queued dc quad turns the dc toggle on at form creation"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "queued dc quad keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "queued dc quad keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "queued dc quad keeps the hb toggle off"
+            );
+        })
+        .unwrap();
+
+        let (source_text, start_text, stop_text, step_text, driven, auto, hb, dc) =
+            cx.update(|app| {
+                let form = content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.simulate_dc_source.read(app).value().to_string(),
+                    form.simulate_dc_start.read(app).value().to_string(),
+                    form.simulate_dc_stop.read(app).value().to_string(),
+                    form.simulate_dc_step.read(app).value().to_string(),
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                )
+            });
+        assert_eq!(
+            source_text, "V1",
+            "queued dcSource seeds its field verbatim"
+        );
+        assert_eq!(start_text, "0", "queued dcStart seeds its field");
+        assert_eq!(stop_text, "2", "queued dcStop seeds its field");
+        assert_eq!(step_text, "0.5", "queued dcStep seeds its field");
+        assert!(dc, "queued dc quad seeds the dc toggle on");
+        assert!(
+            !driven && !auto && !hb,
+            "queued dc quad leaves all three pss/hb toggles off"
+        );
+    }
+
+    /// DC-beside-HB hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the workbench
+    /// lists it, then the file is overwritten with a spec carrying
+    /// both the HB pair and the DC quad): the show fails naming the
+    /// HB/DC mutual exclusion (the store validator's wording,
+    /// whether the refusal comes from `ExperimentStore::open` or
+    /// from the panel extraction's defensive check -- the
+    /// bypassing-store unit test above covers the latter directly)
+    /// and leaves every field and toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_dc_beside_hb_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-dc-beside-hb",
+            &[(
+                "corner-both-dc",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, source_state, start_state) =
+            cx.update(|app| {
+                let form = content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_dc_source.clone(),
+                    form.simulate_dc_start.clone(),
+                )
+            });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &source_state, "old-source");
+            set_input_value(window, cx, &start_state, "old-start");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-dc")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":3,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-dc", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'hbPeriod'/'dcSource' are mutually exclusive; \
+                     hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be \
+                     given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(source_state.read(cx).value().to_string(), "old-source");
+            assert_eq!(start_state.read(cx).value().to_string(), "old-start");
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
                 Some(false)
             );
         })
@@ -82186,6 +84762,11 @@ END LIBRARY
             experiment_pss_measure: false,
             experiment_pss_auto_measure: false,
             experiment_hb_measure: false,
+            simulate_dc_source: "".to_string(),
+            simulate_dc_start: "".to_string(),
+            simulate_dc_stop: "".to_string(),
+            simulate_dc_step: "".to_string(),
+            experiment_dc_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
