@@ -93,12 +93,16 @@ use crate::symbol_scene::{
     ScenePin as SymbolScenePin, SceneShape as SymbolSceneShape, SceneShapeKind, SymbolElement,
     SymbolScene,
 };
+use crate::waveform_expr::evaluate_expression;
 use crate::waveform_measure::{MeasurementTemplate, preview as measurement_preview};
 use crate::waveform_view::{
     CursorId, CursorSnap, LayoutMode, PLOT_PADDING, ScaleMode, StripRange, WaveformPoint,
     WaveformView, normalize, smith_grid,
 };
-use crate::workspace::{Activity, Dock, PanelKind, StoredRouterOptions, Workspace, WorkspaceFile};
+use crate::workspace::{
+    Activity, Dock, PanelKind, StoredRouterOptions, StoredWaveformExpression, Workspace,
+    WorkspaceFile,
+};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
@@ -114,11 +118,12 @@ pub const MAX_DRC_MARKERS: usize = 200;
 pub const MAX_PORT_DIRECTION_ROWS: usize = 32;
 /// Maximum signals shown by the waveform statistics readout: the same
 /// display cap as CLI `results stats` and MCP `waveform.stats`
-/// (`MAX_RESULT_SIGNALS`). Every signal of the open results is still
-/// summarised and validated before this cap applies (see
-/// [`Workbench::show_waveform_stats`]), so a failure beyond the cap
-/// fails the whole action; when the result set has more signals than
-/// this, the readout carries an exact
+/// (`MAX_RESULT_SIGNALS`). Every signal of the included set — the
+/// stored signals of the open results plus the derived signals
+/// recomputed over them (see [`Workbench::show_waveform_stats`]) —
+/// is still summarised and validated before this cap applies, so a
+/// failure beyond the cap fails the whole action; when the included
+/// set has more signals than this, the readout carries an exact
 /// `showing first 16 of N signals` note naming the omitted tail.
 const MAX_WAVEFORM_STATS_SIGNALS: usize = 16;
 /// Directory of persisted DRC reports under a project root.
@@ -1000,6 +1005,8 @@ fn routing_stack(layout: &Layout, active: (u16, u16)) -> Result<Vec<RoutingLayer
         layer: active.0,
         datatype: active.1,
         preferred_direction: PreferredDirection::Horizontal,
+        width: None,
+        clearance: None,
     }];
     for &(layer, datatype) in &present {
         if stack.len() >= ROUTE_MAX_STACK_LAYERS {
@@ -1016,6 +1023,8 @@ fn routing_stack(layout: &Layout, active: (u16, u16)) -> Result<Vec<RoutingLayer
             } else {
                 PreferredDirection::Vertical
             },
+            width: None,
+            clearance: None,
         });
     }
     Ok(stack)
@@ -7387,10 +7396,14 @@ struct SchematicForm {
 /// statistics readout (`Workbench::show_waveform_stats`).
 ///
 /// `signals` holds only the first [`MAX_WAVEFORM_STATS_SIGNALS`] entries
-/// (in `ResultSet` `BTreeMap` order), but every signal of the result set
-/// was summarised and validated before that display bound was applied,
-/// so `total` is the exact summarised count the displayed rows were
-/// truncated from. Session-only UI state: never persisted.
+/// of the included set (stored signals in `ResultSet` `BTreeMap`
+/// order, then derived signals in derived-name order — see
+/// [`Workbench::show_waveform_stats`]), but every included signal was
+/// summarised and validated before that display bound was applied,
+/// so `total` is the exact summarised count (stored plus included
+/// derived) the displayed rows were truncated from. Session-only UI
+/// state: the readout itself is never persisted (the expression
+/// stack it may have summarised is, in the workspace session file).
 #[derive(Debug, Clone, PartialEq)]
 struct WaveformStatsReadout {
     /// Displayed `(signal name, summary)` pairs, at most
@@ -7440,8 +7453,10 @@ pub struct Workbench {
     /// Last cursor or measurement input error.
     waveform_error: Option<String>,
     /// Expression field for derived (expression-stack) signals in the
-    /// centre waveform panel, created on first render. The text is
-    /// session-only UI state: expressions are not persisted across reopen.
+    /// centre waveform panel, created on first render. Unsent field
+    /// text is session-only UI state; once an expression is
+    /// successfully added it joins the persisted expression stack
+    /// (`waveform_expressions` below).
     waveform_expr_input: Option<Entity<InputState>>,
     /// Last expression error, rendered as `error: <message>` under the
     /// expression controls; cleared by the next successful Add.
@@ -7450,6 +7465,24 @@ pub struct Workbench {
     /// `error: <message>` under the Families controls; cleared by the
     /// next successful family add. Failed adds change no family state.
     waveform_family_error: Option<String>,
+    /// Derived-signal expression stack remembered in the GUI workspace
+    /// session (`waveformExpressions`): every successfully added
+    /// expression, in add order, plus any restored stack not yet
+    /// re-registered over an open result set. Written by
+    /// [`Workbench::workspace_file`] on every save and persisted on
+    /// each successful expression add/remove; the typed-but-unsent
+    /// field text above is never part of it. GUI session state only:
+    /// never written into a result set or the result store (see
+    /// [`Workbench::add_waveform_expression`]).
+    waveform_expressions: Vec<StoredWaveformExpression>,
+    /// Waveform family overlay run ids remembered in the GUI workspace
+    /// session (`waveformFamilyRuns`), in collection order: every
+    /// successfully added family run's manifest id, plus any restored
+    /// ids not yet loaded over an open result set. Only ids are
+    /// remembered (the result sets stay in the result store); per-run
+    /// visibility is not persisted. Written on every save and
+    /// persisted on each successful family add/remove.
+    waveform_family_runs: Vec<String>,
     /// Last successful waveform statistics readout, shown under the
     /// waveform controls. Cleared when new results are opened and when
     /// a statistics computation fails (whole-failure: no partial or
@@ -8358,6 +8391,8 @@ impl Workbench {
             waveform_expr_input: None,
             waveform_expr_error: None,
             waveform_family_error: None,
+            waveform_expressions: Vec::new(),
+            waveform_family_runs: Vec::new(),
             waveform_stats: None,
             vcd_path_input: None,
             vcd_import_format: WaveformImportFormat::default(),
@@ -8489,7 +8524,7 @@ impl Workbench {
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
-        workbench.restore_display_router_and_attached_from_workspace_file();
+        workbench.restore_session_fields_from_workspace_file();
         workbench
     }
 
@@ -9122,10 +9157,25 @@ impl Workbench {
     /// over (ids, order, and per-run visibility) onto the new primary run:
     /// that is what lets a user collect one run with "Add to family", open
     /// the next stored run, and add it too, ending with an overlay of both
-    /// resampled onto the newest primary run's axis. Cursors, selections,
-    /// derived signals, plot modes, and any waveform statistics readout
-    /// still start fresh for the new run (the readout described the
-    /// previous run's signals, so keeping it would mislabel them).
+    /// resampled onto the newest primary run's axis. Family runs restored
+    /// from the workspace session (ids remembered before any result set
+    /// was open) are reloaded from the result store the same way, in
+    /// remembered order and visible; ids whose run no longer exists or
+    /// no longer loads, invalid ids, duplicates, and runs beyond the
+    /// family cap are skipped silently — a missing family run never
+    /// fails opening the primary results.
+    ///
+    /// The persisted derived-signal expression stack is likewise
+    /// re-registered over the new primary run (in add order, retrying
+    /// until no further expression succeeds, so a derived-on-derived
+    /// expression registers whenever its operand derived does):
+    /// expressions whose operands are absent from the new run are
+    /// skipped silently for this view but stay in the remembered stack
+    /// for the next open. Cursors, selections (apart from a
+    /// re-registered derived signal becoming selected, as a fresh add
+    /// does), plot modes, and any waveform statistics readout still
+    /// start fresh for the new run (the readout described the previous
+    /// run's signals, so keeping it would mislabel them).
     fn open_results(&mut self, results: ResultSet) {
         let previous_families: Vec<(String, ResultSet, bool)> = self
             .waveform
@@ -9143,6 +9193,9 @@ impl Workbench {
                     .collect()
             })
             .unwrap_or_default();
+        let pending_expressions = self.waveform_expression_stack();
+        let pending_family_ids = self.waveform_family_run_ids();
+        let root = self.project_root.clone();
         let mut view = WaveformView::new(results);
         for (id, run_results, visible) in previous_families {
             // Re-adding cannot fail (ids were unique and within the cap in
@@ -9152,7 +9205,12 @@ impl Workbench {
                 view.set_family_run_visible(&id, false);
             }
         }
+        if let Some(root) = root.as_deref() {
+            load_waveform_family_runs(&mut view, root, &pending_family_ids);
+        }
+        reregister_waveform_expressions(&mut view, &pending_expressions);
         self.waveform = Some(view);
+        self.sync_waveform_session_from_view();
         self.waveform_stats = None;
         self.workspace.activate(PanelKind::Signals);
     }
@@ -18899,12 +18957,18 @@ impl Workbench {
     /// result set in the view: they are listed and marked `(derived)` in
     /// the Signals browser, are selectable/plottable/measurable like
     /// ordinary signals, and are removable — but they are never written
-    /// into the result store, and neither they nor the expression text are
-    /// persisted across reopen. On success the derived signal is selected
-    /// and any stale expression error is cleared. On error the message is
+    /// into the result set or the result store (no result-store writes).
+    /// The successfully added expression *text* (with its derived name)
+    /// joins the GUI workspace-session expression stack: it is written
+    /// by [`Workbench::workspace_file`] on every save, persisted
+    /// immediately when a project root is open, and re-registered over
+    /// the next open result set after a restart (expressions whose
+    /// operands are absent from that set are skipped, never failing
+    /// the load). On success the derived signal is selected and any
+    /// stale expression error is cleared. On error the message is
     /// recorded in `waveform_expr_error` (rendered as `error: <message>`
     /// under the expression controls), returned as `Err`, and the waveform
-    /// view is left unchanged.
+    /// view (and the persisted stack) is left unchanged.
     pub fn add_waveform_expression(&mut self, expression: &str) -> Result<String, String> {
         let result = match self.waveform.as_mut() {
             Some(view) => view.add_expression(expression).map_err(|error| error.0),
@@ -18913,6 +18977,8 @@ impl Workbench {
         match result {
             Ok(name) => {
                 self.waveform_expr_error = None;
+                self.sync_waveform_session_from_view();
+                self.persist_workspace();
                 Ok(name)
             }
             Err(message) => {
@@ -18923,30 +18989,57 @@ impl Workbench {
     }
 
     /// Removes the derived signal `name` from the waveform view; returns
-    /// whether one was removed. Stored signals are unaffected.
+    /// whether one was removed. Stored signals are unaffected. A removed
+    /// derived signal also leaves the persisted GUI workspace-session
+    /// expression stack (and the session file is rewritten when a
+    /// project root is open), so it does not reappear on the next open;
+    /// derived signals built from it keep their materialized samples in
+    /// this view (see [`WaveformView::remove_derived`]); the statistics
+    /// readout recomputes traces from the remaining stack over the
+    /// stored signals (see [`Workbench::show_waveform_stats`]).
     pub fn remove_waveform_derived(&mut self, name: &str) -> bool {
-        self.waveform
+        let expression = self
+            .waveform
+            .as_ref()
+            .and_then(|view| view.derived_expression(name))
+            .map(str::to_string);
+        let removed = self
+            .waveform
             .as_mut()
-            .is_some_and(|view| view.remove_derived(name))
+            .is_some_and(|view| view.remove_derived(name));
+        if removed {
+            self.waveform_expressions.retain(|entry| {
+                entry.name != name && Some(entry.expression.as_str()) != expression.as_deref()
+            });
+            self.persist_workspace();
+        }
+        removed
     }
 
     /// Adds `results` to the waveform family overlay under its manifest
     /// run id (see [`WaveformView::add_family_run`]).
     ///
-    /// On success any stale family error is cleared. On error (duplicate
-    /// id, family cap reached) the message is recorded in
-    /// `waveform_family_error` — rendered as `error: <message>` under the
-    /// Families controls — returned as `Err`, and the family is left
-    /// completely unchanged.
+    /// On success any stale family error is cleared, the run's id joins
+    /// the GUI workspace-session family list (`waveformFamilyRuns`;
+    /// only the id — the result set itself stays in the result store),
+    /// and the session file is rewritten when a project root is open.
+    /// On error (duplicate id, family cap reached) the message is recorded
+    /// in `waveform_family_error` — rendered as `error: <message>` under
+    /// the Families controls — returned as `Err`, and the family (and
+    /// the persisted list) is left completely unchanged.
     pub fn add_waveform_family_run(&mut self, results: ResultSet) -> Result<(), String> {
         let id = results.manifest().run_id.clone();
         let result = match self.waveform.as_mut() {
-            Some(view) => view.add_family_run(id, results).map_err(|error| error.0),
+            Some(view) => view
+                .add_family_run(id.clone(), results)
+                .map_err(|error| error.0),
             None => Err("no waveform results for a family run".to_string()),
         };
         match result {
             Ok(()) => {
                 self.waveform_family_error = None;
+                self.sync_waveform_session_from_view();
+                self.persist_workspace();
                 Ok(())
             }
             Err(message) => {
@@ -18984,24 +19077,41 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Computes the waveform statistics readout over every signal of
-    /// the currently open waveform results: the "Stats" button.
+    /// Computes the waveform statistics readout over the included set
+    /// of the currently open waveform results: the "Stats" button.
     ///
-    /// Semantics mirror CLI `results stats` and MCP `waveform.stats`
-    /// (`bounded_result_stats_json`), over the stored signals of the
-    /// open result set in `ResultSet` (`BTreeMap`) order, values
-    /// verbatim, through
+    /// Stored-signal semantics mirror CLI `results stats` and MCP
+    /// `waveform.stats` (`bounded_result_stats_json`), over the stored
+    /// signals of the open result set in `ResultSet` (`BTreeMap`)
+    /// order, values verbatim, through
     /// [`Summary::from_measurements`](icstudio_experiment::Summary::from_measurements)
-    /// (nearest-rank percentiles, sample standard deviation). Derived
-    /// (expression-stack) signals are session-only virtual signals and
-    /// are not part of the stored results, so they are not summarised —
-    /// exactly as the stored-run CLI/MCP surfaces cannot see them.
+    /// (nearest-rank percentiles, sample standard deviation).
+    ///
+    /// Derived inclusion (GUI only): the derived traces of the
+    /// expression stack are recomputed here over the *current* stored
+    /// result set with [`evaluate_expression`] (starting from the stored
+    /// signals and admitting each successfully recomputed derived
+    /// signal as an operand for later ones, retrying until no further
+    /// expression succeeds) and summarised after the stored signals,
+    /// in derived-name order, in the same row shape. An expression
+    /// that does not evaluate over the current set — an operand is
+    /// neither a stored signal nor a successfully recomputed derived
+    /// signal, or the evaluator otherwise rejects it — is
+    /// *excluded* from the readout and from `total`, without failing
+    /// the action. With no expressions the included set is exactly the
+    /// stored signals and the readout is byte-identical to the
+    /// stored-only computation. Persistence scope: expressions are
+    /// GUI workspace-session viewer state, so CLI/MCP stats remain
+    /// stored-only by design and this action writes nothing to the
+    /// result store.
     ///
     /// Bounds and failure (whole-failure, never partial):
     ///
-    /// - Every signal is summarised (and so validated) *before* display
-    ///   is bounded to [`MAX_WAVEFORM_STATS_SIGNALS`] rows, so a bad
-    ///   signal beyond the cap still fails the whole computation.
+    /// - Every included signal (stored, plus each successfully
+    ///   recomputed derived) is summarised (and so validated) *before*
+    ///   display is bounded to [`MAX_WAVEFORM_STATS_SIGNALS`] rows, so
+    ///   a bad signal beyond the cap — stored or derived — still fails
+    ///   the whole computation.
     /// - A non-finite sample fails naming the signal and its first
     ///   non-finite index; any other `Summary` rejection (for example
     ///   an empty signal) names the signal likewise; a non-finite
@@ -19021,12 +19131,22 @@ impl Workbench {
     /// On success any stale `waveform_error` is cleared and the readout
     /// (at most [`MAX_WAVEFORM_STATS_SIGNALS`] rows, each
     /// `name: count · mean · stddev · min/max · p05 · p50 · p95`, plus
-    /// an exact `showing first 16 of N signals` note when truncated)
-    /// replaces the previous one. Clicking "Stats" again simply
-    /// recomputes over the open results.
+    /// an exact `showing first 16 of N signals` note when truncated;
+    /// `N` counts the included stored-plus-derived set) replaces the
+    /// previous one. Clicking "Stats" again simply recomputes over the
+    /// open results.
     pub fn show_waveform_stats(&mut self) -> Result<(), String> {
         let result = match self.waveform.as_ref() {
-            Some(view) => compute_waveform_stats(view.results()),
+            Some(view) => {
+                let expressions = self.waveform_expression_stack();
+                if expressions.is_empty() {
+                    // No derived stack: the stored-only computation,
+                    // byte-identical to the historical readout.
+                    compute_waveform_stats(view.results())
+                } else {
+                    compute_waveform_stats_with_derived(view.results(), &expressions)
+                }
+            }
             None => Err("no waveform results to compute statistics for".to_string()),
         };
         match result {
@@ -19046,11 +19166,20 @@ impl Workbench {
     /// Removes the family run `id` from the waveform overlay; returns
     /// whether one was removed. Removing the run matching the primary
     /// leaves the primary plot alone (single-run fallback when no second
-    /// visible run remains; see [`WaveformView::remove_family_run`]).
+    /// visible run remains; see [`WaveformView::remove_family_run`]). A
+    /// removed run also leaves the persisted GUI workspace-session
+    /// family list (rewritten when a project root is open), so it is
+    /// not reloaded on the next open.
     pub fn remove_waveform_family_run(&mut self, id: &str) -> bool {
-        self.waveform
+        let removed = self
+            .waveform
             .as_mut()
-            .is_some_and(|view| view.remove_family_run(id))
+            .is_some_and(|view| view.remove_family_run(id));
+        if removed {
+            self.waveform_family_runs.retain(|run| run != id);
+            self.persist_workspace();
+        }
+        removed
     }
 
     /// Toggles the visibility of the family run `id` in the overlay.
@@ -19189,17 +19318,21 @@ impl Workbench {
                 let display_resources_path = file.display_resources_path;
                 let router_options = file.router_options;
                 let attached_technology = file.attached_technology;
+                let waveform_expressions = file.waveform_expressions;
+                let waveform_family_runs = file.waveform_family_runs;
                 self.workspace = file.current;
                 self.saved_workspaces = file.saved;
                 self.workspace_error = None;
                 self.restore_display_resources(display_resources_path);
                 self.restore_router_options(router_options);
                 self.restore_attached_technology(attached_technology);
+                self.restore_waveform_session(waveform_expressions, waveform_family_runs);
             }
             Ok(None) => {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
                 self.restore_attached_technology(None);
+                self.restore_waveform_session(Vec::new(), Vec::new());
             }
             Err(error) => {
                 self.workspace = Workspace::default_layout();
@@ -19207,6 +19340,7 @@ impl Workbench {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
                 self.restore_attached_technology(None);
+                self.restore_waveform_session(Vec::new(), Vec::new());
             }
         }
     }
@@ -19249,6 +19383,102 @@ impl Workbench {
     fn restore_attached_technology(&mut self, remembered: Option<String>) {
         self.technology_attached = remembered.filter(|name| !name.trim().is_empty());
         self.refresh_attached_lef_layer_names();
+    }
+
+    /// The expression stack to persist and to recompute statistics
+    /// from: the remembered session stack, overlaid with the open
+    /// view's derived signals (their current names win for the same
+    /// expression text; derived signals added directly on the view
+    /// join the stack). Remembered expressions not registered on the
+    /// open view (restored, but their operands are absent from the
+    /// open results) stay in the stack for the next open.
+    fn waveform_expression_stack(&self) -> Vec<StoredWaveformExpression> {
+        let mut stack = self.waveform_expressions.clone();
+        if let Some(view) = self.waveform.as_ref() {
+            for (name, derived) in view.derived() {
+                if let Some(entry) = stack
+                    .iter_mut()
+                    .find(|entry| entry.expression == derived.expression)
+                {
+                    entry.name = name.clone();
+                } else {
+                    stack.push(StoredWaveformExpression {
+                        name: name.clone(),
+                        expression: derived.expression.clone(),
+                    });
+                }
+            }
+        }
+        stack
+    }
+
+    /// The family run ids to persist: the remembered session list,
+    /// overlaid with the open view's family runs (runs added directly
+    /// on the view join the list; remembered ids not loaded on the
+    /// open view stay for the next open).
+    fn waveform_family_run_ids(&self) -> Vec<String> {
+        let mut ids = self.waveform_family_runs.clone();
+        if let Some(view) = self.waveform.as_ref() {
+            for run in view.family_runs() {
+                if !ids.contains(&run.id) {
+                    ids.push(run.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Folds the open view's derived signals and family runs into the
+    /// remembered session lists (see [`Workbench::waveform_expression_stack`]
+    /// and [`Workbench::waveform_family_run_ids`]).
+    fn sync_waveform_session_from_view(&mut self) {
+        self.waveform_expressions = self.waveform_expression_stack();
+        self.waveform_family_runs = self.waveform_family_run_ids();
+    }
+
+    /// Restores the waveform expression stack and family run list
+    /// remembered in the workspace file.
+    ///
+    /// The lists become the session stack verbatim (blank entries
+    /// dropped, family ids deduplicated in order). When a waveform
+    /// view is already open they are also applied to it immediately —
+    /// family ids are loaded from the result store and expressions
+    /// re-registered over its stored set — while with no view open
+    /// (every fresh-workbench/project entry point) they stay pending
+    /// in session state and are applied by the next
+    /// [`Workbench::open_results`]. Runs that no longer exist or load,
+    /// and expressions whose operands are absent, are skipped —
+    /// never an error, so a stale session entry cannot brick the
+    /// load. Per-run visibility is not persisted: restored runs start
+    /// visible.
+    fn restore_waveform_session(
+        &mut self,
+        expressions: Vec<StoredWaveformExpression>,
+        family_runs: Vec<String>,
+    ) {
+        self.waveform_expressions = expressions
+            .into_iter()
+            .filter(|entry| !entry.name.trim().is_empty() && !entry.expression.trim().is_empty())
+            .collect();
+        let mut ids: Vec<String> = Vec::new();
+        for id in family_runs {
+            if !id.trim().is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        self.waveform_family_runs = ids;
+        if self.waveform.is_some() {
+            let root = self.project_root.clone();
+            let expressions = self.waveform_expression_stack();
+            let family_ids = self.waveform_family_run_ids();
+            if let Some(view) = self.waveform.as_mut() {
+                if let Some(root) = root.as_deref() {
+                    load_waveform_family_runs(view, root, &family_ids);
+                }
+                reregister_waveform_expressions(view, &expressions);
+            }
+            self.sync_waveform_session_from_view();
+        }
     }
 
     /// Opens a display-resources file and drives the LSW and canvas colours
@@ -19330,17 +19560,18 @@ impl Workbench {
     }
 
     /// Restores only the remembered display path, routing options,
-    /// and attached technology from the workspace file, without
-    /// touching the panel layout (which `restore_workspace` owns).
+    /// attached technology, and waveform session lists from the
+    /// workspace file, without touching the panel layout (which
+    /// `restore_workspace` owns).
     ///
     /// `Workbench::new` calls this so every entry point (`open_layout`,
     /// `open_schematic`, `open_project`) reopens with the remembered
-    /// palette, Routing values, and attachment. A missing workspace
-    /// file means no remembered path, options, or attachment; a
-    /// corrupt one is left for `restore_workspace` to surface as a
-    /// workspace error rather than masquerading as a display error
-    /// here.
-    fn restore_display_router_and_attached_from_workspace_file(&mut self) {
+    /// palette, Routing values, attachment, expression stack, and
+    /// family run list. A missing workspace file means none of them
+    /// was remembered; a corrupt one is left for `restore_workspace`
+    /// to surface as a workspace error rather than masquerading as a
+    /// display error here.
+    fn restore_session_fields_from_workspace_file(&mut self) {
         let Some(root) = self.project_root.clone() else {
             return;
         };
@@ -19349,14 +19580,18 @@ impl Workbench {
                 let display_resources_path = file.display_resources_path;
                 let router_options = file.router_options;
                 let attached_technology = file.attached_technology;
+                let waveform_expressions = file.waveform_expressions;
+                let waveform_family_runs = file.waveform_family_runs;
                 self.restore_display_resources(display_resources_path);
                 self.restore_router_options(router_options);
                 self.restore_attached_technology(attached_technology);
+                self.restore_waveform_session(waveform_expressions, waveform_family_runs);
             }
             Ok(None) => {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
                 self.restore_attached_technology(None);
+                self.restore_waveform_session(Vec::new(), Vec::new());
             }
             Err(_) => {}
         }
@@ -19419,7 +19654,15 @@ impl Workbench {
     /// fields; with no successful parse (and no restore) yet, the
     /// file carries `routerOptions: null`. The attached technology
     /// written here is the session attachment
-    /// (`technology_attached`), or null when nothing is attached.
+    /// (`technology_attached`), or null when nothing is attached. The
+    /// waveform expression stack and family run list are always
+    /// written (empty arrays when none — the list analogue of
+    /// `routerOptions: null`): the remembered session lists overlaid
+    /// with the open view's derived signals and family runs (see
+    /// [`Workbench::waveform_expression_stack`] /
+    /// [`Workbench::waveform_family_run_ids`]), so a stack restored
+    /// but not yet re-registered over an open result set survives an
+    /// interim save instead of being erased by it.
     fn workspace_file(&self) -> WorkspaceFile {
         WorkspaceFile {
             current: self.workspace.clone(),
@@ -19432,6 +19675,8 @@ impl Workbench {
                 .last_valid_route_options
                 .and_then(RouteNetOptions::stored),
             attached_technology: self.technology_attached.clone(),
+            waveform_expressions: self.waveform_expression_stack(),
+            waveform_family_runs: self.waveform_family_run_ids(),
         }
     }
 
@@ -28407,9 +28652,9 @@ fn waveform_family_controls(
 /// appears selected in the Signals browser (marked `(derived)` there); on
 /// error `error: <message>` is shown here and the view is unchanged.
 /// Derived signals are session-only virtual signals held alongside the
-/// result set — they are not written into the result store, and neither
-/// they nor the expression text are persisted across reopen (the hint
-/// says so next to the field).
+/// result set — they are not written into the result store; the added
+/// expression text is remembered in the GUI workspace session and
+/// restored across reopen (the hint says so next to the field).
 fn waveform_expression_controls(
     expr_input: Option<&Entity<InputState>>,
     expr_error: Option<&str>,
@@ -28456,8 +28701,8 @@ fn waveform_expression_controls(
         .child(row)
         .child(
             Label::new(
-                "session-only derived signals \u{00b7} not saved to the result \
-                 store or persisted across reopen",
+                "derived signals \u{00b7} saved in the workspace session only \
+                 \u{00b7} not saved to the result store",
             )
             .id("waveform-expression-hint")
             .text_size(gpui_kit::px(type_.caption))
@@ -33114,47 +33359,211 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         ))
 }
 
-/// Summary statistics of every signal of `results`, mirroring CLI
-/// `results stats` / MCP `waveform.stats` exactly (see
+/// Re-registers the persisted expression stack over `view`:
+/// expressions are evaluated in stack order, retrying the failures
+/// until a pass makes no progress (so a derived-on-derived expression
+/// registers whenever its operand derived does, whatever order the
+/// stack lists them in). Expressions that never evaluate over the
+/// view's signals are skipped silently; `view` is left with exactly
+/// the derived signals that evaluated. Used by
+/// [`Workbench::open_results`] and restore, where a missing operand
+/// must never brick opening the results.
+fn reregister_waveform_expressions(
+    view: &mut WaveformView,
+    expressions: &[StoredWaveformExpression],
+) {
+    let mut remaining: Vec<StoredWaveformExpression> = expressions
+        .iter()
+        .filter(|entry| !entry.expression.trim().is_empty())
+        .cloned()
+        .collect();
+    loop {
+        let mut progress = false;
+        let mut next: Vec<StoredWaveformExpression> = Vec::new();
+        for entry in remaining {
+            match view.add_expression(&entry.expression) {
+                Ok(_) => progress = true,
+                Err(_) => next.push(entry),
+            }
+        }
+        remaining = next;
+        if !progress || remaining.is_empty() {
+            break;
+        }
+    }
+}
+
+/// Loads the remembered family runs `ids` (in order) from the result
+/// store under `root` onto `view`, visible by default: invalid ids,
+/// ids with no stored run (or a run that no longer loads),
+/// duplicates, and runs beyond the family cap are skipped
+/// silently — the family-collection precedent (a failed add changes
+/// nothing) applied to restore, so a stale id never bricks the
+/// session load or opening the primary results.
+fn load_waveform_family_runs(view: &mut WaveformView, root: &Path, ids: &[String]) {
+    for id in ids {
+        if !valid_run_id(id) || view.family_run(id).is_some() {
+            continue;
+        }
+        if let Ok(loaded) = ResultStore::open(&results_directory(root).join(id)) {
+            let _ = view.add_family_run(id.clone(), loaded);
+        }
+    }
+}
+
+/// The [`Summary`] of one signal under run `run`, with the CLI/MCP
+/// guard wording shared by the stored and derived paths: a
+/// non-finite sample fails naming the signal and its first index,
+/// any other `Summary` rejection names the signal, and a non-finite
+/// computed statistic names the signal and the statistic.
+fn summarize_waveform_signal(
+    run: &str,
+    signal: &icstudio_results::Signal,
+) -> Result<Summary, String> {
+    if let Some(index) = signal.values.iter().position(|value| !value.is_finite()) {
+        return Err(format!(
+            "cannot compute stats for run '{run}': signal '{}' has a non-finite sample at index {index} ({})",
+            signal.name, signal.values[index]
+        ));
+    }
+    let summary = Summary::from_measurements(&signal.values).map_err(|error| {
+        format!(
+            "cannot compute stats for run '{run}': signal '{}': {error}",
+            signal.name
+        )
+    })?;
+    for (field, value) in [
+        ("mean", summary.mean),
+        ("stddev", summary.stddev),
+        ("min", summary.min),
+        ("max", summary.max),
+        ("p05", summary.p05),
+        ("p50", summary.p50),
+        ("p95", summary.p95),
+    ] {
+        if !value.is_finite() {
+            return Err(format!(
+                "cannot compute stats for run '{run}': signal '{}' produces a non-finite {field} ({value})",
+                signal.name
+            ));
+        }
+    }
+    Ok(summary)
+}
+
+/// Summary statistics of every stored signal of `results`, mirroring
+/// CLI `results stats` / MCP `waveform.stats` exactly (see
 /// [`Workbench::show_waveform_stats`] for the full contract): every
 /// signal is summarised verbatim before display is bounded to
-/// [`MAX_WAVEFORM_STATS_SIGNALS`], and any failure (non-finite sample
-/// naming the signal and its first index, another `Summary` rejection
-/// naming the signal, or a non-finite computed statistic naming the
-/// signal and the statistic) fails the whole computation.
+/// [`MAX_WAVEFORM_STATS_SIGNALS`], and any failure (see
+/// [`summarize_waveform_signal`]) fails the whole computation. This
+/// stored-only form is kept for its existing callers/tests; the GUI
+/// Stats action uses [`compute_waveform_stats_with_derived`].
 fn compute_waveform_stats(results: &ResultSet) -> Result<WaveformStatsReadout, String> {
     let run = results.manifest().run_id.as_str();
     let mut computed: Vec<(String, Summary)> = Vec::new();
     for signal in results.signals().values() {
-        if let Some(index) = signal.values.iter().position(|value| !value.is_finite()) {
-            return Err(format!(
-                "cannot compute stats for run '{run}': signal '{}' has a non-finite sample at index {index} ({})",
-                signal.name, signal.values[index]
-            ));
+        let summary = summarize_waveform_signal(run, signal)?;
+        computed.push((signal.name.clone(), summary));
+    }
+    let total = computed.len();
+    computed.truncate(MAX_WAVEFORM_STATS_SIGNALS);
+    Ok(WaveformStatsReadout {
+        signals: computed,
+        total,
+    })
+}
+
+/// Recomputes the derived traces of `expressions` over the stored
+/// signals of `results` with [`evaluate_expression`], for the GUI
+/// statistics readout (see [`Workbench::show_waveform_stats`]).
+///
+/// Evaluation starts from the stored signals alone; each successfully
+/// recomputed derived signal then becomes an operand for the
+/// remaining expressions, retrying until a pass makes no progress
+/// (so derived-on-derived works in any stack order). Expressions
+/// that never evaluate — an operand is missing/non-stored, or the
+/// evaluator rejects the trace for another reason — are excluded.
+/// Duplicate expression texts keep their first entry. The result is
+/// in derived-name order (the view's derived-signal order), each
+/// signal renamed to its remembered derived name.
+fn compute_derived_traces(
+    results: &ResultSet,
+    expressions: &[StoredWaveformExpression],
+) -> Vec<(String, icstudio_results::Signal)> {
+    let mut available: BTreeMap<String, icstudio_results::Signal> = results
+        .signals()
+        .iter()
+        .map(|(name, signal)| (name.clone(), signal.clone()))
+        .collect();
+    let mut pending: Vec<StoredWaveformExpression> = Vec::new();
+    for entry in expressions {
+        if !entry.expression.trim().is_empty()
+            && !pending
+                .iter()
+                .any(|seen| seen.expression == entry.expression)
+        {
+            pending.push(entry.clone());
         }
-        let summary = Summary::from_measurements(&signal.values).map_err(|error| {
-            format!(
-                "cannot compute stats for run '{run}': signal '{}': {error}",
-                signal.name
-            )
-        })?;
-        for (field, value) in [
-            ("mean", summary.mean),
-            ("stddev", summary.stddev),
-            ("min", summary.min),
-            ("max", summary.max),
-            ("p05", summary.p05),
-            ("p50", summary.p50),
-            ("p95", summary.p95),
-        ] {
-            if !value.is_finite() {
-                return Err(format!(
-                    "cannot compute stats for run '{run}': signal '{}' produces a non-finite {field} ({value})",
-                    signal.name
-                ));
+    }
+    let mut computed: Vec<(String, icstudio_results::Signal)> = Vec::new();
+    loop {
+        let mut progress = false;
+        let mut next: Vec<StoredWaveformExpression> = Vec::new();
+        for entry in pending {
+            let refs: BTreeMap<String, &icstudio_results::Signal> = available
+                .iter()
+                .map(|(name, signal)| (name.clone(), signal))
+                .collect();
+            match evaluate_expression(&entry.expression, &refs) {
+                Ok(mut signal) => {
+                    let evaluator_name = signal.name.clone();
+                    signal.name = entry.name.clone();
+                    available.insert(entry.name.clone(), signal.clone());
+                    // A dependent may reference this derived signal by
+                    // its expression text (the evaluator's name) rather
+                    // than its uniquified view name; admit that alias
+                    // too, without ever shadowing a stored signal.
+                    if evaluator_name != entry.name && !available.contains_key(&evaluator_name) {
+                        available.insert(evaluator_name, signal.clone());
+                    }
+                    computed.push((entry.name.clone(), signal));
+                    progress = true;
+                }
+                Err(_) => next.push(entry),
             }
         }
+        pending = next;
+        if !progress || pending.is_empty() {
+            break;
+        }
+    }
+    computed.sort_by(|left, right| left.0.cmp(&right.0));
+    computed
+}
+
+/// [`compute_waveform_stats`] over the included set: the stored
+/// signals of `results` (summarised first, in `ResultSet` order), then
+/// the derived traces recomputed from `expressions` over those stored
+/// signals (see [`compute_derived_traces`] and
+/// [`Workbench::show_waveform_stats`]). Every included signal is
+/// summarised — and so validated — before display is bounded to
+/// [`MAX_WAVEFORM_STATS_SIGNALS`], and `total` counts the whole
+/// included set. With no expressions this is byte-identical to
+/// [`compute_waveform_stats`].
+fn compute_waveform_stats_with_derived(
+    results: &ResultSet,
+    expressions: &[StoredWaveformExpression],
+) -> Result<WaveformStatsReadout, String> {
+    let run = results.manifest().run_id.as_str();
+    let mut computed: Vec<(String, Summary)> = Vec::new();
+    for signal in results.signals().values() {
+        let summary = summarize_waveform_signal(run, signal)?;
         computed.push((signal.name.clone(), summary));
+    }
+    for (name, signal) in compute_derived_traces(results, expressions) {
+        let summary = summarize_waveform_signal(run, &signal)?;
+        computed.push((name, summary));
     }
     let total = computed.len();
     computed.truncate(MAX_WAVEFORM_STATS_SIGNALS);
@@ -33167,8 +33576,8 @@ fn compute_waveform_stats(results: &ResultSet) -> Result<WaveformStatsReadout, S
 /// Labelled waveform statistics readout under the controls row: a
 /// "Statistics" header, one compact [`WaveformStatsReadout::line`] row
 /// per displayed signal (`waveform-stats-<signal>`, following the
-/// cursor-readout row pattern in the inspector), and — when the open
-/// results hold more signals than the display cap — the exact note
+/// cursor-readout row pattern in the inspector), and — when the included
+/// (stored plus derived) set holds more signals than the display cap — the exact note
 /// `showing first 16 of N signals` (`waveform-stats-truncation`).
 /// An empty result set reads `stats: no signals`. Rendered only after
 /// a successful [`Workbench::show_waveform_stats`]; failures clear the
@@ -40660,6 +41069,310 @@ mod tests {
         let view = workbench.waveform.as_ref().expect("waveform view");
         assert!(!view.is_derived(&name));
         assert_eq!(view.results().signals().len(), 2);
+    }
+
+    #[test]
+    fn waveform_expressions_and_family_runs_persist_and_restore_on_fresh_load() {
+        let root = TempRoot::new();
+        // The family runs exist in the result store, so a fresh
+        // session can reload them by id alone.
+        for (run_id, values) in [
+            ("run-a", vec![0.0, 1.0, 2.0]),
+            ("run-b", vec![0.0, 5.0, 2.0]),
+        ] {
+            ResultStore::save(
+                &results_directory(root.path()).join(run_id),
+                &family_run_results(run_id, values),
+            )
+            .expect("store family run");
+        }
+
+        let mut workbench =
+            Workbench::new(None, Some(root.path().to_path_buf())).with_results(fixture_results());
+        workbench
+            .add_waveform_expression("v(in)*2+v(out)")
+            .expect("add expression");
+        workbench
+            .add_waveform_family_run(family_run_results("run-a", vec![0.0, 1.0, 2.0]))
+            .expect("add run-a");
+        workbench
+            .add_waveform_family_run(family_run_results("run-b", vec![0.0, 5.0, 2.0]))
+            .expect("add run-b");
+        workbench.persist_workspace();
+
+        // The session file carries the stack and the family ids, and
+        // nothing else waveform-shaped (no derived signal in any
+        // stored result set).
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(
+            saved.waveform_expressions,
+            vec![StoredWaveformExpression {
+                name: "v(in)*2+v(out)".to_string(),
+                expression: "v(in)*2+v(out)".to_string(),
+            }]
+        );
+        assert_eq!(saved.waveform_family_runs, vec!["run-a", "run-b"]);
+
+        // A fresh workbench restores both lists into session state
+        // before any result set is open, and an interim save does not
+        // erase them.
+        let reopened = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert!(reopened.waveform.is_none());
+        assert_eq!(
+            reopened.workspace_file().waveform_expressions,
+            saved.waveform_expressions
+        );
+        assert_eq!(
+            reopened.workspace_file().waveform_family_runs,
+            saved.waveform_family_runs
+        );
+
+        // Opening results re-registers the expression (trace present
+        // with analytic values) and reloads the family runs from the
+        // store in remembered order.
+        let reopened = reopened.with_results(fixture_results());
+        let view = reopened.waveform.as_ref().expect("waveform view");
+        assert!(view.is_derived("v(in)*2+v(out)"));
+        assert_eq!(
+            view.signal("v(in)*2+v(out)")
+                .expect("derived signal")
+                .values,
+            vec![1.0, 2.5, 1.25, 4.0]
+        );
+        assert_eq!(view.results().signals().len(), 2);
+        let family_ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        assert_eq!(family_ids, vec!["run-a", "run-b"]);
+        assert_eq!(
+            view.family_runs()[1].results.signals()["v(in)"].values,
+            vec![0.0, 5.0, 2.0]
+        );
+    }
+
+    #[test]
+    fn waveform_restore_skips_missing_family_runs_and_expressions() {
+        let root = TempRoot::new();
+        ResultStore::save(
+            &results_directory(root.path()).join("run-a"),
+            &family_run_results("run-a", vec![0.0, 1.0, 2.0]),
+        )
+        .expect("store run-a");
+        crate::workspace::save(
+            root.path(),
+            &WorkspaceFile {
+                waveform_expressions: vec![
+                    StoredWaveformExpression {
+                        name: "v(in)+nope".to_string(),
+                        expression: "v(in)+nope".to_string(),
+                    },
+                    StoredWaveformExpression {
+                        name: "v(in)*2".to_string(),
+                        expression: "v(in)*2".to_string(),
+                    },
+                ],
+                // A missing id and a duplicate ride along: both are
+                // skipped on restore, never an error.
+                waveform_family_runs: vec![
+                    "gone-run".to_string(),
+                    "run-a".to_string(),
+                    "run-a".to_string(),
+                ],
+                ..WorkspaceFile::default()
+            },
+        )
+        .expect("save workspace session");
+
+        let workbench =
+            Workbench::new(None, Some(root.path().to_path_buf())).with_results(fixture_results());
+        // Session load and the results open both succeeded: the
+        // loadable expression and family run are present, the stale
+        // entries are absent, and no error slot was bricked.
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert!(!view.is_derived("v(in)+nope"));
+        assert!(view.is_derived("v(in)*2"));
+        assert_eq!(
+            view.signal("v(in)*2").expect("derived signal").values,
+            vec![0.0, 2.0, 1.0, 4.0]
+        );
+        let family_ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        assert_eq!(family_ids, vec!["run-a"]);
+        assert_eq!(workbench.waveform_expr_error, None);
+        assert_eq!(workbench.waveform_family_error, None);
+        assert_eq!(workbench.workspace_error, None);
+        assert_eq!(view.results().signals().len(), 2);
+    }
+
+    #[test]
+    fn waveform_session_malformed_fields_do_not_brick_fresh_load() {
+        // The parser pins the named error for wrong-typed waveform
+        // fields (workspace tests); at the workbench level the same
+        // corrupt file must leave a fresh workbench usable with
+        // empty waveform session lists.
+        let root = TempRoot::new();
+        crate::workspace::save(root.path(), &WorkspaceFile::default()).expect("save workspace");
+        let path = crate::workspace::workspace_path(root.path());
+        let text = std::fs::read_to_string(&path).expect("workspace file");
+        let malformed = text.replace("\"waveformExpressions\": []", "\"waveformExpressions\": 7");
+        std::fs::write(&path, malformed).expect("corrupt waveform field");
+
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert!(workbench.waveform_expressions.is_empty());
+        assert!(workbench.waveform_family_runs.is_empty());
+        assert_eq!(
+            workbench.workspace_file().waveform_expressions,
+            Vec::<StoredWaveformExpression>::new()
+        );
+    }
+
+    #[test]
+    fn waveform_stats_includes_derived_traces_after_stored_in_name_order() {
+        let mut workbench = Workbench::new(None, None).with_results(fixture_results());
+        // Added in reverse derived-name order on purpose: the readout
+        // orders derived traces by derived name (the view order),
+        // after every stored signal — not by add order.
+        workbench
+            .add_waveform_expression("v(in)+v(out)")
+            .expect("add sum");
+        workbench
+            .add_waveform_expression("v(in)*2+v(out)")
+            .expect("add scaled sum");
+        workbench.show_waveform_stats().expect("stats");
+
+        let readout = workbench.waveform_stats.as_ref().expect("readout");
+        assert_eq!(workbench.waveform_error, None);
+        assert_eq!(readout.total, 4);
+        let names: Vec<&str> = readout
+            .signals
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["v(in)", "v(out)", "v(in)*2+v(out)", "v(in)+v(out)"]
+        );
+        // Analytic anchors in-test: v(in)*2+v(out) = [1, 2.5, 1.25, 4]
+        // and v(in)+v(out) = [1, 1.5, 0.75, 2].
+        let scaled = Summary::from_measurements(&[1.0, 2.5, 1.25, 4.0]).expect("scaled");
+        assert_eq!(readout.signals[2].1, scaled);
+        assert_eq!(scaled.mean, 2.1875);
+        let sum = Summary::from_measurements(&[1.0, 1.5, 0.75, 2.0]).expect("sum");
+        assert_eq!(readout.signals[3].1, sum);
+        assert_eq!(
+            WaveformStatsReadout::line("v(in)*2+v(out)", &scaled),
+            "v(in)*2+v(out): count 4 \u{00b7} mean 2.1875 \u{00b7} stddev 1.375 \
+             \u{00b7} min 1 \u{00b7} max 4 \u{00b7} p05 1 \u{00b7} p50 1.25 \u{00b7} p95 4"
+        );
+        // The stored rows are exactly the stored-only computation.
+        let stored_only = compute_waveform_stats(&fixture_results()).expect("stored stats");
+        assert_eq!(readout.signals[..2], stored_only.signals[..]);
+        assert_eq!(stored_only.total, 2);
+    }
+
+    #[test]
+    fn waveform_stats_excludes_derived_referencing_missing_signal() {
+        let mut workbench = Workbench::new(None, None).with_results(fixture_results());
+        // A remembered stack entry whose operand is not in the open
+        // stored set is excluded; a computable entry beside it is
+        // still included, and the stored rows are unchanged.
+        workbench.waveform_expressions = vec![
+            StoredWaveformExpression {
+                name: "v(in)+nope".to_string(),
+                expression: "v(in)+nope".to_string(),
+            },
+            StoredWaveformExpression {
+                name: "v(in)*2".to_string(),
+                expression: "v(in)*2".to_string(),
+            },
+        ];
+        workbench
+            .show_waveform_stats()
+            .expect("missing-input derived is excluded, not an error");
+        assert_eq!(workbench.waveform_error, None);
+        let readout = workbench.waveform_stats.as_ref().expect("readout");
+        assert_eq!(readout.total, 3);
+        let names: Vec<&str> = readout
+            .signals
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, vec!["v(in)", "v(out)", "v(in)*2"]);
+        let doubled = Summary::from_measurements(&[0.0, 2.0, 1.0, 4.0]).expect("doubled");
+        assert_eq!(readout.signals[2].1, doubled);
+        let stored_only = compute_waveform_stats(&fixture_results()).expect("stored stats");
+        assert_eq!(readout.signals[..2], stored_only.signals[..]);
+    }
+
+    #[test]
+    fn waveform_stats_derived_beyond_cap_validated_and_counted_in_total() {
+        // 16 stored signals + one derived: the derived row is beyond
+        // the display cap, counted in `total`, and validated.
+        let mut workbench =
+            Workbench::new(None, None).with_results(many_signal_stats_results(16, false));
+        workbench
+            .add_waveform_expression("sig00*2")
+            .expect("add derived");
+        workbench.show_waveform_stats().expect("stats");
+        let readout = workbench.waveform_stats.as_ref().expect("readout");
+        assert_eq!(readout.total, 17);
+        assert_eq!(readout.signals.len(), MAX_WAVEFORM_STATS_SIGNALS);
+        assert_eq!(readout.signals.last().expect("last row").0, "sig15");
+
+        // A derived trace beyond the cap with a non-finite sample
+        // (sig00/0 is NaN at every sample) fails the whole action,
+        // exactly like a stored signal beyond the cap, and clears
+        // any previous readout via the failure path.
+        let mut bad = Workbench::new(None, None).with_results(many_signal_stats_results(16, false));
+        bad.add_waveform_expression("sig00/0")
+            .expect("add NaN derived");
+        let error = bad.show_waveform_stats().unwrap_err();
+        assert!(
+            error.contains("signal 'sig00/0' has a non-finite sample at index 0"),
+            "{error}"
+        );
+        assert_eq!(bad.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(bad.waveform_stats, None);
+    }
+
+    #[gpui_kit::test]
+    fn waveform_stats_derived_row_renders_in_readout(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The tall window: the expanded readout sits below the plot
+        // and controls, outside the wide window's fold — the same
+        // rationale as the 16-row cap test.
+        let workbench = Workbench::new(None, None).with_results(fixture_results());
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(window, cx, "waveform-expression-input", "v(in)*2+v(out)");
+            window.click("waveform-expression-add", cx);
+            window.click("waveform-stats", cx);
+            window.render_frame(cx);
+
+            let derived = Summary::from_measurements(&[1.0, 2.5, 1.25, 4.0]).expect("derived");
+            assert_eq!(
+                window.find("waveform-stats-v(in)*2+v(out)").value(),
+                Some(WaveformStatsReadout::line("v(in)*2+v(out)", &derived).as_str())
+            );
+            // Stored rows render as before, with no truncation note.
+            let stored = Summary::from_measurements(&[0.0, 1.0, 0.5, 2.0]).expect("stored");
+            assert_eq!(
+                window.find("waveform-stats-v(in)").value(),
+                Some(WaveformStatsReadout::line("v(in)", &stored).as_str())
+            );
+            assert!(window.try_find("waveform-stats-truncation").is_none());
+            assert!(window.try_find("waveform-error").is_none());
+        })
+        .unwrap();
     }
 
     // --- VCD import into the waveform view ---
@@ -65461,6 +66174,8 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             layer: 1,
             datatype: 0,
             preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: None,
         }];
         let options = route_options_for_stack((1, 0), &single);
         assert!(options.layers.is_empty(), "legacy single-layer stack");
@@ -65474,11 +66189,15 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 layer: 68,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 69,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
         ];
         let options = route_options_for_stack((68, 20), &multi);
@@ -65505,16 +66224,22 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 layer: 68,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 69,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 70,
                 datatype: 0,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
         ];
         let options = route_options_for_stack((68, 20), &three);
@@ -65549,6 +66274,8 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             layer: 71,
             datatype: 0,
             preferred_direction: PreferredDirection::Vertical,
+            width: None,
+            clearance: None,
         });
         let options = route_options_for_stack((68, 20), &four);
         assert_eq!(options.layers, four);
@@ -65658,17 +66385,23 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             layer: 1,
             datatype: 0,
             preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: None,
         }];
         let multi = vec![
             RoutingLayer {
                 layer: 68,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 69,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
         ];
         let custom = RouteNetOptions {
@@ -67187,11 +67920,15 @@ END LIBRARY
                 layer: 1,
                 datatype: 0,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 3,
                 datatype: 2,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
         ];
         let custom = RouteNetOptions {
@@ -67241,11 +67978,15 @@ END LIBRARY
                 layer: 68,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
             },
             RoutingLayer {
                 layer: 69,
                 datatype: 20,
                 preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
             },
         ];
         assert_eq!(
@@ -67259,6 +68000,8 @@ END LIBRARY
             layer: 1,
             datatype: 0,
             preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: None,
         }];
         assert_eq!(
             route_options_for_stack_with_lef((1, 0), &single, &custom, Some(&library)),

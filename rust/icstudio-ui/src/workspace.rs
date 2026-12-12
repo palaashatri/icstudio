@@ -26,7 +26,12 @@ use icstudio_platform::json::{self, JsonValue};
 /// `routerOptions` object: an absent `grid` loads as
 /// [`DEFAULT_ROUTER_GRID`] (the documented routing-grid default), so
 /// files written before the grid field existed keep loading with the
-/// historical grid instead of needing a schema bump.
+/// historical grid instead of needing a schema bump. The additive
+/// waveform session lists (`waveformExpressions`,
+/// `waveformFamilyRuns`) follow the same convention: an absent or
+/// null field loads as an empty list, the writer always emits the
+/// keys (an empty array when nothing is remembered), and the schema
+/// version stays 1.
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default routing grid in database units, used when a persisted
@@ -616,6 +621,69 @@ fn router_option_u64(value: &JsonValue, key: &str) -> Result<u64, WorkspaceError
         .ok_or_else(|| error(format!("routerOptions.{key} is not a non-negative integer")))
 }
 
+/// One derived (expression-stack) waveform signal remembered for the
+/// next open, as plain strings.
+///
+/// Session state only, like [`StoredRouterOptions`]: this is GUI
+/// viewer state held in the workspace session file only. It never
+/// enters the authoritative project model or the result store (no
+/// result-store writes), and the CLI/MCP stats surfaces remain
+/// stored-only by design (expressions are viewer state; see the
+/// workbench's waveform-statistics docs). `name` is the derived
+/// signal's key in the waveform view (the trimmed expression text,
+/// uniquified with `#2`… on a stored-name collision) and
+/// `expression` is the text re-evaluated over the next open result
+/// set on restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWaveformExpression {
+    /// Derived signal name in the waveform view.
+    pub name: String,
+    /// Expression text that produced it.
+    pub expression: String,
+}
+
+impl StoredWaveformExpression {
+    /// Parses one `waveformExpressions` entry; a non-object entry, or
+    /// a missing, mistyped, or blank `name`/`expression`, is a parse
+    /// error naming the field. This mirrors the `routerOptions`
+    /// discipline (a present-but-wrong-typed field is a named parse
+    /// error, never a silent fallback); only an absent or null
+    /// *list* is the backward-compatible empty case.
+    fn from_json(
+        value: &JsonValue,
+        index: usize,
+    ) -> Result<StoredWaveformExpression, WorkspaceError> {
+        if !matches!(value, JsonValue::Object(_)) {
+            return Err(error(format!(
+                "waveformExpressions[{index}] is not an object"
+            )));
+        }
+        let name = waveform_expression_field(value, index, "name")?;
+        let expression = waveform_expression_field(value, index, "expression")?;
+        Ok(StoredWaveformExpression { name, expression })
+    }
+}
+
+/// One non-blank string field of a `waveformExpressions` entry.
+fn waveform_expression_field(
+    value: &JsonValue,
+    index: usize,
+    key: &str,
+) -> Result<String, WorkspaceError> {
+    let field = value
+        .get(key)
+        .ok_or_else(|| error(format!("waveformExpressions[{index}] is missing {key}")))?;
+    field
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            error(format!(
+                "waveformExpressions[{index}].{key} is not a non-empty string"
+            ))
+        })
+}
+
 /// Everything persisted to the workspace file: the live layout and the named
 /// user workspaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,6 +727,32 @@ pub struct WorkspaceFile {
     /// (the field is absent or null in older files) means nothing is
     /// attached.
     pub attached_technology: Option<String>,
+    /// Derived-signal expression stack remembered for the next open,
+    /// in the order the expressions were added to the waveform view.
+    ///
+    /// Session state only, like `router_options`: GUI viewer state
+    /// persisted in this session file only, never in the project
+    /// model or the result store. Written on every save (an empty
+    /// array when no derived signal has ever been added, mirroring
+    /// the always-emitted `routerOptions` key); an absent or null
+    /// field in an older file loads as an empty list. On restore the
+    /// workbench re-registers each expression over the next open
+    /// result set, skipping (never failing the load for) an
+    /// expression whose operands are not in that set.
+    pub waveform_expressions: Vec<StoredWaveformExpression>,
+    /// Waveform family (multiple-run overlay) run ids remembered for
+    /// the next open, in the order the runs were collected.
+    ///
+    /// Session state only, like the list above: only the run *ids*
+    /// are remembered here, never the runs' result sets (those stay
+    /// in the result store under their run ids). Written on every
+    /// save (an empty array when the family is empty); an absent or
+    /// null field in an older file loads as an empty list. On
+    /// restore the workbench reloads each id from the result store,
+    /// skipping ids whose run no longer exists (or no longer loads)
+    /// instead of failing the session load. Per-run visibility is
+    /// not persisted: restored runs start visible.
+    pub waveform_family_runs: Vec<String>,
 }
 
 impl Default for WorkspaceFile {
@@ -669,6 +763,8 @@ impl Default for WorkspaceFile {
             display_resources_path: None,
             router_options: None,
             attached_technology: None,
+            waveform_expressions: Vec::new(),
+            waveform_family_runs: Vec::new(),
         }
     }
 }
@@ -720,6 +816,26 @@ impl WorkspaceFile {
             None => "null".to_string(),
         };
         let _ = writeln!(out, "  \"attachedTechnology\": {attached_technology},");
+        let waveform_expressions = self
+            .waveform_expressions
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"name\": {}, \"expression\": {}}}",
+                    quote(&entry.name),
+                    quote(&entry.expression)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  \"waveformExpressions\": [{waveform_expressions}],");
+        let waveform_family_runs = self
+            .waveform_family_runs
+            .iter()
+            .map(|run| quote(run))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  \"waveformFamilyRuns\": [{waveform_family_runs}],");
         if self.saved.is_empty() {
             out.push_str("  \"saved\": {}\n");
         } else {
@@ -796,12 +912,56 @@ impl WorkspaceFile {
                 }
             },
         };
+        // Absent or null predates the waveform-expression session
+        // field (an additive field, so `SCHEMA_VERSION` is
+        // unchanged) and loads as an empty stack; a present
+        // non-array, or a malformed entry, is a named parse error
+        // exactly like `routerOptions` above.
+        let waveform_expressions = match value.get("waveformExpressions") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(JsonValue::Array(entries)) => entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| StoredWaveformExpression::from_json(entry, index))
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => {
+                return Err(error("waveformExpressions is not an array"));
+            }
+        };
+        // Same additive discipline for the family run list: absent
+        // or null loads as empty; a present non-array or a
+        // non-string/blank entry is a named parse error. Duplicate
+        // ids are preserved here and skipped by the workbench's
+        // restore (which re-adds through the family collection).
+        let waveform_family_runs = match value.get("waveformFamilyRuns") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(JsonValue::Array(entries)) => entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    entry
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            error(format!(
+                                "waveformFamilyRuns[{index}] is not a non-empty string"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => {
+                return Err(error("waveformFamilyRuns is not an array"));
+            }
+        };
         Ok(WorkspaceFile {
             current,
             saved,
             display_resources_path,
             router_options,
             attached_technology,
+            waveform_expressions,
+            waveform_family_runs,
         })
     }
 }
@@ -1141,6 +1301,116 @@ mod tests {
     }
 
     #[test]
+    fn waveform_session_lists_absent_null_round_trip_and_malformed_are_rejected() {
+        // Files written before the waveform session fields existed
+        // carry no keys at all; they load as empty lists, exactly
+        // like the absent `routerOptions` case. The keys are still
+        // always emitted (empty arrays when unset), mirroring that
+        // precedent, and no schemaVersion bump separates the shapes.
+        let default_text = WorkspaceFile::default().to_json();
+        assert!(
+            default_text.contains("\"waveformExpressions\": []"),
+            "{default_text}"
+        );
+        assert!(
+            default_text.contains("\"waveformFamilyRuns\": []"),
+            "{default_text}"
+        );
+        let older = default_text
+            .replace("  \"waveformExpressions\": [],\n", "")
+            .replace("  \"waveformFamilyRuns\": [],\n", "");
+        assert!(!older.contains("waveformExpressions"), "{older}");
+        assert!(!older.contains("waveformFamilyRuns"), "{older}");
+        let parsed = WorkspaceFile::parse(&older).expect("older file parses");
+        assert_eq!(parsed.waveform_expressions, Vec::new());
+        assert_eq!(parsed.waveform_family_runs, Vec::<String>::new());
+
+        // An explicit null is the same empty case for both lists.
+        for nullified in [
+            default_text.replace(
+                "\"waveformExpressions\": []",
+                "\"waveformExpressions\": null",
+            ),
+            default_text.replace("\"waveformFamilyRuns\": []", "\"waveformFamilyRuns\": null"),
+        ] {
+            let parsed = WorkspaceFile::parse(&nullified).expect("null lists parse");
+            assert_eq!(parsed.waveform_expressions, Vec::new());
+            assert_eq!(parsed.waveform_family_runs, Vec::<String>::new());
+        }
+
+        // Present values round-trip verbatim, in list order.
+        let file = WorkspaceFile {
+            waveform_expressions: vec![
+                StoredWaveformExpression {
+                    name: "a*2".to_string(),
+                    expression: "a*2".to_string(),
+                },
+                StoredWaveformExpression {
+                    name: "v(in)#2".to_string(),
+                    expression: "v(in)".to_string(),
+                },
+            ],
+            waveform_family_runs: vec!["run-b".to_string(), "run-a".to_string()],
+            ..WorkspaceFile::default()
+        };
+        let text = file.to_json();
+        assert!(
+            text.contains(
+                "\"waveformExpressions\": [{\"name\": \"a*2\", \"expression\": \"a*2\"}, \
+                 {\"name\": \"v(in)#2\", \"expression\": \"v(in)\"}]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"waveformFamilyRuns\": [\"run-b\", \"run-a\"]"),
+            "{text}"
+        );
+        assert_eq!(WorkspaceFile::parse(&text).expect("round-trip"), file);
+        assert_eq!(SCHEMA_VERSION, 1, "additive fields keep schema 1");
+
+        // Wrong types follow the routerOptions discipline: a named
+        // parse error naming the field, not a silent fallback.
+        for (malformed, field) in [
+            (
+                text.replace(
+                    "\"waveformExpressions\": [{\"name\": \"a*2\", \"expression\": \"a*2\"}, \
+                     {\"name\": \"v(in)#2\", \"expression\": \"v(in)\"}]",
+                    "\"waveformExpressions\": 7",
+                ),
+                "waveformExpressions",
+            ),
+            (
+                text.replace("{\"name\": \"a*2\", \"expression\": \"a*2\"}", "\"a*2\""),
+                "waveformExpressions",
+            ),
+            (
+                text.replace("\"expression\": \"a*2\"", "\"expression\": 2"),
+                "waveformExpressions",
+            ),
+            (
+                text.replace("\"name\": \"a*2\", ", ""),
+                "waveformExpressions",
+            ),
+            (
+                text.replace("\"expression\": \"a*2\"", "\"expression\": \"  \""),
+                "waveformExpressions",
+            ),
+            (
+                text.replace(
+                    "\"waveformFamilyRuns\": [\"run-b\", \"run-a\"]",
+                    "\"waveformFamilyRuns\": \"run-a\"",
+                ),
+                "waveformFamilyRuns",
+            ),
+            (text.replace("\"run-b\"", "7"), "waveformFamilyRuns"),
+            (text.replace("\"run-b\"", "\"\""), "waveformFamilyRuns"),
+        ] {
+            let error = WorkspaceFile::parse(&malformed).unwrap_err();
+            assert!(error.0.contains(field), "{error} in {malformed}");
+        }
+    }
+
+    #[test]
     fn file_round_trips_through_the_project_root() {
         let root = std::env::temp_dir().join(format!(
             "icstudio-workspace-{}-{}",
@@ -1165,6 +1435,11 @@ mod tests {
                 max_ripup_iterations: 3,
             }),
             attached_technology: Some("tech1".to_string()),
+            waveform_expressions: vec![StoredWaveformExpression {
+                name: "a+b".to_string(),
+                expression: "a+b".to_string(),
+            }],
+            waveform_family_runs: vec!["run-a".to_string()],
         };
         file.remember("review", Activity::Waveform.preset());
         save(&root, &file).expect("save");

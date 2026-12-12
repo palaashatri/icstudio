@@ -14,9 +14,12 @@
 //! fold, the phase fold, and histograms exactly like stored signals — but they live only
 //! in this view: they are **not** written into the result set or the
 //! result store ([`WaveformView::results`] always returns the stored set
-//! alone, so exports and persistence never see them), and the expression
-//! text is **not persisted across reopen** — closing and reopening a result
-//! set starts with no derived signals. Adding the same expression again
+//! alone, so exports and the result store never see them). The
+//! expression text leaves this view only through the workbench's GUI
+//! workspace session ([`crate::workspace::StoredWaveformExpression`]):
+//! the workbench persists the stack in the workspace session file and
+//! re-registers it over the next open result set (expressions whose
+//! operands are absent there are skipped). Adding the same expression again
 //! re-evaluates and replaces the previous derived signal of that name; an
 //! expression whose text collides with a *stored* signal name is kept under
 //! a uniquified `#2`, `#3`, … name so the stored signal is never shadowed.
@@ -34,7 +37,11 @@
 //! onto the primary run's axis by linear interpolation with clamping
 //! outside each run's own axis range. Family state is session-only view
 //! state, like derived signals: it is never written into the primary
-//! result set or the result store. Family rendering is Overlay+Linear
+//! result set or the result store. Only the run *ids* leave this view,
+//! through the workbench's GUI workspace session (see the module docs
+//! above): the workbench remembers them in the workspace session file
+//! and reloads each run from the result store on restore, skipping
+//! ids whose run no longer exists. Family rendering is Overlay+Linear
 //! only — with Strips layout, log scale, or the eye, phase, histogram, or
 //! Smith overlays active, the plot falls back to the primary run alone
 //! (see [`WaveformView::in_family_mode`]); cursors and measurements always
@@ -375,7 +382,9 @@ impl Default for MeasurementSelection {
 /// its materialized samples.
 ///
 /// Stored alongside (never inside) the [`ResultSet`] the view wraps; see
-/// the module docs for the persistence boundary.
+/// the module docs for the persistence boundary (the workbench, not
+/// this view, persists the expression text in the GUI workspace
+/// session).
 #[derive(Debug, Clone)]
 pub struct DerivedSignal {
     /// The trimmed expression text that was evaluated.
@@ -393,7 +402,9 @@ pub struct DerivedSignal {
 /// workbench's "Add to family" button uses the result set's manifest run
 /// id as the family id; pure callers may use any non-empty id. Family runs
 /// are session-only view state held alongside the primary result set —
-/// they are never written into it or the result store. Per-run visibility
+/// they and their result sets are never written into the primary set or
+/// the result store (only their ids are remembered by the workbench in
+/// the GUI workspace session, for reload on restore). Per-run visibility
 /// is view state ([`WaveformView::toggle_family_run`]), not part of this
 /// struct, so a run stays exactly `{ id, results }`.
 #[derive(Debug, Clone, PartialEq)]
@@ -485,7 +496,8 @@ impl WaveformView {
     /// Derived (expression) signals are deliberately not part of it: they
     /// are session-only virtual signals held alongside the result set in
     /// this view, so they never reach the result store or the exports that
-    /// serialize [`Self::results`].
+    /// serialize [`Self::results`] (only their expression texts are
+    /// remembered by the workbench in the GUI workspace session).
     pub fn results(&self) -> &ResultSet {
         &self.results
     }
@@ -611,8 +623,9 @@ impl WaveformView {
     /// signals are never shadowed or mutated. On error (parse error, unknown
     /// signal, axis mismatch — see [`evaluate_expression`]) the view is left
     /// completely unchanged and the error is returned. The derived signal
-    /// is not written into [`Self::results`] or the result store, and is
-    /// not persisted across reopen (module docs).
+    /// is not written into [`Self::results`] or the result store; the
+    /// expression text is persisted only by the workbench in the GUI
+    /// workspace session (module docs).
     pub fn add_expression(&mut self, expression: &str) -> Result<String, WaveformError> {
         let trimmed = expression.trim();
         if trimmed.is_empty() {
@@ -727,8 +740,9 @@ impl WaveformView {
     /// so the primary participates in the overlay when another run is
     /// added after it. Family runs are session-only view state: they are
     /// never written into [`Self::results`], the result store, or any
-    /// export, and cursors and measurements keep operating on the primary
-    /// run alone.
+    /// export (only their ids are remembered by the workbench in the GUI
+    /// workspace session), and cursors and measurements keep operating on
+    /// the primary run alone.
     pub fn add_family_run(
         &mut self,
         id: impl Into<String>,
