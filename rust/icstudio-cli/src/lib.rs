@@ -58,11 +58,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1665,7 +1665,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -1880,6 +1880,42 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// members appended LAST (in the PSS/HB pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no DC member.
+/// Alternatively, the pair `--tran-stop S --tran-step S` (both
+/// together, mutually exclusive with either PSS pair, the HB pair,
+/// and the DC quad, decided after the driven, autonomous, HB, and
+/// DC stages; see [`optional_pss`]) selects a fixed-step transient:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Tran`] with the supplied stop time
+/// and time step verbatim -- no source-name resolution is needed
+/// (unlike the DC quad's [`bound_experiment_dc_analysis`], which
+/// passes a Tran analysis through unchanged) -- and the measured
+/// value is the endpoint (the final sample at `--tran-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::tran_endpoint_node_voltage`] -- so the circuit
+/// is measured at the end of its transient instead of its
+/// operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `tran`). At parse time the pair is
+/// all-or-none (the first present flag naming the missing
+/// partner), both values are finite and strictly positive seconds,
+/// and the step count (`round(stop / step)`, the core transient's
+/// own count) must neither round to 0 nor exceed the core's
+/// 10000000-step safety limit (no separate step-versus-stop rule:
+/// a step larger than the stop stays valid whenever the ratio
+/// still rounds to at least one step, the core's single-step case)
+/// -- the store validator's Tran bounds mirrored before any run; the core
+/// rejections behind them (a non-positive step/stop, a step count
+/// out of range) surface through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a Tran extraction failure
+/// does. The experiment arms carry no adaptive flag: every measure
+/// and persisted re-run passes `adaptive=false` explicitly, so a
+/// Tran measure is always the fixed-step transient above and no
+/// `simulate --adaptive` setting can leak into it. Absent is
+/// exactly the legacy operating-point behaviour byte-for-byte.
+/// Present, the descriptor gains trailing
+/// `,"tranStop":STOP,"tranStep":STEP` members appended LAST (in
+/// the PSS/HB/DC positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no Tran member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -2476,25 +2512,30 @@ fn append_supply_to_history_descriptor(
     }
 }
 
-/// The PSS/HB/DC measure mode of an `experiment` arm: either the
+/// The PSS/HB/DC/Tran measure mode of an `experiment` arm: either the
 /// driven pair (`--pss-period S --pss-time-step S`, the supplied
 /// stimulus period and fixed integration step), the autonomous pair
 /// (`--pss-auto-period S --pss-auto-time-step S`, the initial period
 /// guess, the integration step that derives the fixed step count,
 /// and that derived count), the harmonic-balance pair
 /// (`--hb-period S --hb-harmonics N`, the stimulus period and the
-/// retained harmonic count), or the DC-sweep quad
+/// retained harmonic count), the DC-sweep quad
 /// (`--dc-source NAME --dc-start V --dc-stop V --dc-step V`, the
-/// independent source to sweep and its start/stop/step voltages).
+/// independent source to sweep and its start/stop/step voltages),
+/// or the transient pair (`--tran-stop S --tran-step S`, the stop
+/// time and fixed step). The Tran fields carry the core
+/// [`icstudio_spice::Analysis::Tran`] field names (`stop_time` /
+/// `time_step`), per the core analysis this variant maps to.
 /// The pairs/quad are mutually exclusive (see [`optional_pss`]);
 /// absent all is the legacy operating point.
 ///
 /// The enum keeps its historical `ExperimentPssMeasure` name even
-/// though it now also carries the DC measure mode: renaming it would
-/// churn every arm's wiring for no behavioral gain, and its variants
-/// are documented here. The DC variant's owned source name means the
-/// enum is `Clone` but no longer `Copy`; call sites clone it where
-/// the measure, analysis, and descriptor each need a copy.
+/// though it now also carries the DC and Tran measure modes:
+/// renaming it would churn every arm's wiring for no behavioral
+/// gain, and its variants are documented here. The DC variant's
+/// owned source name means the enum is `Clone` but no longer
+/// `Copy`; call sites clone it where the measure, analysis, and
+/// descriptor each need a copy.
 #[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
     Driven {
@@ -2516,25 +2557,30 @@ enum ExperimentPssMeasure {
         stop: f64,
         step: f64,
     },
+    Tran {
+        stop_time: f64,
+        time_step: f64,
+    },
 }
 
-/// The PSS/HB/DC measure mode of an `experiment` arm (`command`
-/// names it, e.g. `experiment corners`): the paired driven
-/// `--pss-period S --pss-time-step S`, the paired autonomous
+/// The PSS/HB/DC/Tran measure mode of an `experiment` arm
+/// (`command` names it, e.g. `experiment corners`): the paired
+/// driven `--pss-period S --pss-time-step S`, the paired autonomous
 /// `--pss-auto-period S --pss-auto-time-step S`, the paired
 /// harmonic-balance `--hb-period S --hb-harmonics N`, the DC-sweep
-/// quad `--dc-source NAME --dc-start V --dc-stop V --dc-step V`, or
-/// `None` when no pair/quad is present (the legacy operating-point
-/// measure on every arm). The enum keeps its historical
+/// quad `--dc-source NAME --dc-start V --dc-stop V --dc-step V`,
+/// the transient pair `--tran-stop S --tran-step S`, or `None` when
+/// no pair/quad is present (the legacy operating-point measure on
+/// every arm). The enum keeps its historical
 /// `ExperimentPssMeasure` name (see the enum's own docs).
 ///
 /// Error precedence matches the store validator
 /// (`experiment_validate_optional_pss_pair`, then
 /// `experiment_validate_optional_pss_auto_pair`, then
 /// `experiment_validate_optional_hb_pair`, then the DC quad
-/// validator in icstudio-project; the saved-spec synthesis and the
-/// MCP/GUI handlers mirror it) -- recorded deviation #32, now
-/// aligned on the direct arms:
+/// validator, then the Tran validator in icstudio-project; the
+/// saved-spec synthesis and the MCP/GUI handlers mirror it) --
+/// recorded deviation #32, now aligned on the direct arms:
 ///
 /// 1. Driven pair: pairing first -- exactly one driven flag present
 ///    is a named usage error echoing the missing partner
@@ -2643,6 +2689,50 @@ enum ExperimentPssMeasure {
 ///    [`dc_sweep_point_count`], must not exceed the core's
 ///    10000-point safety limit), each a named usage error echoing
 ///    the parsed inputs, before any schematic load or run.
+/// 9. Mutual exclusion, prior measure modes versus Tran: any
+///    `--tran-stop` or `--tran-step` flag present (peeked, not yet
+///    consumed) together with a valid driven pair is the named
+///    usage error `{command} --pss-period/--tran-stop are mutually
+///    exclusive; --pss-period/--pss-time-step and
+///    --tran-stop/--tran-step must not be given together`, together
+///    with a valid autonomous pair the autonomous analog
+///    (`{command} --pss-auto-period/--tran-stop are mutually
+///    exclusive; ...`), together with a valid HB pair the HB analog
+///    (`{command} --hb-period/--tran-stop are mutually exclusive;
+///    --hb-period/--hb-harmonics and --tran-stop/--tran-step must
+///    not be given together`), and together with a valid DC quad
+///    the DC analog (`{command} --dc-source/--tran-stop are
+///    mutually exclusive; --dc-source/--dc-start/--dc-stop/
+///    --dc-step and --tran-stop/--tran-step must not be given
+///    together`) -- the driven wording checked first, then the
+///    autonomous, then the HB, then the DC, mirroring the store
+///    validator. Any prior-mode presence reaching this step has
+///    already survived steps 1-8, so this exclusion wins over the
+///    Tran pair's pairing, values, and missing values, and loses
+///    to every prior pairing/value/steps/grouping error above (a
+///    driven-invalid invocation beats it exactly as it beats the
+///    step-2 exclusion).
+/// 10. Tran pairing: exactly one Tran flag present, by flag
+///     presence peeked without consuming either flag (the HB step-5
+///     / DC step-7 peek precedent) -- the named pairing error
+///     echoing the missing partner (`{command} --tran-stop requires
+///     --tran-step; --tran-stop and --tran-step must be given
+///     together`, or the mirrored form), before either Tran value
+///     (or missing value) is inspected.
+/// 11. Tran values, consumed in order through the shared
+///     [`required_positive_number`] helper (finite, strictly
+///     positive seconds -- the `simulate --analysis tran` discipline
+///     behind the core transient's positive step/stop validation):
+///     `--tran-stop` first, then `--tran-step`. Then the
+///     core-mirrored step-count bound, a named usage error echoing
+///     the parsed inputs before any schematic load or run: the
+///     core transient's own step count, `round(stop / step)` as in
+///     `Circuit::transient_waveforms` in icstudio-spice (counted by
+///     [`tran_step_count`]), must neither round to 0 nor exceed the
+///     core's 10000000-step safety limit -- the store validator's
+///     Tran bound, with no separate step-versus-stop rule (a step
+///     larger than the stop stays valid whenever the ratio still
+///     rounds to at least one step, the core's single-step case).
 ///
 /// A flag present without a value (at the end of argv, or followed
 /// by another option) is reported by `take_option` when its flag
@@ -2661,8 +2751,12 @@ enum ExperimentPssMeasure {
 /// missing value, the empty-source check fires with the source's
 /// consumption (before the numeric flags' missing values), and
 /// each numeric flag's missing value beats the later flags' value
-/// checks. Every rejection is reported before any schematic load
-/// or simulation.
+/// checks. The Tran flags are consumed only in step 11, in
+/// stop-then-step order: the step-9 mutual exclusion and the
+/// step-10 pairing (both peeked) beat every Tran missing value, a
+/// stop missing value beats the step value checks, and a step
+/// missing value loses to a stop value error. Every rejection is
+/// reported before any schematic load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
 /// usage error wins when several flags are wrong at once): the pairs
@@ -2678,9 +2772,9 @@ enum ExperimentPssMeasure {
 /// parse, so a bad pack name still loses to a bad PSS pair here --
 /// the GUI/MCP surfaces and the canonical saved-spec/store order
 /// (temperature, model package, supply, device-package pair, driven
-/// PSS pair, autonomous PSS pair, HB pair, DC quad, then
+/// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, then
 /// `persist`) differ.
-/// This parse now matches the canonical PSS/HB/DC internal order;
+/// This parse now matches the canonical PSS/HB/DC/Tran internal order;
 /// moving pack resolution is deliberately not attempted here, and
 /// measure parsing stays where it is in every arm.
 fn optional_pss(
@@ -2923,7 +3017,90 @@ fn optional_pss(
              together"
         )));
     };
-    Ok(driven.or(autonomous).or(hb).or(dc))
+    // Step 9: mutual exclusion, prior measure modes versus Tran, by
+    // flag presence (peeked, not yet consumed). Any driven,
+    // autonomous, HB, or DC presence still standing here is valid
+    // (steps 1-8 returned on every unpaired, invalid, bad-ratio,
+    // or partially-present invocation, and the earlier exclusions
+    // already fired on their mixes), so this wins over the Tran
+    // pair's pairing, values, and missing values. The driven
+    // wording is checked first, then the autonomous, then the HB,
+    // then the DC, mirroring the store validator.
+    let tran_stop_present = args.iter().any(|arg| arg == "--tran-stop");
+    let tran_step_present = args.iter().any(|arg| arg == "--tran-step");
+    if tran_stop_present || tran_step_present {
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--tran-stop are mutually exclusive; \
+                 --pss-period/--pss-time-step and --tran-stop/--tran-step \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--tran-stop are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and \
+                 --tran-stop/--tran-step must not be given together"
+            )));
+        }
+        if hb.is_some() {
+            return Err(usage(format!(
+                "{command} --hb-period/--tran-stop are mutually exclusive; \
+                 --hb-period/--hb-harmonics and --tran-stop/--tran-step \
+                 must not be given together"
+            )));
+        }
+        if dc.is_some() {
+            return Err(usage(format!(
+                "{command} --dc-source/--tran-stop are mutually exclusive; \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and \
+                 --tran-stop/--tran-step must not be given together"
+            )));
+        }
+    }
+    // Step 10: Tran pairing, by peeked presence (the step-5 HB /
+    // step-7 DC peek precedent), before either Tran value (or
+    // missing value) is inspected. Step 11 then consumes a fully
+    // present pair in stop-then-step order through
+    // `required_positive_number`, then the core-mirrored
+    // step-count bound echoing the parsed
+    // inputs.
+    let tran = match (tran_stop_present, tran_step_present) {
+        (false, false) => None,
+        (true, false) => {
+            return Err(usage(format!(
+                "{command} --tran-stop requires --tran-step; \
+                 --tran-stop and --tran-step must be given together"
+            )));
+        }
+        (false, true) => {
+            return Err(usage(format!(
+                "{command} --tran-step requires --tran-stop; \
+                 --tran-stop and --tran-step must be given together"
+            )));
+        }
+        (true, true) => {
+            let stop_time = required_positive_number(args, "--tran-stop")?;
+            let time_step = required_positive_number(args, "--tran-step")?;
+            // The core transient's step-count bound, mirrored
+            // exactly: no separate `time_step <= stop_time` rule (a
+            // step larger than the stop stays valid whenever the
+            // ratio still rounds to at least one step).
+            let steps = tran_step_count(stop_time, time_step);
+            if steps == 0.0 || steps > 10_000_000.0 {
+                return Err(usage(format!(
+                    "{command} --tran-stop/--tran-step transient step \
+                     count is out of range, found --tran-stop \
+                     '{stop_time}', --tran-step '{time_step}'"
+                )));
+            }
+            Some(ExperimentPssMeasure::Tran {
+                stop_time,
+                time_step,
+            })
+        }
+    };
+    Ok(driven.or(autonomous).or(hb).or(dc).or(tran))
 }
 
 /// The number of points the core DC sweep
@@ -2963,6 +3140,19 @@ fn dc_sweep_point_count(start: f64, stop: f64, step: f64) -> usize {
     points
 }
 
+/// The core transient step count for a Tran measure pair:
+/// `round(stop_time / time_step)` (`f64::round`, half away from
+/// zero) -- the count `Circuit::transient_waveforms` in
+/// icstudio-spice derives (`(stop_time / time_step).round() as
+/// usize`, rejecting 0 and counts over 10000000) and the store
+/// validator's Tran point cap mirrors. Kept in `f64` so an
+/// over-cap ratio is refused by name instead of saturating a cast.
+/// Callers have already established both values finite and
+/// positive.
+fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
+    (stop_time / time_step).round()
+}
+
 /// The spice analysis every measure (and `--persist` re-run) of an
 /// `experiment` arm runs under: the supplied driven PSS when the
 /// `--pss-period`/`--pss-time-step` pair is present
@@ -2978,12 +3168,21 @@ fn dc_sweep_point_count(start: f64, stop: f64, step: f64) -> usize {
 /// present ([`Analysis::Dc`](icstudio_spice::Analysis::Dc), supplied
 /// source name (resolved to its bound element name per evaluation
 /// by [`bound_experiment_dc_analysis`]) and start/stop/step
-/// verbatim), else
+/// verbatim), a transient when the `--tran-stop`/`--tran-step` pair
+/// is present ([`Analysis::Tran`](icstudio_spice::Analysis::Tran),
+/// supplied stop time and time step verbatim -- no per-evaluation
+/// source resolution, so [`bound_experiment_dc_analysis`] passes it
+/// through unchanged), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
-/// is `pss-auto`, an HB run's is `hb`, and a DC run's is `dc`, and
-/// each run id folds its pair's/quad's line.
+/// is `pss-auto`, an HB run's is `hb`, a DC run's is `dc`, and a
+/// Tran run's is `tran`, and
+/// each run id folds its pair's/quad's line. The experiment arms
+/// pass `adaptive=false` explicitly at every netlist entry point,
+/// so this Tran analysis always runs its fixed-step transient:
+/// there is no experiment adaptive flag and no
+/// `simulate --adaptive` setting reaches a measure run.
 ///
 /// Scope bound: driven PSS takes the caller's supplied stimulus
 /// period/step verbatim; autonomous PSS solves for the period from
@@ -2999,7 +3198,11 @@ fn dc_sweep_point_count(start: f64, stop: f64, step: f64) -> usize {
 /// rejections -- an unknown independent sweep source, a step that
 /// does not progress, the 10000-point safety limit -- apply
 /// unchanged behind the parse-time mirrors in [`optional_pss`] and
-/// surface through each arm's usual failure routing verbatim).
+/// surface through each arm's usual failure routing verbatim);
+/// Tran takes the supplied stop time/time step verbatim (core
+/// transient rejections -- a non-positive step/stop, a step count
+/// out of range -- apply unchanged behind the parse-time mirrors
+/// in [`optional_pss`] and surface the same way).
 fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_spice::Analysis {
     match pss {
         Some(ExperimentPssMeasure::Driven { period, time_step }) => {
@@ -3027,6 +3230,13 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
             stop,
             step,
         },
+        Some(ExperimentPssMeasure::Tran {
+            stop_time,
+            time_step,
+        }) => icstudio_spice::Analysis::Tran {
+            time_step,
+            stop_time,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -3045,13 +3255,15 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
 /// [`icstudio_spice::dc_endpoint_node_voltage`] -- which also
 /// answers for the swept source's own positive node (its final
 /// swept value), the one node the DC summary does not carry as an
-/// output trace.
+/// output trace; under Tran, the endpoint (the final sample at the
+/// stop time, last-sample) node voltage through
+/// [`icstudio_spice::tran_endpoint_node_voltage`].
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
 /// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS/HB/DC change the measured value,
+/// sensitivity failure), so PSS/HB/DC/Tran change the measured value,
 /// never the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
@@ -3066,6 +3278,10 @@ fn experiment_measure_voltage(
         }
         Some(ExperimentPssMeasure::Dc { .. }) => {
             return icstudio_spice::dc_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        Some(ExperimentPssMeasure::Tran { .. }) => {
+            return icstudio_spice::tran_endpoint_node_voltage(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         Some(_) => {
@@ -3098,7 +3314,7 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the PSS/HB extension to an experiment history descriptor:
+/// Appends the PSS/HB/DC/Tran extension to an experiment history descriptor:
 /// byte-for-byte the incoming descriptor when no measure pair was
 /// given, so existing history hashes keep their continuity. When the
 /// driven pair was present the descriptor gains
@@ -3121,10 +3337,14 @@ fn experiment_measure_voltage(
 /// given, spelled through [`json_string`] as the supply source's
 /// descriptor member is, and the three voltages at their shared
 /// [`json_number`] spellings -- keyed on quad presence, so an
-/// explicit `0` start differs from absent). The
+/// explicit `0` start differs from absent). When the Tran pair was
+/// present it gains `,"tranStop":STOP,"tranStep":STEP` appended
+/// LAST in the same position (both seconds at their shared
+/// [`json_number`] spellings -- keyed on pair presence, after the
+/// DC quad's position). The
 /// structural `devicePackage` selection is validation-only and never
 /// appears in a descriptor, so a measure pair/quad is the last
-/// member whenever present; the printed output gains no PSS/HB/DC
+/// member whenever present; the printed output gains no PSS/HB/DC/Tran
 /// member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
@@ -3166,6 +3386,14 @@ fn append_pss_to_history_descriptor(
             json_number(start),
             json_number(stop),
             json_number(step)
+        ),
+        ExperimentPssMeasure::Tran {
+            stop_time,
+            time_step,
+        } => format!(
+            "{base},\"tranStop\":{},\"tranStep\":{}}}",
+            json_number(stop_time),
+            json_number(time_step)
         ),
     }
 }
@@ -3304,7 +3532,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -3480,6 +3708,42 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// members appended LAST (in the PSS/HB pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no DC member.
+/// Alternatively, the pair `--tran-stop S --tran-step S` (both
+/// together, mutually exclusive with either PSS pair, the HB pair,
+/// and the DC quad, decided after the driven, autonomous, HB, and
+/// DC stages; see [`optional_pss`]) selects a fixed-step transient:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Tran`] with the supplied stop time
+/// and time step verbatim -- no source-name resolution is needed
+/// (unlike the DC quad's [`bound_experiment_dc_analysis`], which
+/// passes a Tran analysis through unchanged) -- and the measured
+/// value is the endpoint (the final sample at `--tran-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::tran_endpoint_node_voltage`] -- so the circuit
+/// is measured at the end of its transient instead of its
+/// operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `tran`). At parse time the pair is
+/// all-or-none (the first present flag naming the missing
+/// partner), both values are finite and strictly positive seconds,
+/// and the step count (`round(stop / step)`, the core transient's
+/// own count) must neither round to 0 nor exceed the core's
+/// 10000000-step safety limit (no separate step-versus-stop rule:
+/// a step larger than the stop stays valid whenever the ratio
+/// still rounds to at least one step, the core's single-step case)
+/// -- the store validator's Tran bounds mirrored before any run; the core
+/// rejections behind them (a non-positive step/stop, a step count
+/// out of range) surface through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a Tran extraction failure
+/// does. The experiment arms carry no adaptive flag: every measure
+/// and persisted re-run passes `adaptive=false` explicitly, so a
+/// Tran measure is always the fixed-step transient above and no
+/// `simulate --adaptive` setting can leak into it. Absent is
+/// exactly the legacy operating-point behaviour byte-for-byte.
+/// Present, the descriptor gains trailing
+/// `,"tranStop":STOP,"tranStep":STEP` members appended LAST (in
+/// the PSS/HB/DC positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no Tran member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -4050,7 +4314,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -4234,6 +4498,42 @@ fn experiment_montecarlo_json(
 /// members appended LAST (in the PSS/HB pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no DC member.
+/// Alternatively, the pair `--tran-stop S --tran-step S` (both
+/// together, mutually exclusive with either PSS pair, the HB pair,
+/// and the DC quad, decided after the driven, autonomous, HB, and
+/// DC stages; see [`optional_pss`]) selects a fixed-step transient:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Tran`] with the supplied stop time
+/// and time step verbatim -- no source-name resolution is needed
+/// (unlike the DC quad's [`bound_experiment_dc_analysis`], which
+/// passes a Tran analysis through unchanged) -- and the measured
+/// value is the endpoint (the final sample at `--tran-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::tran_endpoint_node_voltage`] -- so the circuit
+/// is measured at the end of its transient instead of its
+/// operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `tran`). At parse time the pair is
+/// all-or-none (the first present flag naming the missing
+/// partner), both values are finite and strictly positive seconds,
+/// and the step count (`round(stop / step)`, the core transient's
+/// own count) must neither round to 0 nor exceed the core's
+/// 10000000-step safety limit (no separate step-versus-stop rule:
+/// a step larger than the stop stays valid whenever the ratio
+/// still rounds to at least one step, the core's single-step case)
+/// -- the store validator's Tran bounds mirrored before any run; the core
+/// rejections behind them (a non-positive step/stop, a step count
+/// out of range) surface through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a Tran extraction failure
+/// does. The experiment arms carry no adaptive flag: every measure
+/// and persisted re-run passes `adaptive=false` explicitly, so a
+/// Tran measure is always the fixed-step transient above and no
+/// `simulate --adaptive` setting can leak into it. Absent is
+/// exactly the legacy operating-point behaviour byte-for-byte.
+/// Present, the descriptor gains trailing
+/// `,"tranStop":STOP,"tranStep":STEP` members appended LAST (in
+/// the PSS/HB/DC positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no Tran member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -4793,7 +5093,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -4980,6 +5280,42 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// members appended LAST (in the PSS/HB pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no DC member.
+/// Alternatively, the pair `--tran-stop S --tran-step S` (both
+/// together, mutually exclusive with either PSS pair, the HB pair,
+/// and the DC quad, decided after the driven, autonomous, HB, and
+/// DC stages; see [`optional_pss`]) selects a fixed-step transient:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Tran`] with the supplied stop time
+/// and time step verbatim -- no source-name resolution is needed
+/// (unlike the DC quad's [`bound_experiment_dc_analysis`], which
+/// passes a Tran analysis through unchanged) -- and the measured
+/// value is the endpoint (the final sample at `--tran-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::tran_endpoint_node_voltage`] -- so the circuit
+/// is measured at the end of its transient instead of its
+/// operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `tran`). At parse time the pair is
+/// all-or-none (the first present flag naming the missing
+/// partner), both values are finite and strictly positive seconds,
+/// and the step count (`round(stop / step)`, the core transient's
+/// own count) must neither round to 0 nor exceed the core's
+/// 10000000-step safety limit (no separate step-versus-stop rule:
+/// a step larger than the stop stays valid whenever the ratio
+/// still rounds to at least one step, the core's single-step case)
+/// -- the store validator's Tran bounds mirrored before any run; the core
+/// rejections behind them (a non-positive step/stop, a step count
+/// out of range) surface through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a Tran extraction failure
+/// does. The experiment arms carry no adaptive flag: every measure
+/// and persisted re-run passes `adaptive=false` explicitly, so a
+/// Tran measure is always the fixed-step transient above and no
+/// `simulate --adaptive` setting can leak into it. Absent is
+/// exactly the legacy operating-point behaviour byte-for-byte.
+/// Present, the descriptor gains trailing
+/// `,"tranStop":STOP,"tranStep":STEP` members appended LAST (in
+/// the PSS/HB/DC positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no Tran member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -5636,7 +5972,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -5827,6 +6163,42 @@ fn experiment_optimize_json(
 /// members appended LAST (in the PSS/HB pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no DC member.
+/// Alternatively, the pair `--tran-stop S --tran-step S` (both
+/// together, mutually exclusive with either PSS pair, the HB pair,
+/// and the DC quad, decided after the driven, autonomous, HB, and
+/// DC stages; see [`optional_pss`]) selects a fixed-step transient:
+/// every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Tran`] with the supplied stop time
+/// and time step verbatim -- no source-name resolution is needed
+/// (unlike the DC quad's [`bound_experiment_dc_analysis`], which
+/// passes a Tran analysis through unchanged) -- and the measured
+/// value is the endpoint (the final sample at `--tran-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::tran_endpoint_node_voltage`] -- so the circuit
+/// is measured at the end of its transient instead of its
+/// operating point, and the pair folds into the persisted run
+/// identity (manifest analysis `tran`). At parse time the pair is
+/// all-or-none (the first present flag naming the missing
+/// partner), both values are finite and strictly positive seconds,
+/// and the step count (`round(stop / step)`, the core transient's
+/// own count) must neither round to 0 nor exceed the core's
+/// 10000000-step safety limit (no separate step-versus-stop rule:
+/// a step larger than the stop stays valid whenever the ratio
+/// still rounds to at least one step, the core's single-step case)
+/// -- the store validator's Tran bounds mirrored before any run; the core
+/// rejections behind them (a non-positive step/stop, a step count
+/// out of range) surface through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a Tran extraction failure
+/// does. The experiment arms carry no adaptive flag: every measure
+/// and persisted re-run passes `adaptive=false` explicitly, so a
+/// Tran measure is always the fixed-step transient above and no
+/// `simulate --adaptive` setting can leak into it. Absent is
+/// exactly the legacy operating-point behaviour byte-for-byte.
+/// Present, the descriptor gains trailing
+/// `,"tranStop":STOP,"tranStep":STEP` members appended LAST (in
+/// the PSS/HB/DC positions; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no Tran member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -6580,7 +6952,7 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// the store validator (temperature, then `modelPackage`, then the
 /// supply pair, then the device-package pair, then the PSS pair, then
 /// the autonomous PSS pair, then the HB pair, then the DC quad,
-/// then `persist`); absent
+/// then the Tran pair, then `persist`); absent
 /// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
@@ -6643,6 +7015,22 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// values -- non-empty source, finite start/stop of any sign,
 /// positive step, `dcStop` not below `dcStart`, at most the core's
 /// 10000 sweep points -- are refused by name with the validator's
+/// wording before any flag is synthesized from them.
+/// A spec of any kind with the paired
+/// `"tranStop"`/`"tranStep"` likewise synthesizes both
+/// `--tran-stop` and `--tran-step` with the exact stored texts
+/// immediately after the DC synthesis position and before
+/// `--persist` (see [`experiment_setup_tran_arg`] and
+/// [`experiment_setup_pss_args`]), so a saved run measures the
+/// Tran endpoint and hashes exactly as the direct arm at the same
+/// pair does; any Tran key together with either PSS pair, the HB
+/// pair, or the DC quad is refused by name at synthesis with the
+/// validator's mutual-exclusion wording (the driven wording first,
+/// then the autonomous analog, then the HB analog, then the DC
+/// analog), an unpaired Tran key is refused by name at synthesis
+/// too, and the pair's values -- finite positive stop/step,
+/// step count neither rounding to 0 nor exceeding the core's
+/// 10000000 steps -- are refused by name with the validator's
 /// wording before any flag is synthesized from them.
 /// A spec of any kind with
 /// `"persist":true`
@@ -7044,7 +7432,76 @@ fn experiment_setup_dc_arg(
     )))
 }
 
-/// All stored PSS/HB/DC measure selections of a saved experiment spec,
+/// The stored transient measure selection of a saved experiment
+/// spec, when present: the stored `tranStop` and `tranStep` number
+/// texts verbatim (so a saved run measures and hashes exactly as
+/// the direct `--tran-stop`/`--tran-step` arm at the same pair
+/// does). Both absent is `None` (no flags synthesized). Exactly one
+/// present is refused by name before either value is inspected,
+/// mirroring the saved-spec validator's pairing wording
+/// (`'tranStop' requires 'tranStep'; tranStop and tranStep must be
+/// given together`, or the mirrored form); a wrong-typed/non-finite
+/// value is [`experiment_number_value`]'s `'<key>' must be a finite
+/// number`, and a non-positive one `'<key>' must be positive, found
+/// '<text>'` -- the validator's own wording. Then the
+/// core-mirrored step-count bound refuses by name with the
+/// validator's wording: a step count (`round(stop / step)`,
+/// counted with the shared [`tran_step_count`]) that rounds to 0
+/// or exceeds the core's 10000000-step safety limit is
+/// `'tranStop'/'tranStep' transient step count is out of range,
+/// found tranStop '<text>', tranStep '<text>'` (no separate
+/// `tranStep <= tranStop` rule: a step larger than the stop stays
+/// valid whenever the ratio still rounds to at least one step).
+/// The store
+/// validator applies the same named refusals at save and at open
+/// on every kind, so this is the same refusal if a spec ever
+/// reaches synthesis unvalidated; the CLI never drops either key.
+fn experiment_setup_tran_arg(spec: &JsonValue) -> Result<Option<(String, String)>, String> {
+    match (spec.get("tranStop"), spec.get("tranStep")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'tranStep' requires 'tranStop'; tranStop and tranStep must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(stop), Some(step)) => {
+            let mut texts = Vec::with_capacity(2);
+            for (value, label) in [(stop, "tranStop"), (step, "tranStep")] {
+                let text = experiment_number_value(value, label)?;
+                let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(format!("'{label}' must be positive, found '{text}'"));
+                }
+                texts.push(text.to_string());
+            }
+            // `experiment_number_value` already proved each text is a
+            // finite number; the step-count bound is this pair's own
+            // (the validator's wording).
+            let stop_time = texts[0].parse::<f64>().unwrap_or(f64::NAN);
+            let time_step = texts[1].parse::<f64>().unwrap_or(f64::NAN);
+            // The core transient's step-count bound, mirrored
+            // exactly: no separate `tranStep <= tranStop` rule (a
+            // step larger than the stop stays valid whenever the
+            // ratio still rounds to at least one step).
+            let steps = tran_step_count(stop_time, time_step);
+            if steps == 0.0 || steps > 10_000_000.0 {
+                return Err(format!(
+                    "'tranStop'/'tranStep' transient step count is out \
+                     of range, found tranStop '{}', tranStep '{}'",
+                    texts[0], texts[1]
+                ));
+            }
+            Ok(Some((texts[0].clone(), texts[1].clone())))
+        }
+    }
+}
+
+/// All stored PSS/HB/DC/Tran measure selections of a saved experiment spec,
 /// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
@@ -7059,18 +7516,24 @@ fn experiment_setup_dc_arg(
 /// pair or the HB pair is refused by name with the validator's
 /// DC mutual-exclusion wording (the driven wording first, then the
 /// autonomous analog, then the HB analog), then the DC quad is
-/// synthesized (grouping and values). Absent every pair/quad is
-/// `(None, None, None, None)` (no flags, the legacy operating-point
-/// measure). The store validator applies the same named refusals
-/// at save and at open on every kind, so this is the same refusal
-/// if a spec ever reaches synthesis unvalidated.
-/// The driven, autonomous, HB, and DC stored selections of a saved
-/// spec, in synthesis order (see [`experiment_setup_pss_args`]).
+/// synthesized (grouping and values), then any Tran key together
+/// with any prior pair/quad is refused by name with the validator's
+/// Tran mutual-exclusion wording (the driven wording first, then
+/// the autonomous analog, then the HB analog, then the DC analog),
+/// then the Tran pair is synthesized (pairing and values). Absent
+/// every pair/quad is `(None, None, None, None, None)` (no flags,
+/// the legacy operating-point measure). The store validator applies
+/// the same named refusals at save and at open on every kind, so
+/// this is the same refusal if a spec ever reaches synthesis
+/// unvalidated.
+/// The driven, autonomous, HB, DC, and Tran stored selections of a
+/// saved spec, in synthesis order (see [`experiment_setup_pss_args`]).
 type ExperimentSetupMeasurePair = (
     Option<(String, String)>,
     Option<(String, String)>,
     Option<(String, String)>,
     Option<(String, String, String, String)>,
+    Option<(String, String)>,
 );
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
@@ -7124,7 +7587,34 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         }
     }
     let dc = experiment_setup_dc_arg(spec)?;
-    Ok((driven, autonomous, hb, dc))
+    if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+        if driven.is_some() {
+            return Err("'pssPeriod'/'tranStop' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and tranStop/tranStep must not be \
+                 given together"
+                .to_string());
+        }
+        if autonomous.is_some() {
+            return Err("'pssAutoPeriod'/'tranStop' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and tranStop/tranStep must \
+                 not be given together"
+                .to_string());
+        }
+        if hb.is_some() {
+            return Err("'hbPeriod'/'tranStop' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and tranStop/tranStep must not be \
+                 given together"
+                .to_string());
+        }
+        if dc.is_some() {
+            return Err("'dcSource'/'tranStop' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and tranStop/tranStep \
+                 must not be given together"
+                .to_string());
+        }
+    }
+    let tran = experiment_setup_tran_arg(spec)?;
+    Ok((driven, autonomous, hb, dc, tran))
 }
 
 fn experiment_setup_argv(
@@ -7214,13 +7704,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
-            // mutually exclusive): the flags of the present pair/quad
-            // are synthesized (exact stored texts; the canonical
-            // harmonics integer for HB) only when the spec carries
-            // the pair/quad, after the preceding synthesis positions and
-            // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
+            // Tran, mutually exclusive): the flags of the present
+            // pair/quad are synthesized (exact stored texts; the
+            // canonical harmonics integer for HB) only when the spec
+            // carries the pair/quad, after the preceding synthesis
+            // positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7239,6 +7729,10 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--dc-start", dc_start);
                 experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
                 experiment_push_arg(&mut argv, "--dc-step", dc_step);
+            }
+            if let Some((tran_stop, tran_step)) = pss_tran {
+                experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
+                experiment_push_arg(&mut argv, "--tran-step", tran_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -7282,13 +7776,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
-            // mutually exclusive): the flags of the present pair/quad
-            // are synthesized (exact stored texts; the canonical
-            // harmonics integer for HB) only when the spec carries
-            // the pair/quad, after the preceding synthesis positions and
-            // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
+            // Tran, mutually exclusive): the flags of the present
+            // pair/quad are synthesized (exact stored texts; the
+            // canonical harmonics integer for HB) only when the spec
+            // carries the pair/quad, after the preceding synthesis
+            // positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7307,6 +7801,10 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--dc-start", dc_start);
                 experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
                 experiment_push_arg(&mut argv, "--dc-step", dc_step);
+            }
+            if let Some((tran_stop, tran_step)) = pss_tran {
+                experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
+                experiment_push_arg(&mut argv, "--tran-step", tran_step);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -7398,13 +7896,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
-            // mutually exclusive): the flags of the present pair/quad
-            // are synthesized (exact stored texts; the canonical
-            // harmonics integer for HB) only when the spec carries
-            // the pair/quad, after the preceding synthesis positions and
-            // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
+            // Tran, mutually exclusive): the flags of the present
+            // pair/quad are synthesized (exact stored texts; the
+            // canonical harmonics integer for HB) only when the spec
+            // carries the pair/quad, after the preceding synthesis
+            // positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7423,6 +7921,10 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--dc-start", dc_start);
                 experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
                 experiment_push_arg(&mut argv, "--dc-step", dc_step);
+            }
+            if let Some((tran_stop, tran_step)) = pss_tran {
+                experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
+                experiment_push_arg(&mut argv, "--tran-step", tran_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -7470,13 +7972,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
-            // mutually exclusive): the flags of the present pair/quad
-            // are synthesized (exact stored texts; the canonical
-            // harmonics integer for HB) only when the spec carries
-            // the pair/quad, after the preceding synthesis positions and
-            // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
+            // Paired measure (driven PSS, autonomous PSS, HB, DC, or
+            // Tran, mutually exclusive): the flags of the present
+            // pair/quad are synthesized (exact stored texts; the
+            // canonical harmonics integer for HB) only when the spec
+            // carries the pair/quad, after the preceding synthesis
+            // positions and before `--persist`.
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -7495,6 +7997,10 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--dc-start", dc_start);
                 experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
                 experiment_push_arg(&mut argv, "--dc-step", dc_step);
+            }
+            if let Some((tran_stop, tran_step)) = pss_tran {
+                experiment_push_arg(&mut argv, "--tran-stop", tran_stop);
+                experiment_push_arg(&mut argv, "--tran-step", tran_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -8969,10 +9475,12 @@ fn resolve_supply_source(
 /// name, while an unmatched name passes through verbatim so
 /// spice's own named unknown-source refusal surfaces unchanged in
 /// the arm's measure error surface. Any other analysis is returned
-/// cloned unchanged, byte-identical -- so the absent-quad (OP) and
-/// PSS/HB evaluations thread exactly the analysis they threaded
-/// before, and a DC evaluation threads this bound analysis
-/// identically into its measure run and any persisted re-run. The
+/// cloned unchanged, byte-identical -- so the absent-quad (OP),
+/// PSS/HB, and Tran evaluations thread exactly the analysis they
+/// threaded before (a Tran analysis needs no source resolution:
+/// it carries no source name), and a DC evaluation threads this
+/// bound analysis identically into its measure run and any
+/// persisted re-run. The
 /// descriptor and the stored `dcSource` keep the caller's name
 /// exactly as given; only the spice-bound analysis is resolved.
 fn bound_experiment_dc_analysis(
@@ -16405,11 +16913,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -17810,6 +18318,59 @@ mod tests {
             .unwrap()
             .with_instance(
                 Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "cval")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// Like [`rc_project`], but with the resistor as a declared
+    /// schematic parameter (`rval` = 1k, C fixed 1uF, so tau =
+    /// rval * 1uF), so the experiment arms can sweep/vary/optimize/
+    /// perturb it under a Tran measure. The pulse source (0 until a
+    /// 1 ms delay, then a 10 us ramp to 1 V, held) and tau = 1 ms at
+    /// the declared value are unchanged from [`rc_project`], so the
+    /// closed-form step-response endpoint below applies.
+    fn tran_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-tran-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "tran-experiment-demo",
+            icstudio_project::ObjectId::new(0x8888_9999_aaaa_bbbb, 0xcccc_dddd_eeee_ffff),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rctran")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "pulse:0,1,1m,10u,10u,20,40")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
                     .unwrap(),
             )
             .unwrap();
@@ -20731,6 +21292,53 @@ mod tests {
     /// declared 1 V.
     fn dc_divider_endpoint_analytic(r_ohms: f64, stop_volts: f64) -> f64 {
         stop_volts * 1000.0 / (r_ohms + 1000.0)
+    }
+
+    /// The expected Tran-extended history descriptor for a descriptor
+    /// and the stop/step texts, built the documented way (append
+    /// last, after the DC quad's position) rather than through the
+    /// production helper.
+    fn extended_tran_descriptor(descriptor: &str, stop: &str, step: &str) -> String {
+        format!(
+            "{},\"tranStop\":{},\"tranStep\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            stop,
+            step
+        )
+    }
+
+    /// Continuous-time Tran endpoint of the RC step fixture
+    /// ([`tran_experiment_project`]) at the tests' stop time
+    /// (3 ms): the pulse source is 0 until a 1 ms delay, ramps
+    /// linearly to 1 V over 10 us, then holds 1 V. With
+    /// tau = r * 1uF and ramp duration tr, the capacitor voltage
+    /// at the ramp end is `1 - (tau/tr)(1 - e^{-tr/tau})` (the
+    /// ramp response of `tau v' + v = u`), and thereafter decays
+    /// exponentially toward 1 V. The operating-point value of the
+    /// same circuit is 0 (the source's 0 V DC/initial value) at
+    /// every R.
+    fn tran_rc_endpoint_analytic(r_ohms: f64) -> f64 {
+        let tau = r_ohms * 1e-6;
+        let ramp = 10e-6;
+        let ramp_end_value = 1.0 - (tau / ramp) * (1.0 - (-ramp / tau).exp());
+        1.0 - (1.0 - ramp_end_value) * (-(3e-3 - 1.01e-3) / tau).exp()
+    }
+
+    /// Analytic-error band for Tran endpoints of [`tran_rc_endpoint_analytic`]
+    /// at the arms' step (h = 5e-6 s, stop 3 ms), derived the way
+    /// the PSS tests derive theirs: backward Euler is first order,
+    /// and its per-step amplification `1 / (1 + h/tau)` against the
+    /// exact `e^{-h/tau}` accumulates an exponent error of about
+    /// `(active / tau) * (h / (2 tau))` over the ~2 ms active
+    /// window. For tau >= 1 ms (rval >= 1k on this fixture) that is
+    /// at most ~`h/tau <= 5e-3` of the unit swing (the endpoint gap
+    /// to 1 V is at most 1), so the asserted `1e-2` band is twice
+    /// that bound -- the same margin the spice PSS analytic tests
+    /// assert at this step. The ramp's two BE steps and the
+    /// Moderate Newton tolerance (`reltol = 1e-6` on a ~1 V scale)
+    /// sit far below it.
+    fn tran_rc_endpoint_band() -> f64 {
+        1.0e-2
     }
 
     /// Asserts an experiment arm's printed output gained no package
@@ -29842,6 +30450,140 @@ mod tests {
     }
 
     #[test]
+    fn experiment_corners_tran_measures_endpoint_not_operating_point_and_persists() {
+        let root = tran_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let tran_flags = ["--tran-stop", "0.003", "--tran-step", "0.000005"];
+        let band = tran_rc_endpoint_band();
+
+        // OP measures the RC step circuit at the source's 0 V DC
+        // value, so every corner measures 0. A Tran run measures
+        // the endpoint at t = stop (3 ms), by which the capacitor
+        // has charged most of the way to the pulsed 1 V.
+        let base = experiment_corners_args(&path, "rctran", "rval", "1k,2k,3k", "out");
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        for value in corners_values(&op_out) {
+            assert!(value.abs() < 1e-9, "OP corner {value}, expected 0");
+        }
+        let mut tran_args = base.clone();
+        tran_args.extend(tran_flags.iter().copied());
+        let (status, tran_out, err) = run_capture(&tran_args);
+        assert_eq!(status, 0, "{err}");
+        let tran_parsed = summary(&tran_out);
+        assert_eq!(
+            tran_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{tran_out}"
+        );
+        for key in ["tranStop", "tranStep", "tran_stop", "tran_step"] {
+            assert!(
+                tran_parsed.get(key).is_none(),
+                "corners output gained '{key}': {tran_out}"
+            );
+        }
+        let tran_values = corners_values(&tran_out);
+        for (actual, r_ohms) in tran_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = tran_rc_endpoint_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= band,
+                "rval={r_ohms}: Tran endpoint {actual} vs analytic {expected} (band {band})"
+            );
+            assert!(
+                actual.abs() > 0.1,
+                "Tran endpoint {actual} must differ from the OP value 0"
+            );
+        }
+
+        // Persisted Tran corners store `tran` runs with distinct ids.
+        let mut persist_args = tran_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), tran_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rctran-tran-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted tran manifest");
+        assert_eq!(stored.manifest().analysis, "tran");
+
+        // An unknown measure node under Tran fails per-corner exactly
+        // as under OP/PSS/HB/DC: structured errors naming the tran
+        // traces.
+        let mut missing_args =
+            experiment_corners_args(&path, "rctran", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(tran_flags.iter().copied());
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+            assert!(error.contains("tran sweep traces"), "{error}");
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; every Tran
+        // run (plain, persisted, all-failed) appends the pair last.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rctran", "rval", &values, "out");
+        let tran_desc = extended_tran_descriptor(&legacy, "0.003", "0.000005");
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Tran {
+                    stop_time: 0.003,
+                    time_step: 0.000005,
+                }),
+            ),
+            tran_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rctran", "rval", &values, "missing-node");
+        let missing_tran_desc = extended_tran_descriptor(&missing_legacy, "0.003", "0.000005");
+        assert_history_hashes(
+            &root,
+            &[legacy, tran_desc.clone(), tran_desc, missing_tran_desc],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_montecarlo_and_yield_dc_measure_endpoints() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -30040,6 +30782,175 @@ mod tests {
     }
 
     #[test]
+    fn experiment_montecarlo_and_yield_tran_measure_endpoints() {
+        let root = tran_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let tran_flags = ["--tran-stop", "0.003", "--tran-step", "0.000005"];
+        let band = tran_rc_endpoint_band();
+
+        // Montecarlo: Tran samples measure the analytic endpoint at
+        // each draw instead of the OP value 0.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rctran",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, op_out, err) = run_capture(&mc_base);
+        assert_eq!(status, 0, "{err}");
+        for sample in summary(&op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+        {
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("OP value");
+            assert!(value.abs() < 1e-9, "OP sample {value}, expected 0");
+        }
+        let mut tran_args = mc_base.clone();
+        tran_args.extend(tran_flags.iter().copied());
+        let (status, tran_out, err) = run_capture(&tran_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&tran_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{tran_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("Tran samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("Tran value");
+            let expected = tran_rc_endpoint_analytic(drawn);
+            assert!(
+                (value - expected).abs() <= band,
+                "drawn rval {drawn}: Tran {value} vs analytic {expected} (band {band})"
+            );
+            assert!(
+                value.abs() > 0.1,
+                "Tran sample {value} must differ from the OP value 0"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "rctran",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_tran_desc = extended_tran_descriptor(&mc_legacy, "0.003", "0.000005");
+
+        // Yield: spec 0.45:0.90 contains every analytic Tran endpoint
+        // for rval in [1000, 3000] (endpoints in [0.486, 0.864], so
+        // at least 0.036 clear of either bound -- beyond the BE
+        // band), while every OP endpoint is 0 and fails -- so Tran
+        // passes every sample where OP passes none.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let endpoint = tran_rc_endpoint_analytic(draw["rval"]);
+            assert!(
+                endpoint > 0.46 && endpoint < 0.89,
+                "analytic Tran endpoint {endpoint} at rval {} is within the BE \
+                 band of a spec bound",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "rctran",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.45:0.9",
+        );
+        let (status, op_out, err) = run_capture(&yield_base);
+        assert_eq!(status, 0, "{err}");
+        let op_parsed = summary(&op_out);
+        assert_eq!(
+            op_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+        let mut yield_tran_args = yield_base.clone();
+        yield_tran_args.extend(tran_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_tran_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "rctran",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            0.45,
+            0.9,
+        );
+        let yield_tran_desc = extended_tran_descriptor(&yield_legacy, "0.003", "0.000005");
+        assert_history_hashes(
+            &root,
+            &[mc_legacy, mc_tran_desc, yield_legacy, yield_tran_desc],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_optimize_and_sensitivity_dc_use_the_endpoint_landscape() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -30191,6 +31102,152 @@ mod tests {
         );
         let opt_dc_desc = extended_dc_descriptor(&opt_legacy, "V1", "0", "2", "1");
         assert_history_hashes(&root, &[opt_dc_desc, sens_dc_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_tran_use_the_endpoint_landscape() {
+        let root = tran_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let tran_flags = ["--tran-stop", "0.003", "--tran-step", "0.000005"];
+        let band = tran_rc_endpoint_band();
+
+        // Optimize (honest assertion per the PSS/HB/DC precedent):
+        // target the analytic endpoint at rval = 2000, capped at 25
+        // iterations. The claim is that the Tran objective is
+        // finite, improves on its initial value, and moves rval
+        // from the 1000 start toward the target -- not full
+        // convergence.
+        let target_value = tran_rc_endpoint_analytic(2000.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(tran_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "rctran",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite Tran objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        assert!(
+            best > 1000.0,
+            "best rval {best} must move from the 1000 start toward the 2000 target: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective < initial_objective,
+            "objective {objective} must improve on the initial {initial_objective}: {out}"
+        );
+        // The initial point (rval = 1000) objective is the squared
+        // endpoint-target gap; its square root matches the analytic
+        // gap within twice the BE band (the measured initial point
+        // carries the band, the target is analytic).
+        let analytic_initial_gap = (tran_rc_endpoint_analytic(1000.0) - target_value).abs();
+        assert!(
+            (initial_objective.sqrt() - analytic_initial_gap).abs() < 2.0 * band,
+            "initial objective {initial_objective} vs analytic gap {analytic_initial_gap}: {out}"
+        );
+
+        // Sensitivity: Tran gradient of the endpoint at rval = 1000.
+        // Step scale 1000 gives h ~= 1 ohm; the analytic gradient
+        // (central difference of the closed form at that h) is
+        // negative -- the endpoint falls as rval grows, the
+        // capacitor charging more slowly -- where the OP gradient
+        // is 0 on this fixture. The BE derivative error scales
+        // with h_step/tau = 5e-3 at the nominal point, so the
+        // asserted 10% band is generously above it and the
+        // central-difference truncation at delta/tau = 1e-3.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(tran_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "rctran", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("Tran nominal");
+        let expected_nominal = tran_rc_endpoint_analytic(1000.0);
+        assert!(
+            (nominal - expected_nominal).abs() <= band,
+            "Tran nominal {nominal} vs analytic {expected_nominal} (band {band}): {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("Tran sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("Tran gradient");
+        let expected_gradient =
+            (tran_rc_endpoint_analytic(1001.0) - tran_rc_endpoint_analytic(999.0)) / 2.0;
+        assert!(
+            gradient.is_finite() && gradient < 0.0,
+            "gradient {gradient} vs analytic {expected_gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.10 * expected_gradient.abs(),
+            "Tran gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("Tran relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.10 * expected_value.abs(),
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let sens_legacy =
+            experiment_history_sensitivity_descriptor("rctran", "out", &nominal_parameters, 1000.0);
+        let sens_tran_desc = extended_tran_descriptor(&sens_legacy, "0.003", "0.000005");
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "rctran",
+            "out",
+            target_value,
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_tran_desc = extended_tran_descriptor(&opt_legacy, "0.003", "0.000005");
+        assert_history_hashes(&root, &[opt_tran_desc, sens_tran_desc]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -30522,6 +31579,270 @@ mod tests {
     }
 
     #[test]
+    fn experiment_tran_precedence_and_rejections_before_any_run() {
+        let root = tran_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rctran", "rval", "1k,2k", "out");
+        let tran_pair = ["--tran-stop", "0.003", "--tran-step", "0.000005"];
+        let driven_mutual = "experiment corners \
+                             --pss-period/--tran-stop are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--tran-stop are mutually exclusive";
+        let hb_mutual = "experiment corners \
+                         --hb-period/--tran-stop are mutually exclusive";
+        let dc_mutual = "experiment corners \
+                         --dc-source/--tran-stop are mutually exclusive";
+
+        // The direct-arm order: driven pairing/values, driven/auto
+        // mutual, auto pairing/values/steps, PSS/HB mutual, HB
+        // pairing/period/harmonics, DC mutual/grouping/values, Tran
+        // mutual (peeked), Tran pairing (peeked), Tran values
+        // (stop, step), Tran step count. Each row pins the winning
+        // error and, where it distinguishes the order, the losing
+        // error that must not appear.
+        for (label, extra, needle, forbidden) in [
+            (
+                "(a) tran + driven PSS, both valid: driven/tran mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                driven_mutual,
+                "--tran-stop requires",
+            ),
+            (
+                "(b) tran + autonomous PSS, both valid: auto/tran mutual exclusion",
+                vec![
+                    "--pss-auto-period",
+                    "1e-3",
+                    "--pss-auto-time-step",
+                    "5e-6",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                auto_mutual,
+                "--tran-stop requires",
+            ),
+            (
+                "(c) tran + HB, both valid: HB/tran mutual exclusion",
+                vec![
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                hb_mutual,
+                "--tran-stop requires",
+            ),
+            (
+                "(d) tran + DC quad, both valid: DC/tran mutual exclusion",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                dc_mutual,
+                "--tran-stop requires",
+            ),
+            (
+                "(e) driven-invalid beats the tran mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "0",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(e) hb-invalid beats the tran mutual exclusion",
+                vec![
+                    "--hb-period",
+                    "0",
+                    "--hb-harmonics",
+                    "5",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                "--hb-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(e) dc-invalid beats the tran mutual exclusion",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "0",
+                    "--tran-stop",
+                    "0.003",
+                    "--tran-step",
+                    "0.000005",
+                ],
+                "--dc-step must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) tran pairing, step missing",
+                vec!["--tran-stop", "0.003"],
+                "experiment corners --tran-stop requires --tran-step",
+                "requires a number",
+            ),
+            (
+                "(f) tran pairing, stop missing",
+                vec!["--tran-step", "0.000005"],
+                "experiment corners --tran-step requires --tran-stop",
+                "requires a number",
+            ),
+            (
+                "(f) tran pairing beats the stop missing-value check (peeked)",
+                vec!["--tran-stop"],
+                "experiment corners --tran-stop requires --tran-step",
+                "requires a value",
+            ),
+            (
+                "(g) tran stop zero: stop error",
+                vec!["--tran-stop", "0", "--tran-step", "0.000005"],
+                "--tran-stop must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) tran step negative: step error",
+                vec!["--tran-stop", "0.003", "--tran-step", "-1"],
+                "--tran-step must be finite and positive (seconds), found '-1'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) tran stop unparseable: stop error",
+                vec!["--tran-stop", "abc", "--tran-step", "0.000005"],
+                "--tran-stop requires a number, found 'abc'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) tran step non-finite: step error",
+                vec!["--tran-stop", "0.003", "--tran-step", "inf"],
+                "--tran-step requires a finite number, found 'inf'",
+                "mutually exclusive",
+            ),
+            (
+                "(h) tran step count rounds to 0: out-of-range error (core-mirrored)",
+                vec!["--tran-stop", "0.001", "--tran-step", "0.003"],
+                "--tran-stop/--tran-step transient step count is out of \
+                 range, found --tran-stop '0.001', --tran-step '0.003'",
+                "mutually exclusive",
+            ),
+            (
+                "(h) tran step count over the core cap: out-of-range error",
+                vec!["--tran-stop", "20000000", "--tran-step", "1"],
+                "--tran-stop/--tran-step transient step count is out of \
+                 range, found --tran-stop '20000000', --tran-step '1'",
+                "mutually exclusive",
+            ),
+            (
+                "(i) tran step missing its value (full pair present)",
+                vec!["--tran-stop", "0.003", "--tran-step"],
+                "--tran-step requires a value",
+                "mutually exclusive",
+            ),
+            (
+                "(i) driven/tran mutual beats a tran missing value (peeked)",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--tran-stop",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        }
+        // The full pair is referenced so the table above stays the
+        // single spelling of a valid pair.
+        assert_eq!(tran_pair.len(), 4);
+
+        // Spot-check another arm through the shared parser: an
+        // incomplete Tran pair on montecarlo names that arm.
+        let mut mc_args = experiment_montecarlo_args(
+            &path,
+            "rctran",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        mc_args.extend(["--tran-stop", "0.003"]);
+        let (status, out, err) = run_capture(&mc_args);
+        assert_eq!(status, 1, "montecarlo spot-check");
+        assert!(out.is_empty(), "montecarlo spot-check: {out}");
+        assert!(
+            err.contains("experiment montecarlo --tran-stop requires --tran-step"),
+            "montecarlo spot-check: {err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+
+        // No step-versus-stop rule beyond the core count: a step
+        // larger than the stop whose ratio still rounds to at
+        // least one step (here 0.003/0.0045 -> 1 step) is accepted
+        // and runs, exactly as the store validator keeps it.
+        let mut single_args = experiment_corners_args(&path, "rctran", "rval", "1k", "out");
+        single_args.extend(["--tran-stop", "0.003", "--tran-step", "0.0045"]);
+        let (status, single_out, err) = run_capture(&single_args);
+        assert_eq!(status, 0, "{err}");
+        let single_parsed = summary(&single_out);
+        assert_eq!(
+            single_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{single_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn saved_corners_setup_with_dc_runs_like_direct() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -30764,6 +32085,258 @@ mod tests {
                 "corners-dc-descending.json",
                 r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":2,"dcStop":0,"dcStep":1}"#,
                 "dcStop",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+                assert!(
+                    !experiment_setup_stored_file(&root, setup).exists(),
+                    "{setup} stored despite the refusal"
+                );
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_tran_runs_like_direct() {
+        let root = tran_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored pair texts are preserved by the canonical
+        // store and synthesized verbatim, so the saved run is the
+        // direct Tran arm's twin (parsed values identical, hence
+        // byte-identical output including the descriptor hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-tran-spec.json",
+            r#"{"schematic":"rctran","param":"rval","values":["1k","2k"],"measure":"out","tranStop":0.003,"tranStep":0.000005,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-tran-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-tran-setup"))
+                .expect("stored setup text");
+        for text in ["\"tranStop\":0.003", "\"tranStep\":0.000005"] {
+            assert!(
+                stored_text.contains(text),
+                "stored text lost {text}: {stored_text}"
+            );
+        }
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-tran-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rctran", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--tran-stop",
+            "0.003",
+            "--tran-step",
+            "0.000005",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rctran-tran-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted tran manifest");
+        assert_eq!(stored.manifest().analysis, "tran");
+
+        // A direct OP run hashes the legacy descriptor; both Tran
+        // runs hash the Tran-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rctran", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rctran", "rval", &values, "out");
+        let tran_desc = extended_tran_descriptor(&legacy, "0.003", "0.000005");
+        assert_history_hashes(&root, &[tran_desc.clone(), tran_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on specs
+        // that never reach the store validator: a valid Tran pair
+        // synthesizes both flags (exact stored texts) after the DC
+        // synthesis position and before `--persist`, on every kind;
+        // any PSS/HB/DC pair with any Tran key, an unpaired key, and
+        // out-of-bounds Tran values are refused by name with the
+        // validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-tran-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        for (kind, text) in [
+            (
+                "corners",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":0.0035,"tranStep":0.00001,"persist":true}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"rctran","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"tranStop":0.0035,"tranStep":0.00001,"persist":true}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"rctran","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"tranStop":0.0035,"tranStep":0.00001,"spec":{"low":0,"high":1},"persist":true}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"rctran","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"tranStop":0.0035,"tranStep":0.00001,"persist":true}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"rctran","measure":"out","parameters":["rval"],"tranStop":0.0035,"tranStep":0.00001,"persist":true}"#,
+            ),
+        ] {
+            let argv = experiment_setup_argv(&root, "corners-tran-setup", &argv_spec(kind, text))
+                .unwrap_or_else(|error| panic!("{kind} Tran spec synthesizes: {error:?}"));
+            let tran_index = argv
+                .iter()
+                .position(|arg| arg == "--tran-stop")
+                .unwrap_or_else(|| panic!("{kind} synthesized --tran-stop: {argv:?}"));
+            assert_eq!(argv[tran_index + 1], "0.0035", "{kind}: {argv:?}");
+            assert_eq!(argv[tran_index + 2], "--tran-step", "{kind}: {argv:?}");
+            assert_eq!(argv[tran_index + 3], "0.00001", "{kind}: {argv:?}");
+            let persist_index = argv
+                .iter()
+                .position(|arg| arg == "--persist")
+                .unwrap_or_else(|| panic!("{kind} synthesized --persist: {argv:?}"));
+            assert!(tran_index < persist_index, "{kind}: {argv:?}");
+        }
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        for (label, text, needle) in [
+            (
+                "driven PSS + Tran",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"tranStop":0.003,"tranStep":0.000005}"#,
+                "'pssPeriod'/'tranStop' are mutually exclusive; pssPeriod/pssTimeStep and tranStop/tranStep must not be given together",
+            ),
+            (
+                "autonomous PSS + Tran",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,"tranStop":0.003,"tranStep":0.000005}"#,
+                "'pssAutoPeriod'/'tranStop' are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and tranStop/tranStep must not be given together",
+            ),
+            (
+                "HB + Tran",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":5,"tranStop":0.003,"tranStep":0.000005}"#,
+                "'hbPeriod'/'tranStop' are mutually exclusive; hbPeriod/hbHarmonics and tranStop/tranStep must not be given together",
+            ),
+            (
+                "DC + Tran",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1,"tranStop":0.003,"tranStep":0.000005}"#,
+                "'dcSource'/'tranStop' are mutually exclusive; dcSource/dcStart/dcStop/dcStep and tranStop/tranStep must not be given together",
+            ),
+            (
+                "unpaired tranStop",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":0.003}"#,
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be given together",
+            ),
+            (
+                "unpaired tranStep",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStep":0.000005}"#,
+                "'tranStep' requires 'tranStop'; tranStop and tranStep must be given together",
+            ),
+            (
+                "tranStop wrong-typed",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":"0.003","tranStep":0.000005}"#,
+                "'tranStop' must be a finite number",
+            ),
+            (
+                "tranStop zero",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":0,"tranStep":0.000005}"#,
+                "'tranStop' must be positive, found '0'",
+            ),
+            (
+                "tranStep zero",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":0.003,"tranStep":0}"#,
+                "'tranStep' must be positive, found '0'",
+            ),
+            (
+                "tran step count rounds to 0",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":3}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, found tranStop '1', tranStep '3'",
+            ),
+            (
+                "tran step count over the core cap",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":20000000,"tranStep":1}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, found tranStop '20000000', tranStep '1'",
+            ),
+        ] {
+            let message = failure_text(
+                experiment_setup_argv(&root, "corners-tran-setup", &argv_spec("corners", text))
+                    .unwrap_err(),
+            );
+            assert!(message.contains(needle), "{label}: {message}");
+        }
+
+        // At the CLI surface the same bad specs are never silently
+        // dropped: either the store validator refuses the save
+        // (naming the key, storing nothing) or -- if the save
+        // somehow succeeds -- `experiment run` refuses at synthesis
+        // (naming the key) and prints nothing.
+        for (setup, file, text, needle) in [
+            (
+                "corners-tran-stop-only",
+                "corners-tran-stop-only.json",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":0.003}"#,
+                "tranStep",
+            ),
+            (
+                "corners-tran-zero-step",
+                "corners-tran-zero-step.json",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":0.003,"tranStep":0}"#,
+                "tranStep",
+            ),
+            (
+                "corners-tran-with-driven",
+                "corners-tran-with-driven.json",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"tranStop":0.003,"tranStep":0.000005}"#,
+                "mutually exclusive",
+            ),
+            (
+                "corners-tran-count-zero",
+                "corners-tran-count-zero.json",
+                r#"{"schematic":"rctran","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":3}"#,
+                "tranStop",
             ),
         ] {
             let bad_spec = experiment_setup_spec_file(&root, file, text);
