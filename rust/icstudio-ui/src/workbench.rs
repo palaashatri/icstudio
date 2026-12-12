@@ -7863,6 +7863,66 @@ fn parameter_def_hint(def: &ParameterDef) -> String {
     }
 }
 
+/// One-line summary of a schematic [`ParameterDef`] for the
+/// read-only rows of the parameter-definition panel (CDF S6c):
+/// `{name}: {hint} \u{00b7} visible|hidden`, where the hint is
+/// [`parameter_def_hint`] (type, bounds in brackets for
+/// integer/number, `enum: a, b` values for enum). The declared
+/// parameter a definition names stays declared when the definition
+/// is removed; only this definition row goes away.
+fn parameter_def_summary(def: &ParameterDef) -> String {
+    format!(
+        "{}: {} \u{00b7} {}",
+        def.name,
+        parameter_def_hint(def),
+        if def.visible { "visible" } else { "hidden" }
+    )
+}
+
+/// Builds a [`ParameterDef`] from the definition form's typed texts
+/// and validates it intrinsically before anything is committed
+/// (CDF S6c): the trimmed name goes through [`ParameterDef::new`]
+/// (name syntax), blank min/max become `None`, the enum values text
+/// (enum type only) splits on commas into trimmed tokens (an empty
+/// text submits no values, so [`ParameterDef::validate`] names the
+/// enum-without-values refusal rather than silently dropping empty
+/// entries), and [`ParameterDef::validate`] then names every
+/// intrinsic refusal (bounds on token/enum, values on non-enum,
+/// unparseable or inverted bounds, duplicate enum values). Values
+/// typed for a non-enum type are not carried (their field is not
+/// rendered then); min/max are carried as typed for every type, so
+/// a bound left on a token/enum definition is the named validation
+/// error. Whether the name references a declared schematic
+/// parameter is *not* checked here: that is the schematic-wide
+/// `validate()` check at patch commit, surfaced verbatim. Errors
+/// are the core messages verbatim (`PdkError` text).
+#[inline(never)]
+fn build_schematic_parameter_def(
+    name: &str,
+    param_type: ParameterType,
+    min: &str,
+    max: &str,
+    values: &str,
+    visible: bool,
+) -> Result<ParameterDef, String> {
+    let mut def = ParameterDef::new(name.trim(), param_type).map_err(|error| error.0)?;
+    def.visible = visible;
+    let bound = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    };
+    def.min = bound(min);
+    def.max = bound(max);
+    if param_type == ParameterType::Enum && !values.trim().is_empty() {
+        def.values = values
+            .split(',')
+            .map(|value| value.trim().to_string())
+            .collect();
+    }
+    def.validate().map_err(|error| error.0)?;
+    Ok(def)
+}
+
 /// The master schematic carrying typed parameter definitions for
 /// `target`, when `target` is a subcircuit instance whose master
 /// schematic loads from `root` with a non-empty `parameter_defs`.
@@ -8325,6 +8385,41 @@ struct SchematicForm {
     /// `--max-objective`), read by every Check run. A blank field
     /// gives no bound (see [`parse_simulate_check_bound`]).
     check_max_objective: Entity<InputState>,
+    /// Schematic parameter-definition editing (CDF S6c): the name of
+    /// the declared schematic parameter whose typed definition the
+    /// form sets (add, or edit by setting the same name again).
+    /// Free text on purpose: the hint row lists the declared
+    /// parameter names, and an undeclared name is named by the core
+    /// schematic validation at commit (see
+    /// [`Workbench::set_schematic_parameter_def`]), not pre-filtered
+    /// here.
+    schematic_parameter_def_name: Entity<InputState>,
+    /// Definition form min bound text (`schematic-parameter-def-min`):
+    /// blank means no bound. Parsed only by
+    /// [`ParameterDef::validate`] at submit, never rewritten.
+    schematic_parameter_def_min: Entity<InputState>,
+    /// Definition form max bound text (`schematic-parameter-def-max`):
+    /// blank means no bound (see `schematic_parameter_def_min`).
+    schematic_parameter_def_max: Entity<InputState>,
+    /// Definition form enum values text
+    /// (`schematic-parameter-def-values`, comma-separated), rendered
+    /// only for the `enum` type choice; blank submits no values and
+    /// intrinsic validation names that refusal.
+    schematic_parameter_def_values: Entity<InputState>,
+    /// Definition form type choice (the Token/Integer/Number/Enum
+    /// chips, `schematic-parameter-def-type-*`): session form state
+    /// like the simulation choices, starting at `Token`.
+    schematic_parameter_def_type: ParameterType,
+    /// Definition form visibility choice (the `Visible` toggle chip,
+    /// `schematic-parameter-def-visible-toggle`): starts visible.
+    schematic_parameter_def_visible: bool,
+    /// Named confirmation of the last successful definition set or
+    /// remove (`schematic-parameter-def-confirmation`), shown in the
+    /// panel until the next set/remove attempt clears it. Kept on
+    /// the form (not the shared error slot) because a successful
+    /// commit clears `last_error` when the schematic state is
+    /// adopted; the form slot keeps the outcome named in the panel.
+    schematic_parameter_def_confirmation: Option<String>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -15450,6 +15545,113 @@ impl Workbench {
         ])
     }
 
+    /// Sets (adds or replaces) the typed definition of one declared
+    /// parameter of the open schematic and commits it (CDF S6c).
+    ///
+    /// The definition is validated intrinsically FIRST
+    /// ([`ParameterDef::validate`], the same semantic rules the
+    /// schematic `with_parameter_def` builder defers to
+    /// `validate()`): an invalid definition records the core
+    /// message verbatim and commits nothing -- no patch op is
+    /// built, no revision is spent, memory and disk are untouched.
+    /// A valid definition then commits as exactly one
+    /// `set_parameter_def` patch operation through
+    /// [`apply_patch`](Workbench::apply_patch) (one revision;
+    /// set semantics replace any existing definition of the same
+    /// name, which is how the form edits a definition). Whether
+    /// the name references a declared schematic parameter is *not*
+    /// pre-checked here: the patch re-validates the whole
+    /// schematic, so an undeclared name surfaces the core
+    /// `does not name a declared parameter` error verbatim, also
+    /// with nothing committed. With no store-backed schematic open
+    /// the commit path names `no editable schematic is open`.
+    /// Success records the named panel confirmation (see
+    /// `schematic_parameter_def_confirmation`).
+    pub fn set_schematic_parameter_def(&mut self, def: ParameterDef) -> Result<(), SchematicError> {
+        self.clear_schematic_parameter_def_confirmation();
+        def.validate()
+            .map_err(|error| record_error(&mut self.last_error, SchematicError(error.0)))?;
+        let name = def.name.clone();
+        let operation = PatchOp::set_parameter_def(def)
+            .map_err(|error| record_error(&mut self.last_error, error))?;
+        self.apply_patch(vec![operation])?;
+        if let Some(schematic) = self.schematic_in_session() {
+            let confirmation = format!(
+                "set parameter definition '{name}' in schematic '{}' (revision {})",
+                schematic.name(),
+                schematic.revision()
+            );
+            self.record_schematic_parameter_def_confirmation(confirmation);
+        }
+        Ok(())
+    }
+
+    /// Removes the typed definition of one declared parameter of
+    /// the open schematic and commits it (CDF S6c): exactly one
+    /// `remove_parameter_def` patch operation through
+    /// [`apply_patch`](Workbench::apply_patch) (one revision). The
+    /// declared parameter itself stays -- only its definition goes
+    /// away. A missing definition names the core error at apply
+    /// time and commits nothing; with no store-backed schematic
+    /// open the commit path names `no editable schematic is open`.
+    /// Success records the named panel confirmation stating the
+    /// declared parameter remains.
+    ///
+    /// Removal is a single click with that named confirmation
+    /// after, following this panel's own destructive precedents
+    /// (`Remove selected`, `Remove parameter`, symbol-editor
+    /// remove pin/shape: one-revision commits with no confirm arm;
+    /// every schematic commit also lands on the undo stack). The
+    /// inline confirm-delete pattern elsewhere (Hierarchy cascade
+    /// delete, pending merge) guards deleting whole
+    /// libraries/cells with their contents, a different blast
+    /// radius than removing one definition while its declared
+    /// parameter remains.
+    pub fn remove_schematic_parameter_def(&mut self, name: &str) -> Result<(), SchematicError> {
+        self.clear_schematic_parameter_def_confirmation();
+        let operation = PatchOp::remove_parameter_def(name)
+            .map_err(|error| record_error(&mut self.last_error, error))?;
+        self.apply_patch(vec![operation])?;
+        if let Some(schematic) = self.schematic_in_session() {
+            let confirmation = format!(
+                "removed parameter definition '{name}' from schematic '{}' \
+                 (declared parameter '{name}' remains; revision {})",
+                schematic.name(),
+                schematic.revision()
+            );
+            self.record_schematic_parameter_def_confirmation(confirmation);
+        }
+        Ok(())
+    }
+
+    /// Clears the parameter-definition panel confirmation (the next
+    /// set/remove attempt starts from no stale success text; a
+    /// failure then leaves only the error slot speaking).
+    fn clear_schematic_parameter_def_confirmation(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.schematic_parameter_def_confirmation = None;
+        }
+    }
+
+    /// Records the parameter-definition panel confirmation for the
+    /// last successful set/remove. A no-op without a form (direct
+    /// calls before the first render have nowhere to show it).
+    fn record_schematic_parameter_def_confirmation(&mut self, confirmation: String) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.schematic_parameter_def_confirmation = Some(confirmation);
+        }
+    }
+
     /// Applies a semantic patch and commits it with the expected revision.
     ///
     /// The in-memory schematic, revision and scene only change after the
@@ -18794,6 +18996,18 @@ impl Workbench {
             check_min_yield: cx.new(|cx| InputState::new(window, cx)),
             check_mean_range: cx.new(|cx| InputState::new(window, cx)),
             check_max_objective: cx.new(|cx| InputState::new(window, cx)),
+            // Parameter-definition fields start blank with the
+            // `token` type and visible set: a blank name/min/max/
+            // values submits no definition part (see
+            // `build_schematic_parameter_def`), and `token` is the
+            // first chip, mirroring the package-chip default.
+            schematic_parameter_def_name: cx.new(|cx| InputState::new(window, cx)),
+            schematic_parameter_def_min: cx.new(|cx| InputState::new(window, cx)),
+            schematic_parameter_def_max: cx.new(|cx| InputState::new(window, cx)),
+            schematic_parameter_def_values: cx.new(|cx| InputState::new(window, cx)),
+            schematic_parameter_def_type: ParameterType::Token,
+            schematic_parameter_def_visible: true,
+            schematic_parameter_def_confirmation: None,
         });
         self.experiment_panel_load = None;
         // Applying the queued load as the new fields' defaults is a
@@ -19194,6 +19408,99 @@ impl Workbench {
             .is_ok()
         {
             key_state.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    /// Chooses the parameter-definition form's type (a
+    /// Token/Integer/Number/Enum chip click): session form state
+    /// only, commits nothing. Switching to `enum` reveals the enum
+    /// values field in the panel; switching away hides it (any
+    /// typed values text is retained but not carried, see
+    /// [`build_schematic_parameter_def`]).
+    fn set_schematic_parameter_def_type_choice(&mut self, param_type: ParameterType) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.schematic_parameter_def_type = param_type;
+        }
+    }
+
+    /// Toggles the parameter-definition form's visibility choice
+    /// (the `Visible` chip): session form state only, commits
+    /// nothing.
+    fn toggle_schematic_parameter_def_visible(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.schematic_parameter_def_visible = !form.schematic_parameter_def_visible;
+        }
+    }
+
+    /// Applies the parameter-definition form (the panel's
+    /// `Set parameter definition` button, CDF S6c): builds the
+    /// definition from the typed texts and the chip choices with
+    /// [`build_schematic_parameter_def`] (intrinsic validation
+    /// first, naming its refusal before any patch op exists), then
+    /// commits through
+    /// [`set_schematic_parameter_def`](Workbench::set_schematic_parameter_def)
+    /// -- one revision, replacing any definition of the same name
+    /// (add and edit are the same set). On success the four text
+    /// fields clear (the chip choices stay); on any failure the
+    /// typed texts stay for correction, the error slot carries the
+    /// core wording verbatim (including the patch-time
+    /// undeclared-parameter refusal), and nothing is committed.
+    #[inline(never)]
+    fn apply_schematic_parameter_def_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form() else {
+            return;
+        };
+        let name = form
+            .schematic_parameter_def_name
+            .read(cx)
+            .value()
+            .to_string();
+        let min = form
+            .schematic_parameter_def_min
+            .read(cx)
+            .value()
+            .to_string();
+        let max = form
+            .schematic_parameter_def_max
+            .read(cx)
+            .value()
+            .to_string();
+        let values = form
+            .schematic_parameter_def_values
+            .read(cx)
+            .value()
+            .to_string();
+        let param_type = form.schematic_parameter_def_type;
+        let visible = form.schematic_parameter_def_visible;
+        let states = [
+            form.schematic_parameter_def_name.clone(),
+            form.schematic_parameter_def_min.clone(),
+            form.schematic_parameter_def_max.clone(),
+            form.schematic_parameter_def_values.clone(),
+        ];
+        let def =
+            match build_schematic_parameter_def(&name, param_type, &min, &max, &values, visible) {
+                Ok(def) => def,
+                Err(message) => {
+                    self.clear_schematic_parameter_def_confirmation();
+                    self.last_error = Some(message);
+                    return;
+                }
+            };
+        if self.set_schematic_parameter_def(def).is_ok() {
+            for state in states {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
         }
     }
 
@@ -39787,638 +40094,186 @@ fn push_console_input<E: ParentElement>(
     }
 }
 
-fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
-    let InspectorPanels {
-        snapshot,
-        selection,
-        schematic,
-        layout,
-        symbol,
-        waveform,
-        waveform_x_input,
-        waveform_level_input,
-        waveform_error,
-        markers,
-        marker_selected,
-        marker_waiver_reason,
-        multi_target,
-        multi_fields,
-        multi_inputs,
-        multi_error,
-        cross_probe,
-        last_error,
-        pending_pin,
-        pending_wire_via,
-        pending_merge,
-        highlights,
-        selected_label,
-        pin_selection,
-        selected_wire,
-        console_log_readout,
-        console_log_export_path,
-        console_log_export_confirmation,
-        console_log_export_error,
-        console_input,
-    } = panels;
-
-    let mut panel = div()
-        .id("inspector")
-        .role(Role::Complementary)
-        .aria_label("Inspector")
-        .flex()
-        .flex_col()
-        .w(gpui_kit::px(metrics.inspector_width))
-        .h_full()
-        .bg(ink(palette.panel))
-        .border_l(gpui_kit::px(space.hairline))
-        .border_color(ink(palette.border))
-        .overflow_y_scroll();
-
-    if let Some(error) = last_error {
-        panel = panel.child(
+/// Session log section (console phases 1-3): scope rows, Refresh,
+/// export row, readout entries, and the typed console input row,
+/// rendered last in the inspector so it pushes no existing control
+/// down (see the placement comments inside).
+///
+/// This lives outside `inspector` for the same frame-size reason
+/// as [`push_console_log_entry`] (phase 2) and [`push_console_input`]
+/// (phase 3): constructing this section inline in `inspector` grew
+/// that function's debug stack frame enough that the next sibling
+/// render call (`layout_editor`, entered while the `inspector`
+/// frame is still live) overflowed the default test-thread stack
+/// in the routed-routing test -- `inspector` entered, progressed
+/// through every section, `schematic_editor` and
+/// `schematic_parameter_defs_panel` returned, and the abort landed
+/// inside `layout_editor`. Extracting this block (the newest
+/// inline section in `inspector`) into its own `#[inline(never)]`
+/// helper removes its locals from the `inspector` frame while
+/// keeping the rendered tree identical.
+#[inline(never)]
+fn session_log_section(
+    console_log_readout: Option<&ConsoleLogReadout>,
+    console_log_export_path: Option<&Entity<InputState>>,
+    console_log_export_confirmation: Option<&str>,
+    console_log_export_error: Option<&str>,
+    console_input: Option<&Entity<InputState>>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    // --- Session log (phase 1) ---
+    //
+    // GUI-only record of workbench actions (see
+    // `crate::console_log` and `Workbench::record_console_action`):
+    // rendered last, after Signoff, so it pushes no existing control
+    // down -- the tall-window test helpers already cover the
+    // controls above it, and this section's own clicks (Refresh /
+    // Export in the new tests) use the same helpers. The readout
+    // renders only after a Refresh click (the History readout's
+    // shape); a failed Refresh keeps it untouched. The scope copy
+    // states plainly what this log cannot see: CLI/MCP experiment
+    // runs live in `experiments/history.jsonl`, and external
+    // MCP-host calls never reach a GUI process.
+    let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    section = section.child(info_row("inspector-console-log-scope", "GUI actions only"));
+    // Phase-2 replay bound folded into this existing row
+    // (shortened wording, same rendered height as phase 1 --
+    // an extra inspector row measurably shifts the canvas
+    // fit the drag tests assert on): a replay re-runs the
+    // recorded CLI argv on the project's stored files, never
+    // on live GUI session copies, so ephemeral entries (no
+    // stored files to read) and route entries (the GUI
+    // router's result is provably not the CLI's) are never
+    // replayable and carry no button.
+    section = section.child(info_row(
+        "inspector-console-log-scope-external",
+        "CLI/MCP: experiments/history.jsonl; external MCP not \
+             visible to GUI. Replay: stored-files only; ephemeral/route never",
+    ));
+    section = section.child(
+        Button::new("inspector-console-log-refresh-button")
+            .label("Refresh")
+            .compact()
+            .tooltip(
+                "Re-read the GUI session log (.icstudio/console.jsonl) and show \
+                     the most recent 16 entries; a corrupt log keeps the previous \
+                     readout and names the error",
+            )
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.refresh_console_log();
+                    cx.notify();
+                },
+            )),
+    );
+    if let Some(input) = console_log_export_path {
+        section = section.child(
             div()
-                .m(gpui_kit::px(space.md))
-                .p(gpui_kit::px(space.sm))
-                .rounded(gpui_kit::px(radii.md))
-                .border(gpui_kit::px(space.hairline))
-                .border_color(ink(palette.error))
-                .bg(wash(palette.error, ds::alpha::FAINT))
                 .flex()
                 .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(gpui_kit::px(space.xs))
+                .items_end()
+                .gap(gpui_kit::px(space.sm))
+                .child(text_field(
+                    "inspector-console-log-export-path-input",
+                    "session log export path",
+                    input,
+                ))
                 .child(
-                    Label::new(format!("error: {error}"))
-                        .id("inspector-error")
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.error)),
-                )
-                .child(
-                    Button::new("inspector-error-dismiss")
-                        .label("Dismiss")
+                    Button::new("inspector-console-log-export-button")
+                        .label("Export")
                         .compact()
-                        .tooltip("Clear this message")
+                        .tooltip(
+                            "Write every session log entry as JSONL to the typed \
+                                 path (serialized fully before writing)",
+                        )
                         .on_click(cx.listener(
                             |this: &mut Workbench,
                              _: &ClickEvent,
                              _: &mut Window,
                              cx: &mut Context<Workbench>| {
-                                this.last_error = None;
+                                this.export_console_log(cx);
                                 cx.notify();
                             },
                         )),
                 ),
         );
     }
-
-    if let Some(pending) = pending_merge {
-        panel = panel.child(
-            div()
-                .m(gpui_kit::px(space.md))
-                .p(gpui_kit::px(space.sm))
-                .rounded(gpui_kit::px(radii.md))
-                .border(gpui_kit::px(space.hairline))
-                .border_color(ink(palette.warning))
-                .bg(wash(palette.warning, ds::alpha::FAINT))
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.xs))
-                .child(
-                    // gpui has no aria-live property; the Alert role is the
-                    // live-region signal screen readers announce.
-                    div()
-                        .id("inspector-merge-warning")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(format!("merge warning: {}", pending.warning))
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.warning))
-                        .child(format!("merge warning: {}", pending.warning)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(gpui_kit::px(space.xs))
-                        .child(
-                            Button::new("merge-confirm")
-                                .label("Merge anyway")
-                                .compact()
-                                .on_click(cx.listener(
-                                    |this: &mut Workbench,
-                                     _: &ClickEvent,
-                                     _: &mut Window,
-                                     cx: &mut Context<Workbench>| {
-                                        this.confirm_merge();
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(
-                            Button::new("merge-cancel")
-                                .label("Cancel")
-                                .compact()
-                                .on_click(cx.listener(
-                                    |this: &mut Workbench,
-                                     _: &ClickEvent,
-                                     _: &mut Window,
-                                     cx: &mut Context<Workbench>| {
-                                        this.cancel_merge();
-                                        cx.notify();
-                                    },
-                                )),
-                        ),
-                ),
+    if let Some(confirmation) = console_log_export_confirmation {
+        section = section.child(info_row(
+            "inspector-console-log-export-confirmation",
+            confirmation.to_string(),
+        ));
+    }
+    if let Some(error) = console_log_export_error {
+        section = section.child(
+            Label::new(format!("error: {error}"))
+                .id("inspector-console-log-export-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
         );
     }
-
-    // --- Properties ---
-    let mut properties = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
-    match snapshot {
-        Some(snapshot) => {
-            properties = properties
-                .child(info_row(
-                    "inspector-project-name",
-                    format!("name: {}", snapshot.name),
-                ))
-                .child(info_row(
-                    "inspector-revision",
-                    format!("revision: {}", snapshot.revision.to_unsigned_string()),
-                ))
-                .child(info_row(
-                    "inspector-schema",
-                    format!("schemaVersion: {}", snapshot.schema_version),
-                ));
-            match selection {
-                Some(selected) => {
-                    properties = properties
-                        .child(info_row(
-                            "inspector-kind",
-                            format!("kind: {}", selected.kind.label()),
-                        ))
-                        .child(info_row(
-                            "inspector-name",
-                            format!("name: {}", selected.name),
-                        ))
-                        .child(info_row(
-                            "inspector-id",
-                            format!("id: {}", selected.id.to_hex()),
-                        ));
-                }
-                None => {
-                    properties =
-                        properties.child(info_row("inspector-selection", "selection: none"));
-                }
-            }
-        }
-        None => {
-            properties = properties.child(info_row("inspector-project-none", "nothing selected"));
-        }
-    }
-
-    if let Some(canvas) = schematic.as_ref() {
-        properties = properties.child(info_row(
-            "inspector-schematic-name",
-            format!("schematic: {}", canvas.scene.name()),
-        ));
-        if canvas.selected.len() > 1 {
-            properties = properties.child(info_row(
-                "inspector-multi-selection",
-                format!("{} instances selected", canvas.selected.len()),
+    if let Some(readout) = console_log_readout {
+        let mut readout_div = div()
+            .id("inspector-console-log-readout")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline));
+        if readout.lines.is_empty() {
+            readout_div = readout_div.child(info_row(
+                "inspector-console-log-empty",
+                "no session log entries",
             ));
-            let primary = canvas.selected.primary().map(str::to_string);
-            for name in canvas.selected.iter() {
-                let marker = if Some(name) == primary.as_deref() {
-                    " \u{00b7} primary"
-                } else {
-                    ""
-                };
-                properties = properties.child(info_row(
-                    format!("inspector-multi-{name}"),
-                    format!("\u{00b7} {name}{marker}"),
-                ));
-            }
-        } else if let Some(instance) = canvas
-            .selected
-            .iter()
-            .next()
-            .and_then(|name| canvas.scene.instance(name))
-        {
-            let terminals = instance
-                .pins()
-                .iter()
-                .map(ScenePin::terminal)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let parameters = if instance.parameters().is_empty() {
-                "none".to_string()
-            } else {
-                instance
-                    .parameters()
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let model = if instance.model().is_empty() {
-                "\u{2014}"
-            } else {
-                instance.model()
-            };
-            properties = properties
-                .child(info_row(
-                    "inspector-instance-name",
-                    format!("name: {}", instance.name()),
-                ))
-                .child(info_row(
-                    "inspector-instance-master",
-                    format!("master: {}", instance.master()),
-                ))
-                .child(info_row(
-                    "inspector-instance-model",
-                    format!("model: {model}"),
-                ))
-                .child(info_row(
-                    "inspector-instance-terminals",
-                    format!("terminals: {terminals}"),
-                ))
-                .child(info_row(
-                    "inspector-instance-parameters",
-                    format!("parameters: {parameters}"),
-                ))
-                .child(info_row(
-                    "inspector-instance-orientation",
-                    format!("orientation: {}", instance.orientation().text()),
-                ));
         } else {
-            properties = properties.child(info_row("inspector-instance-none", "instance: none"));
-        }
-    }
-
-    if let Some(canvas) = layout.as_ref() {
-        properties = properties.child(info_row(
-            "inspector-layout-name",
-            format!("layout: {}", canvas.scene.top()),
-        ));
-        if let Some(session) = canvas.session.as_ref() {
-            properties = properties
-                .child(info_row(
-                    "inspector-layout-revision",
-                    format!("revision: {}", session.revision),
-                ))
-                .child(info_row(
-                    "inspector-layout-store",
-                    format!("store: {}", session.name),
-                ));
-        }
-        match canvas.selected.as_ref() {
-            Some(LayoutSelection::Shape(key)) => match canvas.scene.shape(key) {
-                Some(shape) => {
-                    let bbox = shape.bbox();
-                    properties = properties
-                        .child(info_row(
-                            "inspector-shape-cell",
-                            format!("cell: {}", shape.cell_path_text()),
-                        ))
-                        .child(info_row(
-                            "inspector-shape-layer",
-                            format!("layer: {}/{}", shape.layer(), shape.datatype()),
-                        ))
-                        .child(info_row(
-                            "inspector-shape-geometry",
-                            format!("geometry: {}", shape.geometry_text()),
-                        ))
-                        .child(info_row(
-                            "inspector-shape-bbox",
-                            format!(
-                                "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
-                                bbox.x, bbox.y, bbox.width, bbox.height
-                            ),
-                        ));
-                }
-                None => {
-                    properties = properties.child(info_row("inspector-shape-none", "shape: none"));
-                }
-            },
-            Some(LayoutSelection::Instance(path)) => {
-                let shapes: Vec<_> = canvas
-                    .scene
-                    .shapes()
-                    .iter()
-                    .filter(|shape| shape.instance_path().starts_with(path))
-                    .collect();
-                let bbox = shapes
-                    .iter()
-                    .map(|shape| shape.bbox())
-                    .reduce(|a, b| a.union(&b));
-                properties = properties
-                    .child(info_row(
-                        "inspector-layout-instance",
-                        format!("instance: {}", path.join("/")),
-                    ))
-                    .child(info_row(
-                        "inspector-layout-instance-shapes",
-                        format!("shapes: {}", shapes.len()),
-                    ));
-                if let Some(transform) = canvas
-                    .scene
-                    .instances()
-                    .iter()
-                    .find(|row| {
-                        row.path()
-                            .get(1..)
-                            .is_some_and(|suffix| suffix == path.as_slice())
-                    })
-                    .and_then(|row| row.transform())
-                {
-                    properties = properties.child(info_row(
-                        "inspector-layout-instance-transform",
-                        format!("transform: {}", transform_name(transform)),
-                    ));
-                }
-                if let Some(bbox) = bbox {
-                    properties = properties.child(info_row(
-                        "inspector-layout-instance-bbox",
-                        format!(
-                            "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
-                            bbox.x, bbox.y, bbox.width, bbox.height
-                        ),
-                    ));
-                }
-                properties = properties.child(info_row("inspector-shape-none", "shape: none"));
+            for readout_line in &readout.lines {
+                readout_div = push_console_log_entry(readout_div, readout_line, cx);
             }
-            None => {
-                properties = properties.child(info_row("inspector-shape-none", "shape: none"));
-            }
-        }
-    }
-
-    if let Some(canvas) = symbol.as_ref() {
-        properties = properties.child(info_row(
-            "inspector-symbol-name",
-            format!("symbol: {}", canvas.scene.name()),
-        ));
-        if let Some(session) = canvas.session.as_ref() {
-            properties = properties
-                .child(info_row(
-                    "inspector-symbol-revision",
-                    format!("revision: {}", session.revision),
-                ))
-                .child(info_row(
-                    "inspector-symbol-store",
-                    format!("store: {}", session.name),
-                ));
-        }
-        match canvas.selected {
-            Some(SymbolElement::Pin(index)) => match canvas.scene.pin(index) {
-                Some(pin) => {
-                    properties = properties
-                        .child(info_row(
-                            "inspector-symbol-pin-name",
-                            format!("pin: {}", pin.name()),
-                        ))
-                        .child(info_row(
-                            "inspector-symbol-pin-direction",
-                            format!("direction: {}", pin.direction().text()),
-                        ))
-                        .child(info_row(
-                            "inspector-symbol-pin-position",
-                            format!(
-                                "position: ({}, {})",
-                                pin.grid_position().0,
-                                pin.grid_position().1
-                            ),
-                        ))
-                        .child(info_row(
-                            "inspector-symbol-pin-length",
-                            format!("length: {}", pin.length()),
-                        ))
-                        .child(info_row(
-                            "inspector-symbol-pin-shape",
-                            format!("shape: {}", pin.shape().text()),
-                        ));
-                }
-                None => {
-                    properties =
-                        properties.child(info_row("inspector-symbol-pin-none", "pin: none"));
-                }
-            },
-            Some(SymbolElement::Shape(index)) => match canvas.scene.shape(index) {
-                Some(shape) => {
-                    let bounds = shape.bounds();
-                    properties = properties
-                        .child(info_row(
-                            "inspector-symbol-shape",
-                            format!("shape: {}", shape.description()),
-                        ))
-                        .child(info_row(
-                            "inspector-symbol-shape-bbox",
-                            format!(
-                                "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
-                                bounds.x, bounds.y, bounds.width, bounds.height
-                            ),
-                        ));
-                }
-                None => {
-                    properties =
-                        properties.child(info_row("inspector-symbol-shape-none", "shape: none"));
-                }
-            },
-            None => {
-                properties = properties.child(info_row(
-                    "inspector-symbol-selection",
-                    "symbol selection: none",
+            if readout.total > readout.lines.len() {
+                readout_div = readout_div.child(info_row(
+                    "inspector-console-log-truncation-note",
+                    format!(
+                        "showing last {} of {} entries",
+                        readout.lines.len(),
+                        readout.total
+                    ),
                 ));
             }
         }
-        match canvas.binding.as_ref() {
-            Some(Ok(binding)) => {
-                properties = properties.child(info_row(
-                    "inspector-binding-summary",
-                    format!("binding: {} pin(s)", binding.len()),
-                ));
-                for (index, assignment) in binding.assignments().iter().enumerate() {
-                    properties = properties.child(info_row(
-                        format!("inspector-binding-{index}"),
-                        format!("{} \u{2192} {}", assignment.pin(), assignment.terminal()),
-                    ));
-                }
-            }
-            Some(Err(message)) => {
-                properties = properties.child(
-                    Label::new(format!("binding error: {message}"))
-                        .id("inspector-binding-error")
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.error)),
-                );
-            }
-            None => {}
-        }
+        section = section.child(readout_div);
     }
+    // Phase-3 typed console input, rendered after the readout
+    // so it pushes no existing control (Refresh/Replay) down;
+    // construction lives in `push_console_input` (frame-size
+    // rule, see its docs).
+    section = push_console_input(section, console_input, cx);
+    inspector_section("Session log", section)
+}
 
-    // --- Highlights ---
-    if !highlights.is_empty() {
-        let mut nets = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
-        for group in 0..HighlightGroups::COUNT {
-            let Some(net) = highlights.net(group) else {
-                continue;
-            };
-            let instances = schematic
-                .map(|canvas| {
-                    canvas
-                        .scene
-                        .instances()
-                        .iter()
-                        .filter(|instance| instance.pins().iter().any(|pin| pin.terminal() == net))
-                        .count()
-                })
-                .unwrap_or(0);
-            let shapes = layout
-                .map(|canvas| {
-                    crate::cross_probe::matching_shapes(
-                        &canvas.scene,
-                        &crate::cross_probe::net_labels(net),
-                    )
-                    .len()
-                })
-                .unwrap_or(0);
-            nets = nets.child(info_row(
-                format!("highlight-summary-{group}"),
-                format!(
-                    "group {group} \u{00b7} {net} \u{00b7} schematic: {instances} instance(s) \u{00b7} layout: {shapes} shape(s)"
-                ),
-            ));
-        }
-        panel = panel.child(inspector_section("Highlights", nets));
-    }
-
-    panel = panel.child(inspector_section("Properties", properties));
-
-    // --- Staged multi-edit ---
-    if let Some(target) = multi_target.as_ref() {
-        panel = panel.child(inspector_section(
-            "Multi-edit",
-            multi_edit_panel(target, &multi_fields, multi_inputs, multi_error, cx),
-        ));
-    }
-
-    // --- Cross-probe ---
-    //
-    // Also carries the layout -> schematic cross-reference whenever a
-    // layout shape or instance occurrence is selected. Matches come from
-    // the open schematic canvas in this session, using the same
-    // label-intersection predicate as schematic -> layout probing
-    // (`schematic_instances_for_layout_shape`). Documented choice when no
-    // schematic canvas is open: stored schematics are listed by name only
-    // and which one (if any) belongs to this layout is not inferred, so
-    // the row says "no schematic open" rather than guessing. When a
-    // schematic is open but no instance shares a label with the selection,
-    // it says "no matching schematic instance".
-    if cross_probe.is_some()
-        || pending_pin.is_some()
-        || selected_label.is_some()
-        || pin_selection.is_some()
-        || selected_wire.is_some()
-        || layout.is_some_and(|canvas| canvas.selected.is_some())
-    {
-        let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
-        if let Some(cross_probe) = cross_probe {
-            probe = probe.child(info_row("inspector-cross-probe", cross_probe.describe()));
-        }
-        if let Some(net) = selected_label {
-            probe = probe.child(info_row(
-                "inspector-selected-label",
-                format!("label: {net} (Delete removes it)"),
-            ));
-        }
-        if let Some(selection) = pin_selection {
-            probe = probe.child(info_row(
-                "inspector-selected-pins",
-                format!("selected: {selection}"),
-            ));
-        }
-        if let Some(selection) = selected_wire {
-            probe = probe.child(info_row(
-                "inspector-selected-wire",
-                format!("selected: {selection}"),
-            ));
-        }
-        if let Some((instance, index)) = pending_pin {
-            let text = if pending_wire_via.is_empty() {
-                format!("wire: {instance}.{index} \u{2192} click a target pin (Esc cancels)")
-            } else {
-                let placed = pending_wire_via
-                    .iter()
-                    .map(|(x, y)| format!("({x}, {y})"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!(
-                    "wire: {instance}.{index} \u{2192} {placed} \u{2192} \
-                     click a target pin (Esc cancels)"
-                )
-            };
-            probe = probe.child(info_row("inspector-pending-pin", text));
-        }
-        if let Some(layout_canvas) = layout
-            && layout_canvas.selected.is_some()
-        {
-            let labels = layout_selection_labels(layout_canvas).unwrap_or_default();
-            match schematic {
-                None => {
-                    probe = probe.child(info_row("inspector-cross-ref-none", "no schematic open"));
-                }
-                Some(canvas) => {
-                    let matches = crate::cross_probe::schematic_instances_for_layout_shape(
-                        &canvas.scene,
-                        &labels,
-                    );
-                    if matches.is_empty() {
-                        probe = probe.child(info_row(
-                            "inspector-cross-ref-nomatch",
-                            "no matching schematic instance",
-                        ));
-                    } else {
-                        for name in matches {
-                            let mut nets: Vec<&str> = Vec::new();
-                            if let Some(instance) = canvas.scene.instance(&name) {
-                                for pin in instance.pins() {
-                                    if !nets.contains(&pin.terminal()) {
-                                        nets.push(pin.terminal());
-                                    }
-                                }
-                            }
-                            let nets = nets.join(", ");
-                            probe = probe.child(info_row(
-                                format!("inspector-cross-ref-{name}"),
-                                format!("{name}: {nets}"),
-                            ));
-                            let open_name = name.clone();
-                            probe = probe.child(
-                                Button::new(SharedString::from(format!(
-                                    "inspector-cross-ref-open-{name}"
-                                )))
-                                .label("Open in schematic")
-                                .compact()
-                                .tooltip(format!("Open {name} in the schematic"))
-                                .on_click(cx.listener(
-                                    move |this: &mut Workbench,
-                                          _: &ClickEvent,
-                                          _: &mut Window,
-                                          cx: &mut Context<Workbench>| {
-                                        this.open_layout_match_in_schematic(&open_name);
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        panel = panel.child(inspector_section("Cross-probe", probe));
-    }
-
+/// Simulation section: the analysis/solver/adaptive controls and
+/// experiment rows for an editable schematic (when present), the
+/// last simulation summary readouts, and the waveform summary
+/// readouts, rendered only when at least one of those sources is
+/// present (`has_simulation` below) -- exactly the inline block
+/// this replaces, moved out of `inspector` unchanged.
+///
+/// This lives outside `inspector` for the same frame-size reason
+/// as [`session_log_section`]: constructing this section inline
+/// in `inspector` grew that function's debug stack frame enough
+/// that the routed-routing test overflowed the default
+/// test-thread stack. Extracting it into its own
+/// `#[inline(never)]` helper removes its locals from the
+/// `inspector` frame while keeping the rendered tree identical
+/// (the caller only appends the section when this returns
+/// `Some`).
+#[inline(never)]
+fn simulation_section(
+    schematic: Option<&SchematicCanvas>,
+    waveform: Option<&WaveformView>,
+    cx: &mut Context<Workbench>,
+) -> Option<impl IntoElement> {
     // --- Simulation ---
     let mut simulation = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
     let mut has_simulation = false;
@@ -41622,7 +41477,647 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         }
     }
     if has_simulation {
-        panel = panel.child(inspector_section("Simulation", simulation));
+        Some(inspector_section("Simulation", simulation))
+    } else {
+        None
+    }
+}
+
+fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let InspectorPanels {
+        snapshot,
+        selection,
+        schematic,
+        layout,
+        symbol,
+        waveform,
+        waveform_x_input,
+        waveform_level_input,
+        waveform_error,
+        markers,
+        marker_selected,
+        marker_waiver_reason,
+        multi_target,
+        multi_fields,
+        multi_inputs,
+        multi_error,
+        cross_probe,
+        last_error,
+        pending_pin,
+        pending_wire_via,
+        pending_merge,
+        highlights,
+        selected_label,
+        pin_selection,
+        selected_wire,
+        console_log_readout,
+        console_log_export_path,
+        console_log_export_confirmation,
+        console_log_export_error,
+        console_input,
+    } = panels;
+
+    let mut panel = div()
+        .id("inspector")
+        .role(Role::Complementary)
+        .aria_label("Inspector")
+        .flex()
+        .flex_col()
+        .w(gpui_kit::px(metrics.inspector_width))
+        .h_full()
+        .bg(ink(palette.panel))
+        .border_l(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .overflow_y_scroll();
+
+    if let Some(error) = last_error {
+        panel = panel.child(
+            div()
+                .m(gpui_kit::px(space.md))
+                .p(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.error))
+                .bg(wash(palette.error, ds::alpha::FAINT))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Label::new(format!("error: {error}"))
+                        .id("inspector-error")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.error)),
+                )
+                .child(
+                    Button::new("inspector-error-dismiss")
+                        .label("Dismiss")
+                        .compact()
+                        .tooltip("Clear this message")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.last_error = None;
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+    }
+
+    if let Some(pending) = pending_merge {
+        panel = panel.child(
+            div()
+                .m(gpui_kit::px(space.md))
+                .p(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.warning))
+                .bg(wash(palette.warning, ds::alpha::FAINT))
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    // gpui has no aria-live property; the Alert role is the
+                    // live-region signal screen readers announce.
+                    div()
+                        .id("inspector-merge-warning")
+                        .test_support()
+                        .role(Role::Alert)
+                        .aria_label(format!("merge warning: {}", pending.warning))
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.warning))
+                        .child(format!("merge warning: {}", pending.warning)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(gpui_kit::px(space.xs))
+                        .child(
+                            Button::new("merge-confirm")
+                                .label("Merge anyway")
+                                .compact()
+                                .on_click(cx.listener(
+                                    |this: &mut Workbench,
+                                     _: &ClickEvent,
+                                     _: &mut Window,
+                                     cx: &mut Context<Workbench>| {
+                                        this.confirm_merge();
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                        .child(
+                            Button::new("merge-cancel")
+                                .label("Cancel")
+                                .compact()
+                                .on_click(cx.listener(
+                                    |this: &mut Workbench,
+                                     _: &ClickEvent,
+                                     _: &mut Window,
+                                     cx: &mut Context<Workbench>| {
+                                        this.cancel_merge();
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
+                ),
+        );
+    }
+
+    // --- Properties ---
+    let mut properties = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    match snapshot {
+        Some(snapshot) => {
+            properties = properties
+                .child(info_row(
+                    "inspector-project-name",
+                    format!("name: {}", snapshot.name),
+                ))
+                .child(info_row(
+                    "inspector-revision",
+                    format!("revision: {}", snapshot.revision.to_unsigned_string()),
+                ))
+                .child(info_row(
+                    "inspector-schema",
+                    format!("schemaVersion: {}", snapshot.schema_version),
+                ));
+            match selection {
+                Some(selected) => {
+                    properties = properties
+                        .child(info_row(
+                            "inspector-kind",
+                            format!("kind: {}", selected.kind.label()),
+                        ))
+                        .child(info_row(
+                            "inspector-name",
+                            format!("name: {}", selected.name),
+                        ))
+                        .child(info_row(
+                            "inspector-id",
+                            format!("id: {}", selected.id.to_hex()),
+                        ));
+                }
+                None => {
+                    properties =
+                        properties.child(info_row("inspector-selection", "selection: none"));
+                }
+            }
+        }
+        None => {
+            properties = properties.child(info_row("inspector-project-none", "nothing selected"));
+        }
+    }
+
+    if let Some(canvas) = schematic.as_ref() {
+        properties = properties.child(info_row(
+            "inspector-schematic-name",
+            format!("schematic: {}", canvas.scene.name()),
+        ));
+        if canvas.selected.len() > 1 {
+            properties = properties.child(info_row(
+                "inspector-multi-selection",
+                format!("{} instances selected", canvas.selected.len()),
+            ));
+            let primary = canvas.selected.primary().map(str::to_string);
+            for name in canvas.selected.iter() {
+                let marker = if Some(name) == primary.as_deref() {
+                    " \u{00b7} primary"
+                } else {
+                    ""
+                };
+                properties = properties.child(info_row(
+                    format!("inspector-multi-{name}"),
+                    format!("\u{00b7} {name}{marker}"),
+                ));
+            }
+        } else if let Some(instance) = canvas
+            .selected
+            .iter()
+            .next()
+            .and_then(|name| canvas.scene.instance(name))
+        {
+            let terminals = instance
+                .pins()
+                .iter()
+                .map(ScenePin::terminal)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let parameters = if instance.parameters().is_empty() {
+                "none".to_string()
+            } else {
+                instance
+                    .parameters()
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let model = if instance.model().is_empty() {
+                "\u{2014}"
+            } else {
+                instance.model()
+            };
+            properties = properties
+                .child(info_row(
+                    "inspector-instance-name",
+                    format!("name: {}", instance.name()),
+                ))
+                .child(info_row(
+                    "inspector-instance-master",
+                    format!("master: {}", instance.master()),
+                ))
+                .child(info_row(
+                    "inspector-instance-model",
+                    format!("model: {model}"),
+                ))
+                .child(info_row(
+                    "inspector-instance-terminals",
+                    format!("terminals: {terminals}"),
+                ))
+                .child(info_row(
+                    "inspector-instance-parameters",
+                    format!("parameters: {parameters}"),
+                ))
+                .child(info_row(
+                    "inspector-instance-orientation",
+                    format!("orientation: {}", instance.orientation().text()),
+                ));
+        } else {
+            properties = properties.child(info_row("inspector-instance-none", "instance: none"));
+        }
+    }
+
+    if let Some(canvas) = layout.as_ref() {
+        properties = properties.child(info_row(
+            "inspector-layout-name",
+            format!("layout: {}", canvas.scene.top()),
+        ));
+        if let Some(session) = canvas.session.as_ref() {
+            properties = properties
+                .child(info_row(
+                    "inspector-layout-revision",
+                    format!("revision: {}", session.revision),
+                ))
+                .child(info_row(
+                    "inspector-layout-store",
+                    format!("store: {}", session.name),
+                ));
+        }
+        match canvas.selected.as_ref() {
+            Some(LayoutSelection::Shape(key)) => match canvas.scene.shape(key) {
+                Some(shape) => {
+                    let bbox = shape.bbox();
+                    properties = properties
+                        .child(info_row(
+                            "inspector-shape-cell",
+                            format!("cell: {}", shape.cell_path_text()),
+                        ))
+                        .child(info_row(
+                            "inspector-shape-layer",
+                            format!("layer: {}/{}", shape.layer(), shape.datatype()),
+                        ))
+                        .child(info_row(
+                            "inspector-shape-geometry",
+                            format!("geometry: {}", shape.geometry_text()),
+                        ))
+                        .child(info_row(
+                            "inspector-shape-bbox",
+                            format!(
+                                "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
+                                bbox.x, bbox.y, bbox.width, bbox.height
+                            ),
+                        ));
+                }
+                None => {
+                    properties = properties.child(info_row("inspector-shape-none", "shape: none"));
+                }
+            },
+            Some(LayoutSelection::Instance(path)) => {
+                let shapes: Vec<_> = canvas
+                    .scene
+                    .shapes()
+                    .iter()
+                    .filter(|shape| shape.instance_path().starts_with(path))
+                    .collect();
+                let bbox = shapes
+                    .iter()
+                    .map(|shape| shape.bbox())
+                    .reduce(|a, b| a.union(&b));
+                properties = properties
+                    .child(info_row(
+                        "inspector-layout-instance",
+                        format!("instance: {}", path.join("/")),
+                    ))
+                    .child(info_row(
+                        "inspector-layout-instance-shapes",
+                        format!("shapes: {}", shapes.len()),
+                    ));
+                if let Some(transform) = canvas
+                    .scene
+                    .instances()
+                    .iter()
+                    .find(|row| {
+                        row.path()
+                            .get(1..)
+                            .is_some_and(|suffix| suffix == path.as_slice())
+                    })
+                    .and_then(|row| row.transform())
+                {
+                    properties = properties.child(info_row(
+                        "inspector-layout-instance-transform",
+                        format!("transform: {}", transform_name(transform)),
+                    ));
+                }
+                if let Some(bbox) = bbox {
+                    properties = properties.child(info_row(
+                        "inspector-layout-instance-bbox",
+                        format!(
+                            "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
+                            bbox.x, bbox.y, bbox.width, bbox.height
+                        ),
+                    ));
+                }
+                properties = properties.child(info_row("inspector-shape-none", "shape: none"));
+            }
+            None => {
+                properties = properties.child(info_row("inspector-shape-none", "shape: none"));
+            }
+        }
+    }
+
+    if let Some(canvas) = symbol.as_ref() {
+        properties = properties.child(info_row(
+            "inspector-symbol-name",
+            format!("symbol: {}", canvas.scene.name()),
+        ));
+        if let Some(session) = canvas.session.as_ref() {
+            properties = properties
+                .child(info_row(
+                    "inspector-symbol-revision",
+                    format!("revision: {}", session.revision),
+                ))
+                .child(info_row(
+                    "inspector-symbol-store",
+                    format!("store: {}", session.name),
+                ));
+        }
+        match canvas.selected {
+            Some(SymbolElement::Pin(index)) => match canvas.scene.pin(index) {
+                Some(pin) => {
+                    properties = properties
+                        .child(info_row(
+                            "inspector-symbol-pin-name",
+                            format!("pin: {}", pin.name()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-direction",
+                            format!("direction: {}", pin.direction().text()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-position",
+                            format!(
+                                "position: ({}, {})",
+                                pin.grid_position().0,
+                                pin.grid_position().1
+                            ),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-length",
+                            format!("length: {}", pin.length()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-shape",
+                            format!("shape: {}", pin.shape().text()),
+                        ));
+                }
+                None => {
+                    properties =
+                        properties.child(info_row("inspector-symbol-pin-none", "pin: none"));
+                }
+            },
+            Some(SymbolElement::Shape(index)) => match canvas.scene.shape(index) {
+                Some(shape) => {
+                    let bounds = shape.bounds();
+                    properties = properties
+                        .child(info_row(
+                            "inspector-symbol-shape",
+                            format!("shape: {}", shape.description()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-shape-bbox",
+                            format!(
+                                "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
+                                bounds.x, bounds.y, bounds.width, bounds.height
+                            ),
+                        ));
+                }
+                None => {
+                    properties =
+                        properties.child(info_row("inspector-symbol-shape-none", "shape: none"));
+                }
+            },
+            None => {
+                properties = properties.child(info_row(
+                    "inspector-symbol-selection",
+                    "symbol selection: none",
+                ));
+            }
+        }
+        match canvas.binding.as_ref() {
+            Some(Ok(binding)) => {
+                properties = properties.child(info_row(
+                    "inspector-binding-summary",
+                    format!("binding: {} pin(s)", binding.len()),
+                ));
+                for (index, assignment) in binding.assignments().iter().enumerate() {
+                    properties = properties.child(info_row(
+                        format!("inspector-binding-{index}"),
+                        format!("{} \u{2192} {}", assignment.pin(), assignment.terminal()),
+                    ));
+                }
+            }
+            Some(Err(message)) => {
+                properties = properties.child(
+                    Label::new(format!("binding error: {message}"))
+                        .id("inspector-binding-error")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.error)),
+                );
+            }
+            None => {}
+        }
+    }
+
+    // --- Highlights ---
+    if !highlights.is_empty() {
+        let mut nets = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        for group in 0..HighlightGroups::COUNT {
+            let Some(net) = highlights.net(group) else {
+                continue;
+            };
+            let instances = schematic
+                .map(|canvas| {
+                    canvas
+                        .scene
+                        .instances()
+                        .iter()
+                        .filter(|instance| instance.pins().iter().any(|pin| pin.terminal() == net))
+                        .count()
+                })
+                .unwrap_or(0);
+            let shapes = layout
+                .map(|canvas| {
+                    crate::cross_probe::matching_shapes(
+                        &canvas.scene,
+                        &crate::cross_probe::net_labels(net),
+                    )
+                    .len()
+                })
+                .unwrap_or(0);
+            nets = nets.child(info_row(
+                format!("highlight-summary-{group}"),
+                format!(
+                    "group {group} \u{00b7} {net} \u{00b7} schematic: {instances} instance(s) \u{00b7} layout: {shapes} shape(s)"
+                ),
+            ));
+        }
+        panel = panel.child(inspector_section("Highlights", nets));
+    }
+
+    panel = panel.child(inspector_section("Properties", properties));
+
+    // --- Staged multi-edit ---
+    if let Some(target) = multi_target.as_ref() {
+        panel = panel.child(inspector_section(
+            "Multi-edit",
+            multi_edit_panel(target, &multi_fields, multi_inputs, multi_error, cx),
+        ));
+    }
+
+    // --- Cross-probe ---
+    //
+    // Also carries the layout -> schematic cross-reference whenever a
+    // layout shape or instance occurrence is selected. Matches come from
+    // the open schematic canvas in this session, using the same
+    // label-intersection predicate as schematic -> layout probing
+    // (`schematic_instances_for_layout_shape`). Documented choice when no
+    // schematic canvas is open: stored schematics are listed by name only
+    // and which one (if any) belongs to this layout is not inferred, so
+    // the row says "no schematic open" rather than guessing. When a
+    // schematic is open but no instance shares a label with the selection,
+    // it says "no matching schematic instance".
+    if cross_probe.is_some()
+        || pending_pin.is_some()
+        || selected_label.is_some()
+        || pin_selection.is_some()
+        || selected_wire.is_some()
+        || layout.is_some_and(|canvas| canvas.selected.is_some())
+    {
+        let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        if let Some(cross_probe) = cross_probe {
+            probe = probe.child(info_row("inspector-cross-probe", cross_probe.describe()));
+        }
+        if let Some(net) = selected_label {
+            probe = probe.child(info_row(
+                "inspector-selected-label",
+                format!("label: {net} (Delete removes it)"),
+            ));
+        }
+        if let Some(selection) = pin_selection {
+            probe = probe.child(info_row(
+                "inspector-selected-pins",
+                format!("selected: {selection}"),
+            ));
+        }
+        if let Some(selection) = selected_wire {
+            probe = probe.child(info_row(
+                "inspector-selected-wire",
+                format!("selected: {selection}"),
+            ));
+        }
+        if let Some((instance, index)) = pending_pin {
+            let text = if pending_wire_via.is_empty() {
+                format!("wire: {instance}.{index} \u{2192} click a target pin (Esc cancels)")
+            } else {
+                let placed = pending_wire_via
+                    .iter()
+                    .map(|(x, y)| format!("({x}, {y})"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "wire: {instance}.{index} \u{2192} {placed} \u{2192} \
+                     click a target pin (Esc cancels)"
+                )
+            };
+            probe = probe.child(info_row("inspector-pending-pin", text));
+        }
+        if let Some(layout_canvas) = layout
+            && layout_canvas.selected.is_some()
+        {
+            let labels = layout_selection_labels(layout_canvas).unwrap_or_default();
+            match schematic {
+                None => {
+                    probe = probe.child(info_row("inspector-cross-ref-none", "no schematic open"));
+                }
+                Some(canvas) => {
+                    let matches = crate::cross_probe::schematic_instances_for_layout_shape(
+                        &canvas.scene,
+                        &labels,
+                    );
+                    if matches.is_empty() {
+                        probe = probe.child(info_row(
+                            "inspector-cross-ref-nomatch",
+                            "no matching schematic instance",
+                        ));
+                    } else {
+                        for name in matches {
+                            let mut nets: Vec<&str> = Vec::new();
+                            if let Some(instance) = canvas.scene.instance(&name) {
+                                for pin in instance.pins() {
+                                    if !nets.contains(&pin.terminal()) {
+                                        nets.push(pin.terminal());
+                                    }
+                                }
+                            }
+                            let nets = nets.join(", ");
+                            probe = probe.child(info_row(
+                                format!("inspector-cross-ref-{name}"),
+                                format!("{name}: {nets}"),
+                            ));
+                            let open_name = name.clone();
+                            probe = probe.child(
+                                Button::new(SharedString::from(format!(
+                                    "inspector-cross-ref-open-{name}"
+                                )))
+                                .label("Open in schematic")
+                                .compact()
+                                .tooltip(format!("Open {name} in the schematic"))
+                                .on_click(cx.listener(
+                                    move |this: &mut Workbench,
+                                          _: &ClickEvent,
+                                          _: &mut Window,
+                                          cx: &mut Context<Workbench>| {
+                                        this.open_layout_match_in_schematic(&open_name);
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        panel = panel.child(inspector_section("Cross-probe", probe));
+    }
+
+    // --- Simulation ---
+    if let Some(simulation) = simulation_section(schematic, waveform, cx) {
+        panel = panel.child(simulation);
     }
 
     // --- Cursors and measurements ---
@@ -41805,6 +42300,17 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     {
         panel = panel.child(schematic_editor(canvas, cx));
     }
+    // Parameter definitions (CDF S6c) directly below Schematic
+    // edit, same store-backed gating as the editor above; all
+    // construction lives in the `#[inline(never)]` panel helper
+    // (see `schematic_parameter_defs_panel` for placement and
+    // frame-size rationale) -- this site only forwards, like the
+    // console-input precedent below.
+    if let Some(canvas) = schematic
+        && canvas.session.is_some()
+    {
+        panel = panel.child(schematic_parameter_defs_panel(canvas, cx));
+    }
     if let Some(canvas) = schematic
         && canvas.ephemeral.is_some()
     {
@@ -41831,137 +42337,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         panel = panel.child(inspector_section("Signoff", signoff_panel(canvas, cx)));
     }
 
-    // --- Session log (phase 1) ---
-    //
-    // GUI-only record of workbench actions (see
-    // `crate::console_log` and `Workbench::record_console_action`):
-    // rendered last, after Signoff, so it pushes no existing control
-    // down -- the tall-window test helpers already cover the
-    // controls above it, and this section's own clicks (Refresh /
-    // Export in the new tests) use the same helpers. The readout
-    // renders only after a Refresh click (the History readout's
-    // shape); a failed Refresh keeps it untouched. The scope copy
-    // states plainly what this log cannot see: CLI/MCP experiment
-    // runs live in `experiments/history.jsonl`, and external
-    // MCP-host calls never reach a GUI process.
-    {
-        let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
-        section = section.child(info_row("inspector-console-log-scope", "GUI actions only"));
-        // Phase-2 replay bound folded into this existing row
-        // (shortened wording, same rendered height as phase 1 --
-        // an extra inspector row measurably shifts the canvas
-        // fit the drag tests assert on): a replay re-runs the
-        // recorded CLI argv on the project's stored files, never
-        // on live GUI session copies, so ephemeral entries (no
-        // stored files to read) and route entries (the GUI
-        // router's result is provably not the CLI's) are never
-        // replayable and carry no button.
-        section = section.child(info_row(
-            "inspector-console-log-scope-external",
-            "CLI/MCP: experiments/history.jsonl; external MCP not \
-             visible to GUI. Replay: stored-files only; ephemeral/route never",
-        ));
-        section = section.child(
-            Button::new("inspector-console-log-refresh-button")
-                .label("Refresh")
-                .compact()
-                .tooltip(
-                    "Re-read the GUI session log (.icstudio/console.jsonl) and show \
-                     the most recent 16 entries; a corrupt log keeps the previous \
-                     readout and names the error",
-                )
-                .on_click(cx.listener(
-                    |this: &mut Workbench,
-                     _: &ClickEvent,
-                     _: &mut Window,
-                     cx: &mut Context<Workbench>| {
-                        this.refresh_console_log();
-                        cx.notify();
-                    },
-                )),
-        );
-        if let Some(input) = console_log_export_path {
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
-                        "inspector-console-log-export-path-input",
-                        "session log export path",
-                        input,
-                    ))
-                    .child(
-                        Button::new("inspector-console-log-export-button")
-                            .label("Export")
-                            .compact()
-                            .tooltip(
-                                "Write every session log entry as JSONL to the typed \
-                                 path (serialized fully before writing)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.export_console_log(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-        }
-        if let Some(confirmation) = console_log_export_confirmation {
-            section = section.child(info_row(
-                "inspector-console-log-export-confirmation",
-                confirmation.to_string(),
-            ));
-        }
-        if let Some(error) = console_log_export_error {
-            section = section.child(
-                Label::new(format!("error: {error}"))
-                    .id("inspector-console-log-export-error")
-                    .text_size(gpui_kit::px(type_.caption))
-                    .text_color(ink(palette.error)),
-            );
-        }
-        if let Some(readout) = console_log_readout {
-            let mut readout_div = div()
-                .id("inspector-console-log-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline));
-            if readout.lines.is_empty() {
-                readout_div = readout_div.child(info_row(
-                    "inspector-console-log-empty",
-                    "no session log entries",
-                ));
-            } else {
-                for readout_line in &readout.lines {
-                    readout_div = push_console_log_entry(readout_div, readout_line, cx);
-                }
-                if readout.total > readout.lines.len() {
-                    readout_div = readout_div.child(info_row(
-                        "inspector-console-log-truncation-note",
-                        format!(
-                            "showing last {} of {} entries",
-                            readout.lines.len(),
-                            readout.total
-                        ),
-                    ));
-                }
-            }
-            section = section.child(readout_div);
-        }
-        // Phase-3 typed console input, rendered after the readout
-        // so it pushes no existing control (Refresh/Replay) down;
-        // construction lives in `push_console_input` (frame-size
-        // rule, see its docs).
-        section = push_console_input(section, console_input, cx);
-        panel = panel.child(inspector_section("Session log", section));
-    }
+    // Session log last, after Signoff (see `session_log_section`
+    // for placement and frame-size rationale).
+    panel = panel.child(session_log_section(
+        console_log_readout,
+        console_log_export_path,
+        console_log_export_confirmation,
+        console_log_export_error,
+        console_input,
+        cx,
+    ));
 
     panel
 }
@@ -42738,6 +43123,243 @@ fn schematic_port_directions_panel(
         ));
     }
     inspector_section("Ports", body)
+}
+
+/// The four parameter-definition type chips in panel order, with
+/// their short visible labels (the durable lowercase token rides as
+/// the chip's aria label, mirroring the port-direction chips).
+const PARAMETER_DEF_TYPE_CHIPS: [(ParameterType, &str); 4] = [
+    (ParameterType::Token, "Token"),
+    (ParameterType::Integer, "Integer"),
+    (ParameterType::Number, "Number"),
+    (ParameterType::Enum, "Enum"),
+];
+
+/// Parameter-definition panel (CDF S6c), rendered by `inspector`
+/// immediately after the `Schematic edit` section: the
+/// declared-parameter hint, one read-only summary row per existing
+/// definition with its Remove button (see
+/// [`schematic_parameter_def_rows`]), the last outcome
+/// confirmation, and the add/edit form (see
+/// [`schematic_parameter_def_form_controls`]: name, type chips,
+/// Visible toggle, min/max, enum values for the enum type, and the
+/// set button). Submit builds the definition and validates it
+/// intrinsically before committing one `set_parameter_def`
+/// revision (see [`Workbench::apply_schematic_parameter_def_form`]
+/// and [`Workbench::set_schematic_parameter_def`]); Remove commits
+/// one `remove_parameter_def` revision single-click, like the
+/// schematic editor's other removes (see
+/// [`Workbench::remove_schematic_parameter_def`]).
+///
+/// Placement rationale (measured at the 288 px inspector): a
+/// dedicated section directly below `Schematic edit` (the Ports
+/// section precedent for schematic-level controls), so no control
+/// inside that section moves -- only what sits below the editing
+/// forms in the scroll column shifts, and the headless tests click
+/// in the tall/extra-tall windows, assertions unchanged. The four
+/// short type chips fit one row at 288 px inside the panel padding
+/// (the package chips joining the solver row precedent); the
+/// `Visible` toggle takes the micro-row below them, because a
+/// fifth chip would push that row past the inner width.
+/// Name/min/max/values reuse the existing labelled
+/// `field_row`/`text_field` rows.
+///
+/// Gating: `inspector` calls this only for a store-backed
+/// schematic session (ephemeral canvases get the orientation panel
+/// only), matching the revision-checked `apply_patch` commit
+/// path; with no session or no form this helper renders the
+/// unavailable row instead of controls (the port-panel precedent),
+/// and direct set/remove calls name `no editable schematic is
+/// open`. Schematic edits are outside the phase-1 console scope
+/// (documented on the Session log section), so these actions
+/// deliberately record no console entry.
+///
+/// `#[inline(never)]`, outside `inspector`, and called directly
+/// from `inspector` (the `push_console_input` precedent): row and
+/// form construction live in the two `#[inline(never)]` helpers
+/// below, called sequentially so their frames never nest inside
+/// each other, keeping the peak render frame inside the
+/// default-stack budget the chop test pins.
+#[inline(never)]
+fn schematic_parameter_defs_panel(
+    schematic: &SchematicCanvas,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    let Some(session) = schematic.session.as_ref() else {
+        return inspector_section(
+            "Parameter definitions",
+            controls.child(info_row(
+                "schematic-parameter-defs-unavailable",
+                "parameter definitions unavailable: no editable schematic is open",
+            )),
+        );
+    };
+    let Some(form) = session.form.as_ref() else {
+        return inspector_section(
+            "Parameter definitions",
+            controls.child(info_row(
+                "schematic-parameter-defs-unavailable",
+                "parameter definitions unavailable: no editable schematic is open",
+            )),
+        );
+    };
+    let declared_names: Vec<String> = session.schematic.parameters().keys().cloned().collect();
+    controls = controls.child(info_row(
+        "schematic-parameter-def-declared-parameters",
+        if declared_names.is_empty() {
+            "declared parameters: none".to_string()
+        } else {
+            format!("declared parameters: {}", declared_names.join(", "))
+        },
+    ));
+    controls = controls.child(schematic_parameter_def_rows(
+        session.schematic.parameter_defs(),
+        cx,
+    ));
+    if let Some(confirmation) = &form.schematic_parameter_def_confirmation {
+        controls = controls.child(info_row(
+            "schematic-parameter-def-confirmation",
+            confirmation.clone(),
+        ));
+    }
+    controls = controls.child(schematic_parameter_def_form_controls(form, cx));
+    inspector_section("Parameter definitions", controls)
+}
+
+/// Read-only rows of the parameter-definition panel: one summary
+/// row per existing definition ([`parameter_def_summary`]) with
+/// its single-click Remove button, or the `none` row. Split from
+/// [`schematic_parameter_defs_panel`] as its own `#[inline(never)]`
+/// helper so the panel and form frames never nest (see the panel
+/// docs); the button construction (one listener per row) is the
+/// part that used to grow the combined helper's frame.
+#[inline(never)]
+fn schematic_parameter_def_rows(
+    defs: &[ParameterDef],
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut rows = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    if defs.is_empty() {
+        return rows.child(info_row(
+            "schematic-parameter-defs-none",
+            "parameter definitions: none",
+        ));
+    }
+    for def in defs {
+        let name = def.name.clone();
+        let remove_name = name.clone();
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row(
+                    format!("schematic-parameter-def-row-{name}"),
+                    parameter_def_summary(def),
+                ))
+                .child(
+                    Button::new(format!("schematic-parameter-def-remove-{name}"))
+                        .label("Remove")
+                        .compact()
+                        .tooltip(format!(
+                            "Remove parameter definition '{name}' \
+                             (declared parameter remains)"
+                        ))
+                        .accessibility_label(format!("Remove parameter definition '{name}'"))
+                        .on_click(cx.listener(
+                            move |this: &mut Workbench,
+                                  _: &ClickEvent,
+                                  _: &mut Window,
+                                  cx: &mut Context<Workbench>| {
+                                let _ = this.remove_schematic_parameter_def(&remove_name);
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+    }
+    rows
+}
+
+/// Add/edit form of the parameter-definition panel: name field,
+/// type chips, Visible toggle micro-row, min/max fields, the enum
+/// values field (enum type only), and the set button. Split from
+/// [`schematic_parameter_defs_panel`] as its own `#[inline(never)]`
+/// helper (see [`schematic_parameter_def_rows`]).
+#[inline(never)]
+fn schematic_parameter_def_form_controls(
+    form: &SchematicForm,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    controls = controls.child(field_row([text_field(
+        "schematic-parameter-def-name",
+        "parameter",
+        &form.schematic_parameter_def_name,
+    )]));
+    let mut type_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+    for (choice, label) in PARAMETER_DEF_TYPE_CHIPS {
+        type_row = type_row.child(port_direction_chip(
+            format!("schematic-parameter-def-type-{}", choice.text()),
+            choice.text(),
+            label,
+            form.schematic_parameter_def_type == choice,
+            false,
+            cx,
+            move |workbench| workbench.set_schematic_parameter_def_type_choice(choice),
+        ));
+    }
+    controls = controls.child(type_row);
+    controls = controls.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
+        simulation_chip(
+            "schematic-parameter-def-visible-toggle",
+            "Visible",
+            form.schematic_parameter_def_visible,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_schematic_parameter_def_visible(),
+        ),
+    ));
+    controls = controls.child(field_row([
+        text_field(
+            "schematic-parameter-def-min",
+            "min",
+            &form.schematic_parameter_def_min,
+        ),
+        text_field(
+            "schematic-parameter-def-max",
+            "max",
+            &form.schematic_parameter_def_max,
+        ),
+    ]));
+    if form.schematic_parameter_def_type == ParameterType::Enum {
+        controls = controls.child(field_row([text_field(
+            "schematic-parameter-def-values",
+            "enum values",
+            &form.schematic_parameter_def_values,
+        )]));
+    }
+    controls = controls.child(
+        Button::new("schematic-parameter-def-apply")
+            .label("Set parameter definition")
+            .compact()
+            .tooltip(
+                "Add or replace the typed definition of the named declared \
+                 parameter (one revision; editing is setting the same name)",
+            )
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_schematic_parameter_def_form(window, cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls
 }
 
 /// Editing controls for the opened schematic: add form, remove, parameters.
@@ -60403,6 +61025,607 @@ mod tests {
         assert_eq!(field_count, 0);
     }
 
+    /// Schematic for the parameter-definition editing tests (CDF
+    /// S6c): `ampdef` with declared parameters `count`/`mode`/`gain`
+    /// and no definitions yet, so the panel starts from the
+    /// `parameter definitions: none` row.
+    fn parameter_def_edit_fixture() -> Schematic {
+        Schematic::new("ampdef")
+            .expect("ampdef")
+            .with_parameter("count", "5")
+            .expect("count default")
+            .with_parameter("mode", "a")
+            .expect("mode default")
+            .with_parameter("gain", "1")
+            .expect("gain default")
+    }
+
+    /// Stores the `ampdef` fixture (revision 1) under a temp root.
+    fn root_with_parameter_def_edit_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let saved = SchematicStore::save(root.path(), 0, &parameter_def_edit_fixture())
+            .expect("save ampdef");
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    /// Reopens `ampdef`, asserting its durable revision.
+    fn reopened_parameter_def_edit(root: &Path, revision: u64) -> Schematic {
+        let schematic = SchematicStore::open(root, "ampdef").expect("reopen ampdef");
+        assert_eq!(schematic.revision(), revision, "durable ampdef revision");
+        schematic
+    }
+
+    /// The four definition-form text states (name, min, max, enum
+    /// values) of the open session form.
+    fn schematic_parameter_def_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> [Entity<InputState>; 4] {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            [
+                form.schematic_parameter_def_name.clone(),
+                form.schematic_parameter_def_min.clone(),
+                form.schematic_parameter_def_max.clone(),
+                form.schematic_parameter_def_values.clone(),
+            ]
+        })
+    }
+
+    #[test]
+    fn parameter_def_form_builder_trims_and_names_intrinsic_errors() {
+        let integer =
+            build_schematic_parameter_def(" count ", ParameterType::Integer, "1", "10", "", true)
+                .expect("valid integer def");
+        assert_eq!(integer.name, "count");
+        assert_eq!(integer.min.as_deref(), Some("1"));
+        assert_eq!(integer.max.as_deref(), Some("10"));
+        assert!(integer.values.is_empty());
+        assert!(integer.visible);
+        assert_eq!(
+            parameter_def_summary(&integer),
+            "count: integer [1..10] \u{00b7} visible"
+        );
+
+        let unbounded =
+            build_schematic_parameter_def("gain", ParameterType::Number, " ", "", "", false)
+                .expect("blank bounds are none");
+        assert_eq!(unbounded.min, None);
+        assert_eq!(unbounded.max, None);
+        assert!(!unbounded.visible);
+        assert_eq!(
+            parameter_def_summary(&unbounded),
+            "gain: number \u{00b7} hidden"
+        );
+
+        let enum_def = build_schematic_parameter_def(
+            "mode",
+            ParameterType::Enum,
+            "",
+            "",
+            " fast, slow ",
+            true,
+        )
+        .expect("valid enum def");
+        assert_eq!(enum_def.values, ["fast", "slow"]);
+
+        // Values typed for a non-enum type are not carried (the
+        // field is hidden then), so they cannot fail validation.
+        let token =
+            build_schematic_parameter_def("label", ParameterType::Token, "", "", "fast,slow", true)
+                .expect("non-enum values ignored");
+        assert!(token.values.is_empty());
+
+        // Intrinsic refusals name the core wording verbatim.
+        let error = build_schematic_parameter_def("mode", ParameterType::Enum, "", "", "", true)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "parameter definition 'mode' of type enum must declare at least one value"
+        );
+        let error =
+            build_schematic_parameter_def("count", ParameterType::Integer, "10", "2", "", true)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            "parameter definition 'count' has min '10' greater than max '2'"
+        );
+        let error = build_schematic_parameter_def("label", ParameterType::Token, "1", "", "", true)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "parameter definition 'label' of type token must not have min or max bounds \
+             (bounds apply only to integer and number parameters)"
+        );
+        let error =
+            build_schematic_parameter_def("bad name", ParameterType::Token, "", "", "", true)
+                .unwrap_err();
+        assert_eq!(error, "parameter name 'bad name' is invalid");
+    }
+
+    #[test]
+    fn parameter_def_methods_validate_intrinsically_then_commit() {
+        let root = root_with_parameter_def_edit_fixture();
+        let mut workbench = Workbench::open_schematic(root.path(), "ampdef").expect("open ampdef");
+        let def = |name: &str,
+                   param_type: ParameterType,
+                   min: Option<&str>,
+                   max: Option<&str>,
+                   values: &[&str],
+                   visible: bool| ParameterDef {
+            name: name.to_string(),
+            param_type,
+            values: values.iter().map(|value| value.to_string()).collect(),
+            min: min.map(str::to_string),
+            max: max.map(str::to_string),
+            visible,
+        };
+
+        // Intrinsic refusal first: no patch, no revision, disk
+        // untouched, error recorded verbatim.
+        let error = workbench
+            .set_schematic_parameter_def(def(
+                "count",
+                ParameterType::Integer,
+                Some("10"),
+                Some("2"),
+                &[],
+                true,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "parameter definition 'count' has min '10' greater than max '2'"
+        );
+        assert_eq!(
+            workbench.last_error.as_deref(),
+            Some("parameter definition 'count' has min '10' greater than max '2'")
+        );
+        assert_eq!(
+            workbench
+                .schematic_in_session()
+                .expect("session")
+                .revision(),
+            1
+        );
+        let before = reopened_parameter_def_edit(root.path(), 1);
+        assert!(before.parameter_defs().is_empty());
+
+        // Enum without values is likewise intrinsic.
+        let error = workbench
+            .set_schematic_parameter_def(def("mode", ParameterType::Enum, None, None, &[], true))
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "parameter definition 'mode' of type enum must declare at least one value"
+        );
+        assert_eq!(reopened_parameter_def_edit(root.path(), 1), before);
+
+        // Valid add: exactly one revision, definition persisted.
+        workbench
+            .set_schematic_parameter_def(def(
+                "count",
+                ParameterType::Integer,
+                Some("1"),
+                Some("10"),
+                &[],
+                true,
+            ))
+            .expect("set count def");
+        assert_eq!(
+            workbench
+                .schematic_in_session()
+                .expect("session")
+                .revision(),
+            2
+        );
+        let stored = reopened_parameter_def_edit(root.path(), 2);
+        assert_eq!(stored.parameter_defs().len(), 1);
+        assert_eq!(
+            stored
+                .parameter_def("count")
+                .expect("count def")
+                .max
+                .as_deref(),
+            Some("10")
+        );
+
+        // Undeclared parameter name: the core schematic-wide error
+        // verbatim from patch validation, nothing committed.
+        let error = workbench
+            .set_schematic_parameter_def(def("nope", ParameterType::Token, None, None, &[], true))
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "parameter definition 'nope' in schematic 'ampdef' does not name a declared \
+             parameter"
+        );
+        assert_eq!(
+            workbench
+                .schematic_in_session()
+                .expect("session")
+                .revision(),
+            2
+        );
+        assert_eq!(reopened_parameter_def_edit(root.path(), 2), stored);
+
+        // Edit by setting the same name: still one definition, new
+        // bound, exactly one more revision.
+        workbench
+            .set_schematic_parameter_def(def(
+                "count",
+                ParameterType::Integer,
+                Some("1"),
+                Some("20"),
+                &[],
+                true,
+            ))
+            .expect("edit count def");
+        let stored = reopened_parameter_def_edit(root.path(), 3);
+        assert_eq!(stored.parameter_defs().len(), 1);
+        assert_eq!(
+            stored
+                .parameter_def("count")
+                .expect("count def")
+                .max
+                .as_deref(),
+            Some("20")
+        );
+
+        // Remove: the definition goes away (one revision), the
+        // declared parameter remains. Removing again names the
+        // missing definition and commits nothing.
+        workbench
+            .remove_schematic_parameter_def("count")
+            .expect("remove count def");
+        let stored = reopened_parameter_def_edit(root.path(), 4);
+        assert!(stored.parameter_defs().is_empty());
+        assert_eq!(
+            stored.parameters().get("count").map(String::as_str),
+            Some("5")
+        );
+        let error = workbench
+            .remove_schematic_parameter_def("count")
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "parameter definition 'count' does not exist in schematic 'ampdef'"
+        );
+        assert_eq!(reopened_parameter_def_edit(root.path(), 4), stored);
+    }
+
+    #[test]
+    fn parameter_def_methods_name_no_schematic_when_none_open() {
+        let mut workbench = Workbench::new(None, None);
+        let error = workbench
+            .set_schematic_parameter_def(ParameterDef {
+                name: "count".to_string(),
+                param_type: ParameterType::Token,
+                values: Vec::new(),
+                min: None,
+                max: None,
+                visible: true,
+            })
+            .unwrap_err();
+        assert_eq!(error.0, "no editable schematic is open");
+        let error = workbench
+            .remove_schematic_parameter_def("count")
+            .unwrap_err();
+        assert_eq!(error.0, "no editable schematic is open");
+        assert!(workbench.schematic_in_session().is_none());
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_panel_hidden_without_open_schematic(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_tall_workbench(cx, Workbench::new(None, None));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The editor section (and with it the definition panel)
+            // renders only for a store-backed schematic session.
+            assert!(window.try_find("schematic-parameter-def-name").is_none());
+            assert!(window.try_find("schematic-parameter-def-apply").is_none());
+            assert!(
+                window
+                    .try_find("schematic-parameter-def-declared-parameters")
+                    .is_none()
+            );
+            assert!(window.try_find("schematic-parameter-defs-none").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn parameter_def_form_add_edit_remove_and_invalid_commit_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_parameter_def_edit_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "ampdef").expect("open ampdef");
+        // Extra-tall window rationale: the definition controls join
+        // the tail of the schematic editor section, below the
+        // Simulation section and the Add-instance form, so the
+        // name/chips/min-max/apply rows sit deeper in the inspector
+        // column than the tall helper's fold; the 2400 px helper
+        // keeps the clicks landing. The inspector width stays
+        // 288 px and every assertion below is the default one.
+        let (window, content) = open_extra_tall_workbench(cx, workbench);
+
+        // Phase 1: add an Integer definition [1..10] for the
+        // declared `count` parameter -- one revision, listed and
+        // persisted, fields cleared on success.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .find("schematic-parameter-def-declared-parameters")
+                    .value(),
+                Some("declared parameters: count, gain, mode")
+            );
+            assert_eq!(
+                window.find("schematic-parameter-defs-none").value(),
+                Some("parameter definitions: none")
+            );
+            assert!(window.try_find("schematic-parameter-def-values").is_none());
+            window.click("schematic-parameter-def-type-integer", cx);
+            window.render_frame(cx);
+            type_into(window, cx, "schematic-parameter-def-name", "count");
+            type_into(window, cx, "schematic-parameter-def-min", "1");
+            type_into(window, cx, "schematic-parameter-def-max", "10");
+            window.click("schematic-parameter-def-apply", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "unexpected error: {:?}",
+                window.try_find("inspector-error").map(|_| "present")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(
+                window.find("schematic-parameter-def-row-count").value(),
+                Some("count: integer [1..10] \u{00b7} visible")
+            );
+            let confirmation = window
+                .find("schematic-parameter-def-confirmation")
+                .value()
+                .expect("set confirmation")
+                .to_string();
+            assert!(
+                confirmation.contains("set parameter definition 'count' in schematic 'ampdef'"),
+                "{confirmation}"
+            );
+            let on_disk = reopened_parameter_def_edit(root.path(), 2);
+            let def = on_disk.parameter_def("count").expect("count def on disk");
+            assert_eq!(def.param_type, ParameterType::Integer);
+            assert_eq!(def.min.as_deref(), Some("1"));
+            assert_eq!(def.max.as_deref(), Some("10"));
+            assert!(def.visible);
+        })
+        .unwrap();
+        let cleared = schematic_parameter_def_form_states(cx, &content);
+        for state in &cleared {
+            assert_eq!(
+                cx.update(|app| state.read(app).value().to_string()),
+                "",
+                "definition fields clear on success"
+            );
+        }
+
+        // Phase 2: edit by setting the same name with a new bound
+        // (the Integer chip choice is retained) -- still one
+        // definition, exactly one more revision.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "schematic-parameter-def-name", "count");
+            type_into(window, cx, "schematic-parameter-def-min", "1");
+            type_into(window, cx, "schematic-parameter-def-max", "20");
+            window.click("schematic-parameter-def-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(
+                window.find("schematic-parameter-def-row-count").value(),
+                Some("count: integer [1..20] \u{00b7} visible")
+            );
+            let on_disk = reopened_parameter_def_edit(root.path(), 3);
+            assert_eq!(on_disk.parameter_defs().len(), 1);
+            assert_eq!(
+                on_disk
+                    .parameter_def("count")
+                    .expect("count def")
+                    .max
+                    .as_deref(),
+                Some("20")
+            );
+        })
+        .unwrap();
+
+        // Phase 3: remove the definition -- one revision, the row
+        // goes away, the declared parameter remains, and the named
+        // confirmation says so.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("schematic-parameter-def-remove-count", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert!(
+                window
+                    .try_find("schematic-parameter-def-row-count")
+                    .is_none()
+            );
+            assert!(window.try_find("schematic-parameter-defs-none").is_some());
+            let confirmation = window
+                .find("schematic-parameter-def-confirmation")
+                .value()
+                .expect("remove confirmation")
+                .to_string();
+            assert!(
+                confirmation.contains(
+                    "removed parameter definition 'count' from schematic 'ampdef' \
+                     (declared parameter 'count' remains"
+                ),
+                "{confirmation}"
+            );
+            let on_disk = reopened_parameter_def_edit(root.path(), 4);
+            assert!(on_disk.parameter_defs().is_empty());
+            assert_eq!(
+                on_disk.parameters().get("count").map(String::as_str),
+                Some("5")
+            );
+        })
+        .unwrap();
+
+        // Phase 4: an undeclared parameter name surfaces the core
+        // schematic-wide error verbatim; revision and file are
+        // unchanged and the typed text is retained.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "schematic-parameter-def-name", "nope");
+            window.click("schematic-parameter-def-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "parameter definition 'nope' in schematic 'ampdef' does not name a \
+                     declared parameter"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert!(
+                window
+                    .try_find("schematic-parameter-def-confirmation")
+                    .is_none()
+            );
+            let on_disk = reopened_parameter_def_edit(root.path(), 4);
+            assert!(on_disk.parameter_defs().is_empty());
+        })
+        .unwrap();
+        let retained = schematic_parameter_def_form_states(cx, &content);
+        assert_eq!(
+            cx.update(|app| retained[0].read(app).value().to_string()),
+            "nope",
+            "invalid typed text is retained for correction"
+        );
+
+        // Phase 5: min > max is the intrinsic refusal, again with
+        // no revision spent and the file unchanged.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &retained[0], "gain");
+            set_input_value(window, cx, &retained[1], "30");
+            set_input_value(window, cx, &retained[2], "20");
+            window.click("schematic-parameter-def-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains("parameter definition 'gain' has min '30' greater than max '20'"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert!(
+                reopened_parameter_def_edit(root.path(), 4)
+                    .parameter_defs()
+                    .is_empty()
+            );
+        })
+        .unwrap();
+
+        // Phase 6: switching to enum reveals the values field; a
+        // blank values text is the named no-values refusal.
+        let retained = schematic_parameter_def_form_states(cx, &content);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for (state, text) in [&retained[0], &retained[1], &retained[2], &retained[3]]
+                .into_iter()
+                .zip(["", "", "", ""])
+            {
+                set_input_value(window, cx, state, text);
+            }
+            window.click("schematic-parameter-def-type-enum", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("schematic-parameter-def-values").is_some());
+            type_into(window, cx, "schematic-parameter-def-name", "mode");
+            window.click("schematic-parameter-def-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("validation error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "parameter definition 'mode' of type enum must declare at least one value"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert!(
+                reopened_parameter_def_edit(root.path(), 4)
+                    .parameter_defs()
+                    .is_empty()
+            );
+        })
+        .unwrap();
+
+        // Phase 7: a valid enum definition with the Visible toggle
+        // off commits and lists as hidden.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "schematic-parameter-def-values", "a, b");
+            window.click("schematic-parameter-def-visible-toggle", cx);
+            window.render_frame(cx);
+            window.click("schematic-parameter-def-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 5")
+            );
+            assert_eq!(
+                window.find("schematic-parameter-def-row-mode").value(),
+                Some("mode: enum: a, b \u{00b7} hidden")
+            );
+            let on_disk = reopened_parameter_def_edit(root.path(), 5);
+            let def = on_disk.parameter_def("mode").expect("mode def on disk");
+            assert_eq!(def.param_type, ParameterType::Enum);
+            assert_eq!(def.values, ["a", "b"]);
+            assert_eq!(def.min, None);
+            assert_eq!(def.max, None);
+            assert!(!def.visible);
+        })
+        .unwrap();
+    }
+
     /// Parent schematic for the primitive parameter tests: `primtop`
     /// (resp. a caller-named top) with the given Mosfet `M1` (`nmos`)
     /// and a resistor `R1` (`1k`, the def-less legacy pin).
@@ -72232,9 +73455,12 @@ END LIBRARY
             .expect("open schematic")
             .with_symbol(root.path(), "inv_sym")
             .expect("open symbol");
-        // Tall window: the inspector column (Simulation controls included,
-        // above the symbol editor) is taller than the default test window.
-        let (window, _content) = open_tall_workbench(cx, workbench);
+        // Extra-tall window: the inspector column (Simulation controls
+        // included, above the symbol editor, and now the
+        // parameter-definition panel between the Schematic edit
+        // section and the symbol editor) is taller than the tall
+        // helper's fold, which left the Bind button below it.
+        let (window, _content) = open_extra_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -72276,7 +73502,10 @@ END LIBRARY
             .expect("open schematic")
             .with_symbol(root.path(), "inv_sym")
             .expect("open symbol");
-        let (window, _content) = open_tall_workbench(cx, workbench);
+        // Extra-tall window: same rationale as
+        // `binds_symbol_pins_to_the_selected_instance` (the Bind
+        // button sits below the tall helper's fold).
+        let (window, _content) = open_extra_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -76819,20 +78048,24 @@ END LIBRARY
         (root, window)
     }
 
-    /// Like [`editable_window`] in the taller window, for the drag-move
-    /// coordinate tests only: the Simulation section's corners row (one
-    /// added inspector row, and now the Monte Carlo, optimize, and
-    /// sensitivity rows below it) shifts the headless canvas fit at
-    /// the default window height enough to move the dragged instance's
-    /// Y by a few pixels, failing their exact-Y assertions. The taller
-    /// window keeps the fit stable without touching those assertions;
+    /// Like [`editable_window`] in the taller window, for the
+    /// palette placement coordinate test (its only caller): the
+    /// Simulation section's corners row (one added inspector row,
+    /// and now the Monte Carlo, optimize, and sensitivity rows
+    /// below it) shifts the headless canvas fit at the default
+    /// window height enough to move the placed instance's Y by a
+    /// few pixels, failing its exact-Y assertion, and the
+    /// parameter-definition panel's rows below the Schematic edit
+    /// section (CDF S6c) shift the fit at 1800 px the same way --
+    /// so this helper now opens the extra-tall (2400 px) window,
+    /// keeping the fit stable without touching the assertion;
     /// every other `editable_window` test still runs at the default
     /// height.
     fn editable_tall_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
         cx.update(gpui_kit::init);
         let root = root_with_fixture();
         let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
-        let (window, _content) = open_tall_workbench(cx, workbench);
+        let (window, _content) = open_extra_tall_workbench(cx, workbench);
         (root, window)
     }
 
@@ -76892,6 +78125,25 @@ END LIBRARY
         let workbench =
             Workbench::open_schematic(root.path(), schematic.name()).expect("open schematic");
         let (window, _content) = open_tall_workbench(cx, workbench);
+        (root, window)
+    }
+
+    /// Like [`schematic_tall_window`] in the extra-tall (2400 px)
+    /// window, for the pending-via drag tests whose exact-Y
+    /// assertions the parameter-definition panel's inspector rows
+    /// (below the Schematic edit section, CDF S6c) shift at 1800 px
+    /// (the same documented mechanism as
+    /// `editable_extra_tall_window`). Assertions unchanged.
+    fn schematic_extra_tall_window(
+        cx: &mut TestAppContext,
+        schematic: Schematic,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &schematic).expect("save schematic");
+        let workbench =
+            Workbench::open_schematic(root.path(), schematic.name()).expect("open schematic");
+        let (window, _content) = open_extra_tall_workbench(cx, workbench);
         (root, window)
     }
 
@@ -79496,9 +80748,11 @@ END LIBRARY
     fn dragging_placed_creation_via_moves_it_and_commits_once_on_target_click(
         cx: &mut TestAppContext,
     ) {
-        // The taller window: see `schematic_tall_window` (the Monte
-        // Carlo row shifts the canvas fit at the default height).
-        let (root, window) = schematic_tall_window(cx, wire_creation_fixture());
+        // The extra-tall window: see `schematic_tall_window` (the Monte
+        // Carlo row shifts the canvas fit at the default height) and
+        // `schematic_extra_tall_window` (the parameter-definition
+        // panel's rows shift it at 1800 px).
+        let (root, window) = schematic_extra_tall_window(cx, wire_creation_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -79594,9 +80848,11 @@ END LIBRARY
         // drag cancels only the drag (preview reverts, gesture
         // stays armed); a second Esc cancels the whole gesture.
         // Neither writes a revision.
-        // The taller window: see `schematic_tall_window` (the Monte
-        // Carlo row shifts the canvas fit at the default height).
-        let (root, window) = schematic_tall_window(cx, wire_creation_fixture());
+        // The extra-tall window: see `schematic_tall_window` (the Monte
+        // Carlo row shifts the canvas fit at the default height) and
+        // `schematic_extra_tall_window` (the parameter-definition
+        // panel's rows shift it at 1800 px).
+        let (root, window) = schematic_extra_tall_window(cx, wire_creation_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -80251,12 +81507,14 @@ END LIBRARY
 
     #[gpui_kit::test]
     fn escape_cancels_via_drag_without_a_revision_change(cx: &mut TestAppContext) {
-        // The taller window: see `schematic_tall_window` (the
+        // The extra-tall window: see `schematic_tall_window` (the
         // sensitivity row below the optimize row shifts the headless
         // canvas fit at the default height enough to move the via
         // point's Y by a pixel, failing the exact-coordinate assertion
-        // below; assertions unchanged).
-        let (root, window) = schematic_tall_window(cx, wire_via_fixture());
+        // below; assertions unchanged) and
+        // `schematic_extra_tall_window` (the parameter-definition
+        // panel's rows shift it at 1800 px).
+        let (root, window) = schematic_extra_tall_window(cx, wire_via_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -83501,7 +84759,11 @@ END LIBRARY
         // sensitivity row below the optimize row shifts the headless
         // canvas fit at the default height enough to move the placed
         // instance's Y away from the canvas click, failing the
-        // placement assertion below; assertions unchanged).
+        // placement assertion below; assertions unchanged; that
+        // helper now opens the extra-tall window -- the
+        // parameter-definition panel's rows below the Schematic
+        // edit section shift the fit at 1800 px by a few pixels the
+        // same way).
         let (root, window) = editable_tall_window(cx);
 
         cx.update_window(window, |_, window, cx| {
