@@ -47,11 +47,12 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   pss: --period S --time-step S\n\
 \x20   pss-auto: --period S --time-step S\n\
+\x20   hb: --period S --harmonics N\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1037,7 +1038,7 @@ fn commit_manager_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb ...`
 ///
 /// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
 /// netlist file, for example the PEX back-annotated `backannotated.spice`) is
@@ -1117,6 +1118,7 @@ fn commit_manager_mutation(
 /// accepts either the schematic instance name or the netlisted name),
 /// `--stop-time/--time-step` (tran), `--period/--time-step` (pss and
 /// pss-auto; for pss-auto `--period` is the initial period guess),
+/// `--period/--harmonics` (hb),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1193,6 +1195,49 @@ fn commit_manager_mutation(
 /// success; a one-shot kick pulse is allowed only as a seed
 /// perturbation already finished before the shooting window, exactly as
 /// the spice layer defines it.
+///
+/// HB (`--analysis hb`) is bounded single-tone harmonic balance: the
+/// shared spice solver (`Circuit::harmonic_balance`) solves directly
+/// for the truncated Fourier coefficients over the supplied stimulus
+/// `--period`, retaining `--harmonics` harmonics (`H`, an integer in
+/// `1..=10`), with the samples per period derived by the core as
+/// `M = 3 * (2H + 1)`. `--period`/`--harmonics` are required iff the
+/// analysis is `hb`: `--period` takes the same
+/// `required_positive_number` validation as driven `pss` (missing,
+/// unparseable, non-finite, or `<= 0` values are named usage errors
+/// echoing the flag and input, before any schematic is loaded or run
+/// starts), and `--harmonics` is a bounded integer in `1..=10`
+/// (missing, non-integer -- for example `abc` or `1.5` -- or
+/// out-of-range values are named usage errors echoing the flag and
+/// input, likewise before any run). Passing `--period` or
+/// `--harmonics` with any other analysis leaves the flag unconsumed,
+/// so `require_empty` rejects it as an unexpected argument, exactly
+/// as for driven `pss`. A stored-schematic HB run is built through
+/// `SimulationRequest::hb(...)` chained with the same setters as
+/// driven `pss` (model and structural device packages, persist,
+/// solver, adaptive flag, temperature); the `--param` flattened and
+/// `--netlist` paths thread `Analysis::Hb` through the unified netlist
+/// entry at the same hardcoded `Moderate` accuracy every CLI branch
+/// uses. `--adaptive` with `hb` is rejected by the existing tran-only
+/// guard (`adaptive is only supported for tran analysis`) before any
+/// run. There is no harmonics-budget (or oversampling) knob on this
+/// surface: the core defaults apply, its `hb` summary block (period,
+/// harmonics, samples per period, Newton iterations, residual and
+/// tail ratios) is emitted only for HB runs, the CLI prints the shared
+/// summary JSON unchanged (summary-only readout, as for `pss`), and a
+/// persisted HB run's manifest is `analysis == "hb"`. Bounded scope:
+/// single-tone sine sources only -- every periodic source must be an
+/// undamped sine at frequency `1/period`, and the core rejects each
+/// unsupported shape by name at run time (pulse, PWL and damped-sine
+/// sources, AC-phasor-only drive, a circuit with no periodic source --
+/// autonomous circuits belong to `pss-auto` -- and Verilog-A
+/// elements), as it rejects a truncated spectrum (the highest retained
+/// harmonic still above the requested accuracy at the `H` cap), a
+/// non-converged or aliasing solution, and a block size
+/// `(2H + 1) * n` over the core's hard cap of 900 unknowns-blocks.
+/// HB is `simulate`-only in this slice: the `experiment` arms gain no
+/// `--hb-*` flags, and HB measure experiments are deferred to a later
+/// slice (the core summary carries no measure results).
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1371,6 +1416,10 @@ fn simulate_command(
                 steps_per_period: pss_autonomous_steps_per_period(period, time_step)?,
             }
         }
+        "hb" => icstudio_spice::Analysis::Hb {
+            period: required_positive_number(args, "--period")?,
+            harmonics: required_harmonics(args, "--harmonics")?,
+        },
         "ac" => icstudio_spice::Analysis::Ac {
             start_frequency: required_number(args, "--start-frequency")?,
             stop_frequency: required_number(args, "--stop-frequency")?,
@@ -1405,7 +1454,7 @@ fn simulate_command(
         }
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', or 'pss-auto'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', or 'hb'"
             )));
         }
     };
@@ -1456,8 +1505,9 @@ fn simulate_command(
             )
         }
         (Some(name), None, None) => {
-            // PSS goes through the `SimulationRequest::pss` builder and
-            // PSS-AUTO through `SimulationRequest::pss_autonomous`, each
+            // PSS goes through the `SimulationRequest::pss` builder,
+            // PSS-AUTO through `SimulationRequest::pss_autonomous`, and
+            // HB through `SimulationRequest::hb`, each
             // with the same chaining setters applied afterwards (the
             // builders' defaults are overwritten by every field the
             // struct-literal arm sets, so the request -- and its run id
@@ -1490,6 +1540,15 @@ fn simulate_command(
                 .with_solver(solver)
                 .with_adaptive(adaptive)
                 .with_temperature_k(temperature_k),
+                icstudio_spice::Analysis::Hb { period, harmonics } => {
+                    icstudio_spice::SimulationRequest::hb(name.clone(), period, harmonics)
+                        .with_device_package(device_package_binding.clone())
+                        .with_model_package(package)
+                        .with_persist(persist)
+                        .with_solver(solver)
+                        .with_adaptive(adaptive)
+                        .with_temperature_k(temperature_k)
+                }
                 other => icstudio_spice::SimulationRequest {
                     schematic_name: name.clone(),
                     analysis: other,
@@ -14284,6 +14343,32 @@ fn pss_autonomous_steps_per_period_named(
     Ok(rounded as u32)
 }
 
+/// A bounded harmonic-count option value (`--analysis hb`
+/// `--harmonics`, an integer in `1..=10`): a missing flag names the
+/// flag, and a non-integer (`abc`, `1.5`) or out-of-range (`0`, `11`)
+/// value is a named usage error echoing the input -- all before any
+/// schematic is loaded or run starts. The `1..=10` bound mirrors the
+/// core HB validation (`Circuit::harmonic_balance` rejects the same
+/// range by name at run time; the CLI rejects out-of-range spellings
+/// up front, with the input echoed, exactly as the PSS period checks
+/// do for their values). A valueless `--harmonics` never reaches here:
+/// [`take_option`] already reports `--harmonics requires a value`.
+fn required_harmonics(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
+    let text =
+        take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
+    let value = text.parse::<usize>().map_err(|_| {
+        usage(format!(
+            "{name} requires an integer between 1 and 10, found '{text}'"
+        ))
+    })?;
+    if !(1..=10).contains(&value) {
+        return Err(usage(format!(
+            "{name} requires an integer between 1 and 10, found '{text}'"
+        )));
+    }
+    Ok(value)
+}
+
 /// A non-negative integer option value.
 fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
     let text =
@@ -14485,9 +14570,10 @@ mod tests {
         }
         // The simulate entry documents its analyses, DC source and transfer curve.
         for text in [
-            "--analysis op|dc|tran|ac|noise|pss|pss-auto",
+            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb",
             "pss: --period S --time-step S",
             "pss-auto: --period S --time-step S",
+            "hb: --period S --harmonics N",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -15774,6 +15860,85 @@ mod tests {
             )
             .unwrap();
         SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// A stored sine-driven detector fixture in the `icstudio-spice`
+    /// HB diode-detector shape (tests/hb.rs `diode_detector`): a
+    /// 1.4 V-offset, 0.2 V, 1 kHz sine drives 1 k into `out`, where a
+    /// shunt clamp device, a 1 k load and 100 nF meet. The schematic
+    /// and netlist IRs have no diode device kind (the structural
+    /// parser rejects the `D` designator and `DeviceKind` has no diode
+    /// variant), so the clamp is a diode-connected NMOS (drain and
+    /// gate both on `out`, source/bulk grounded) -- the same detector
+    /// topology with the clamp device the stored-schematic surface can
+    /// express. Sizing: the demo Level-1 nmos card (`kp = 2e-3`,
+    /// `Vth = 0.4` V) at `w/l = 25u/5u` gives `beta = 1e-2` A/V^2; the
+    /// bias solves `(1.4 - V)/1k = V/1k + beta/2 * (V - 0.4)^2` at
+    /// `V ~= 0.6` V, and the 1.2..1.6 V input swing keeps the output
+    /// (~0.55..0.65 V) in saturation over the whole cycle, clear of
+    /// the threshold kink the demo capacitances carry -- the smooth
+    /// spectrum the HB tail gate at `Moderate` requires (the spice
+    /// diode fixture itself only passes its tail gate at `Liberal`).
+    fn hb_detector_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-hb-detector-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "hb-detector-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let detector = Schematic::new("detector")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:1.4,0.2,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "out", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "25u")
+                .unwrap()
+                .with_parameter("l", "5u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k").unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "100n")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &detector).expect("save schematic");
         directory
     }
 
@@ -17098,6 +17263,408 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("periodic source"), "{err}");
         assert!(err.contains("driven PSS"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_hb_prints_the_hb_block_and_matches_the_analytic_rc_fundamental() {
+        let root = pss_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "hb",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "1",
+        ];
+        let (status, out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("hb")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert!(run_id.starts_with("rcsine-hb-"), "{run_id}");
+        // The CLI hardcodes `Moderate` on every branch (exactly as pss);
+        // the HB Newton solve runs under it.
+        assert_eq!(
+            parsed
+                .get("accuracy")
+                .and_then(|value| value.get("mode"))
+                .and_then(|value| value.as_str()),
+            Some("moderate")
+        );
+        // The HB-only summary block: present, and only here (legacy
+        // analyses carry no `hb` member -- the spice tests pin that).
+        // `harmonics` echoes the `--harmonics 1` selection and
+        // `samplesPerPeriod` is the core-derived `3 * (2H + 1) = 9`.
+        let hb = parsed.get("hb").expect("hb block");
+        assert_eq!(
+            hb.get("harmonics").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            hb.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(9)
+        );
+        let period = hb
+            .get("period")
+            .and_then(|value| value.as_f64())
+            .expect("hb period");
+        assert!((period - 1e-3).abs() <= 1e-9, "period {period}");
+        let newton = hb
+            .get("newtonIterations")
+            .and_then(|value| value.as_i64())
+            .expect("newtonIterations");
+        assert!(newton >= 1, "newtonIterations {newton}");
+        let residual = hb
+            .get("residualRatio")
+            .and_then(|value| value.as_f64())
+            .expect("residualRatio");
+        assert!(
+            (0.0..=1.0 + 1e-6).contains(&residual),
+            "residualRatio {residual}"
+        );
+        // At H = 1 the tail ratio compares the driven fundamental to
+        // itself scaled by the tolerance; the core reports it without
+        // gating on it (see the spice HB docs), so only finiteness is
+        // asserted here. The H = 10 detector test below asserts the
+        // gated `tailRatio <= 1`.
+        let tail = hb
+            .get("tailRatio")
+            .and_then(|value| value.as_f64())
+            .expect("tailRatio");
+        assert!(tail.is_finite() && tail >= 0.0, "tailRatio {tail}");
+        // H = 1 reconstructs on 9 samples per period plus the endpoint.
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(10)
+        );
+
+        // Analytic steady state, extracted from the summary preview by
+        // an independent DFT over the first `samplesPerPeriod` points
+        // (the last preview point is the duplicated period endpoint).
+        // Unit sine at f = 1 kHz into R = 1 k, C = 1 uF (tau = 1 ms),
+        // so omega*tau = 2*pi and the output fundamental is
+        // `(sin(wt) - 2*pi*cos(wt)) / (1 + (2*pi)^2)`: cos1 =
+        // -wtau/(1+(wtau)^2), sin1 = 1/(1+(wtau)^2).
+        //
+        // Band derivation: HB is spectral, so a linear circuit's
+        // retained fundamental is exact up to the engine `GMIN` shunt
+        // (~1e-12 * 1 V / 1e-3 S ~ 1e-9 V here) and the weighted Newton
+        // stopping rule at Moderate (reltol 1e-6): a coefficient error
+        // bounded by `(vntol + reltol * |x|) / |Y|` with `|Y| ~ 1e-3` S
+        // (the 1 k branch) and `|x| ~ 0.16` V is ~1.6e-4 V. The
+        // six-significant-digit summary JSON contributes ~1e-6 through
+        // the DFT. The asserted 1e-3 band is that Newton bound with
+        // ~6x margin (the linear solve in fact lands far inside it;
+        // the measured errors are printed).
+        const BAND: f64 = 1.0e-3;
+        let omega_tau = 2.0 * std::f64::consts::PI * 1.0e3 * 1.0e-3;
+        let denominator = 1.0 + omega_tau * omega_tau;
+        let expected_cos = -omega_tau / denominator;
+        let expected_sin = 1.0 / denominator;
+        let out_signal = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("out signal");
+        let preview = out_signal
+            .get("preview")
+            .and_then(|value| value.as_array())
+            .expect("out preview");
+        assert_eq!(preview.len(), 10, "preview {preview:?}");
+        let mut cos_sum = 0.0f64;
+        let mut sin_sum = 0.0f64;
+        for point in preview.iter().take(9) {
+            let pair = point.as_array().expect("preview point");
+            let (axis, value) = (
+                pair[0].as_f64().expect("preview axis"),
+                pair[1].as_f64().expect("preview value"),
+            );
+            let theta = 2.0 * std::f64::consts::PI * axis / period;
+            cos_sum += value * theta.cos();
+            sin_sum += value * theta.sin();
+        }
+        let (cos1, sin1) = (2.0 * cos_sum / 9.0, 2.0 * sin_sum / 9.0);
+        let (err_cos, err_sin) = ((cos1 - expected_cos).abs(), (sin1 - expected_sin).abs());
+        println!("hb rc H=1: err_cos={err_cos:e} err_sin={err_sin:e} (band {BAND:e})");
+        assert!(
+            err_cos <= BAND && err_sin <= BAND,
+            "fundamental ({cos1}, {sin1}) vs analytic ({expected_cos}, {expected_sin})"
+        );
+
+        // Identical configuration, identical id and text.
+        let (status, again, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again, out);
+
+        // Persistence stores the result set with manifest analysis `hb`.
+        let mut persist_args: Vec<&str> = base.to_vec();
+        persist_args.push("--persist");
+        let (status, out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        assert_eq!(
+            persisted
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted hb manifest");
+        assert_eq!(stored.manifest().analysis, "hb");
+        assert_eq!(stored.manifest().run_id, run_id);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_hb_detector_finite_traces_and_block() {
+        // The detector-shape fixture ([`hb_detector_project`]) through
+        // the stored-schematic path at the CLI's hardcoded Moderate
+        // accuracy: node traces in the summary must be finite, the
+        // nonlinear clamp must actually move the output, and the `hb`
+        // block must carry the gated tail ratio at H = 10.
+        let root = hb_detector_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "detector",
+            "--analysis",
+            "hb",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "10",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("hb")
+        );
+        let hb = parsed.get("hb").expect("hb block");
+        assert_eq!(
+            hb.get("harmonics").and_then(|value| value.as_i64()),
+            Some(10)
+        );
+        assert_eq!(
+            hb.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(63)
+        );
+        let residual = hb
+            .get("residualRatio")
+            .and_then(|value| value.as_f64())
+            .expect("residualRatio");
+        let tail = hb
+            .get("tailRatio")
+            .and_then(|value| value.as_f64())
+            .expect("tailRatio");
+        println!("hb detector: residual={residual:e} tail={tail:e}");
+        assert!(
+            (0.0..=1.0 + 1e-6).contains(&residual),
+            "residual {residual}"
+        );
+        assert!((0.0..=1.0 + 1e-6).contains(&tail), "tail {tail}");
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(64)
+        );
+        for signal in parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+        {
+            for field in ["min", "max", "first", "last"] {
+                let value = signal
+                    .get(field)
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or_else(|| panic!("signal missing {field}: {signal:?}"));
+                assert!(value.is_finite(), "{field} {value} in {signal:?}");
+            }
+            for point in signal
+                .get("preview")
+                .and_then(|value| value.as_array())
+                .expect("preview")
+            {
+                let pair = point.as_array().expect("preview point");
+                assert!(
+                    pair.iter()
+                        .all(|value| value.as_f64().is_some_and(f64::is_finite)),
+                    "non-finite preview point {point:?}"
+                );
+            }
+        }
+        // The clamp really bites: the output swings around its ~0.6 V
+        // bias by tens of millivolts (see `hb_detector_project` for
+        // the bias/sizing derivation), not a flat or railed trace.
+        let out_signal = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("out signal");
+        let (minimum, maximum) = (
+            out_signal
+                .get("min")
+                .and_then(|v| v.as_f64())
+                .expect("out min"),
+            out_signal
+                .get("max")
+                .and_then(|v| v.as_f64())
+                .expect("out max"),
+        );
+        println!("hb detector: out swing [{minimum}, {maximum}]");
+        assert!(maximum - minimum > 0.02, "swing [{minimum}, {maximum}]");
+        assert!(
+            minimum > 0.3 && maximum < 1.0,
+            "swing [{minimum}, {maximum}] outside detector bias range"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_hb_rejects_missing_invalid_and_adaptive_before_any_run() {
+        let root = pss_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "hb",
+        ];
+
+        // Missing `--period` names the missing flag; with `--period`
+        // given, a missing `--harmonics` names that flag instead.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--harmonics", "5"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --period"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --harmonics"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Present-but-invalid `--harmonics` values (zero, above the
+        // cap, unparseable, non-integer) are named usage errors
+        // echoing the value, before loading or running.
+        for value in ["0", "11", "abc", "1.5"] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--period", "1e-3", "--harmonics", value]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(
+                err.contains(&format!(
+                    "--harmonics requires an integer between 1 and 10, found '{value}'"
+                )),
+                "{value}: {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // A valueless `--harmonics` is the shared `take_option` error.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3", "--harmonics"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--harmonics requires a value"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Present-but-invalid `--period` values (zero, negative,
+        // unparseable, non-finite) are named usage errors echoing the
+        // value and naming `--period`, before loading or running.
+        for value in ["0", "-1", "abc", "inf"] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--period", value, "--harmonics", "5"]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--period"), "{value}: {err}");
+            assert!(err.contains(&format!("'{value}'")), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // Validation precedes loading: an invalid `--harmonics` with
+        // an unknown schematic still reports the harmonics, not the
+        // schematic.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "missing",
+            "--analysis",
+            "hb",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "11",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--harmonics"), "{err}");
+        assert!(!err.contains("cannot read schematic"), "{err}");
+
+        // `--adaptive` keeps its tran-only rejection for `hb`.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--period", "1e-3", "--harmonics", "5", "--adaptive"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("adaptive is only supported for tran"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // `--harmonics` with another analysis mirrors the tran-only-flag
+        // precedent: left unconsumed, it is an unexpected argument.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcsine",
+            "--analysis",
+            "op",
+            "--harmonics",
+            "5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments"), "{err}");
+        assert!(err.contains("--harmonics"), "{err}");
+
+        // No rejected invocation started a run: nothing was persisted.
         assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
     }
