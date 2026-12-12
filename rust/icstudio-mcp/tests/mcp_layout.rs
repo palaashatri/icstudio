@@ -4127,6 +4127,356 @@ fn layout_route_attached_non_integer_dbu_is_named_error_and_absent_routes() {
     assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
 }
 
+// --- `layout.route` attached canonical-technology refinement -----------
+//
+// Canonical-only attachment: a `<effective-name>.ictech` sibling
+// (PdkCodec text) in the technology store, consulted only when no
+// `<effective-name>.lef` is stored under the effective name. It
+// refines directions/widths/clearances with via sizes synthesized
+// (no CUT geometry in the canonical type); a stored LEF always
+// wins (the sibling is not read); a corrupt sibling (when
+// consulted) is a named `-32001` with no fallback; neither file
+// stored keeps the `unknown technology '<name>'` shape. MCP-local
+// mirror of the CLI canonical route fixtures/assertions.
+
+/// LEF fixture matching the canonical technology below (the CLI
+/// `route_widths_lef` mirror): metal1 `(1,0)` HORIZONTAL
+/// WIDTH/SPACING 0.30/0.05 um, CUT via1, metal2 `(3,2)` VERTICAL
+/// 0.20/0.08 um, and a VIA12 whose CUT rect is 0.08 um square,
+/// i.e. an 80-DBU via at 1000 DBU/um.
+const ROUTE_CANONICAL_WIDTH_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.30 ;
+  SPACING 0.05 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.20 ;
+  SPACING 0.08 ;
+END metal2
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.04 -0.04 0.04 0.04 ;
+  LAYER via1 ;
+  RECT -0.04 -0.03 0.04 0.03 ;
+  LAYER metal2 ;
+  RECT -0.04 -0.04 0.04 0.04 ;
+END VIA12
+END LIBRARY
+"#;
+
+/// The 80-DBU CUT-derived via size of `ROUTE_CANONICAL_WIDTH_LEF`.
+const ROUTE_CANONICAL_LEF_VIA_SIZE_DBU: i64 = 80;
+
+/// Hand-built canonical technology for the canonical-only route
+/// tests: the `ROUTE_CANONICAL_WIDTH_LEF` layering and values
+/// (metal1 `(1, 0)` HORIZONTAL 0.30/0.05 um, CUT `(2, 1)`,
+/// metal2 `(3, 2)` VERTICAL 0.20/0.08 um) as a canonical
+/// `icstudio_pdk::Technology`, with pitches present to prove
+/// they are ignored en route.
+fn route_canonical_technology() -> icstudio_pdk::Technology {
+    let mut technology =
+        icstudio_pdk::Technology::create("routetech", 1000).expect("create technology");
+    technology
+        .add_layer(
+            icstudio_pdk::Layer::new("metal1", "drawing", 1, 0).with_routing_attributes(
+                Some("HORIZONTAL".to_string()),
+                Some(0.30),
+                Some(0.05),
+                Some(0.60),
+            ),
+        )
+        .expect("add metal1");
+    technology
+        .add_layer(
+            icstudio_pdk::Layer::new("via1", "cut", 2, 1).with_routing_attributes(
+                None,
+                Some(0.20),
+                Some(0.20),
+                None,
+            ),
+        )
+        .expect("add via1");
+    technology
+        .add_layer(
+            icstudio_pdk::Layer::new("metal2", "drawing", 3, 2).with_routing_attributes(
+                Some("VERTICAL".to_string()),
+                Some(0.20),
+                Some(0.08),
+                Some(0.40),
+            ),
+        )
+        .expect("add metal2");
+    technology
+}
+
+/// Writes `technology` as the canonical sibling
+/// `<root>/.icstudio/technology/<name>.ictech` (PdkCodec text).
+fn write_canonical_route_technology(
+    root: &std::path::Path,
+    name: &str,
+    technology: &icstudio_pdk::Technology,
+) {
+    let directory = TechnologyStore::root(root);
+    std::fs::create_dir_all(&directory).unwrap();
+    let text = icstudio_pdk::PdkCodec::serialize(technology).expect("serialize canonical");
+    std::fs::write(directory.join(format!("{name}.ictech")), text).unwrap();
+}
+
+/// Layout for the canonical width tests (the CLI
+/// `route_widths_layout` mirror, scaled so the 300-DBU metal1
+/// width / 50 clearance margin cannot block a terminal): pads on
+/// `(1,0)` under the instance named `out` (centres (250, 250) and
+/// (2250, 250)), a tall wall on `(1,0)` spanning x 1000..1500
+/// between them, and one far-away shape on `(3,2)` so that pair
+/// enters the stack. TOP holds exactly those two shapes, so the
+/// committed route starts at index 2.
+fn route_canonical_widths_layout() -> Layout {
+    let leaf = LayoutCell {
+        name: "LEAF".to_string(),
+        shapes: vec![
+            rect_shape(1, 0, Rect::new(0, 0, 500, 500).unwrap()),
+            rect_shape(1, 0, Rect::new(2000, 0, 2500, 500).unwrap()),
+        ],
+        instances: Vec::new(),
+    };
+    let top = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: vec![
+            rect_shape(1, 0, Rect::new(1000, -5000, 1500, 5000).unwrap()),
+            rect_shape(3, 2, Rect::new(10000, 10000, 10500, 10500).unwrap()),
+        ],
+        instances: vec![Instance {
+            name: "out".to_string(),
+            cell: "LEAF".to_string(),
+            origin: (0, 0),
+            transform: Transform::R0,
+        }],
+    };
+    Layout {
+        name: "route".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: [("LEAF".to_string(), leaf), ("TOP".to_string(), top)]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+#[test]
+fn layout_route_canonical_only_attachment_reaches_committed_tracks() {
+    // Canonical-only fixture: workspace `attachedTechnology` names
+    // `routetech`, and only `<routetech>.ictech` is stored -- no
+    // LEF file. Committed (1,0) tracks carry the canonical width
+    // 300 (0.30 um at 1000 DBU/um) and (3,2) tracks 200, while via
+    // rectangles keep the SYNTHESIZED typed width 20 (canonical
+    // technology has no CUT geometry -- the LEF path would emit 80).
+    let root = layout_route_project(&route_canonical_widths_layout(), &route_single_schematic());
+    write_canonical_route_technology(&root, "routetech", &route_canonical_technology());
+    attach_technology(&root, "routetech");
+    assert!(
+        !TechnologyStore::path(&root, "routetech").unwrap().exists(),
+        "fixture is canonical-only: no LEF stored"
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            913,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"viaCost\":5}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    assert!(
+        reported.get("attached").is_none() && reported.get("technology").is_none(),
+        "no provenance member is added to the output: {reported:?}"
+    );
+    // TOP originally held the wall plus the far-away (3,2) dummy.
+    let (wires, via_extents) = route_committed(&root, "route", 2);
+    let widths_on = |layer: u16| {
+        wires
+            .iter()
+            .filter(|(pair, _, _)| pair.0 == layer)
+            .map(|(_, _, width)| *width)
+            .collect::<Vec<_>>()
+    };
+    let metal1_widths = widths_on(1);
+    let metal2_widths = widths_on(3);
+    assert!(
+        !metal1_widths.is_empty() && metal1_widths.iter().all(|width| *width == 300),
+        "(1,0) tracks carry canonical width_um 0.30um = 300 DBU, not typed 20: {metal1_widths:?} in {wires:?}"
+    );
+    assert!(
+        !metal2_widths.is_empty() && metal2_widths.iter().all(|width| *width == 200),
+        "(3,2) tracks carry canonical width_um 0.20um = 200 DBU, not typed 20: {metal2_widths:?} in {wires:?}"
+    );
+    assert!(
+        !via_extents.is_empty() && via_extents.iter().all(|extent| *extent == 20),
+        "via rectangles keep the synthesized typed width 20 (canonical has no CUT geometry): {via_extents:?} in {wires:?}"
+    );
+}
+
+#[test]
+fn layout_route_lef_attachment_wins_over_canonical_sibling() {
+    // Both files stored under the effective name: the LEF rung
+    // applies byte-identically (widths 300/200, CUT-derived via
+    // 80) and the canonical sibling (widths 0.99/0.88 um) is not
+    // consulted for the refinement.
+    let root = layout_route_project(&route_canonical_widths_layout(), &route_single_schematic());
+    TechnologyStore::save_new(
+        &root,
+        "routetech",
+        &parse_lef(ROUTE_CANONICAL_WIDTH_LEF).unwrap(),
+    )
+    .unwrap();
+    let mut differing =
+        icstudio_pdk::Technology::create("routetech", 1000).expect("create technology");
+    differing
+        .add_layer(
+            icstudio_pdk::Layer::new("metal1", "drawing", 1, 0).with_routing_attributes(
+                Some("VERTICAL".to_string()),
+                Some(0.99),
+                Some(0.05),
+                None,
+            ),
+        )
+        .expect("add metal1");
+    differing
+        .add_layer(
+            icstudio_pdk::Layer::new("metal2", "drawing", 3, 2).with_routing_attributes(
+                Some("HORIZONTAL".to_string()),
+                Some(0.88),
+                Some(0.08),
+                None,
+            ),
+        )
+        .expect("add metal2");
+    write_canonical_route_technology(&root, "routetech", &differing);
+    attach_technology(&root, "routetech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            914,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"viaCost\":5}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    // TOP originally held the wall plus the far-away (3,2) dummy.
+    let (wires, via_extents) = route_committed(&root, "route", 2);
+    let widths_on = |layer: u16| {
+        wires
+            .iter()
+            .filter(|(pair, _, _)| pair.0 == layer)
+            .map(|(_, _, width)| *width)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !widths_on(1).is_empty() && widths_on(1).iter().all(|width| *width == 300),
+        "(1,0) tracks carry LEF WIDTH 300, not canonical 990: {:?}",
+        widths_on(1)
+    );
+    assert!(
+        !widths_on(3).is_empty() && widths_on(3).iter().all(|width| *width == 200),
+        "(3,2) tracks carry LEF WIDTH 200, not canonical 880: {:?}",
+        widths_on(3)
+    );
+    assert!(
+        !via_extents.is_empty()
+            && via_extents
+                .iter()
+                .all(|extent| *extent == ROUTE_CANONICAL_LEF_VIA_SIZE_DBU),
+        "via rectangles keep the LEF CUT-derived 80x80: {via_extents:?} in {wires:?}"
+    );
+}
+
+#[test]
+fn layout_route_corrupt_canonical_sibling_is_named_error() {
+    // Corrupt `.ictech` (no LEF stored, so the canonical rung is
+    // consulted): the PDK decode wording surfaces verbatim as a
+    // `-32001`, nothing is routed, and there is no fallback to
+    // the legacy synthesized stack.
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let directory = TechnologyStore::root(&root);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("routetech.ictech"),
+        "not a canonical technology\n",
+    )
+    .unwrap();
+    attach_technology(&root, "routetech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            915,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("unsupported PDK header"),
+        "corrupt canonical wording verbatim: {message}"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(
+        revision, 1,
+        "nothing routed for a corrupt canonical sibling"
+    );
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
+#[test]
+fn layout_route_missing_both_technologies_is_unknown_technology() {
+    // Neither `<name>.lef` nor `<name>.ictech` stored under the
+    // effective name: the store's named unknown-technology error,
+    // byte-identical to the LEF-only load, nothing routed.
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    attach_technology(&root, "ghosttech");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            916,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(
+        error_message(&responses[0]),
+        "unknown technology 'ghosttech'"
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed when neither file is stored");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
 // --- Per-layout technology sidecar: precedence, corrupt/deleted
 // rungs, and the `layout.attachTechnology`/`detachTechnology` tools --
 
