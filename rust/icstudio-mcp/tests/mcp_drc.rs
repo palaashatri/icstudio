@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, escape, parse};
 use icstudio_project::{
-    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, ProjectStore, Rect,
+    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, ProjectStore, Rect, TechnologyStore,
+    parse_lef,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -156,6 +157,76 @@ fn project_with(layout: &Layout) -> PathBuf {
     )
     .unwrap();
     LayoutStore::save(&root, layout).unwrap();
+    root
+}
+
+/// LEF fixture for `rulesFromAttached:true`, mirroring the CLI
+/// `--rules-from-attached` fixture: `metal1` ROUTING with WIDTH/SPACING,
+/// CUT `via1` (counted in the numbering, emits nothing), and `metal2`
+/// ROUTING with WIDTH only. Included-order numbering therefore gives
+/// `metal1` `(1, 0)` and `metal2` `(3, 2)`, and the generated partial
+/// base deck has exactly three rules (`metal1.WIDTH` 200,
+/// `metal1.SPACE` 100, `metal2.WIDTH` 100 at 1000 DBU/micron).
+const ATTACHED_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+  SPACING 0.10 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.10 ;
+END metal2
+END LIBRARY
+"#;
+
+/// Layout for the generated-deck tests at 1e-9 m/DBU (1000 DBU/micron):
+/// on `(1, 0)` two 200x200 rects with a 50-DBU gap below the 100-DBU
+/// `metal1.SPACE` rule and both extents at least the 200-DBU width rule
+/// (the engine's `min_width` is the smaller extent, so the width rule
+/// is clean); on `(3, 2)` one 50-DBU-wide rect below the 100-DBU
+/// `metal2.WIDTH` rule. Hence `checkedRules` 3, `checkedShapes` 3 and
+/// exactly two violations: `metal1.SPACE` and `metal2.WIDTH`.
+fn attached_layout() -> Layout {
+    layout(
+        "drc_attached_demo",
+        vec![
+            rect_shape(1, 0, 0, 0, 200, 200),
+            rect_shape(1, 0, 250, 0, 450, 200),
+            rect_shape(3, 2, 0, 250, 50, 350),
+        ],
+    )
+}
+
+fn store_attached_technology(root: &Path, name: &str, lef_text: &str) {
+    let library = parse_lef(lef_text).expect("parse LEF fixture");
+    TechnologyStore::save_new(root, name, &library).expect("store technology fixture");
+}
+
+fn write_attached_workspace(root: &Path, name: &str) {
+    let workspace_path = root.join(".icstudio").join("workspace.json");
+    std::fs::create_dir_all(workspace_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &workspace_path,
+        format!("{{\"attachedTechnology\":\"{name}\"}}"),
+    )
+    .unwrap();
+}
+
+/// A project holding [`attached_layout`] with `ATTACHED_LEF` stored as
+/// technology `tech1` and recorded as the workspace-attached technology.
+fn project_with_attached() -> PathBuf {
+    let root = project_with(&attached_layout());
+    store_attached_technology(&root, "tech1", ATTACHED_LEF);
+    write_attached_workspace(&root, "tech1");
     root
 }
 
@@ -379,4 +450,225 @@ fn drc_errors_map_to_the_documented_codes() {
     assert_eq!(error_code(&responses[4]), -32001);
     assert!(error_message(&responses[4]).contains("line 2"));
     assert!(error_message(&responses[4]).contains("unknown layer 'M9'"));
+}
+
+#[test]
+fn drc_run_rules_from_attached_generates_partial_base_deck() {
+    // Counts derived in the `attached_layout` fixture comment: the
+    // generated deck has three rules over three shapes, with exactly
+    // the `metal1.SPACE` (50 < 100 gap) and `metal2.WIDTH` (50 < 100
+    // smaller extent) violations; `metal1.WIDTH` is clean because both
+    // rects have both extents at the 200-DBU minimum.
+    let root = project_with_attached();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            20,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("layout").unwrap().as_str(),
+        Some("drc_attached_demo")
+    );
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(summary.get("checkedShapes").unwrap().as_i64(), Some(3));
+    assert_eq!(summary.get("violationCount").unwrap().as_i64(), Some(2));
+    let by_rule = summary.get("byRule").unwrap();
+    assert_eq!(by_rule.get("metal1.SPACE").unwrap().as_i64(), Some(1));
+    assert_eq!(by_rule.get("metal2.WIDTH").unwrap().as_i64(), Some(1));
+    assert!(by_rule.get("metal1.WIDTH").is_none(), "{summary:?}");
+    let violations = summary.get("violations").unwrap().as_array().unwrap();
+    let rule_kinds: Vec<(&str, &str)> = violations
+        .iter()
+        .map(|violation| {
+            (
+                violation.get("rule").unwrap().as_str().unwrap(),
+                violation.get("kind").unwrap().as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rule_kinds,
+        vec![
+            ("metal1.SPACE", "min_spacing"),
+            ("metal2.WIDTH", "min_width"),
+        ],
+        "{summary:?}"
+    );
+    assert!(summary.get("persistedRun").is_none());
+    assert!(!root.join(".icstudio/drc").exists());
+}
+
+#[test]
+fn drc_run_rules_from_attached_rejects_both_and_neither_sources() {
+    let root = project_with_attached();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let both = format!(
+        "{{\"layout\":\"drc_attached_demo\",\"rules\":\"{}\",\"rulesFromAttached\":true,\"persist\":true}}",
+        escape(DECK)
+    );
+    let responses = serve(
+        &server,
+        &[
+            // Both sources: `-32602` naming both fields.
+            tool_call(21, "drc.run", &both),
+            // Neither source: the legacy missing-`rules` wording,
+            // byte-identical to what `required_string` reported for a
+            // missing `rules` field before this argument existed.
+            tool_call(22, "drc.run", "{\"layout\":\"drc_attached_demo\"}"),
+            // `rulesFromAttached:false` counts as absent, so this is
+            // the same neither case with the same legacy wording.
+            tool_call(
+                23,
+                "drc.run",
+                "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":false}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    let both_message = error_message(&responses[0]);
+    assert!(both_message.contains("'rules'"), "{both_message}");
+    assert!(
+        both_message.contains("'rulesFromAttached'"),
+        "{both_message}"
+    );
+    assert_eq!(error_code(&responses[1]), -32602);
+    assert_eq!(
+        error_message(&responses[1]),
+        "missing JSON string field 'rules'"
+    );
+    assert_eq!(error_code(&responses[2]), -32602);
+    assert_eq!(
+        error_message(&responses[2]),
+        "missing JSON string field 'rules'"
+    );
+    assert!(!root.join(".icstudio/drc").exists());
+}
+
+#[test]
+fn drc_run_rules_from_attached_requires_an_attached_technology() {
+    // No workspace session at all: nothing is attached.
+    let root = project_with(&attached_layout());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            24,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true,\"persist\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("'rulesFromAttached' requires an attached technology"),
+        "{message}"
+    );
+    assert!(!root.join(".icstudio/drc").exists());
+}
+
+#[test]
+fn drc_run_rules_from_attached_deleted_attachment_is_unknown_technology() {
+    let root = project_with_attached();
+    // Attached, then the stored technology is deleted: the store's
+    // verbatim `unknown technology 'tech1'` surfaces as `-32001`.
+    let stored = TechnologyStore::path(&root, "tech1").expect("stored technology path");
+    std::fs::remove_file(&stored).expect("delete stored technology");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            25,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true,\"persist\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_message(&responses[0]), "unknown technology 'tech1'");
+    assert!(!root.join(".icstudio/drc").exists());
+}
+
+#[test]
+fn drc_run_rules_from_attached_names_dbu_and_generator_failures() {
+    // 3e-9 m/DBU is not an exact integer number of DBU per micron: the
+    // layout-Dbu derivation fails by name before any deck is generated.
+    let mut bad_dbu_layout = attached_layout();
+    bad_dbu_layout.dbu_in_meters = 3e-9;
+    let root = project_with(&bad_dbu_layout);
+    store_attached_technology(&root, "tech1", ATTACHED_LEF);
+    write_attached_workspace(&root, "tech1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            26,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true,\"persist\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    let message = error_message(&responses[0]);
+    assert!(message.contains("dbu_per_micron"), "{message}");
+    assert!(message.contains("exact positive integer"), "{message}");
+    assert!(!root.join(".icstudio/drc").exists());
+
+    // A valid layout against an attached LEF whose ROUTING layers carry
+    // no WIDTH/SPACING: the generator's zero-rules error, verbatim.
+    let root = project_with(&attached_layout());
+    store_attached_technology(
+        &root,
+        "norules",
+        "LAYER metal1\n  TYPE ROUTING ;\n  PITCH 0.50 ;\nEND metal1\n",
+    );
+    write_attached_workspace(&root, "norules");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            27,
+            "drc.run",
+            "{\"layout\":\"drc_attached_demo\",\"rulesFromAttached\":true,\"persist\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("generated DRC deck would contain no rules"),
+        "{message}"
+    );
+    assert!(!root.join(".icstudio/drc").exists());
+}
+
+#[test]
+fn drc_run_explicit_rules_ignore_the_attachment() {
+    // An explicit `rules` deck is used verbatim even with a technology
+    // attached (here even deleted, so the attachment is never
+    // consulted), and `rulesFromAttached:false` beside it counts as
+    // absent rather than a second source: the seeded-layout summary is
+    // the unchanged one from `drc_run_summarizes_seeded_violations`.
+    let root = project_with(&seeded_layout());
+    store_attached_technology(&root, "tech1", ATTACHED_LEF);
+    write_attached_workspace(&root, "tech1");
+    let deleted = TechnologyStore::path(&root, "tech1").expect("stored technology path");
+    std::fs::remove_file(&deleted).expect("delete stored technology");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let arguments = format!(
+        "{{\"layout\":\"drc_demo\",\"rules\":\"{}\",\"rulesFromAttached\":false}}",
+        escape(DECK)
+    );
+    let responses = serve(&server, &[tool_call(28, "drc.run", &arguments)]);
+    let summary = structured(&responses[0]);
+    assert_eq!(summary.get("layout").unwrap().as_str(), Some("drc_demo"));
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(summary.get("checkedShapes").unwrap().as_i64(), Some(5));
+    assert_eq!(summary.get("violationCount").unwrap().as_i64(), Some(3));
+    let by_rule = summary.get("byRule").unwrap();
+    assert_eq!(by_rule.get("M1.WIDTH").unwrap().as_i64(), Some(1));
+    assert_eq!(by_rule.get("M1.SPACE").unwrap().as_i64(), Some(1));
+    assert_eq!(by_rule.get("M2.ENCLOSE").unwrap().as_i64(), Some(1));
+    assert!(!root.join(".icstudio/drc").exists());
 }

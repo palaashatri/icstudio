@@ -849,23 +849,29 @@ fn resolve_layout_route_options(
     })
 }
 
-/// Loads the attached technology's LEF library for one
-/// `layout.route` call (the opt-in is attachment presence), or `None`
-/// when nothing is attached. The caller invokes this AFTER the
-/// active-project check and AFTER [`resolve_layout_route_options`],
-/// so the established option-resolution precedence is unchanged —
-/// explicit arguments, then a valid workspace `routerOptions`, then
-/// the defaults, with a malformed `routerOptions` failing atomically
-/// first — and only then is the attachment consulted, through the
-/// shared [`attached_technology_name`] extraction. A
+/// Loads the attached technology's LEF library for one call that
+/// opts in to it (`layout.route` by attachment presence, `drc.run`
+/// only by an explicit `rulesFromAttached:true`), or `None` when
+/// nothing is attached. The `layout.route` caller invokes this AFTER
+/// the active-project check and AFTER
+/// [`resolve_layout_route_options`], so the established
+/// option-resolution precedence is unchanged — explicit arguments,
+/// then a valid workspace `routerOptions`, then the defaults, with a
+/// malformed `routerOptions` failing atomically first — and only then
+/// is the attachment consulted; the `drc.run` caller invokes it AFTER
+/// the active-project check and the stored-layout load, only on that
+/// explicit opt-in. The attachment is consulted through the shared
+/// [`attached_technology_name`] extraction. A
 /// present-but-malformed `attachedTechnology` is that extraction's
 /// named error; an attached-but-deleted (or otherwise unopenable)
 /// technology is the store's named error (for a deleted name,
 /// `unknown technology '<name>'`, as on the `layout.import` DEF
-/// fallback). Callers report either as `-32001` and route nothing.
+/// fallback). Callers report either as `-32001`; `layout.route` then
+/// routes nothing, and `drc.run` then compiles and runs nothing.
 /// The library is loaded once per call here, before any net is
-/// routed, including a batch `all:true` call.
-fn attached_layout_route_library(active: &Path) -> Result<Option<LefLibrary>, String> {
+/// routed (including a batch `all:true` call) or any deck is
+/// generated.
+pub(crate) fn attached_layout_route_library(active: &Path) -> Result<Option<LefLibrary>, String> {
     let Some(name) = attached_technology_name(active)? else {
         return Ok(None);
     };

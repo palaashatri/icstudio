@@ -13,8 +13,9 @@ use icstudio_drc::{DrcReport, RuleDeck, Violation};
 use icstudio_platform::json::{self, JsonValue, escape};
 use icstudio_project::LayoutStore;
 
+use crate::layout::attached_layout_route_library;
 use crate::results::valid_run_id;
-use crate::tools::{optional_bool, required_string, tool_result};
+use crate::tools::{optional_bool, optional_string, required_string, tool_result};
 use crate::{McpServer, error_response, text_resource};
 
 /// Maximum violation entries in one bounded summary.
@@ -171,15 +172,72 @@ fn render(value: &JsonValue) -> String {
 
 impl McpServer {
     /// `drc.run`: compile the deck, check the stored layout, optionally persist.
+    ///
+    /// Exactly one rules source is required (all `-32602`, checked before
+    /// the active-project check, as before): an explicit `rules` deck
+    /// text, or `rulesFromAttached:true`. `rulesFromAttached` absent or
+    /// `false` counts as absent, so neither source reports the legacy
+    /// missing-`rules` message `missing JSON string field 'rules'`
+    /// (the exact [`required_string`] wording for a missing `rules`
+    /// field, reused verbatim for the neither case), and both sources
+    /// report a `-32602` naming both fields. An explicit `rules` deck is
+    /// used verbatim even when a technology is attached: the attachment
+    /// is never consulted on that path.
+    ///
+    /// With `rulesFromAttached:true` the stored layout is loaded first
+    /// (the existing order), then the workspace-attached stored
+    /// technology's LEF library is loaded once through
+    /// [`attached_layout_route_library`] — the same shared extraction
+    /// `layout.route` uses. Nothing attached is the named `-32001`
+    /// `drc.run 'rulesFromAttached' requires an attached technology`;
+    /// a malformed workspace session or an attached-but-deleted
+    /// technology is that helper's named `-32001` verbatim (for a
+    /// deleted name, the store's `unknown technology '<name>'`).
+    /// [`icstudio_project::layout_dbu_per_micron`] then derives the
+    /// layout's exact integer DBU-per-micron and
+    /// [`icstudio_project::LefLibrary::drc_deck_text`] generates the
+    /// deck; both errors are named `-32001`s carrying their
+    /// store/generator wording verbatim. The generated deck is a
+    /// partial base deck only (see the `lefdef` module documentation,
+    /// which is authoritative): `ROUTING` layers only, LEF
+    /// `WIDTH`/`SPACING` treated as minima for these generated base
+    /// rules only (`<layer>.WIDTH` / `<layer>.SPACE`), CUT layers
+    /// counted in the numbering but emitting nothing, and no enclosure,
+    /// cross-layer, spacing-table or contextual rules. The generated
+    /// text then flows through the existing compile/run/run-identity
+    /// path untouched, so `--persist` hashes it exactly as an explicit
+    /// deck. The `lvs.run` and `pex.run` tools are unchanged: there is
+    /// no honest generation source for their extraction roles.
     pub(crate) fn drc_run_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let layout_name = match required_string(arguments, "layout") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let deck_text = match required_string(arguments, "rules") {
+        let rules_text = match optional_string(arguments, "rules") {
             Ok(text) => text,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let rules_from_attached = match optional_bool(arguments, "rulesFromAttached") {
+            Ok(flag) => flag,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Exactly one of `rules` / `rulesFromAttached:true`.
+        // `rulesFromAttached` false (or absent) counts as absent, so
+        // the neither case below is also the legacy missing-`rules`
+        // case and keeps its exact message.
+        match (&rules_text, rules_from_attached) {
+            (Some(_), true) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "drc.run requires exactly one of 'rules' or 'rulesFromAttached'",
+                );
+            }
+            (None, false) => {
+                return error_response(id, -32602, "missing JSON string field 'rules'");
+            }
+            _ => {}
+        }
         let persist = match optional_bool(arguments, "persist") {
             Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
@@ -190,6 +248,35 @@ impl McpServer {
         let (layout, layout_bytes) = match LayoutStore::read(active, &layout_name) {
             Ok(layout) => layout,
             Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let deck_text = match &rules_text {
+            Some(text) => text.clone(),
+            None => {
+                // `rules_from_attached` is true here: the exactly-one
+                // check above left only `(None, true)` for this arm.
+                // The layout is already loaded (existing order); the
+                // attached library is loaded once, then the layout's
+                // exact DBU-per-micron prefixes the generator.
+                let library = match attached_layout_route_library(active) {
+                    Ok(Some(library)) => library,
+                    Ok(None) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            "drc.run 'rulesFromAttached' requires an attached technology",
+                        );
+                    }
+                    Err(message) => return error_response(id, -32001, &message),
+                };
+                let dbu_per_micron = match icstudio_project::layout_dbu_per_micron(&layout) {
+                    Ok(dbu_per_micron) => dbu_per_micron,
+                    Err(error) => return error_response(id, -32001, &error.to_string()),
+                };
+                match library.drc_deck_text(dbu_per_micron) {
+                    Ok(text) => text,
+                    Err(error) => return error_response(id, -32001, &error.to_string()),
+                }
+            }
         };
         let deck = match RuleDeck::compile(&deck_text) {
             Ok(deck) => deck,
