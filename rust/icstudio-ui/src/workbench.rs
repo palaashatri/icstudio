@@ -37,7 +37,9 @@ use icstudio_experiment::{
 };
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
-use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources, PrimitiveDevice};
+use icstudio_pdk::{
+    DevicePackage, DisplayCodec, DisplayResources, PrimitiveDevice, PrimitiveDeviceKind,
+};
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
     DefDesign, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore, Geometry,
@@ -9392,13 +9394,14 @@ fn bound_stored_symbols(
 /// particular they do not fall back to subcircuit placement
 /// silently.
 ///
-/// A diode device has no schematic primitive kind, so no candidate
-/// can be built for it. `bind_primitive` checks the diode mapping
-/// before kind compatibility, so binding a two-terminal probe
-/// surfaces its refusal verbatim instead of duplicating its
-/// wording here (the `Ok` arm is unreachable for a diode; a
-/// malformed diode whose terminal count is not two fails probe
-/// construction instead -- still a named refusal, nothing placed).
+/// A diode device places like a MOSFET: `model_or_value` is the
+/// device name (its model name for the binder) and its declared
+/// parameters ride on the instance (the schematic diode kind
+/// mapping exists since the DeviceKind::Diode slice; before it,
+/// no candidate could be built for a diode at all). The
+/// `None`-kind probe below is retained defensively for the day
+/// the mapping regresses -- binding a two-terminal probe then
+/// surfaces `bind_primitive`'s refusal verbatim.
 #[inline(never)]
 fn primitive_instance_for_symbol(
     symbol: &Symbol,
@@ -9429,20 +9432,21 @@ fn primitive_instance_for_symbol(
             ),
         });
     };
-    let (model_or_value, parameters) = if device.kind.is_mosfet() {
-        (device.name.clone(), device.parameters.clone())
-    } else {
-        let value = device.parameters.get("value").cloned().ok_or_else(|| {
-            format!(
-                "device '{}' of kind '{}' has no 'value' default parameter for \
+    let (model_or_value, parameters) =
+        if device.kind.is_mosfet() || device.kind == PrimitiveDeviceKind::Diode {
+            (device.name.clone(), device.parameters.clone())
+        } else {
+            let value = device.parameters.get("value").cloned().ok_or_else(|| {
+                format!(
+                    "device '{}' of kind '{}' has no 'value' default parameter for \
                  instance '{instance_name}' of symbol '{}'",
-                device.name,
-                device.kind.canonical_name(),
-                symbol.name()
-            )
-        })?;
-        (value, BTreeMap::new())
-    };
+                    device.name,
+                    device.kind.canonical_name(),
+                    symbol.name()
+                )
+            })?;
+            (value, BTreeMap::new())
+        };
     let instance = Instance::from_parts(
         instance_name,
         Master::Primitive(kind),
@@ -93153,7 +93157,7 @@ END LIBRARY
     }
 
     #[test]
-    fn symbol_placement_helper_refuses_diode_and_missing_value_devices() {
+    fn symbol_placement_helper_admits_diode_and_refuses_missing_value_devices() {
         // Scaffold res/cap place through the helper as value-token
         // primitives with empty parameters (the gpui res test
         // above covers res end-to-end; cap shares the branch).
@@ -93172,10 +93176,14 @@ END LIBRARY
             assert_eq!(instance.terminals(), ["X1_p", "X1_n"], "{name}");
         }
 
-        // Diode refusal: no scaffold diode exists and the session
-        // package is the scaffold, so this path is exercised at
-        // the helper seam with a hand-built device (the
-        // untestable-via-scaffold bound for end-to-end placement).
+        // Diode admission: no scaffold diode exists and the
+        // session package is the scaffold, so this path is
+        // exercised at the helper seam with a hand-built device
+        // (the untestable-via-scaffold bound for end-to-end
+        // placement). Since the DeviceKind::Diode slice the
+        // helper places a diode like a MOSFET -- model_or_value
+        // is the device (model) name, parameters ride along --
+        // instead of refusing it outright.
         let diode = PrimitiveDevice::new(
             "mydiode",
             PrimitiveDeviceKind::Diode,
@@ -93189,15 +93197,12 @@ END LIBRARY
         )
         .expect("diode device");
         let symbol = generate_device_symbol(&diode).expect("diode symbol");
-        let error = primitive_instance_for_symbol(&symbol, "X1", &diode).unwrap_err();
-        assert!(
-            error.contains("device 'mydiode' of kind 'diode' has no schematic primitive kind"),
-            "{error}"
-        );
-        assert!(
-            error.contains("instance 'X1' of symbol 'mydiode'"),
-            "{error}"
-        );
+        let instance =
+            primitive_instance_for_symbol(&symbol, "X1", &diode).expect("diode place helper");
+        assert_eq!(instance.master(), &Master::Primitive(DeviceKind::Diode));
+        assert_eq!(instance.model_or_value(), "mydiode");
+        assert!(instance.parameters().is_empty());
+        assert_eq!(instance.terminals(), ["X1_a", "X1_k"]);
 
         // Missing `value` default: likewise helper-seam only --
         // the scaffold res/cap both carry `value`, so a
