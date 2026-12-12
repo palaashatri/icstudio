@@ -27,9 +27,10 @@ use icstudio_schematic::{
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
-    SimulationErrorKind, SimulationRequest, SolverKind, Sparams, device_model_package,
-    device_package, load_circuit, mosfet_model, parse_spice_value,
-    run_netlist_simulation_with_supply, run_netlist_simulation_with_temperature,
+    SimulationErrorKind, SimulationRequest, SolverKind, Sparams, VerilogAModule,
+    device_model_package, device_package, load_circuit, mosfet_model, parse_spice_value,
+    parse_verilog_a, run_netlist_simulation_with_supply,
+    run_netlist_simulation_with_supply_and_verilog_a, run_netlist_simulation_with_temperature,
     run_simulation_with_accuracy, schematic_library, significant,
 };
 
@@ -662,6 +663,29 @@ impl McpServer {
     /// because the CLI has no accuracy option; MCP honours the caller's).
     /// The stored schematic is never modified. Absent or empty
     /// `parameters` takes the existing schematic-mode path unchanged.
+    ///
+    /// The optional `verilogA` array of file-path strings supplies
+    /// companion Verilog-A module files (one module per file, bounded
+    /// subset -- see the `icstudio-spice` `veriloga` module docs), bound
+    /// through the spice binder's X-spelling registry: a netlist instance
+    /// `X1 <node>... <module-name>` whose model name matches a loaded
+    /// module binds as that module (no instance parameter overrides in
+    /// v1; declared defaults apply). This mirrors the CLI `--verilog-a`
+    /// discipline exactly: it is a named `-32602` refusal for a plain
+    /// stored-schematic run (`name` without `parameters`), and it is
+    /// threaded into both netlist-based executions -- the `netlist`
+    /// branch and the `parameters`-override branch, which flattens to a
+    /// netlist -- via `run_netlist_simulation_with_supply_and_verilog_a`;
+    /// MCP resolves no sources separately (the wrapper's bound circuit
+    /// resolves DC/noise sources), so no other bind needs the registry.
+    /// A wrong-typed `verilogA` (non-array, or a non-string entry) and an
+    /// escaping or absolute companion path are `-32602` naming
+    /// `verilogA`, checked before the active-project `-32003`; each file
+    /// is read and parsed (missing/unreadable, parse error verbatim, or
+    /// a duplicate module name across files) as a named `-32001` before
+    /// any simulation, so nothing is persisted on failure. Absent or
+    /// empty `verilogA` is an empty registry and keeps the legacy
+    /// wrapper call (and run identity) byte-identically.
     pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match optional_string(arguments, "name") {
             Ok(name) => name,
@@ -694,6 +718,24 @@ impl McpServer {
         {
             return error_response(id, -32602, &message);
         }
+        let verilog_a_paths = match optional_string_array(arguments, "verilogA") {
+            Ok(paths) => paths,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "invalid 'verilogA': {message}; expected an array of file \
+                         path strings"
+                    ),
+                );
+            }
+        };
+        for path in &verilog_a_paths {
+            if let Err(message) = validate_verilog_a_path(path) {
+                return error_response(id, -32602, &message);
+            }
+        }
         let parameters = match optional_string_map(arguments, "parameters") {
             Ok(parameters) => parameters,
             Err(message) => {
@@ -713,6 +755,19 @@ impl McpServer {
                 -32602,
                 "simulate 'parameters' requires 'name' (stored schematic); \
                  it cannot be used with 'netlist'",
+            );
+        }
+        // Mirrors the CLI `--verilog-a` refusal exactly: a plain
+        // stored-schematic run has no netlist binder to thread a
+        // Verilog-A registry through, while the `parameters`-override
+        // path flattens to a netlist and shares the binder. An empty
+        // array counts as absent, as on the CLI.
+        if !verilog_a_paths.is_empty() && name.is_some() && parameters.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "simulate 'verilogA' cannot be used with 'name' alone; \
+                 use 'netlist' (or 'name' with 'parameters')",
             );
         }
         let analysis = match required_string(arguments, "analysis") {
@@ -893,6 +948,15 @@ impl McpServer {
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
+        // Companion files are read, parsed, and duplicate-checked before
+        // any simulation (and before either netlist branch reads its
+        // target), so a bad `verilogA` file never starts a run and
+        // persists nothing. Empty when `verilogA` is absent or empty:
+        // both branches below then keep their legacy wrapper call.
+        let verilog_a_registry = match load_verilog_a_registry(active, &verilog_a_paths) {
+            Ok(registry) => registry,
+            Err(message) => return error_response(id, -32001, &message),
+        };
         if let Some(path) = &netlist_arg {
             let file = active.join(Path::new(path));
             let text = match std::fs::read_to_string(&file) {
@@ -925,18 +989,36 @@ impl McpServer {
                 );
             };
             let top = netlist.top().to_string();
-            return match run_netlist_simulation_with_temperature(
-                active,
-                &netlist,
-                &top,
-                &models,
-                &analysis,
-                accuracy,
-                persist,
-                solver,
-                adaptive,
-                temperature_k,
-            ) {
+            return match if verilog_a_registry.is_empty() {
+                run_netlist_simulation_with_temperature(
+                    active,
+                    &netlist,
+                    &top,
+                    &models,
+                    &analysis,
+                    accuracy,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                )
+            } else {
+                run_netlist_simulation_with_supply_and_verilog_a(
+                    active,
+                    &netlist,
+                    &top,
+                    &models,
+                    &analysis,
+                    accuracy,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                    None,
+                    0.0,
+                    &verilog_a_registry,
+                )
+            } {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
                     id,
@@ -1032,18 +1114,36 @@ impl McpServer {
                     );
                 }
             }
-            return match run_netlist_simulation_with_temperature(
-                active,
-                &flattened,
-                &name,
-                &models,
-                &analysis,
-                accuracy,
-                persist,
-                solver,
-                adaptive,
-                temperature_k,
-            ) {
+            return match if verilog_a_registry.is_empty() {
+                run_netlist_simulation_with_temperature(
+                    active,
+                    &flattened,
+                    &name,
+                    &models,
+                    &analysis,
+                    accuracy,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                )
+            } else {
+                run_netlist_simulation_with_supply_and_verilog_a(
+                    active,
+                    &flattened,
+                    &name,
+                    &models,
+                    &analysis,
+                    accuracy,
+                    persist,
+                    solver,
+                    adaptive,
+                    temperature_k,
+                    None,
+                    0.0,
+                    &verilog_a_registry,
+                )
+            } {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
                     id,
@@ -4962,6 +5062,71 @@ fn validate_netlist_path(value: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validates one `simulate` `verilogA` companion path: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+/// Mirrors [`validate_netlist_path`].
+fn validate_verilog_a_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("verilogA path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "verilogA path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "verilogA path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "verilogA path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "verilogA path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Loads every `verilogA` companion file under `active` into the
+/// X-spelling registry the spice binder consumes, keyed by module name.
+/// Mirrors the CLI `load_verilog_a_registry`: a missing/unreadable file,
+/// a parse error (reported verbatim after the path), or a duplicate
+/// module name across files is a named error raised before any
+/// simulation. Absent specs give an empty registry.
+fn load_verilog_a_registry(
+    active: &Path,
+    paths: &[String],
+) -> Result<BTreeMap<String, VerilogAModule>, String> {
+    let mut registry = BTreeMap::new();
+    for path in paths {
+        let text = std::fs::read_to_string(active.join(path))
+            .map_err(|error| format!("cannot read Verilog-A file '{path}': {error}"))?;
+        let module = parse_verilog_a(&text)
+            .map_err(|error| format!("invalid Verilog-A file '{path}': {error}"))?;
+        let name = module.name.clone();
+        if registry.contains_key(&name) {
+            return Err(format!(
+                "duplicate Verilog-A module '{name}' in file '{path}'"
+            ));
+        }
+        registry.insert(name, module);
+    }
+    Ok(registry)
 }
 
 /// Validates a `schematic.import` `path` argument: a non-empty path
