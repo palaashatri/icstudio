@@ -22,16 +22,16 @@ use icstudio_results::{
 };
 use icstudio_schematic::{
     Instance, Master, ParameterDef, ParameterType, PatchOp, Schematic, SchematicPatch,
-    SchematicStore, SymbolStore, generate_symbol, netlist, validate_instance_parameters,
+    SchematicStore, SymbolStore, generate_symbol, netlist, netlist_with_package,
+    validate_instance_parameters,
 };
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SolverKind, Sparams, VerilogAModule,
     device_model_package, device_package, load_circuit, mosfet_model, parse_spice_value,
-    parse_verilog_a, run_netlist_simulation_with_supply,
-    run_netlist_simulation_with_supply_and_verilog_a, run_netlist_simulation_with_temperature,
-    run_simulation_with_accuracy, schematic_library, significant,
+    parse_verilog_a, run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    run_simulation_with_accuracy_and_device_package, schematic_library, significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -637,7 +637,7 @@ impl McpServer {
     /// branch: schematic mode via the `temperature_k` field of
     /// [`SimulationRequest`] (its `with_temperature_k` hook), and netlist
     /// and parameters-override modes via
-    /// `run_netlist_simulation_with_temperature`. A present value must be a
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`. A present value must be a
     /// finite number converting to a positive kelvin temperature; anything
     /// else (wrong type including `null`, non-finite such as `1e999`, or
     /// at/below absolute zero) is `-32602` naming `temperatureCelsius` and
@@ -657,7 +657,7 @@ impl McpServer {
     /// `simulate --param` discipline: it is a named `-32602` refusal with
     /// `netlist`, and with `name` the stored schematic is loaded, copied via
     /// [`Schematic::with_overridden_parameters`], flattened over the project
-    /// library, and run through `run_netlist_simulation_with_temperature`
+    /// library, and run through `run_netlist_simulation_with_supply_verilog_a_and_device_package`
     /// under this tool's own `accuracy`/`solver`/`adaptive`/`persist`
     /// arguments (the CLI's overridden runs hard-code moderate accuracy
     /// because the CLI has no accuracy option; MCP honours the caller's).
@@ -675,7 +675,7 @@ impl McpServer {
     /// stored-schematic run (`name` without `parameters`), and it is
     /// threaded into both netlist-based executions -- the `netlist`
     /// branch and the `parameters`-override branch, which flattens to a
-    /// netlist -- via `run_netlist_simulation_with_supply_and_verilog_a`;
+    /// netlist -- via `run_netlist_simulation_with_supply_verilog_a_and_device_package`;
     /// MCP resolves no sources separately (the wrapper's bound circuit
     /// resolves DC/noise sources), so no other bind needs the registry.
     /// A wrong-typed `verilogA` (non-array, or a non-string entry) and an
@@ -686,6 +686,37 @@ impl McpServer {
     /// any simulation, so nothing is persisted on failure. Absent or
     /// empty `verilogA` is an empty registry and keeps the legacy
     /// wrapper call (and run identity) byte-identically.
+    ///
+    /// Structural `DevicePackage` threading: the resolved `package`
+    /// (default `sky130_style`, validated against the spice resolver)
+    /// is threaded as `Some(package)` into the package-aware spice
+    /// entries on every branch -- schematic mode's
+    /// `run_simulation_with_accuracy_and_device_package`, and the
+    /// `netlist`/`parameters` branches'
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`
+    /// (the `parameters` branch also flattens via
+    /// `netlist_with_package`) -- so primitive parameter validation
+    /// fires from MCP with the shared validator's verbatim message.
+    /// A validation failure is a runtime failure (`-32001`, naming
+    /// the instance, parameter, and expected form) before any
+    /// binding, and nothing is persisted. The package is
+    /// validation-only in spice and is not folded into the run
+    /// identity, so every passing design keeps byte-identical run ids
+    /// and summaries. The `experiment.*` arms thread their existing
+    /// default structural package the same way through their flatten
+    /// and measure/persist runs (per-arm error routing unchanged:
+    /// per-corner/sample slots, optimize objective failure, or the
+    /// sensitivity whole-call `-32001`); measure-first persistence is
+    /// preserved, so a validation failure stores no run.
+    ///
+    /// Documented bound: the only MCP-reachable structural packages
+    /// are the `sky130_style`/`gf180_style` scaffolds, whose MOSFET
+    /// `w`/`l` definitions are unbounded numbers (`min`/`max` absent)
+    /// and whose resistor/capacitor devices carry no definitions, so
+    /// min/max *bounds* enforcement is unreachable via MCP until
+    /// pack-sourced packages land; what fires today is each
+    /// definition's type clause (for example a non-number `w`). No
+    /// new tool arguments are added by this threading.
     pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match optional_string(arguments, "name") {
             Ok(name) => name,
@@ -779,7 +810,7 @@ impl McpServer {
             Ok(None) => "sky130_style".to_string(),
             Err(message) => return error_response(id, -32602, &message),
         };
-        let Some(_) = device_package(&package_name) else {
+        let Some(structural_package) = device_package(&package_name) else {
             return error_response(
                 id,
                 -32602,
@@ -952,7 +983,9 @@ impl McpServer {
         // any simulation (and before either netlist branch reads its
         // target), so a bad `verilogA` file never starts a run and
         // persists nothing. Empty when `verilogA` is absent or empty:
-        // both branches below then keep their legacy wrapper call.
+        // both branches below then thread the empty registry (which
+        // folds nothing into the run identity) through the
+        // package-aware entry.
         let verilog_a_registry = match load_verilog_a_registry(active, &verilog_a_paths) {
             Ok(registry) => registry,
             Err(message) => return error_response(id, -32001, &message),
@@ -989,36 +1022,22 @@ impl McpServer {
                 );
             };
             let top = netlist.top().to_string();
-            return match if verilog_a_registry.is_empty() {
-                run_netlist_simulation_with_temperature(
-                    active,
-                    &netlist,
-                    &top,
-                    &models,
-                    &analysis,
-                    accuracy,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                )
-            } else {
-                run_netlist_simulation_with_supply_and_verilog_a(
-                    active,
-                    &netlist,
-                    &top,
-                    &models,
-                    &analysis,
-                    accuracy,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                    None,
-                    0.0,
-                    &verilog_a_registry,
-                )
-            } {
+            return match run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                active,
+                &netlist,
+                &top,
+                &models,
+                &analysis,
+                accuracy,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+                None,
+                0.0,
+                &verilog_a_registry,
+                Some(&structural_package),
+            ) {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
                     id,
@@ -1067,10 +1086,11 @@ impl McpServer {
                 Err(error) => return error_response(id, -32001, &error.0),
             };
             library.insert(overridden.name().to_string(), overridden.clone());
-            let flattened = match netlist(&overridden, &library) {
-                Ok(flattened) => flattened,
-                Err(error) => return error_response(id, -32001, &error.0),
-            };
+            let flattened =
+                match netlist_with_package(&overridden, &library, Some(&structural_package)) {
+                    Ok(flattened) => flattened,
+                    Err(error) => return error_response(id, -32001, &error.0),
+                };
             // The netlist entry point binds only against the model
             // package, so check the flattened MOSFET models against the
             // requested device package too, with the same messages the
@@ -1114,36 +1134,22 @@ impl McpServer {
                     );
                 }
             }
-            return match if verilog_a_registry.is_empty() {
-                run_netlist_simulation_with_temperature(
-                    active,
-                    &flattened,
-                    &name,
-                    &models,
-                    &analysis,
-                    accuracy,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                )
-            } else {
-                run_netlist_simulation_with_supply_and_verilog_a(
-                    active,
-                    &flattened,
-                    &name,
-                    &models,
-                    &analysis,
-                    accuracy,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                    None,
-                    0.0,
-                    &verilog_a_registry,
-                )
-            } {
+            return match run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                active,
+                &flattened,
+                &name,
+                &models,
+                &analysis,
+                accuracy,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+                None,
+                0.0,
+                &verilog_a_registry,
+                Some(&structural_package),
+            ) {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
                     id,
@@ -1165,7 +1171,12 @@ impl McpServer {
             adaptive,
             temperature_k,
         };
-        match run_simulation_with_accuracy(active, &request, accuracy) {
+        match run_simulation_with_accuracy_and_device_package(
+            active,
+            &request,
+            accuracy,
+            Some(&structural_package),
+        ) {
             Ok(summary) => tool_result(id, &summary.to_json()),
             Err(error) => error_response(
                 id,
@@ -1232,7 +1243,7 @@ impl McpServer {
     /// project library with the named schematic replaced by its overridden
     /// copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_temperature` at
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
@@ -1508,7 +1519,8 @@ impl McpServer {
                     .map_err(|error| error.to_string())?;
                 let mut library = base_library.clone();
                 library.insert(top.name().to_string(), top.clone());
-                let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+                let flattened = netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
                 let top_circuit = flattened
                     .circuits()
                     .get(flattened.top())
@@ -1556,21 +1568,24 @@ impl McpServer {
                 // exactly in the absent case, and only a successful measure
                 // is persisted below, so a failing corner stores no run.
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_supply(
-                        active,
-                        &flattened,
-                        &schematic_name,
-                        &models,
-                        &Analysis::Op,
-                        AccuracyMode::Moderate,
-                        false,
-                        SolverKind::Dense,
-                        false,
-                        temperature_k,
-                        bound_supply_source.as_deref(),
-                        corner.supply_volts,
-                    )
-                    .map_err(|error| error.message().to_string())?;
+                    let run_summary =
+                        run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            false,
+                            SolverKind::Dense,
+                            false,
+                            temperature_k,
+                            bound_supply_source.as_deref(),
+                            corner.supply_volts,
+                            &BTreeMap::new(),
+                            Some(&devices),
+                        )
+                        .map_err(|error| error.message().to_string())?;
                     match run_summary
                         .node_voltages()
                         .iter()
@@ -1603,21 +1618,24 @@ impl McpServer {
                         // docs), so distinct referenced overrides store
                         // distinct runs. A persistence failure fails this
                         // corner rather than reporting an unstored value.
-                        let persisted = run_netlist_simulation_with_supply(
-                            active,
-                            &flattened,
-                            &schematic_name,
-                            &models,
-                            &Analysis::Op,
-                            AccuracyMode::Moderate,
-                            true,
-                            SolverKind::Dense,
-                            false,
-                            temperature_k,
-                            bound_supply_source.as_deref(),
-                            corner.supply_volts,
-                        )
-                        .map_err(|error| error.message().to_string())?;
+                        let persisted =
+                            run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                                active,
+                                &flattened,
+                                &schematic_name,
+                                &models,
+                                &Analysis::Op,
+                                AccuracyMode::Moderate,
+                                true,
+                                SolverKind::Dense,
+                                false,
+                                temperature_k,
+                                bound_supply_source.as_deref(),
+                                corner.supply_volts,
+                                &BTreeMap::new(),
+                                Some(&devices),
+                            )
+                            .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
                             .persisted_run()
                             .ok_or_else(|| "simulation produced no persisted run".to_string())?
@@ -1752,7 +1770,7 @@ impl McpServer {
     /// the project library with the named schematic replaced by its
     /// overridden copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_supply` at
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
@@ -2020,7 +2038,8 @@ impl McpServer {
                     .map_err(|error| error.to_string())?;
                 let mut library = base_library.clone();
                 library.insert(top.name().to_string(), top.clone());
-                let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+                let flattened = netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
                 let top_circuit = flattened
                     .circuits()
                     .get(flattened.top())
@@ -2056,21 +2075,24 @@ impl McpServer {
                 // only a successful measure is persisted below, so a failing
                 // sample stores no run (see the method docs).
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_supply(
-                        active,
-                        &flattened,
-                        &schematic_name,
-                        &models,
-                        &Analysis::Op,
-                        AccuracyMode::Moderate,
-                        false,
-                        SolverKind::Dense,
-                        false,
-                        temperature_k,
-                        bound_supply_source.as_deref(),
-                        supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
-                    )
-                    .map_err(|error| error.message().to_string())?;
+                    let run_summary =
+                        run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            false,
+                            SolverKind::Dense,
+                            false,
+                            temperature_k,
+                            bound_supply_source.as_deref(),
+                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                            &BTreeMap::new(),
+                            Some(&devices),
+                        )
+                        .map_err(|error| error.message().to_string())?;
                     match run_summary
                         .node_voltages()
                         .iter()
@@ -2100,21 +2122,24 @@ impl McpServer {
                         // supply pair. A persistence failure
                         // fails this sample rather than reporting an unstored
                         // value.
-                        let persisted = run_netlist_simulation_with_supply(
-                            active,
-                            &flattened,
-                            &schematic_name,
-                            &models,
-                            &Analysis::Op,
-                            AccuracyMode::Moderate,
-                            true,
-                            SolverKind::Dense,
-                            false,
-                            temperature_k,
-                            bound_supply_source.as_deref(),
-                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
-                        )
-                        .map_err(|error| error.message().to_string())?;
+                        let persisted =
+                            run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                                active,
+                                &flattened,
+                                &schematic_name,
+                                &models,
+                                &Analysis::Op,
+                                AccuracyMode::Moderate,
+                                true,
+                                SolverKind::Dense,
+                                false,
+                                temperature_k,
+                                bound_supply_source.as_deref(),
+                                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                                &BTreeMap::new(),
+                                Some(&devices),
+                            )
+                            .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
                             .persisted_run()
                             .ok_or_else(|| "simulation produced no persisted run".to_string())?
@@ -2259,7 +2284,7 @@ impl McpServer {
     /// replaced by its overridden copy, MOSFET model checks against the
     /// default device package and the selected model package,
     /// operating point via
-    /// `run_netlist_simulation_with_supply` at
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
@@ -2560,7 +2585,8 @@ impl McpServer {
                     .map_err(|error| error.to_string())?;
                 let mut library = base_library.clone();
                 library.insert(top.name().to_string(), top.clone());
-                let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+                let flattened = netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
                 let top_circuit = flattened
                     .circuits()
                     .get(flattened.top())
@@ -2596,21 +2622,24 @@ impl McpServer {
                 // only a successful measure is persisted below, so a failing
                 // measure stores no run (see the method docs).
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_supply(
-                        active,
-                        &flattened,
-                        &schematic_name,
-                        &models,
-                        &Analysis::Op,
-                        AccuracyMode::Moderate,
-                        false,
-                        SolverKind::Dense,
-                        false,
-                        temperature_k,
-                        bound_supply_source.as_deref(),
-                        supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
-                    )
-                    .map_err(|error| error.message().to_string())?;
+                    let run_summary =
+                        run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            false,
+                            SolverKind::Dense,
+                            false,
+                            temperature_k,
+                            bound_supply_source.as_deref(),
+                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                            &BTreeMap::new(),
+                            Some(&devices),
+                        )
+                        .map_err(|error| error.message().to_string())?;
                     match run_summary
                         .node_voltages()
                         .iter()
@@ -2640,21 +2669,24 @@ impl McpServer {
                         // supply pair. A persistence failure
                         // fails this measure rather than reporting an unstored
                         // value.
-                        let persisted = run_netlist_simulation_with_supply(
-                            active,
-                            &flattened,
-                            &schematic_name,
-                            &models,
-                            &Analysis::Op,
-                            AccuracyMode::Moderate,
-                            true,
-                            SolverKind::Dense,
-                            false,
-                            temperature_k,
-                            bound_supply_source.as_deref(),
-                            supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
-                        )
-                        .map_err(|error| error.message().to_string())?;
+                        let persisted =
+                            run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                                active,
+                                &flattened,
+                                &schematic_name,
+                                &models,
+                                &Analysis::Op,
+                                AccuracyMode::Moderate,
+                                true,
+                                SolverKind::Dense,
+                                false,
+                                temperature_k,
+                                bound_supply_source.as_deref(),
+                                supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                                &BTreeMap::new(),
+                                Some(&devices),
+                            )
+                            .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
                             .persisted_run()
                             .ok_or_else(|| "simulation produced no persisted run".to_string())?
@@ -2803,7 +2835,7 @@ impl McpServer {
     /// the project library with the named schematic replaced by its
     /// overridden copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_supply` at
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
     /// `None` when absent -- `None` is exactly the legacy
@@ -3130,7 +3162,8 @@ impl McpServer {
                 .map_err(|error| error.to_string())?;
             let mut library = base_library.clone();
             library.insert(top.name().to_string(), top.clone());
-            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let flattened = netlist_with_package(&top, &library, Some(&devices))
+                .map_err(|error| error.to_string())?;
             let top_circuit = flattened
                 .circuits()
                 .get(flattened.top())
@@ -3161,7 +3194,7 @@ impl McpServer {
                     ));
                 }
             }
-            let run_summary = run_netlist_simulation_with_supply(
+            let run_summary = run_netlist_simulation_with_supply_verilog_a_and_device_package(
                 active,
                 &flattened,
                 &schematic_name,
@@ -3174,6 +3207,8 @@ impl McpServer {
                 temperature_k,
                 bound_supply_source.as_deref(),
                 supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                &BTreeMap::new(),
+                Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
             let voltage = match run_summary
@@ -3365,7 +3400,7 @@ impl McpServer {
     /// project library with the named schematic replaced by its overridden
     /// copy, MOSFET model checks against the default device package and the
     /// selected model package, operating point via
-    /// `run_netlist_simulation_with_supply`
+    /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`
     /// at [`AccuracyMode::Moderate`] with the dense solver and this
     /// call's temperature (`Some(kelvin)` when `temperatureCelsius` is
     /// present, `None` when absent -- `None` is exactly the legacy
@@ -3688,7 +3723,8 @@ impl McpServer {
                 .map_err(|error| error.to_string())?;
             let mut library = base_library.clone();
             library.insert(top.name().to_string(), top.clone());
-            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let flattened = netlist_with_package(&top, &library, Some(&devices))
+                .map_err(|error| error.to_string())?;
             let top_circuit = flattened
                 .circuits()
                 .get(flattened.top())
@@ -3719,7 +3755,7 @@ impl McpServer {
                     ));
                 }
             }
-            let run_summary = run_netlist_simulation_with_supply(
+            let run_summary = run_netlist_simulation_with_supply_verilog_a_and_device_package(
                 active,
                 &flattened,
                 &schematic_name,
@@ -3732,6 +3768,8 @@ impl McpServer {
                 temperature_k,
                 bound_supply_source.as_deref(),
                 supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
+                &BTreeMap::new(),
+                Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
             let voltage = match run_summary
