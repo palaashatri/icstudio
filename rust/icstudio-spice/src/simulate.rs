@@ -21,7 +21,10 @@ use icstudio_platform::evidence::fnv1a64;
 use icstudio_platform::json::escape;
 use icstudio_project::{ProjectStore, ProjectStoreError};
 use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
-use icstudio_schematic::{Schematic, SchematicError, SchematicStore, netlist};
+use icstudio_schematic::{
+    Schematic, SchematicError, SchematicStore, netlist_with_package,
+    schematic_kind_for_primitive_device,
+};
 
 use crate::{
     AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, SimError,
@@ -988,11 +991,24 @@ pub fn build_run_manifest(
 ///
 /// The structural package decides which device names exist; the model package
 /// supplies the electrical cards. Unknown names are errors, never defaults.
+///
+/// `package`, when `Some`, is a *validation-only* primitive-device
+/// package: flattening goes through
+/// [`netlist_with_package`](icstudio_schematic::netlist_with_package)
+/// so a primitive whose resolved model names a kind-compatible
+/// device in it has its resolved parameters checked against that
+/// device's definitions (a failure names the full instance path and
+/// no circuit is produced). It does not select the binding package:
+/// the named built-in `device_package_name` still supplies the
+/// structural devices `bind_circuit` resolves, exactly as when
+/// `package` is `None`. `None` is the historical behaviour,
+/// byte-identical canonical netlist included.
 fn load_bound(
     root: &Path,
     schematic_name: &str,
     device_package_name: &str,
     model_package_name: &str,
+    package: Option<&DevicePackage>,
 ) -> Result<(Circuit, String), SimulationError> {
     let device_package = device_package(device_package_name).ok_or_else(|| {
         SimulationError::request(format!(
@@ -1006,7 +1022,7 @@ fn load_bound(
     })?;
     let top = SchematicStore::open(root, schematic_name)?;
     let library = schematic_library(root)?;
-    let flattened = netlist(&top, &library)?;
+    let flattened = netlist_with_package(&top, &library, package)?;
     let canonical = SpiceWriter::canonical_text(&flattened)?;
     let circuit = bind_circuit(&flattened, &device_package, &model_package)?;
     Ok((circuit, canonical))
@@ -1022,11 +1038,33 @@ pub fn load_circuit(
     device_package_name: &str,
     model_package_name: &str,
 ) -> Result<Circuit, SimulationError> {
+    load_circuit_with_device_package(
+        root,
+        schematic_name,
+        device_package_name,
+        model_package_name,
+        None,
+    )
+}
+
+/// [`load_circuit`] with an optional validation-only primitive-device
+/// package (see `load_bound`): `Some(package)` rejects, by name, a
+/// stored schematic whose resolved primitive parameters violate the
+/// matching device's definitions, before any circuit is bound;
+/// `None` is exactly [`load_circuit`].
+pub fn load_circuit_with_device_package(
+    root: &Path,
+    schematic_name: &str,
+    device_package_name: &str,
+    model_package_name: &str,
+    package: Option<&DevicePackage>,
+) -> Result<Circuit, SimulationError> {
     load_bound(
         root,
         schematic_name,
         device_package_name,
         model_package_name,
+        package,
     )
     .map(|(circuit, _)| circuit)
 }
@@ -1047,6 +1085,27 @@ pub fn run_simulation(
     run_simulation_with_accuracy(root, request, AccuracyMode::Moderate)
 }
 
+/// [`run_simulation`] with an optional validation-only
+/// primitive-device package.
+///
+/// `Some(package)` enforces the package devices' parameter
+/// definitions on the stored schematic's resolved primitive
+/// parameters during loading (see `load_bound`): a violation is
+/// rejected by name at this entry and no run exists. The package is
+/// *not* folded into the run identity -- validation has no effect on
+/// a passing run's outputs, so `None`, `Some(package)` with a passing
+/// validation, and the legacy [`run_simulation`] all produce the
+/// same run id and summary for the same request. `None` is exactly
+/// [`run_simulation`]. The request's named device package still
+/// selects the binding package; `package` only validates.
+pub fn run_simulation_with_device_package(
+    root: &Path,
+    request: &SimulationRequest,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_simulation_with_accuracy_and_device_package(root, request, AccuracyMode::Moderate, package)
+}
+
 /// Runs one [`SimulationRequest`] against a project root under `accuracy`.
 ///
 /// The mode changes the Newton tolerances, so it is part of the run identity:
@@ -1060,6 +1119,18 @@ pub fn run_simulation_with_accuracy(
     request: &SimulationRequest,
     accuracy: AccuracyMode,
 ) -> Result<SimulationSummary, SimulationError> {
+    run_simulation_with_accuracy_and_device_package(root, request, accuracy, None)
+}
+
+/// [`run_simulation_with_accuracy`] with an optional validation-only
+/// primitive-device package (see [`run_simulation_with_device_package`]
+/// for the semantics and the run-identity rule).
+pub fn run_simulation_with_accuracy_and_device_package(
+    root: &Path,
+    request: &SimulationRequest,
+    accuracy: AccuracyMode,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(request.adaptive, &request.analysis)?;
     validate_temperature(request.temperature_k)?;
     let (mut circuit, canonical) = load_bound(
@@ -1067,6 +1138,7 @@ pub fn run_simulation_with_accuracy(
         &request.schematic_name,
         &request.device_package,
         &request.model_package,
+        package,
     )?;
     circuit.set_solver(request.solver);
     apply_temperature(&mut circuit, request.temperature_k);
@@ -1259,6 +1331,108 @@ pub fn run_netlist_simulation(
     )
 }
 
+/// [`run_netlist_simulation`] with an optional validation-only
+/// primitive-device package.
+///
+/// `Some(package)` validates the netlist top circuit's instance
+/// parameters against the matching package devices before binding
+/// (see `validate_netlist_against_device_package`): a violation is
+/// rejected by name at this entry and no run exists. The package is
+/// not folded into the run identity, so a passing run -- and `None`,
+/// which is exactly [`run_netlist_simulation`] -- keeps the legacy
+/// run id and summary. The `models` package still supplies the
+/// binding cards; `package` only validates.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_device_package(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_verilog_a_and_device_package(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        SolverKind::Dense,
+        false,
+        None,
+        None,
+        0.0,
+        &BTreeMap::new(),
+        package,
+    )
+}
+
+/// Validates a flattened netlist's top-circuit instance parameters
+/// against `package`, when one is supplied.
+///
+/// An instance is checked only when its model or value names a
+/// *kind-compatible* device in the package (via
+/// [`schematic_kind_for_primitive_device`]); each of its parameters
+/// that has a definition on that device must satisfy the definition,
+/// with the same `check_value` clauses and error voice as the
+/// schematic validator (`instance '<i>' parameter '<n>': expected
+/// <clause>, found '<v>'`, wrapped with the instance and device
+/// names exactly as the netlister's primitive arm wraps it).
+/// Parameters without a definition, def-less devices, lookup misses
+/// (value tokens, sources, unknown devices), and kind-incompatible
+/// hits pass through untouched; a missing top circuit is left for
+/// the binder to report. `None` (the legacy path) checks nothing.
+fn validate_netlist_against_device_package(
+    netlist: &Netlist,
+    package: Option<&DevicePackage>,
+) -> Result<(), SimulationError> {
+    let Some(package) = package else {
+        return Ok(());
+    };
+    let Some(top) = netlist.circuits().get(netlist.top()) else {
+        return Ok(());
+    };
+    for instance in top.instances().values() {
+        let Some(device) = package.device(&instance.model_or_value) else {
+            continue;
+        };
+        if schematic_kind_for_primitive_device(device.kind) != Some(instance.kind)
+            || device.parameter_defs.is_empty()
+        {
+            continue;
+        }
+        for (name, value) in &instance.parameters {
+            let Some(def) = device
+                .parameter_defs
+                .iter()
+                .find(|definition| &definition.name == name)
+            else {
+                continue;
+            };
+            if let Err(expected) = def.check_value(value) {
+                // As in the schematic validator, an unparseable
+                // persisted bound keeps its full-definition form.
+                if expected.starts_with("parameter definition '") {
+                    return Err(SimulationError::runtime(format!(
+                        "invalid parameters at primitive instance '{}' of '{}': {}",
+                        instance.name, device.name, expected
+                    )));
+                }
+                return Err(SimulationError::runtime(format!(
+                    "invalid parameters at primitive instance '{}' of '{}': \
+                     instance '{}' parameter '{name}': expected {expected}, found '{value}'",
+                    instance.name, device.name, instance.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// [`run_netlist_simulation`] under an explicit linear `solver` and, for a
 /// transient analysis, optional adaptive LTE step control.
 ///
@@ -1410,10 +1584,59 @@ pub fn run_netlist_simulation_with_supply_and_verilog_a(
     supply_volts: f64,
     registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply_verilog_a_and_device_package(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply_source,
+        supply_volts,
+        registry,
+        None,
+    )
+}
+
+/// [`run_netlist_simulation_with_supply_and_verilog_a`] with an
+/// optional validation-only primitive-device package.
+///
+/// Exactly the Verilog-A wrapper's signature plus `package`: every
+/// other knob behaves and folds into the run identity as there, and
+/// `package` changes nothing that reaches the run identity either --
+/// when `Some`, the netlist top circuit's instance parameters are
+/// first validated against the matching kind-compatible package
+/// devices (see `validate_netlist_against_device_package`), and a
+/// violation is rejected by name before binding (no run exists);
+/// when `None` this is exactly
+/// [`run_netlist_simulation_with_supply_and_verilog_a`], which
+/// delegates here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+    registry: &BTreeMap<String, VerilogAModule>,
+    package: Option<&DevicePackage>,
+) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
     let supply = supply_source.map(|source| (source, supply_volts));
     validate_supply(supply)?;
+    validate_netlist_against_device_package(netlist, package)?;
     let canonical = SpiceWriter::canonical_text(netlist)?;
     let mut circuit = crate::netlist::from_netlist_with_verilog_a(netlist, models, registry)?;
     circuit.set_solver(solver);
@@ -2364,5 +2587,243 @@ mod tests {
         assert_eq!(manifest.input_hash, "deadbeef");
         assert_eq!(manifest.solver, SOLVER);
         assert_eq!(manifest.solver_version, SOLVER_VERSION);
+    }
+
+    // --- device-package validation at the simulate entries ---
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_netlist::SpiceParser;
+    use icstudio_pdk::{
+        ParameterDef, ParameterType, PrimitiveDevice, PrimitiveDeviceKind, PrimitiveTerminal,
+        Technology, default_direction,
+    };
+    use icstudio_schematic::Instance;
+
+    static PACKAGE_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    fn package_unique_temp() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-package-{}-{}",
+            std::process::id(),
+            PACKAGE_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// One-device (`nmos`) package with `w` bounded to `1u..=10u`.
+    fn bounded_fet_package() -> DevicePackage {
+        let mut package = DevicePackage::create(
+            "testpkg",
+            Technology::create("testtech", 1000).unwrap(),
+            false,
+        )
+        .unwrap();
+        let terminals = ["d", "g", "s", "b"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| PrimitiveTerminal {
+                name: (*name).to_string(),
+                direction: default_direction(PrimitiveDeviceKind::Nmos, index, name),
+            })
+            .collect();
+        let device = PrimitiveDevice::new(
+            "nmos",
+            PrimitiveDeviceKind::Nmos,
+            terminals,
+            "nmos",
+            BTreeMap::from([
+                ("w".to_string(), "1u".to_string()),
+                ("l".to_string(), "0.15u".to_string()),
+            ]),
+            vec![ParameterDef {
+                name: "w".to_string(),
+                param_type: ParameterType::Number,
+                values: Vec::new(),
+                min: Some("1u".to_string()),
+                max: Some("10u".to_string()),
+                visible: true,
+            }],
+        )
+        .unwrap();
+        package.add_device(device).unwrap();
+        package
+    }
+
+    /// Stored `fetdev` cell: `M1` (`nmos`, `w = pw` resolved from the
+    /// schematic parameter `pw_value`), gate pulled to ground, drain
+    /// on a 1.8 V source, so the operating point always solves.
+    fn fetdev_project(pw_value: &str) -> PathBuf {
+        let root = package_unique_temp();
+        let schematic = Schematic::new("fetdev")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("g")
+            .unwrap()
+            .with_parameter("pw", pw_value)
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["vdd", "g", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "pw")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["g", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &schematic).unwrap();
+        root
+    }
+
+    fn nets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn device_package_rejects_out_of_bounds_w_at_the_simulate_entries() {
+        // `w` resolves to `99u`, above the package's `10u` bound: both
+        // the run entry and the bound-circuit loader reject it by
+        // name, and no run exists.
+        let root = fetdev_project("99u");
+        let package = bounded_fet_package();
+        for error in [
+            run_simulation_with_device_package(
+                &root,
+                &SimulationRequest::op("fetdev"),
+                Some(&package),
+            )
+            .unwrap_err(),
+            load_circuit_with_device_package(
+                &root,
+                "fetdev",
+                DEFAULT_DEVICE_PACKAGE,
+                DEFAULT_MODEL_PACKAGE,
+                Some(&package),
+            )
+            .unwrap_err(),
+        ] {
+            let message = error.message();
+            assert!(message.contains("'M1'"), "{message}");
+            assert!(message.contains("parameter 'w'"), "{message}");
+            assert!(message.contains("found '99u'"), "{message}");
+            assert!(message.contains("'10u'"), "{message}");
+        }
+        // The legacy entry point (no package) is the historical
+        // behaviour: the same stored design still runs.
+        run_simulation(&root, &SimulationRequest::op("fetdev")).unwrap();
+    }
+
+    #[test]
+    fn device_package_presence_keeps_the_legacy_run_identity() {
+        // Validation-only: `None` and a passing `Some(package)` keep
+        // the legacy run id and summary byte for byte.
+        let root = fetdev_project("2u");
+        let package = bounded_fet_package();
+        let legacy = run_simulation(&root, &SimulationRequest::op("fetdev")).unwrap();
+        let none =
+            run_simulation_with_device_package(&root, &SimulationRequest::op("fetdev"), None)
+                .unwrap();
+        let some = run_simulation_with_device_package(
+            &root,
+            &SimulationRequest::op("fetdev"),
+            Some(&package),
+        )
+        .unwrap();
+        assert_eq!(none.run_id(), legacy.run_id());
+        assert_eq!(none.to_json(), legacy.to_json());
+        assert_eq!(some.run_id(), legacy.run_id());
+        assert_eq!(some.to_json(), legacy.to_json());
+    }
+
+    #[test]
+    fn netlist_device_package_rejects_out_of_bounds_w_and_keeps_identity() {
+        let root = package_unique_temp();
+        let package = bounded_fet_package();
+        let models = DeviceModelPackage::open_demo_level1();
+        let bad = SpiceParser::parse(
+            "FetDev\n\
+             .subckt fetdev vdd g 0\n\
+             V1 vdd 0 1.8\n\
+             M1 vdd g 0 0 nmos w=99u l=0.15u\n\
+             R1 g 0 1k\n\
+             .ends fetdev\n",
+        )
+        .unwrap();
+        let error = run_netlist_simulation_with_device_package(
+            &root,
+            &bad,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+            Some(&package),
+        )
+        .unwrap_err();
+        let message = error.message();
+        assert!(message.contains("'M1'"), "{message}");
+        assert!(message.contains("parameter 'w'"), "{message}");
+        assert!(message.contains("found '99u'"), "{message}");
+        assert!(message.contains("'10u'"), "{message}");
+        // `None` validates nothing: the legacy entry runs the same
+        // netlist.
+        run_netlist_simulation(
+            &root,
+            &bad,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        // In bounds, a passing package changes neither identity nor
+        // summary.
+        let good = SpiceParser::parse(
+            "FetDev\n\
+             .subckt fetdev vdd g 0\n\
+             V1 vdd 0 1.8\n\
+             M1 vdd g 0 0 nmos w=2u l=0.15u\n\
+             R1 g 0 1k\n\
+             .ends fetdev\n",
+        )
+        .unwrap();
+        let legacy = run_netlist_simulation(
+            &root,
+            &good,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let packaged = run_netlist_simulation_with_device_package(
+            &root,
+            &good,
+            "fetdev",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+            Some(&package),
+        )
+        .unwrap();
+        assert_eq!(packaged.run_id(), legacy.run_id());
+        assert_eq!(packaged.to_json(), legacy.to_json());
     }
 }

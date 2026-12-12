@@ -94,17 +94,32 @@
 //! references such as `{w}` unchanged (other types check the written
 //! instance value as a literal). A master with no definitions imposes
 //! no constraint, so def-less designs netlist byte-identically to
-//! before enforcement existed. Top-level instances of *primitives* are
-//! not validated: there is no master schematic to carry definitions,
-//! and primitive parameter schemas are deferred, so a primitive's
-//! parameters keep their historical behaviour.
+//! before enforcement existed.
+//!
+//! Primitive instances are validated only when a device package is
+//! supplied to [`netlist_with_package`]: a primitive whose resolved
+//! model or value names a *kind-compatible* device in the package
+//! (see [`crate::schematic_kind_for_primitive_device`]) has its
+//! *resolved* parameters -- post scope-substitution, the values
+//! actually emitted -- checked against the device's
+//! `parameter_defs` with [`crate::validate_instance_against_device`],
+//! and a failure names the full instance path. A lookup miss (value
+//! tokens such as `1k`, voltage/current sources, unknown devices), a
+//! kind-incompatible device, and a device with no definitions all
+//! pass through untouched (documented passthroughs), so supplying no
+//! package -- the legacy [`netlist`] entry point -- netlists
+//! byte-identically to before primitive enforcement existed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
+use icstudio_pdk::DevicePackage;
 
 use crate::SchematicError;
-use crate::ir::{Master, NetRef, Schematic, validate_instance_parameters, validate_name};
+use crate::ir::{
+    Instance, Master, NetRef, Schematic, schematic_kind_for_primitive_device,
+    validate_instance_against_device, validate_instance_parameters, validate_name,
+};
 
 /// Flattens `top` through `library` and returns a parsed structural netlist.
 ///
@@ -114,6 +129,32 @@ use crate::ir::{Master, NetRef, Schematic, validate_instance_parameters, validat
 pub fn netlist(
     top: &Schematic,
     library: &BTreeMap<String, Schematic>,
+) -> Result<Netlist, SchematicError> {
+    netlist_with_package(top, library, None)
+}
+
+/// [`netlist`] with primitive-parameter enforcement against `package`.
+///
+/// When `package` is `None` this is exactly [`netlist`] (which
+/// delegates here): no primitive is validated and the output is
+/// byte-identical to the legacy entry point. When `package` is
+/// `Some`, each primitive whose *resolved* model or value names a
+/// kind-compatible device in the package has its *resolved*
+/// parameters (post scope-substitution, the values actually emitted)
+/// validated against the device's `parameter_defs` with
+/// [`validate_instance_against_device`]; a failure aborts flattening
+/// naming the full instance path, mirroring the subcircuit
+/// parameter validation in the module docs. A resolved model or
+/// value with no kind-compatible device of that name in the package
+/// (value tokens such as `1k`, voltage/current sources, unknown
+/// devices), and a device with no definitions, pass through
+/// untouched. Subcircuit-master validation is unchanged either way,
+/// and device *defaults* are not merged in: only the parameters the
+/// netlister actually emits are checked.
+pub fn netlist_with_package(
+    top: &Schematic,
+    library: &BTreeMap<String, Schematic>,
+    package: Option<&DevicePackage>,
 ) -> Result<Netlist, SchematicError> {
     top.validate()?;
     for (key, schematic) in library {
@@ -134,6 +175,7 @@ pub fn netlist(
         &[],
         &BTreeMap::new(),
         top.parameters(),
+        package,
     );
     state.stack.pop();
     result?;
@@ -164,6 +206,7 @@ fn flatten_scope(
     path: &[String],
     bound: &BTreeMap<String, String>,
     parameters: &BTreeMap<String, String>,
+    package: Option<&DevicePackage>,
 ) -> Result<(), SchematicError> {
     // Resolve wires, labels, and named nets for this scope once; a
     // named-only scope resolves every pin to its own terminal bits.
@@ -216,6 +259,37 @@ fn flatten_scope(
                 for (key, value) in instance.parameters() {
                     resolved.insert(key.clone(), resolve_parameter(value, parameters)?);
                 }
+                // Primitive parameter enforcement (see the module
+                // docs): with a package, a primitive whose resolved
+                // model or value names a kind-compatible device is
+                // checked on its resolved (emitted) parameters. A
+                // lookup miss (value tokens such as `1k`, V/I
+                // sources, unknown devices), a kind-incompatible
+                // device, and a def-less device all pass through
+                // untouched, so the legacy `netlist` entry point
+                // (package `None`) is byte-identical to before.
+                if let Some(package) = package
+                    && let Some(device) = package.device(&model_or_value)
+                    && schematic_kind_for_primitive_device(device.kind) == Some(*kind)
+                    && !device.parameter_defs.is_empty()
+                {
+                    let resolved_instance = Instance::from_parts(
+                        instance.name().to_string(),
+                        instance.master().clone(),
+                        instance.terminals().to_vec(),
+                        model_or_value.clone(),
+                        resolved.clone(),
+                    )?;
+                    validate_instance_against_device(&resolved_instance, device).map_err(
+                        |error| {
+                            SchematicError(format!(
+                                "invalid parameters at primitive instance '{path_key}' \
+                                 of '{}': {}",
+                                device.name, error.0
+                            ))
+                        },
+                    )?;
+                }
                 state.devices.push(Device {
                     name,
                     terminals,
@@ -250,9 +324,9 @@ fn flatten_scope(
                 // parameter definitions before binding or recursing.
                 // Parameters with no definition pass through untouched,
                 // so a def-less master flattens exactly as before.
-                // Primitive instances never reach this arm and are not
-                // validated (no master definitions context; primitive
-                // parameter schemas are deferred).
+                // Primitive instances never reach this arm; they are
+                // validated in their own arm when a package is
+                // supplied (see above).
                 if !child.parameter_defs().is_empty() {
                     validate_instance_parameters(instance, child).map_err(|error| {
                         SchematicError(format!(
@@ -301,6 +375,7 @@ fn flatten_scope(
                     &instance_path,
                     &child_bound,
                     &child_parameters,
+                    package,
                 );
                 state.stack.pop();
                 result?;
@@ -656,11 +731,256 @@ mod tests {
         );
     }
 
+    /// Bounded `w` definition (a SPICE number in `1u..=10u`) for the
+    /// package-enforcement tests below.
+    fn bounded_w_def() -> ParameterDef {
+        ParameterDef {
+            name: "w".to_string(),
+            param_type: ParameterType::Number,
+            values: Vec::new(),
+            min: Some("1u".to_string()),
+            max: Some("10u".to_string()),
+            visible: true,
+        }
+    }
+
+    /// A one-device (`nmos`) package whose `w`/`l` defaults exist;
+    /// `defs` become the device's parameter definitions (validated
+    /// to name declared parameters, so only `w`/`l` defs are legal).
+    fn fet_package(defs: Vec<ParameterDef>) -> DevicePackage {
+        use icstudio_pdk::{
+            PrimitiveDevice, PrimitiveDeviceKind, PrimitiveTerminal, Technology, default_direction,
+        };
+        let mut package = DevicePackage::create(
+            "testpkg",
+            Technology::create("testtech", 1000).unwrap(),
+            false,
+        )
+        .unwrap();
+        let terminals = ["d", "g", "s", "b"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| PrimitiveTerminal {
+                name: (*name).to_string(),
+                direction: default_direction(PrimitiveDeviceKind::Nmos, index, name),
+            })
+            .collect();
+        let device = PrimitiveDevice::new(
+            "nmos",
+            PrimitiveDeviceKind::Nmos,
+            terminals,
+            "nmos",
+            BTreeMap::from([
+                ("w".to_string(), "1u".to_string()),
+                ("l".to_string(), "0.15u".to_string()),
+            ]),
+            defs,
+        )
+        .unwrap();
+        package.add_device(device).unwrap();
+        package
+    }
+
+    /// Child cell `child` (ports `d`/`g`/`s`, declared parameter `pw`
+    /// defaulting to `2u`) holding MOSFET `M1` (`nmos`) whose `w` is
+    /// the parameter reference `pw`.
+    fn fet_child() -> Schematic {
+        let schematic = Schematic::new("child")
+            .unwrap()
+            .with_port("d")
+            .unwrap()
+            .with_port("g")
+            .unwrap()
+            .with_port("s")
+            .unwrap()
+            .with_parameter("pw", "2u")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["d", "g", "s", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "pw")
+                .unwrap(),
+            )
+            .unwrap();
+        schematic.validate().unwrap();
+        schematic
+    }
+
+    /// Top cell holding `X1`, a `child` instance overriding `pw`.
+    fn fet_top(pw_value: &str) -> Schematic {
+        Schematic::new("top")
+            .unwrap()
+            .with_port("d")
+            .unwrap()
+            .with_port("g")
+            .unwrap()
+            .with_port("s")
+            .unwrap()
+            .with_instance(
+                Instance::subcircuit("X1", "child", nets(&["d", "g", "s"]))
+                    .unwrap()
+                    .with_parameter("pw", pw_value)
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn fet_library() -> BTreeMap<String, Schematic> {
+        let mut library = BTreeMap::new();
+        library.insert("child".to_string(), fet_child());
+        library
+    }
+
+    #[test]
+    fn flatten_with_package_accepts_resolved_in_bounds_primitive_parameter() {
+        // The instance writes `w = pw`; the value actually emitted is
+        // the resolved `2u`, inside the device's `1u..=10u` bounds.
+        let package = fet_package(vec![bounded_w_def()]);
+        let top = fet_top("2u");
+        let flattened = netlist_with_package(&top, &fet_library(), Some(&package)).unwrap();
+        let circuit = flattened.circuits().get("top").unwrap();
+        let device = circuit.instances().get("M_X1/M1").unwrap();
+        assert_eq!(device.model_or_value, "nmos");
+        assert_eq!(device.parameters.get("w").map(String::as_str), Some("2u"));
+        let text = SpiceWriter::canonical_text(&flattened).unwrap();
+        assert!(text.contains("w=2u"), "{text}");
+    }
+
+    #[test]
+    fn flatten_with_package_rejects_resolved_out_of_bounds_with_full_path() {
+        // Same shape, but the resolved `w` is `99u`: validation runs
+        // on the emitted value and names the full instance path.
+        let package = fet_package(vec![bounded_w_def()]);
+        let top = fet_top("99u");
+        let error = netlist_with_package(&top, &fet_library(), Some(&package)).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("invalid parameters at primitive instance 'X1/M1'"),
+            "{error}"
+        );
+        assert!(error.0.contains("of 'nmos'"), "{error}");
+        assert!(error.0.contains("instance 'M1' parameter 'w'"), "{error}");
+        assert!(error.0.contains("found '99u'"), "{error}");
+        assert!(error.0.contains("'10u'"), "{error}");
+    }
+
+    #[test]
+    fn flatten_with_none_package_is_byte_identical_to_legacy_netlist() {
+        // The legacy entry point and an explicit `None` package (which
+        // it delegates to) produce byte-identical canonical SPICE,
+        // including for a value a bounded package would reject.
+        let top = fet_top("99u");
+        let library = fet_library();
+        let legacy = SpiceWriter::canonical_text(&netlist(&top, &library).unwrap()).unwrap();
+        let none =
+            SpiceWriter::canonical_text(&netlist_with_package(&top, &library, None).unwrap())
+                .unwrap();
+        assert_eq!(none, legacy);
+        // ...and the def-less package imposes no constraint either.
+        let def_less = fet_package(Vec::new());
+        let def_less_text = SpiceWriter::canonical_text(
+            &netlist_with_package(&top, &library, Some(&def_less)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(def_less_text, legacy);
+    }
+
+    #[test]
+    fn flatten_with_package_passes_through_unknown_and_kind_mismatched_devices() {
+        // A value token (`1k`), an unknown device name, and a
+        // kind-incompatible name hit (`nmos` on a capacitor instance)
+        // are all documented passthroughs: none is validated, even
+        // with a `w` value the package's `nmos` definition rejects.
+        let package = fet_package(vec![bounded_w_def()]);
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap()
+                    .with_parameter("w", "banana")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["in", "out", "in", "0"]),
+                    "nosuchfet",
+                )
+                .unwrap()
+                .with_parameter("w", "banana")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["in", "out"]), "nmos")
+                    .unwrap()
+                    .with_parameter("w", "banana")
+                    .unwrap(),
+            )
+            .unwrap();
+        netlist_with_package(&top, &BTreeMap::new(), Some(&package)).unwrap();
+    }
+
+    #[test]
+    fn validate_instance_against_device_matches_the_shared_error_voice() {
+        use crate::validate_instance_against_device;
+        let package = fet_package(vec![bounded_w_def()]);
+        let mut device = package.device("nmos").unwrap().clone();
+        let instance = Instance::primitive(
+            "M1",
+            DeviceKind::Mosfet,
+            nets(&["d", "g", "s", "0"]),
+            "nmos",
+        )
+        .unwrap()
+        .with_parameter("w", "99u")
+        .unwrap()
+        // No definition on the device: passes through untouched.
+        .with_parameter("ghost", "anything")
+        .unwrap();
+        let error = validate_instance_against_device(&instance, &device).unwrap_err();
+        assert_eq!(
+            error.0,
+            "instance 'M1' parameter 'w': expected a number <= '10u' \
+             (max bound of parameter definition 'w'), found '99u'"
+        );
+        // In-bounds (and undefined parameters) pass.
+        let in_bounds = Instance::primitive(
+            "M1",
+            DeviceKind::Mosfet,
+            nets(&["d", "g", "s", "0"]),
+            "nmos",
+        )
+        .unwrap()
+        .with_parameter("w", "2u")
+        .unwrap()
+        .with_parameter("ghost", "anything")
+        .unwrap();
+        validate_instance_against_device(&in_bounds, &device).unwrap();
+        // Hidden definitions are validated exactly like visible ones.
+        device.parameter_defs[0].visible = false;
+        let hidden = validate_instance_against_device(&instance, &device).unwrap_err();
+        assert_eq!(hidden.0, error.0);
+    }
+
     #[test]
     fn flatten_does_not_validate_primitive_instance_parameters() {
-        // Primitive instances have no master definitions context
-        // (primitive schemas are deferred): their parameters keep the
-        // historical unchecked behaviour at the top level.
+        // The legacy entry point supplies no package, so primitive
+        // parameters keep the historical unchecked behaviour: the
+        // same design is rejected by `netlist_with_package` only
+        // when a kind-compatible device definition actually binds.
         let top = Schematic::new("top")
             .unwrap()
             .with_port("in")

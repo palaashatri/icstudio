@@ -79,10 +79,14 @@ pub use simulate::{
     SOLVER_VERSION, SignalSummary, SimulationError, SimulationErrorKind, SimulationRequest,
     SimulationSummary, SweepSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
     adaptive_options_for_accuracy, build_run_manifest, device_model_package, device_package,
-    load_circuit, mosfet_model, results_root, run_identity, run_netlist_simulation,
+    load_circuit, load_circuit_with_device_package, mosfet_model, results_root, run_identity,
+    run_netlist_simulation, run_netlist_simulation_with_device_package,
     run_netlist_simulation_with_solver, run_netlist_simulation_with_supply,
-    run_netlist_simulation_with_supply_and_verilog_a, run_netlist_simulation_with_temperature,
-    run_simulation, run_simulation_with_accuracy, schematic_library, significant,
+    run_netlist_simulation_with_supply_and_verilog_a,
+    run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    run_netlist_simulation_with_temperature, run_simulation, run_simulation_with_accuracy,
+    run_simulation_with_accuracy_and_device_package, run_simulation_with_device_package,
+    schematic_library, significant,
 };
 pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{

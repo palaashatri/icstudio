@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use icstudio_netlist::DeviceKind;
-use icstudio_pdk::{DevicePackage, PrimitiveDeviceKind};
+use icstudio_pdk::{DevicePackage, PrimitiveDevice, PrimitiveDeviceKind};
 
 pub use icstudio_pdk::{ParameterDef, ParameterType};
 
@@ -104,7 +104,7 @@ impl Master {
 /// capacitor to [`DeviceKind::Capacitor`]. Diode devices map to `None`:
 /// the schematic device kinds have no diode kind, so a diode device can
 /// never be kind-compatible with a schematic primitive instance.
-pub(crate) fn schematic_kind_for_primitive_device(kind: PrimitiveDeviceKind) -> Option<DeviceKind> {
+pub fn schematic_kind_for_primitive_device(kind: PrimitiveDeviceKind) -> Option<DeviceKind> {
     match kind {
         PrimitiveDeviceKind::Nmos | PrimitiveDeviceKind::Pmos => Some(DeviceKind::Mosfet),
         PrimitiveDeviceKind::Resistor => Some(DeviceKind::Resistor),
@@ -1021,8 +1021,75 @@ pub fn validate_instance_parameters(
     instance: &Instance,
     master: &Schematic,
 ) -> Result<(), SchematicError> {
-    for (name, value) in instance.parameters() {
-        let Some(def) = master.parameter_def(name) else {
+    validate_parameter_values(
+        instance.name(),
+        instance.parameters(),
+        master.parameter_defs(),
+    )
+}
+
+/// Validates `instance`'s parameters against a primitive device's
+/// typed definitions (`device.parameter_defs`).
+///
+/// This is the primitive-device counterpart of
+/// [`validate_instance_parameters`], with identical error voice and
+/// composition (see [`ParameterDef::check_value`] in
+/// `icstudio-pdk`): for each instance parameter that has a definition
+/// on `device`, the value must satisfy that definition, and a failure
+/// reads `instance '<i>' parameter '<n>': expected <clause>, found
+/// '<v>'` (an unparseable persisted bound keeps its historical
+/// pass-through form, exactly as in `validate_instance_parameters`
+/// and [`bind_package`](Schematic::bind_package)). Parameters with no
+/// definition on `device` pass through untouched, and hidden
+/// definitions (`visible == false`) are validated exactly like
+/// visible ones. The check is pure: nothing is modified.
+///
+/// The values checked are exactly the ones in
+/// `instance.parameters()` as passed: this helper performs no
+/// parameter-reference resolution of its own. Callers therefore
+/// decide which values are validated:
+///
+/// * the netlist path passes a *resolved* instance (post
+///   scope-substitution, the values actually emitted) -- see
+///   `netlist_with_package` in the netlister;
+/// * a patch/edit path that validates *written* values passes the
+///   instance as written, so a parameter reference such as `{w}` is
+///   checked as written (a `number`/`integer`/`enum` definition will
+///   reject the reference text, a `token` definition accepts it).
+///
+/// No kind check is made: whether `device`'s kind (see
+/// [`schematic_kind_for_primitive_device`]) is compatible with the
+/// instance's primitive kind is the resolver's responsibility.
+/// [`bind_package`](Schematic::bind_package) kind-checks at bind
+/// time, and the netlister's device resolution only selects
+/// kind-compatible devices, so callers reaching this helper through
+/// those paths may assume compatibility.
+pub fn validate_instance_against_device(
+    instance: &Instance,
+    device: &PrimitiveDevice,
+) -> Result<(), SchematicError> {
+    validate_parameter_values(
+        instance.name(),
+        instance.parameters(),
+        &device.parameter_defs,
+    )
+}
+
+/// The shared `check_value` composition behind
+/// [`validate_instance_parameters`],
+/// [`validate_instance_against_device`], and the merged-parameter
+/// check in [`Schematic::bind_package`]: each named parameter with a
+/// definition must satisfy it, parameters without a definition pass
+/// through, and failures name `instance_name`, the parameter, and
+/// the expected form. Keeping one loop here is what makes the three
+/// messages byte-identical.
+fn validate_parameter_values(
+    instance_name: &str,
+    parameters: &BTreeMap<String, String>,
+    defs: &[ParameterDef],
+) -> Result<(), SchematicError> {
+    for (name, value) in parameters {
+        let Some(def) = defs.iter().find(|def| def.name == *name) else {
             continue;
         };
         if let Err(expected) = def.check_value(value) {
@@ -1035,8 +1102,8 @@ pub fn validate_instance_parameters(
                 return Err(SchematicError(expected));
             }
             return Err(SchematicError(format!(
-                "instance '{}' parameter '{name}': expected {expected}, found '{value}'",
-                instance.name()
+                "instance '{instance_name}' parameter '{name}': expected {expected}, \
+                 found '{value}'"
             )));
         }
     }
@@ -2369,27 +2436,11 @@ impl Schematic {
             for (key, value) in instance.parameters() {
                 parameters.insert(key.clone(), value.clone());
             }
-            for (parameter, value) in &parameters {
-                let Some(def) = device
-                    .parameter_defs
-                    .iter()
-                    .find(|definition| &definition.name == parameter)
-                else {
-                    continue;
-                };
-                if let Err(expected) = def.check_value(value) {
-                    // Mirror `validate_instance_parameters` exactly: an
-                    // unparseable persisted bound is reported as the full
-                    // parameter-definition message, unchanged.
-                    if expected.starts_with("parameter definition '") {
-                        return Err(SchematicError(expected));
-                    }
-                    return Err(SchematicError(format!(
-                        "instance '{name}' parameter '{parameter}': expected {expected}, \
-                         found '{value}'"
-                    )));
-                }
-            }
+            // The merged parameters are checked with the shared
+            // composition, so this path's messages stay byte-identical
+            // to `validate_instance_parameters` (including the
+            // pass-through of an unparseable persisted bound).
+            validate_parameter_values(name, &parameters, &device.parameter_defs)?;
             bound
                 .instances
                 .get_mut(name)
