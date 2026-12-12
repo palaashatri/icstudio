@@ -1825,21 +1825,38 @@ fn append_model_package_to_descriptor(
     )
 }
 
-/// Parses the corners supply pair (`inspector-simulate-corners-supply-source-input`
+/// Parses the supply pair (`inspector-simulate-corners-supply-source-input`
 /// and `inspector-simulate-corners-supply-volts-input`): an explicit
-/// named-voltage-source DC override for the corners sweep only.
+/// named-voltage-source DC override shared by every experiment arm.
+///
+/// The fields stay in their corners micro-row (ids unchanged) but are
+/// shared experiment inputs, on the temperature-field precedent: a
+/// field located in one panel section feeds every runner that reads
+/// it. `Workbench::run_corners`, `Workbench::run_montecarlo`,
+/// `Workbench::run_yield`, `Workbench::run_optimize`, and
+/// `Workbench::run_sensitivity` -- and every kind's save builder --
+/// parse this pair after the temperature (the per-arm order is kind
+/// fields, then temperature, then supply) and thread a present pair
+/// through the measure helpers (see
+/// [`measure_op_with_overrides_persisted`]). The `workbench` runner
+/// names in the error wording below are the historical `simulate
+/// corners supply ...` spellings from the pair's original corners
+/// home; every arm surfaces this same parser's named error verbatim.
 ///
 /// The pair is presence-keyed and paired: both fields blank (empty or
 /// all-whitespace after trimming) is absent (`None` -- the legacy
-/// behaviour byte-identically: each carried [`Corner`] keeps
-/// `supply_source: None` and `supply_volts: 0.0`, no descriptor member,
-/// no spice supply line). Exactly one non-blank field is a named error
-/// echoing the given half and stating that supply source and supply
-/// volts must be given together; the caller reports it in the inspector
-/// error slot before anything is simulated or saved, exactly like a bad
-/// temperature field, keeping the previous corners readout. A source
-/// blank after trimming counts as absent (so a whitespace-only source
-/// with volts typed is the unpaired error, not an empty-name override).
+/// behaviour byte-identically on every arm: each carried [`Corner`]
+/// keeps `supply_source: None` and `supply_volts: 0.0`, no descriptor
+/// member, no spice supply line, and the other arms' descriptors,
+/// outputs, and run ids are likewise unchanged). Exactly one
+/// non-blank field is a named error echoing the given half and stating
+/// that supply source and supply volts must be given together; the
+/// caller reports it in the inspector error slot before anything is
+/// simulated or saved, exactly like a bad temperature field, keeping
+/// the previous readout of that arm and recording no history line. A
+/// source blank after trimming counts as absent (so a
+/// whitespace-only source with volts typed is the unpaired error, not
+/// an empty-name override).
 ///
 /// When both halves are present the source is the trimmed text (inner
 /// whitespace preserved verbatim for the spice named-source check) and
@@ -1851,18 +1868,21 @@ fn append_model_package_to_descriptor(
 /// wording minus the Celsius bound (volts have no absolute-zero-style
 /// bound).
 ///
-/// Bound (corners-only, an integrator design decision): the pair is
-/// read only by the corners run ([`Workbench::run_corners`] /
-/// [`run_simulate_corners`]) and the corners save builder; every other
-/// experiment arm ignores these fields entirely (runs, descriptors,
-/// persisted identities, and saves are unaffected -- there is no shared
-/// supply field to accidentally honour on Monte Carlo/optimize/
-/// sensitivity/yield). The designer-parameter alternative -- sweeping a
-/// declared schematic parameter that a source's value references --
-/// was not taken: an explicit named source overrides that source's DC
-/// after binding regardless of how its value was authored (literal or
-/// parameter-substituted), targets exactly one source by name, and can
-/// never silently move a second circuit element sharing the parameter.
+/// Why an explicit named source (the integrator design decision,
+/// unchanged when the pair was generalized from corners to every
+/// arm): the designer-parameter alternative -- sweeping a declared
+/// schematic parameter that a source's value references -- was not
+/// taken, because an explicit named source overrides that source's
+/// DC after binding regardless of how its value was authored
+/// (literal or parameter-substituted), targets exactly one source
+/// by name, and can never silently move a second circuit element
+/// sharing the parameter. A refused source (unknown, not a voltage
+/// source, or waveform-carrying) surfaces per arm through the spice
+/// named refusal: corners promotes it in its pre-flight
+/// ([`run_simulate_corners`]); the other arms surface it through
+/// their existing measure-error contracts (Monte Carlo per-sample
+/// error slots, yield failed measures, optimize's null objective,
+/// sensitivity's whole-action error -- see each runner's docs).
 fn parse_simulate_corners_supply(
     source_text: &str,
     volts_text: &str,
@@ -1894,20 +1914,21 @@ fn parse_simulate_corners_supply(
 }
 
 /// Appends the presence-keyed `"supplySource"`/`"supplyVolts"` members
-/// to a corners history descriptor, LAST -- after the `modelPackage`
-/// member when [`append_model_package_to_descriptor`] added one,
-/// otherwise after the `temperatureCelsius` member or the legacy final
-/// member -- and only when the corners supply pair is present: a blank
-/// pair (`None`) returns `legacy` byte-identically, so every
-/// pre-supply corners descriptor and `inputHash` is unchanged. A
-/// sibling of [`append_temperature_celsius_to_descriptor`] and
-/// [`append_model_package_to_descriptor`], applied after both at the
-/// corners runner's history site (corners-only: no other arm calls
-/// this). Keyed on pair presence, not value: an explicitly typed `0`
-/// volts is a real 0 V rail and extends the descriptor. The source is
-/// spelled by [`experiment_json_string`] and the volts by
-/// [`experiment_history_number`], exactly like the sibling appends, so
-/// the spelling matches the CLI/MCP corners descriptor.
+/// to any experiment arm's history descriptor, LAST -- after the
+/// `modelPackage` member when [`append_model_package_to_descriptor`]
+/// added one, otherwise after the `temperatureCelsius` member or the
+/// legacy final member -- and only when the supply pair is present: a
+/// blank pair (`None`) returns `legacy` byte-identically, so every
+/// pre-supply descriptor and `inputHash` on every arm is unchanged.
+/// A sibling of [`append_temperature_celsius_to_descriptor`] and
+/// [`append_model_package_to_descriptor`], applied after both at
+/// every experiment runner's history site (generalized from its
+/// original corners call). Keyed on pair presence, not value:
+/// an explicitly typed `0` volts is a real 0 V rail and extends the
+/// descriptor. The source is spelled by [`experiment_json_string`]
+/// and the volts by [`experiment_history_number`], exactly like the
+/// sibling appends, so the spelling matches the CLI/MCP descriptor
+/// for the same inputs on every arm.
 fn append_supply_to_descriptor(legacy: String, supply: Option<&(String, f64)>) -> String {
     match supply {
         None => legacy,
@@ -3970,7 +3991,7 @@ fn resolve_simulate_corners_supply_source(
 /// touching any previous readout. Each corner is a [`Corner`] named
 /// `{parameter}={value}`; `model_overrides` is empty.
 ///
-/// Supply comes from the corners supply pair (`supply`, the
+/// Supply comes from the shared supply pair (`supply`, the
 /// `(source, volts)` pair from [`parse_simulate_corners_supply`]; the
 /// caller parses -- and names any pairing/volts error -- before this
 /// runner runs): `None` (both fields blank) carries the legacy
@@ -3983,11 +4004,16 @@ fn resolve_simulate_corners_supply_source(
 /// after-binding DC override wins over the source's netlist value
 /// (parameter-substituted or not) and folds into any persisted run's
 /// identity, an explicit `0.0` included (see
-/// [`measure_op_with_overrides_persisted`]). Corners-only: the other
-/// experiment arms pass no supply and are unaffected. A source the
-/// spice engine refuses -- unknown name, a non-voltage-source element,
-/// or a waveform-carrying source -- is a *pre-sweep* failure here, not
-/// a per-corner one: before the loop, the nominal session circuit is
+/// [`measure_op_with_overrides_persisted`]). The other experiment
+/// arms consume the same shared pair through the same measure
+/// helpers (see [`run_simulate_montecarlo`],
+/// [`run_simulate_yield`], [`run_simulate_optimize`], and
+/// [`run_simulate_sensitivity`]); corners is the one arm that also
+/// carries the pair on each [`Corner`] and pre-flights it. A source
+/// the spice engine refuses -- unknown name, a non-voltage-source
+/// element, or a waveform-carrying source -- is a *pre-sweep*
+/// failure here, not a per-corner one: before the loop, the nominal
+/// session circuit is
 /// bound once and the named override is attempted through
 /// [`icstudio_spice::Circuit::set_named_source_dc`] -- after resolving
 /// the caller's schematic instance name to its bound element name
@@ -4138,9 +4164,8 @@ fn run_simulate_corners(
                 measure,
                 persist,
                 temperature_k,
-                // The corners supply pair, typed or blank (see the
-                // function docs); corners is the only arm that passes
-                // one.
+                // The shared supply pair, typed or blank (see the
+                // function docs).
                 supply.as_ref(),
             )
         })();
@@ -4208,10 +4233,12 @@ fn run_simulate_corners(
 /// [`measure_op_with_overrides_persisted`]); every experiment-arm
 /// caller -- corners, Monte Carlo, optimize, sensitivity, and yield
 /// -- passes the field-derived `Option` identically (`Some(kelvin)`
-/// typed, `None` blank). This non-persisting form never carries a
-/// supply override (it passes `None`): the optimize/sensitivity
-/// probes it serves are supply-free by the corners-only bound, and
-/// the corners sweep calls the persisted form directly with its pair.
+/// typed, `None` blank). `supply_override` is the shared supply pair
+/// identically (`Some((source, volts))` typed, `None` blank): this
+/// non-persisting form forwards it to the persisted form, so the
+/// optimize objective evaluations and the sensitivity nominal /
+/// perturbed probes it serves measure under the same override as
+/// their persisted re-runs and as every other arm's evaluations.
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides(
     root: &Path,
@@ -4223,6 +4250,7 @@ fn measure_op_with_overrides(
     overrides: &BTreeMap<String, String>,
     measure: &str,
     temperature_k: Option<f64>,
+    supply_override: Option<&(String, f64)>,
 ) -> Result<f64, String> {
     measure_op_with_overrides_persisted(
         root,
@@ -4235,9 +4263,7 @@ fn measure_op_with_overrides(
         measure,
         false,
         temperature_k,
-        // Supply is corners-only (see the function docs): this form
-        // never carries one.
-        None,
+        supply_override,
     )
     .map(|(voltage, _)| voltage)
 }
@@ -4276,20 +4302,28 @@ fn measure_op_with_overrides(
 /// threaded honestly so the run identity and the history descriptor
 /// record it.
 ///
-/// `supply_override` is the corners-only explicit named-voltage-source
+/// `supply_override` is the shared explicit named-voltage-source
 /// DC override (see [`parse_simulate_corners_supply`]): `Some` runs
 /// probe and persisted re-run alike through
 /// [`icstudio_spice::run_netlist_simulation_with_supply`] with the
 /// temperature above, so the override wins over the named source's
 /// netlist DC on every evaluation and folds into any persisted run's
-/// identity (explicit `0.0` included); `None` -- every caller except
-/// the corners sweep, which is the bound -- keeps the historical
-/// temperature/solver entry points above byte-identically. A source
-/// the spice engine refuses (unknown, not a voltage source, or
+/// identity (explicit `0.0` included); `None` (a blank pair on any
+/// arm) keeps the historical temperature/solver entry points above
+/// byte-identically. The caller's schematic instance name is
+/// resolved to its bound element name on the flattened top circuit
+/// via [`resolve_simulate_corners_supply_source`] (the CLI corners
+/// resolver's rule, shared by every arm now). A source the spice
+/// engine refuses (unknown, not a voltage source, or
 /// waveform-carrying) fails the probe with the spice named error;
 /// the corners runner pre-flights that refusal before its loop (see
 /// [`run_simulate_corners`]), so through the panel it surfaces as a
-/// whole-action error with the previous readout kept.
+/// whole-action error with the previous readout kept there. The
+/// other arms have no pre-flight: the same named error surfaces
+/// through each arm's existing measure-error contract (Monte Carlo
+/// per-sample slots, yield failed measures, optimize's stopped
+/// minimization, sensitivity's whole-action nominal/perturbed
+/// error -- see each runner's docs).
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides_persisted(
     root: &Path,
@@ -4334,12 +4368,14 @@ fn measure_op_with_overrides_persisted(
         }
     }
     // The caller's supply name is a schematic instance name; resolve
-    // it to the bound element name on this corner's flattened top
-    // circuit (see `resolve_simulate_corners_supply_source`). An
+    // it to the bound element name on this evaluation's flattened
+    // top circuit (see `resolve_simulate_corners_supply_source`). An
     // ambiguous instance path fails this evaluation with the named
     // error -- through the panel the corners runner's pre-flight has
     // already promoted that refusal to a whole-action error, so this
-    // is the same name/shape reaching the same slot.
+    // is the same name/shape reaching the same slot there; on the
+    // other arms it reaches the arm's measure-error slot (see the
+    // function docs).
     let bound_supply_source: Option<String> = match supply_override {
         Some((source, _volts)) => {
             Some(resolve_simulate_corners_supply_source(top_circuit, source)?)
@@ -4347,7 +4383,7 @@ fn measure_op_with_overrides_persisted(
         None => None,
     };
     // One operating-point run of the flattened netlist, at Moderate
-    // accuracy with the dense solver. A corners supply override goes
+    // accuracy with the dense solver. A supply override goes
     // through the supply entry point (with the temperature, when set);
     // otherwise a set temperature (any experiment arm) goes through
     // the temperature entry point, mirroring the Simulate
@@ -4505,6 +4541,23 @@ fn measure_op_with_overrides_persisted(
 /// and any persisted run identity -- never a Level-1 voltage; with
 /// BSIM4 selected it moves sample voltages electrically (see the
 /// parser docs).
+///
+/// Supply (`supply`, the shared `(source, volts)` pair from
+/// [`parse_simulate_corners_supply`]; the caller parses -- and names
+/// any pairing/volts error -- after the temperature and before this
+/// runner runs): `None` (blank pair) measures byte-identically to
+/// the legacy run; `Some` overrides that named voltage source's DC
+/// on every sample's probe and persisted re-run through the spice
+/// supply entry point, resolved to its bound element name per
+/// evaluation (see [`measure_op_with_overrides_persisted`]). Samples
+/// still carry no supply corner state -- the pair is run-level,
+/// exactly as the temperature is. There is no Monte Carlo
+/// pre-flight: a source the spice engine refuses (unknown, not a
+/// voltage source, or waveform-carrying) fails each sample in its
+/// own slot with the spice named error (and, when every sample
+/// fails, the `summary: none` readout), through this arm's existing
+/// structured-partial contract -- unlike corners' pre-flight
+/// whole-action refusal.
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_montecarlo(
     root: &Path,
@@ -4516,6 +4569,7 @@ fn run_simulate_montecarlo(
     measure: &str,
     persist: bool,
     temperature_k: Option<f64>,
+    supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateMonteCarloReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -4582,8 +4636,9 @@ fn run_simulate_montecarlo(
             // The shared temperature field, typed or blank (see the
             // function docs).
             temperature_k,
-            // Supply is corners-only: absent on this arm.
-            None,
+            // The shared supply pair, typed or blank (see the
+            // function docs).
+            supply.as_ref(),
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -4689,6 +4744,20 @@ fn run_simulate_montecarlo(
 /// and any persisted run identity -- never a Level-1 voltage or a
 /// pass/fail count; with BSIM4 selected it moves measured voltages
 /// (and therefore counts) electrically (see the parser docs).
+///
+/// Supply (`supply`, the shared `(source, volts)` pair from
+/// [`parse_simulate_corners_supply`]; the caller parses -- and names
+/// any pairing/volts error -- after the temperature and before this
+/// runner runs): `None` (blank pair) measures byte-identically to
+/// the legacy run; `Some` overrides that named voltage source's DC
+/// on every sample's probe and persisted re-run, so measured
+/// voltages (and therefore pass/fail counts against `spec`) move
+/// electrically. There is no yield pre-flight: a source the spice
+/// engine refuses (unknown, not a voltage source, or
+/// waveform-carrying) fails each sample measure, which this
+/// counts-only readout tallies in `failed_measures` (not passing,
+/// denominator intact) with no per-sample reason -- the existing
+/// failed-measure contract, unlike corners' pre-flight refusal.
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_yield(
     root: &Path,
@@ -4701,6 +4770,7 @@ fn run_simulate_yield(
     measure: &str,
     persist: bool,
     temperature_k: Option<f64>,
+    supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateYieldReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -4769,8 +4839,9 @@ fn run_simulate_yield(
             // The shared temperature field, typed or blank (see the
             // function docs).
             temperature_k,
-            // Supply is corners-only: absent on this arm.
-            None,
+            // The shared supply pair, typed or blank (see the
+            // function docs).
+            supply.as_ref(),
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -4872,6 +4943,22 @@ fn run_simulate_yield(
 /// BSIM4 selected every evaluation moves electrically (see the
 /// parser docs).
 ///
+/// Supply (`supply`, the shared `(source, volts)` pair from
+/// [`parse_simulate_corners_supply`]; the caller parses -- and names
+/// any pairing/volts error -- after the temperature and before this
+/// runner runs): `None` (blank pair) minimizes byte-identically to
+/// the legacy run; `Some` overrides that named voltage source's DC
+/// on every objective evaluation and on the persisted best-point
+/// re-run, so the objective surface (and therefore the best point)
+/// moves electrically. There is no optimize pre-flight: a source
+/// the spice engine refuses (unknown, not a voltage source, or
+/// waveform-carrying) fails the objective evaluation, which stops
+/// the minimization keeping the accepted parameters and history --
+/// a first-evaluation refusal reports the `NaN` objective with
+/// `converged = false`, no persisted re-run, through this arm's
+/// existing structured-partial contract (see the objective-failure
+/// paragraph above), unlike corners' pre-flight refusal.
+///
 /// # Persist (GUI-first; CLI/MCP optimize persists nothing)
 ///
 /// Probe minimization is unchanged whatever `persist` is: every
@@ -4904,6 +4991,7 @@ fn run_simulate_optimize(
     options: OptimizeOptions,
     persist: bool,
     temperature_k: Option<f64>,
+    supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateOptimizeReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -4960,6 +5048,9 @@ fn run_simulate_optimize(
             // The shared temperature field, typed or blank (see the
             // function docs).
             temperature_k,
+            // The shared supply pair, typed or blank (see the
+            // function docs).
+            supply.as_ref(),
         )?;
         let error = voltage - target;
         Ok(error * error)
@@ -5000,8 +5091,9 @@ fn run_simulate_optimize(
             // The shared temperature field, typed or blank (see the
             // function docs).
             temperature_k,
-            // Supply is corners-only: absent on this arm.
-            None,
+            // The shared supply pair, typed or blank (see the
+            // function docs).
+            supply.as_ref(),
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -5099,6 +5191,22 @@ fn run_simulate_optimize(
 /// selected nominal/perturbed voltages (and therefore sensitivities)
 /// move electrically (see the parser docs).
 ///
+/// Supply (`supply`, the shared `(source, volts)` pair from
+/// [`parse_simulate_corners_supply`]; the caller parses -- and names
+/// any pairing/volts error -- after the temperature and before this
+/// runner runs): `None` (blank pair) measures byte-identically to
+/// the legacy run; `Some` overrides that named voltage source's DC
+/// on the nominal, every perturbed, and the persisted nominal
+/// evaluations alike, so the nominal output and the gradients move
+/// electrically together. There is no sensitivity pre-flight and
+/// none is needed for the refusal contract: a source the spice
+/// engine refuses (unknown, not a voltage source, or
+/// waveform-carrying) fails the nominal (or a perturbed)
+/// evaluation, which this arm's whole-action contract reports by
+/// name with the previous readout kept and no history line -- the
+/// same surfacing, reached through the measure error rather than
+/// corners' pre-flight.
+///
 /// # Persist (nominal only)
 ///
 /// Only the nominal point persists, mirroring the CLI `--persist`
@@ -5130,6 +5238,7 @@ fn run_simulate_sensitivity(
     step_scale: f64,
     persist: bool,
     temperature_k: Option<f64>,
+    supply: Option<(String, f64)>,
     model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateSensitivityReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -5189,6 +5298,9 @@ fn run_simulate_sensitivity(
         // The shared temperature field, typed or blank (see the
         // function docs).
         temperature_k,
+        // The shared supply pair, typed or blank (see the function
+        // docs).
+        supply.as_ref(),
     )
     .map_err(|error| {
         format!(
@@ -5230,6 +5342,9 @@ fn run_simulate_sensitivity(
                 // The shared temperature field, typed or blank (see
                 // the function docs).
                 temperature_k,
+                // The shared supply pair, typed or blank (see the
+                // function docs).
+                supply.as_ref(),
             )
             .map_err(|error| {
                 format!(
@@ -5272,8 +5387,9 @@ fn run_simulate_sensitivity(
             // The shared temperature field, typed or blank (see the
             // function docs).
             temperature_k,
-            // Supply is corners-only: absent on this arm.
-            None,
+            // The shared supply pair, typed or blank (see the
+            // function docs).
+            supply.as_ref(),
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -7092,23 +7208,29 @@ struct SchematicForm {
     /// `Workbench::run_montecarlo`, `Workbench::run_yield`,
     /// `Workbench::run_optimize`, and `Workbench::run_sensitivity`).
     corners_measure: Entity<InputState>,
-    /// Corners supply source name
+    /// Shared supply source name
     /// (`inspector-simulate-corners-supply-source-input`): the named
-    /// voltage source whose DC value a corners sweep overrides, read
-    /// by every Corners run (and a corners save) together with
-    /// `corners_supply_volts` as one presence-keyed pair (see
-    /// [`parse_simulate_corners_supply`]). Corners-only: no other
-    /// experiment arm reads either field. Prefilled blank: a blank
-    /// pair is absent (each carried `Corner` keeps the legacy
-    /// `supply_source: None` / `supply_volts: 0.0`), so it is
+    /// voltage source whose DC value every experiment run overrides
+    /// when the pair is set. The fields keep their corners micro-row
+    /// placement and ids but are shared experiment inputs on the
+    /// temperature-field precedent (the field lives in the corners
+    /// section yet feeds all runners): read by every Corners, Monte
+    /// Carlo, optimize, sensitivity, and yield run (and every kind's
+    /// save) together with `corners_supply_volts` as one
+    /// presence-keyed pair (see [`parse_simulate_corners_supply`]).
+    /// Prefilled blank: a blank pair is absent on every arm (each
+    /// carried `Corner` keeps the legacy `supply_source: None` /
+    /// `supply_volts: 0.0`, and the other arms measure
+    /// byte-identically to the pre-supply runs), so it is
     /// deliberately not prefilled with any source name.
     corners_supply_source: Entity<InputState>,
-    /// Corners supply volts
+    /// Shared supply volts
     /// (`inspector-simulate-corners-supply-volts-input`): the DC
     /// voltage (any finite sign, explicit `0` included) the named
-    /// `corners_supply_source` is overridden to on a corners sweep.
-    /// Prefilled blank for the same absent-pair reason as the source
-    /// field above; a blank field is absent, never a stored `0`.
+    /// `corners_supply_source` is overridden to on every experiment
+    /// run. Prefilled blank for the same absent-pair reason as the
+    /// source field above; a blank field is absent, never a
+    /// stored `0`.
     corners_supply_volts: Entity<InputState>,
     /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo
     /// run and every yield run (the documented coupling: yield reuses
@@ -13058,10 +13180,11 @@ impl Workbench {
     /// `inspector-simulate-corners-values-input`, and
     /// `inspector-simulate-corners-measure-input`) plus the shared
     /// simulate temperature field
-    /// (`inspector-simulate-temperature-input`) and the corners-only
+    /// (`inspector-simulate-temperature-input`) and the shared
     /// supply pair (`inspector-simulate-corners-supply-source-input` /
-    /// `inspector-simulate-corners-supply-volts-input`), mirroring CLI
-    /// `experiment corners` through [`run_simulate_corners`].
+    /// `inspector-simulate-corners-supply-volts-input`, in their
+    /// corners micro-row but feeding every experiment arm), mirroring
+    /// CLI `experiment corners` through [`run_simulate_corners`].
     ///
     /// Like Simulate, this requires an editable store-backed session
     /// schematic (the session copy is the override receiver, so unsaved
@@ -13100,7 +13223,7 @@ impl Workbench {
     /// sensitivity, and yield runs read the same field identically
     /// (see their run actions).
     ///
-    /// Supply (the corners-only pair of fields beside the corners
+    /// Supply (the shared pair of fields beside the corners
     /// inputs): parsed by [`parse_simulate_corners_supply`] after the
     /// temperature and before anything runs -- an unpaired pair, a
     /// blank-after-trim source, or a non-finite volts value lands in
@@ -13117,8 +13240,11 @@ impl Workbench {
     /// `modelPackage` member (see [`append_supply_to_descriptor`]), and
     /// a source the spice engine refuses (unknown, not a voltage
     /// source, waveform-carrying) is the runner's whole-action named
-    /// error in the same slot -- readout kept, no history line. No
-    /// other experiment arm reads these fields.
+    /// error in the same slot -- readout kept, no history line. The
+    /// other experiment arms parse the same pair after their
+    /// temperature and thread it the same way (see their run
+    /// actions); corners alone pre-flights the refusal and carries
+    /// the pair on each `Corner`.
     ///
     /// Whole-action input failures -- an empty param or measure field, a
     /// bad values field ([`parse_simulate_corner_values`]), a bad
@@ -13294,9 +13420,11 @@ impl Workbench {
     /// `inspector-simulate-mc-samples-input`, and
     /// `inspector-simulate-mc-variations-input`, on their own row below
     /// the corners controls) plus the corners measure field
-    /// (`inspector-simulate-corners-measure-input`) and the shared
+    /// (`inspector-simulate-corners-measure-input`), the shared
     /// simulate temperature field
-    /// (`inspector-simulate-temperature-input`), mirroring CLI
+    /// (`inspector-simulate-temperature-input`), and the shared
+    /// supply pair (`inspector-simulate-corners-supply-source-input` /
+    /// `inspector-simulate-corners-supply-volts-input`), mirroring CLI
     /// `experiment montecarlo` through [`run_simulate_montecarlo`].
     ///
     /// Measure-node coupling (documented choice): Monte Carlo reuses
@@ -13345,11 +13473,28 @@ impl Workbench {
     /// the descriptor gains its trailing `modelPackage` member after
     /// any temperature member.
     ///
+    /// Supply (the shared pair of fields in the corners micro-row):
+    /// parsed by [`parse_simulate_corners_supply`] after the
+    /// temperature and before anything runs -- an unpaired pair or a
+    /// non-finite volts value lands in `last_error` in the same slot,
+    /// simulates nothing, records no history, and keeps the previous
+    /// Monte Carlo readout. A blank pair is absent and
+    /// byte-identical to the legacy run; a present pair overrides
+    /// that named source's DC on every sample (probe and persisted
+    /// re-run alike; see [`run_simulate_montecarlo`]) and the
+    /// descriptor gains trailing `supplySource`/`supplyVolts`
+    /// members LAST, after any `modelPackage` member (see
+    /// [`append_supply_to_descriptor`]). A source the spice engine
+    /// refuses is not pre-flighted on this arm: it fails each sample
+    /// in its own slot with the spice named error, through the
+    /// structured-partial contract below (unlike corners' pre-flight
+    /// whole-action refusal).
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
     /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
     /// ([`parse_simulate_montecarlo_variations`]), a bad temperature
-    /// field, an undeclared varied
+    /// field, an unpaired/invalid supply pair, an undeclared varied
     /// parameter, or a pre-run library/package failure -- land in
     /// `last_error` (the inspector error slot shared with Simulate and
     /// Corners) naming the problem, simulate nothing, and leave any
@@ -13379,6 +13524,8 @@ impl Workbench {
             variations_text,
             measure_text,
             temperature_text,
+            supply_source_text,
+            supply_volts_text,
             persist,
             model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
@@ -13394,6 +13541,9 @@ impl Workbench {
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
+                // The shared supply pair (see the docs above).
+                form.corners_supply_source.read(cx).value().to_string(),
+                form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
             ))
@@ -13445,6 +13595,18 @@ impl Workbench {
                 return;
             }
         };
+        // Supply parses after the temperature (same slot, same
+        // keep-the-readout discipline): an unpaired or invalid pair
+        // names itself before the runner's declared-parameter check
+        // and any simulation, so nothing is computed or stored.
+        // Blank pair is absent.
+        let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
+            Ok(supply) => supply,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -13455,6 +13617,7 @@ impl Workbench {
             measure,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            supply.clone(),
             model_package,
         ) {
             Ok(readout) => {
@@ -13483,18 +13646,21 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_model_package_to_descriptor(
-                        append_temperature_celsius_to_descriptor(
-                            experiment_history_montecarlo_descriptor(
-                                &name,
-                                measure,
-                                seed,
-                                samples_count,
-                                &simulate_history_variations(&variations),
+                    &append_supply_to_descriptor(
+                        append_model_package_to_descriptor(
+                            append_temperature_celsius_to_descriptor(
+                                experiment_history_montecarlo_descriptor(
+                                    &name,
+                                    measure,
+                                    seed,
+                                    samples_count,
+                                    &simulate_history_variations(&variations),
+                                ),
+                                temperature.map(|(celsius, _kelvin)| celsius),
                             ),
-                            temperature.map(|(celsius, _kelvin)| celsius),
+                            model_package,
                         ),
-                        model_package,
+                        supply.as_ref(),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13514,9 +13680,11 @@ impl Workbench {
     /// variations fields (`inspector-simulate-mc-seed-input`,
     /// `inspector-simulate-mc-samples-input`, and
     /// `inspector-simulate-mc-variations-input`) and the corners
-    /// measure field (`inspector-simulate-corners-measure-input`)
-    /// and the shared simulate temperature field
-    /// (`inspector-simulate-temperature-input`), mirroring CLI
+    /// measure field (`inspector-simulate-corners-measure-input`),
+    /// the shared simulate temperature field
+    /// (`inspector-simulate-temperature-input`), and the shared
+    /// supply pair (`inspector-simulate-corners-supply-source-input` /
+    /// `inspector-simulate-corners-supply-volts-input`), mirroring CLI
     /// `experiment yield` through
     /// [`run_simulate_yield`].
     ///
@@ -13568,11 +13736,29 @@ impl Workbench {
     /// counts) electrically and the descriptor gains its trailing
     /// `modelPackage` member after any temperature member.
     ///
+    /// Supply (the shared pair of fields in the corners micro-row):
+    /// parsed by [`parse_simulate_corners_supply`] after the
+    /// temperature and before anything runs -- an unpaired pair or a
+    /// non-finite volts value lands in `last_error` in the same slot,
+    /// simulates nothing, records no history, and keeps the previous
+    /// yield readout. A blank pair is absent and byte-identical to
+    /// the legacy run; a present pair overrides that named source's
+    /// DC on every sample (probe and persisted re-run alike; see
+    /// [`run_simulate_yield`]), moving measured voltages and
+    /// therefore pass/fail counts, and the descriptor gains trailing
+    /// `supplySource`/`supplyVolts` members LAST, after any
+    /// `modelPackage` member (see [`append_supply_to_descriptor`]).
+    /// A source the spice engine refuses is not pre-flighted on this
+    /// arm: it fails each sample measure, tallied in
+    /// `failed_measures` with no per-sample reason (the existing
+    /// counts-only contract, unlike corners' pre-flight refusal).
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
     /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
     /// ([`parse_simulate_yield_variations`]), a bad spec field
-    /// ([`parse_simulate_yield_spec`]), a bad temperature field, an undeclared varied parameter,
+    /// ([`parse_simulate_yield_spec`]), a bad temperature field, an
+    /// unpaired/invalid supply pair, an undeclared varied parameter,
     /// or a pre-run library/package failure -- land in `last_error`
     /// (the inspector error slot shared with Simulate, Corners, and
     /// Monte Carlo) naming the problem, simulate nothing, and leave any
@@ -13603,6 +13789,8 @@ impl Workbench {
             measure_text,
             spec_text,
             temperature_text,
+            supply_source_text,
+            supply_volts_text,
             persist,
             model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
@@ -13620,6 +13808,9 @@ impl Workbench {
                 form.corners_measure.read(cx).value().to_string(),
                 form.yield_spec.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
+                // The shared supply pair (see the docs above).
+                form.corners_supply_source.read(cx).value().to_string(),
+                form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
             ))
@@ -13677,6 +13868,18 @@ impl Workbench {
                 return;
             }
         };
+        // Supply parses after the temperature (same slot, same
+        // keep-the-readout discipline): an unpaired or invalid pair
+        // names itself before the runner's declared-parameter check
+        // and any simulation, so nothing is computed or stored.
+        // Blank pair is absent.
+        let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
+            Ok(supply) => supply,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         match run_simulate_yield(
             &root,
             &name,
@@ -13688,6 +13891,7 @@ impl Workbench {
             measure,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            supply.clone(),
             model_package,
         ) {
             Ok(readout) => {
@@ -13719,20 +13923,23 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_model_package_to_descriptor(
-                        append_temperature_celsius_to_descriptor(
-                            experiment_history_yield_descriptor(
-                                &name,
-                                measure,
-                                seed,
-                                samples_count,
-                                &simulate_history_variations(&variations),
-                                spec.0,
-                                spec.1,
+                    &append_supply_to_descriptor(
+                        append_model_package_to_descriptor(
+                            append_temperature_celsius_to_descriptor(
+                                experiment_history_yield_descriptor(
+                                    &name,
+                                    measure,
+                                    seed,
+                                    samples_count,
+                                    &simulate_history_variations(&variations),
+                                    spec.0,
+                                    spec.1,
+                                ),
+                                temperature.map(|(celsius, _kelvin)| celsius),
                             ),
-                            temperature.map(|(celsius, _kelvin)| celsius),
+                            model_package,
                         ),
-                        model_package,
+                        supply.as_ref(),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13753,9 +13960,11 @@ impl Workbench {
     /// `inspector-simulate-opt-maxiter-input` /
     /// `inspector-simulate-opt-tolerance-input` on the compact row below
     /// them) plus the corners measure field
-    /// (`inspector-simulate-corners-measure-input`) and the shared
+    /// (`inspector-simulate-corners-measure-input`), the shared
     /// simulate temperature field
-    /// (`inspector-simulate-temperature-input`), mirroring CLI
+    /// (`inspector-simulate-temperature-input`), and the shared
+    /// supply pair (`inspector-simulate-corners-supply-source-input` /
+    /// `inspector-simulate-corners-supply-volts-input`), mirroring CLI
     /// `experiment optimize` through [`run_simulate_optimize`].
     ///
     /// Measure-node coupling (documented choice, the same as Monte
@@ -13817,13 +14026,31 @@ impl Workbench {
     /// descriptor gains its trailing `modelPackage` member after any
     /// temperature member.
     ///
+    /// Supply (the shared pair of fields in the corners micro-row):
+    /// parsed by [`parse_simulate_corners_supply`] after the
+    /// temperature and before anything runs -- an unpaired pair or a
+    /// non-finite volts value lands in `last_error` in the same slot,
+    /// simulates nothing, records no history, and keeps the previous
+    /// optimize readout. A blank pair is absent and byte-identical
+    /// to the legacy run; a present pair overrides that named
+    /// source's DC on every objective evaluation and on the
+    /// persisted best-point re-run (see [`run_simulate_optimize`]),
+    /// moving the best point electrically, and the descriptor gains
+    /// trailing `supplySource`/`supplyVolts` members LAST, after any
+    /// `modelPackage` member (see [`append_supply_to_descriptor`]).
+    /// A source the spice engine refuses is not pre-flighted on this
+    /// arm: it fails the objective evaluation, stopping the
+    /// minimization at the `objective: none` / not-converged readout
+    /// through the structured-partial contract below (unlike
+    /// corners' pre-flight whole-action refusal).
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// target (not a finite number), bad max-iterations/tolerance
     /// fields (see [`parse_simulate_optimize_max_iterations`] /
     /// [`parse_simulate_optimize_tolerance`]; blank means the library
     /// defaults), a bad specs field
     /// ([`parse_simulate_optimize_parameters`]), a bad temperature
-    /// field, an undeclared optimized
+    /// field, an unpaired/invalid supply pair, an undeclared optimized
     /// parameter, or a pre-run library/package failure -- land in
     /// `last_error` (the inspector error slot shared with Simulate,
     /// Corners, and Monte Carlo) naming the problem, simulate nothing,
@@ -13851,6 +14078,8 @@ impl Workbench {
             tolerance_text,
             measure_text,
             temperature_text,
+            supply_source_text,
+            supply_volts_text,
             persist,
             model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
@@ -13867,6 +14096,9 @@ impl Workbench {
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
+                // The shared supply pair (see the docs above).
+                form.corners_supply_source.read(cx).value().to_string(),
+                form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
             ))
@@ -13926,6 +14158,18 @@ impl Workbench {
                 return;
             }
         };
+        // Supply parses after the temperature (same slot, same
+        // keep-the-readout discipline): an unpaired or invalid pair
+        // names itself before the runner's declared-parameter check
+        // and any simulation, so nothing is computed or stored.
+        // Blank pair is absent.
+        let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
+            Ok(supply) => supply,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         // The finite-difference step scale has no CLI flag and no GUI
         // field here: it stays at the library default, as in the CLI.
         let options = OptimizeOptions {
@@ -13943,6 +14187,7 @@ impl Workbench {
             options,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            supply.clone(),
             model_package,
         ) {
             Ok(readout) => {
@@ -13976,19 +14221,22 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_model_package_to_descriptor(
-                        append_temperature_celsius_to_descriptor(
-                            experiment_history_optimize_descriptor(
-                                &name,
-                                measure,
-                                target,
-                                &specs.descriptor_specs,
-                                max_iterations,
-                                tolerance,
+                    &append_supply_to_descriptor(
+                        append_model_package_to_descriptor(
+                            append_temperature_celsius_to_descriptor(
+                                experiment_history_optimize_descriptor(
+                                    &name,
+                                    measure,
+                                    target,
+                                    &specs.descriptor_specs,
+                                    max_iterations,
+                                    tolerance,
+                                ),
+                                temperature.map(|(celsius, _kelvin)| celsius),
                             ),
-                            temperature.map(|(celsius, _kelvin)| celsius),
+                            model_package,
                         ),
-                        model_package,
+                        supply.as_ref(),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -14006,9 +14254,11 @@ impl Workbench {
     /// fields (`inspector-simulate-sensitivity-params-input` and
     /// `inspector-simulate-sensitivity-step-input`, on their own row
     /// below the optimize controls) plus the corners measure field
-    /// (`inspector-simulate-corners-measure-input`) and the shared
+    /// (`inspector-simulate-corners-measure-input`), the shared
     /// simulate temperature field
-    /// (`inspector-simulate-temperature-input`), mirroring CLI
+    /// (`inspector-simulate-temperature-input`), and the shared
+    /// supply pair (`inspector-simulate-corners-supply-source-input` /
+    /// `inspector-simulate-corners-supply-volts-input`), mirroring CLI
     /// `experiment sensitivity` through [`run_simulate_sensitivity`].
     ///
     /// Measure-node coupling (documented choice, the same as Monte
@@ -14069,10 +14319,31 @@ impl Workbench {
     /// sensitivities) move electrically and the descriptor gains its
     /// trailing `modelPackage` member after any temperature member.
     ///
+    /// Supply (the shared pair of fields in the corners micro-row):
+    /// parsed by [`parse_simulate_corners_supply`] after the
+    /// temperature and before anything runs -- an unpaired pair or a
+    /// non-finite volts value lands in `last_error` in the same slot,
+    /// simulates nothing, records no history, and keeps the previous
+    /// sensitivity readout. A blank pair is absent and
+    /// byte-identical to the legacy run; a present pair overrides
+    /// that named source's DC on the nominal, every perturbed, and
+    /// the persisted nominal evaluations alike (see
+    /// [`run_simulate_sensitivity`]), moving the nominal output and
+    /// gradients electrically together, and the descriptor gains
+    /// trailing `supplySource`/`supplyVolts` members LAST, after any
+    /// `modelPackage` member (see [`append_supply_to_descriptor`]).
+    /// A source the spice engine refuses fails the nominal (or a
+    /// perturbed) evaluation: this arm's whole-action contract
+    /// reports the spice named error in the same slot with the
+    /// previous readout kept and no history line -- the same
+    /// surfacing as corners' pre-flight refusal, reached through
+    /// the measure error instead.
+    ///
     /// Whole-action failures -- an empty measure field, a bad params
     /// field ([`parse_simulate_sensitivity_params`]), a bad step-scale
     /// field ([`parse_simulate_sensitivity_step_scale`]; blank means the
-    /// default 1.0), a bad temperature field, an undeclared or
+    /// default 1.0), a bad temperature field, an unpaired/invalid
+    /// supply pair, an undeclared or
     /// unparseable-nominal parameter, a pre-run library/package
     /// failure, or ANY nominal/perturbed evaluation failure (a missing
     /// or non-finite measure node) -- land in `last_error` (the
@@ -14100,6 +14371,8 @@ impl Workbench {
             step_scale_text,
             measure_text,
             temperature_text,
+            supply_source_text,
+            supply_volts_text,
             persist,
             model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
@@ -14114,6 +14387,9 @@ impl Workbench {
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
+                // The shared supply pair (see the docs above).
+                form.corners_supply_source.read(cx).value().to_string(),
+                form.corners_supply_volts.read(cx).value().to_string(),
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
             ))
@@ -14159,6 +14435,18 @@ impl Workbench {
                 return;
             }
         };
+        // Supply parses after the temperature (same slot, same
+        // keep-the-readout discipline): an unpaired or invalid pair
+        // names itself before the runner's declared-parameter check
+        // and any simulation, so nothing is computed or stored.
+        // Blank pair is absent.
+        let supply = match parse_simulate_corners_supply(&supply_source_text, &supply_volts_text) {
+            Ok(supply) => supply,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -14168,6 +14456,7 @@ impl Workbench {
             step_scale,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            supply.clone(),
             model_package,
         ) {
             Ok(readout) => {
@@ -14196,17 +14485,20 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_model_package_to_descriptor(
-                        append_temperature_celsius_to_descriptor(
-                            experiment_history_sensitivity_descriptor(
-                                &name,
-                                measure,
-                                &readout.nominal_parameters,
-                                step_scale,
+                    &append_supply_to_descriptor(
+                        append_model_package_to_descriptor(
+                            append_temperature_celsius_to_descriptor(
+                                experiment_history_sensitivity_descriptor(
+                                    &name,
+                                    measure,
+                                    &readout.nominal_parameters,
+                                    step_scale,
+                                ),
+                                temperature.map(|(celsius, _kelvin)| celsius),
                             ),
-                            temperature.map(|(celsius, _kelvin)| celsius),
+                            model_package,
                         ),
-                        model_package,
+                        supply.as_ref(),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -14493,15 +14785,15 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
-            // The corners supply pair starts blank: a blank pair is
+            // The shared supply pair starts blank: a blank pair is
             // absent (legacy `supply_source: None` / `supply_volts:
-            // 0.0` corners, byte-identically -- see
-            // `parse_simulate_corners_supply`), so neither field is
-            // prefilled. A queued saved-experiment load naming
-            // `supplySource`/`supplyVolts` (corners only) replaces the
-            // blanks with their exact stored texts, exactly as the
-            // immediate `apply_experiment_panel_load` path fills them
-            // with `set_value` on an existing form.
+            // 0.0` corners and byte-identical legacy runs on every
+            // other arm -- see `parse_simulate_corners_supply`), so
+            // neither field is prefilled. A queued saved-experiment
+            // load naming `supplySource`/`supplyVolts` (any kind)
+            // replaces the blanks with their exact stored texts,
+            // exactly as the immediate `apply_experiment_panel_load`
+            // path fills them with `set_value` on an existing form.
             corners_supply_source: cx.new(|cx| match corners_supply_source {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
@@ -20510,16 +20802,19 @@ impl Workbench {
     /// the history-provenance bound (see
     /// [`LoadedExperimentProvenance`]).
     ///
-    /// Supply restoration (corners specs only): a corners spec
-    /// carrying the `supplySource`/`supplyVolts` pair also fills both
-    /// corners supply fields with their exact stored texts when the
-    /// load applies (immediately, or as the new fields' defaults for a
+    /// Supply restoration (every kind): a spec of any kind carrying
+    /// the `supplySource`/`supplyVolts` pair also fills both shared
+    /// supply fields with their exact stored texts when the load
+    /// applies (immediately, or as the new fields' defaults for a
     /// queued load -- see [`experiment_push_supply_load`]); an absent
     /// pair leaves both fields untouched, and an unpaired or
     /// wrong-typed member fails the show by name with every field
-    /// unchanged. Like the temperature it rides the ordinary `fields`
-    /// assignments, so when present it is part of the
-    /// history-provenance bound.
+    /// unchanged (through the store, the project validator refuses
+    /// such a pair at `open` first, with the same named wording;
+    /// the panel extraction is the defensive half). Like the
+    /// temperature it rides the ordinary `fields` assignments, so
+    /// when present it is part of the history-provenance bound for
+    /// a run of the loaded arm.
     ///
     /// Model-package restoration: a spec of any kind carrying
     /// `modelPackage` also restores the one canvas-level selector
@@ -20892,13 +21187,13 @@ impl Workbench {
     /// (blank selection) stores no key at all, byte-identical to a
     /// pre-selector GUI save (see [`experiment_save_spec`]).
     ///
-    /// Supply (corners saves only): stores `"supplySource"` and
-    /// `"supplyVolts"` together iff the corners supply pair is
-    /// present and valid at save time; a blank pair stores neither
-    /// key, and an unpaired/invalid pair is the named
+    /// Supply (every kind): stores `"supplySource"` and
+    /// `"supplyVolts"` together iff the shared supply pair is
+    /// present and valid at save time, parsed after the temperature
+    /// in every kind's builder; a blank pair stores neither key,
+    /// and an unpaired/invalid pair is the named
     /// `simulate corners supply ...` save error with nothing stored
-    /// (see [`experiment_save_spec`]). No other kind's save ever
-    /// emits either key.
+    /// (see [`experiment_save_spec`]).
     ///
     /// Persist: a save of any kind stores `"persist":true` iff the
     /// corresponding Persist toggle is on at save time (corners,
@@ -24661,16 +24956,16 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// field text, so editing that field then does not affect the bound,
 /// exactly as for any absent optional.
 ///
-/// The restored corners supply pair follows the temperature choice
-/// exactly: when a corners spec carries `supplySource`/
+/// The restored shared supply pair follows the temperature choice
+/// exactly, on every kind: when a spec carries `supplySource`/
 /// `supplyVolts` they are ordinary `fields` entries
 /// ([`SimulationPanelField::CornersSupplySource`] /
 /// [`SimulationPanelField::CornersSupplyVolts`]) inside the record
 /// bound above -- editing either field after application
-/// invalidates provenance, because the corners history descriptor
-/// hashes both members. A spec carrying no supply pair touches
-/// neither field text, so editing them then does not affect the
-/// bound, exactly as for any absent optional. (Beside-fields
+/// invalidates provenance, because the loaded arm's history
+/// descriptor hashes both members. A spec carrying no supply pair
+/// touches neither field text, so editing them then does not affect
+/// the bound, exactly as for any absent optional. (Beside-fields
 /// provenance, the `persist_toggle`/`model_package` pattern, was
 /// rejected for the same reason temperature rejected it: both are
 /// form-field texts, and the descriptor hashes them.)
@@ -24750,11 +25045,10 @@ enum SimulationPanelField {
     /// Shared measure node (corners, montecarlo, optimize,
     /// sensitivity, yield).
     CornersMeasure,
-    /// Corners supply source name (loaded only when a corners spec
-    /// sets the `supplySource`/`supplyVolts` pair; corners only).
+    /// Shared supply source name (loaded only when a spec of any
+    /// kind sets the `supplySource`/`supplyVolts` pair).
     CornersSupplySource,
-    /// Corners supply volts (loaded only with `CornersSupplySource`;
-    /// corners only).
+    /// Shared supply volts (loaded only with `CornersSupplySource`).
     CornersSupplyVolts,
     /// Shared simulate temperature (loaded only when the spec sets
     /// `temperatureCelsius`; every kind).
@@ -24943,8 +25237,8 @@ fn experiment_push_temperature_load(
     Ok(())
 }
 
-/// The corners-only supply assignments of one saved-experiment load:
-/// when a corners spec carries the paired `supplySource`/
+/// The shared supply assignments of one saved-experiment load:
+/// when a spec of any kind carries the paired `supplySource`/
 /// `supplyVolts` members, appends `(CornersSupplySource, stored source
 /// text)` and `(CornersSupplyVolts, exact stored number text)` in
 /// that order; when both are absent appends nothing (both fields keep
@@ -24963,11 +25257,13 @@ fn experiment_push_temperature_load(
 /// temperature load follows); the source text is restored verbatim
 /// (the run-time parser trims it). Through the store an unpaired or
 /// wrong-typed pair is already refused at `open` by the project
-/// validator before a spec can be shown; this helper is the defensive
-/// half of the same check, exercised directly by the bypassing-store
-/// unit tests, mirroring [`experiment_push_temperature_load`]. Only
-/// the corners arm calls this (corners-only bound); the other arms
-/// never read supply members.
+/// validator before a spec can be shown -- on every kind, since the
+/// validator flip made the pair a shared optional -- so those named
+/// load errors are unreachable via store `open`; this helper is the
+/// defensive half of the same check, exercised directly by the
+/// bypassing-store unit tests and by direct-file fixtures,
+/// mirroring [`experiment_push_temperature_load`]. Every arm's
+/// panel-load branch calls this after its temperature assignment.
 fn experiment_push_supply_load(
     stored: &StoredExperiment,
     load: &mut Vec<(SimulationPanelField, String)>,
@@ -25027,16 +25323,16 @@ struct ExperimentSaveTexts {
     corners_values: String,
     /// Shared measure-node field text (every kind's `measure`).
     corners_measure: String,
-    /// Corners supply source field text: a corners save stores
+    /// Shared supply source field text: a save of any kind stores
     /// `"supplySource":<name>` together with `corners_supply_volts`
     /// iff the pair is present and valid at save time (see
     /// [`experiment_save_spec`]); blank (with the volts field) stores
-    /// neither key. Irrelevant to every other kind (corners-only).
+    /// neither key on any kind.
     corners_supply_source: String,
-    /// Corners supply volts field text (any finite sign): stored as
+    /// Shared supply volts field text (any finite sign): stored as
     /// `"supplyVolts":<num>` only paired with `corners_supply_source`
-    /// on a corners save; an unpaired or invalid field is the named
-    /// save refusal. Irrelevant to every other kind.
+    /// on any kind's save; an unpaired or invalid field is the named
+    /// save refusal on every kind.
     corners_supply_volts: String,
     /// Shared simulate temperature field text (degrees Celsius):
     /// every kind's save stores `"temperatureCelsius":<num>` iff this
@@ -25201,23 +25497,22 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// GUI save is byte-identical to a pre-selector GUI save, exactly
 /// as a blank temperature field stores no `temperatureCelsius`.
 ///
-/// Supply inclusion rule (corners only): `"supplySource":<name>` and
-/// `"supplyVolts":<num>` are stored together iff the corners supply
+/// Supply inclusion rule (every kind): `"supplySource":<name>` and
+/// `"supplyVolts":<num>` are stored together iff the shared supply
 /// pair (`texts.corners_supply_source` / `texts.corners_supply_volts`)
 /// is present and valid at save time, parsed by
-/// [`parse_simulate_corners_supply`] after the temperature/modelPackage
-/// emissions (the run action's order) and emitted after any
-/// `modelPackage` member, before `persist`; the volts are numbered by
-/// [`experiment_json_number`], an explicit `0` included (a real 0 V
-/// rail, present-keyed exactly like a typed temperature). A blank pair
-/// stores neither key (absent, never `null`/`0`), byte-identical to a
-/// pre-supply corners save; an unpaired or invalid pair is the shared
-/// parser's named `simulate corners supply ...` error and the builder
-/// fails before any spec is produced, so `save_current_experiment`
-/// stores nothing -- the temperature save discipline. Every other
-/// kind's builder never emits either key, whatever these fields hold
-/// (the documented corners-only bound; the store likewise refuses a
-/// supply pair on any other kind).
+/// [`parse_simulate_corners_supply`] after that kind's other fields
+/// and its temperature/modelPackage emissions (the run action's
+/// order: kind fields, then temperature, then supply) and emitted
+/// after any `modelPackage` member, before `persist`; the volts are
+/// numbered by [`experiment_json_number`], an explicit `0` included
+/// (a real 0 V rail, present-keyed exactly like a typed
+/// temperature). A blank pair stores neither key (absent, never
+/// `null`/`0`), byte-identical to a pre-supply save of that kind; an
+/// unpaired or invalid pair is the shared parser's named
+/// `simulate corners supply ...` error and the builder fails before
+/// any spec is produced, so `save_current_experiment` stores
+/// nothing -- the temperature save discipline, on every kind.
 ///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
 /// value this builder ever emits, and only on the kind whose
@@ -25261,6 +25556,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 .map(|(celsius, _kelvin)| celsius),
         )
     };
+    // The shared supply pair, parsed only when a branch asks (after
+    // that kind's temperature/modelPackage emissions, the run
+    // actions' order): the trimmed source and finite volts, or
+    // `None` when blank. An unpaired/invalid pair is the shared
+    // parser's named error, failing the whole build so nothing is
+    // stored (see the docs above).
+    let supply_pair =
+        || parse_simulate_corners_supply(&texts.corners_supply_source, &texts.corners_supply_volts);
     let text = match kind {
         "corners" => {
             let parameter = texts.corners_param.trim();
@@ -25296,14 +25599,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
-            // Supply inclusion (see the docs above; corners only):
-            // both keys together iff the pair is present+valid at
-            // save time; an unpaired/invalid pair fails the build
-            // here, before any spec exists to store.
-            if let Some((source, volts)) = parse_simulate_corners_supply(
-                &texts.corners_supply_source,
-                &texts.corners_supply_volts,
-            )? {
+            // Supply inclusion (see the docs above): both keys
+            // together iff the pair is present+valid at save time;
+            // an unpaired/invalid pair fails the build here, before
+            // any spec exists to store.
+            if let Some((source, volts)) = supply_pair()? {
                 text.push_str(&format!(
                     ",\"supplySource\":{},\"supplyVolts\":{}",
                     experiment_json_string(&source),
@@ -25348,6 +25648,16 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
+            // Supply inclusion (see the docs above): both keys
+            // together iff the shared pair is present+valid at save
+            // time (parsed here, after the temperature emission).
+            if let Some((source, volts)) = supply_pair()? {
+                text.push_str(&format!(
+                    ",\"supplySource\":{},\"supplyVolts\":{}",
+                    experiment_json_string(&source),
+                    experiment_json_number(volts)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the Monte Carlo toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -25390,6 +25700,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 text.push_str(&format!(
                     ",\"modelPackage\":{}",
                     experiment_json_string(texts.simulate_model_package.name())
+                ));
+            }
+            // Supply inclusion (see the docs above).
+            if let Some((source, volts)) = supply_pair()? {
+                text.push_str(&format!(
+                    ",\"supplySource\":{},\"supplyVolts\":{}",
+                    experiment_json_string(&source),
+                    experiment_json_number(volts)
                 ));
             }
             // Persist inclusion (see the docs above): the key is
@@ -25470,6 +25788,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
+            // Supply inclusion (see the docs above).
+            if let Some((source, volts)) = supply_pair()? {
+                text.push_str(&format!(
+                    ",\"supplySource\":{},\"supplyVolts\":{}",
+                    experiment_json_string(&source),
+                    experiment_json_number(volts)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the optimize toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -25524,6 +25850,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
+            // Supply inclusion (see the docs above).
+            if let Some((source, volts)) = supply_pair()? {
+                text.push_str(&format!(
+                    ",\"supplySource\":{},\"supplyVolts\":{}",
+                    experiment_json_string(&source),
+                    experiment_json_number(volts)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the sensitivity toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -25576,19 +25910,21 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
 ///   field.
 ///
 /// Every kind: `temperatureCelsius`, only when present (exact
-/// stored number text), -> the shared simulate temperature field,
-/// appended last; absent leaves that field untouched, and a
+/// stored number text), -> the shared simulate temperature field;
+/// absent leaves that field untouched, and a
 /// wrong-typed/non-finite value is the named
 /// `'temperatureCelsius' must be a finite number` load error (see
 /// [`experiment_push_temperature_load`]).
 ///
-/// Corners only, after the temperature assignment: the paired
+/// Every kind, after the temperature assignment: the paired
 /// `supplySource` (verbatim string) / `supplyVolts` (exact stored
-/// number text), only when both are present, -> the corners supply
+/// number text), only when both are present, -> the shared supply
 /// source/volts fields; both absent leaves both fields untouched,
 /// exactly one present or a wrong-typed/empty value is the named
-/// load error (see [`experiment_push_supply_load`]). No other kind
-/// reads supply members (corners-only bound).
+/// load error (see [`experiment_push_supply_load`]). Through the
+/// store the project validator refuses an unpaired/wrong-typed
+/// pair at `open` first, on every kind; this extraction is the
+/// defensive half exercised by bypassing-store fixtures.
 ///
 /// A `persist` member on a spec of any kind is not a field
 /// assignment (the Persist toggles are canvas booleans, not form
@@ -25645,6 +25981,7 @@ fn experiment_panel_load(
         "montecarlo" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
             experiment_push_temperature_load(stored, &mut load)?;
+            experiment_push_supply_load(stored, &mut load)?;
         }
         "yield" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
@@ -25664,6 +26001,7 @@ fn experiment_panel_load(
             .map_err(invalid)?;
             load.push((SimulationPanelField::YieldSpec, format!("{low}:{high}")));
             experiment_push_temperature_load(stored, &mut load)?;
+            experiment_push_supply_load(stored, &mut load)?;
         }
         "optimize" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -25717,6 +26055,7 @@ fn experiment_panel_load(
                 load.push((SimulationPanelField::OptimizeTolerance, value.to_string()));
             }
             experiment_push_temperature_load(stored, &mut load)?;
+            experiment_push_supply_load(stored, &mut load)?;
         }
         "sensitivity" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -25739,6 +26078,7 @@ fn experiment_panel_load(
                 ));
             }
             experiment_push_temperature_load(stored, &mut load)?;
+            experiment_push_supply_load(stored, &mut load)?;
         }
         other => {
             return Err(format!(
@@ -34586,7 +34926,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // blank = absent and Celsius-to-kelvin semantics ride
             // on the label (degrees C) and are documented in full
             // on `parse_simulate_temperature_celsius`.
-            // The corners supply pair
+            // The shared supply pair
             // (`inspector-simulate-corners-supply-source-input` /
             // `inspector-simulate-corners-supply-volts-input`, blank
             // pair = absent) takes a dedicated micro-row directly
@@ -34598,8 +34938,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // reported them not visible) -- and joining the corners
             // param/measure button row was measured to overflow the
             // same way (the corners Persist chip precedent there).
-            // The paired, corners-only semantics ride on the labels
-            // and are documented in full on
+            // The fields keep their corners-placement ids but feed
+            // every experiment arm (the temperature-field precedent:
+            // a field in one panel section feeds all runners); the
+            // paired, shared semantics ride on the labels and are
+            // documented in full on
             // `parse_simulate_corners_supply`.
             simulation = simulation.child(field_row([
                 text_field(
@@ -34679,7 +35022,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
-            // Corners supply pair (see the first-field-row note
+            // Shared supply pair (see the first-field-row note
             // above for the measured overflow that rules out joining
             // either existing row at the 288 px inspector width): its
             // own micro-row directly below the corners row, two
@@ -34755,7 +35098,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                 "Run Monte Carlo (operating point): mc variations are \
                                  semicolon-separated param=normal(mu,sigma) or \
                                  param=uniform(lo,hi) in absolute units, measured at the \
-                                 measure node field above",
+                                 measure node field above; when both supply fields are \
+                                 set, that named source's DC is overridden to the supply \
+                                 volts on every sample",
                             )
                             .on_click(cx.listener(
                                 |this: &mut Workbench,
@@ -34773,7 +35118,8 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             .compact()
                             .tooltip(
                                 "Save the current Monte Carlo setup (seed, samples, \
-                                 variations, and the measure node field) under the \
+                                 variations, the measure node field, and the supply \
+                                 source/volts pair when both are set) under the \
                                  experiment name above (create-only; saved setups \
                                  run via CLI/MCP experiment run)",
                             )
@@ -34836,7 +35182,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  target is the finite voltage to match at the measure \
                                  node field above; the max iterations and tolerance \
                                  fields below bound the run (blank: defaults 1000 \
-                                 and 1e-8)",
+                                 and 1e-8); when both supply fields are set, that \
+                                 named source's DC is overridden to the supply volts \
+                                 on every evaluation",
                             )
                             .on_click(cx.listener(
                                 |this: &mut Workbench,
@@ -34853,8 +35201,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             .label("Save")
                             .compact()
                             .tooltip(
-                                "Save the current optimize setup (params, target, and \
-                                 the measure node field; max iterations/tolerance \
+                                "Save the current optimize setup (params, target, \
+                                 the measure node field, and the supply source/volts \
+                                 pair when both are set; max iterations/tolerance \
                                  only when their fields are non-blank) under the \
                                  experiment name above (create-only; saved setups \
                                  run via CLI/MCP experiment run)",
@@ -34942,7 +35291,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  comma-separated parameter names measured at their declared \
                                  nominal values (central differences with the step scale \
                                  field, blank: default 1.0), at the measure node field \
-                                 above",
+                                 above; when both supply fields are set, that named \
+                                 source's DC is overridden to the supply volts on every \
+                                 evaluation",
                             )
                             .on_click(cx.listener(
                                 |this: &mut Workbench,
@@ -35003,8 +35354,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             .label("Save")
                             .compact()
                             .tooltip(
-                                "Save the current sensitivity setup (params and the \
-                                 measure node field; step scale only when its field \
+                                "Save the current sensitivity setup (params, the \
+                                 measure node field, and the supply source/volts pair \
+                                 when both are set; step scale only when its field \
                                  is non-blank; nominal values are not stored) \
                                  under the experiment name above (create-only; \
                                  saved setups run via CLI/MCP experiment run)",
@@ -35075,7 +35427,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  variations fields above and passes a sample when its \
                                  voltage at the measure node field above is within the \
                                  yield spec LOW:HIGH inclusive (failed measures count \
-                                 as not passing)",
+                                 as not passing); when both supply fields are set, that \
+                                 named source's DC is overridden to the supply volts \
+                                 on every sample",
                             )
                             .on_click(cx.listener(
                                 |this: &mut Workbench,
@@ -35093,8 +35447,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             .compact()
                             .tooltip(
                                 "Save the current yield setup (the mc seed/samples/\
-                                 variations fields, the yield spec, and the measure \
-                                 node field) under the experiment name above \
+                                 variations fields, the yield spec, the measure \
+                                 node field, and the supply source/volts pair when \
+                                 both are set) under the experiment name above \
                                  (create-only; saved setups run via CLI/MCP \
                                  experiment run)",
                             )
@@ -42197,6 +42552,8 @@ mod tests {
                 1.0,
                 false,
                 temperature_k,
+                // Blank supply pair: the legacy nominal point.
+                None,
                 package,
             )
             .expect("bsimamp sensitivity run")
@@ -43789,6 +44146,695 @@ mod tests {
             "pwl:0,1.8,1u,0",
             "pwl",
         );
+    }
+
+    /// Through-button Monte Carlo supply override on the VDD
+    /// divider fixture ([`vdd_parameterized_divider_fixture`]: `VDD`
+    /// 1.8 V, `rval` drawn against fixed `r2val` 1k): deterministic
+    /// seed-42 draws, so every sample's blank-pair output is the
+    /// analytic `1.8 * 1000 / (rval + 1000)` and the (`VDD`, 0.9)
+    /// pair halves every sample to `0.9 * 1000 / (rval + 1000)`,
+    /// on the probe and -- with the Persist toggle on -- the
+    /// persisted re-run alike; the history descriptor gains the
+    /// trailing supply members only for the paired runs. An
+    /// unpaired pair then lands in the inspector error slot, keeps
+    /// the previous readout byte-identically, and records no
+    /// history line.
+    ///
+    /// Tall-window rationale: `vdd_corners_workbench`'s (the taller
+    /// window the Monte Carlo row already needs; the supply pair's
+    /// micro-row sits within its headroom).
+    #[gpui_kit::test]
+    fn simulate_montecarlo_supply_pair_overrides_named_vdd_and_unpaired_keeps_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = vdd_corners_workbench(cx, "simulate-mc-supply-demo");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let variations =
+            parse_simulate_montecarlo_variations("rval=uniform(1000,3000)").expect("variations");
+        let legacy_desc = experiment_history_montecarlo_descriptor(
+            "divider",
+            "out",
+            42,
+            4,
+            &simulate_history_variations(&variations),
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy_desc);
+        let supply_hash = experiment_history_input_hash(&append_supply_to_descriptor(
+            legacy_desc.clone(),
+            Some(&("VDD".to_string(), 0.9)),
+        ));
+        assert_ne!(supply_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            let direct = MonteCarlo {
+                seed: 42,
+                samples: 4,
+                variations: vec![Variation {
+                    parameter: "rval".to_string(),
+                    distribution: Distribution::Uniform {
+                        low: 1000.0,
+                        high: 3000.0,
+                    },
+                }],
+            }
+            .samples();
+            let sample_values = |window: &Window| -> Vec<f64> {
+                (0..4)
+                    .map(|index| {
+                        let line = window
+                            .find(format!("inspector-simulate-mc-{index}"))
+                            .value()
+                            .expect("sample line")
+                            .to_string();
+                        let rest = line
+                            .strip_prefix(&format!("{index}: rval="))
+                            .unwrap_or_else(|| panic!("line {index} names index and draw: {line}"));
+                        let (_, value_text) = rest
+                            .split_once(" = ")
+                            .unwrap_or_else(|| panic!("line {index} shows a value: {line}"));
+                        value_text
+                            .split(" \u{00b7} ")
+                            .next()
+                            .expect("value part")
+                            .parse()
+                            .unwrap_or_else(|_| panic!("line {index} shows a number: {line}"))
+                    })
+                    .collect()
+            };
+            let assert_analytic =
+                |window: &Window, rail_volts: f64, what: &str, direct: &[BTreeMap<String, f64>]| {
+                    for (index, (got, draw)) in sample_values(window).iter().zip(direct).enumerate()
+                    {
+                        let expected = rail_volts * 1000.0 / (draw["rval"] + 1000.0);
+                        assert!(
+                            (got - expected).abs() < 1e-6,
+                            "{what} sample {index}: got {got}, expected {expected}"
+                        );
+                    }
+                };
+
+            // Blank pair: the legacy 1.8 V rail and descriptor.
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_analytic(window, 1.8, "blank pair keeps 1.8 V rail", &direct);
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank supply history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "blank pair keeps the legacy Monte Carlo descriptor hash"
+            );
+
+            // Pair (VDD, 0.9 on 1.8): every sample halves.
+            set_input_value(window, cx, &supply_source_state, "VDD");
+            set_input_value(window, cx, &supply_volts_state, "0.9");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_analytic(window, 0.9, "0.9 V override halves samples", &direct);
+            let records = ExperimentStore::read_history(root.path()).expect("read supply history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(supply_hash.as_str()),
+                "present pair extends the Monte Carlo descriptor last"
+            );
+
+            // Persist on, pair still set: the persisted re-runs
+            // apply the same override (values still halve, run ids
+            // recorded on each sample row).
+            window.click("inspector-simulate-mc-persist-toggle", cx);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_analytic(window, 0.9, "persisted re-run keeps override", &direct);
+            for index in 0..4 {
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("persisted sample line")
+                    .to_string();
+                let (_value, run_id) = line
+                    .split_once(" \u{00b7} ")
+                    .unwrap_or_else(|| panic!("persisted line {index} carries a run id: {line}"));
+                assert!(run_id.starts_with("divider-op-"), "{run_id}");
+            }
+            window.click("inspector-simulate-mc-persist-toggle", cx);
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read persisted supply history");
+            assert_eq!(records.len(), 3);
+            assert_eq!(
+                records[2].get("inputHash").and_then(JsonValue::as_str),
+                Some(supply_hash.as_str()),
+                "persist does not change the supply descriptor"
+            );
+            let kept_line = window
+                .find("inspector-simulate-mc-0")
+                .value()
+                .expect("kept sample line")
+                .to_string();
+
+            // Source only: named inspector error, readout kept, no
+            // history line.
+            set_input_value(window, cx, &supply_volts_state, "");
+            window.click("inspector-simulate-mc-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unpaired supply error")
+                .to_string();
+            assert!(
+                error.contains("simulate corners supply source 'VDD' requires supply volts"),
+                "{error}"
+            );
+            assert!(error.contains("must be given together"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-0")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_line),
+                "an unpaired pair keeps the previous Monte Carlo readout"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history after unpaired Monte Carlo run")
+                    .len(),
+                3,
+                "an unpaired pair records no history line"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Through-button optimize supply override on the VDD divider
+    /// fixture: targeting `out = 0.45` over `rval=500:5000:1000`,
+    /// the analytic optimum is `rval = 3000` on the 1.8 V rail
+    /// (`1.8 * 1000 / (3000 + 1000) = 0.45`) and shifts to
+    /// `rval = 1000` under the (`VDD`, 0.9) pair
+    /// (`0.9 * 1000 / (1000 + 1000) = 0.45`) -- the override reaches
+    /// every objective evaluation, so the best point itself moves.
+    /// The history descriptor gains the trailing supply members
+    /// only for the paired run; an unpaired pair then names itself
+    /// in the inspector error slot, keeps the previous readout,
+    /// and records no history line.
+    ///
+    /// Tall-window rationale: `vdd_corners_workbench`'s (the taller
+    /// window the Optimize row already needs).
+    #[gpui_kit::test]
+    fn simulate_optimize_supply_pair_shifts_the_named_vdd_optimum(cx: &mut TestAppContext) {
+        let (root, window, content) = vdd_corners_workbench(cx, "simulate-opt-supply-demo");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let specs =
+            parse_simulate_optimize_parameters("rval=500:5000:1000").expect("optimize specs");
+        let legacy_desc = experiment_history_optimize_descriptor(
+            "divider",
+            "out",
+            0.45,
+            &specs.descriptor_specs,
+            OptimizeOptions::default().max_iterations,
+            OptimizeOptions::default().tolerance,
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy_desc);
+        let supply_hash = experiment_history_input_hash(&append_supply_to_descriptor(
+            legacy_desc.clone(),
+            Some(&("VDD".to_string(), 0.9)),
+        ));
+        assert_ne!(supply_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:5000:1000",
+                "0.45",
+                "out",
+            );
+            let best_rval = |window: &Window| -> f64 {
+                let line = window
+                    .find("inspector-simulate-opt-summary")
+                    .value()
+                    .expect("optimize summary line")
+                    .to_string();
+                let best_text = line
+                    .strip_prefix("rval=")
+                    .unwrap_or_else(|| panic!("line names the best parameter: {line}"));
+                best_text
+                    .split(" \u{00b7} ")
+                    .next()
+                    .expect("best parameter segment")
+                    .parse()
+                    .unwrap_or_else(|_| panic!("line shows a number: {line}"))
+            };
+
+            // Blank pair: optimum at the analytic 1.8 V point.
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_best = best_rval(window);
+            assert!(
+                (blank_best - 3000.0).abs() < 1.0,
+                "blank-pair best rval {blank_best} within 1.0 of the analytic 3000"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank supply history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "blank pair keeps the legacy optimize descriptor hash"
+            );
+
+            // Pair (VDD, 0.9): the optimum shifts to rval = 1000.
+            set_input_value(window, cx, &supply_source_state, "VDD");
+            set_input_value(window, cx, &supply_volts_state, "0.9");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let supply_best = best_rval(window);
+            assert!(
+                (supply_best - 1000.0).abs() < 1.0,
+                "0.9 V-pair best rval {supply_best} within 1.0 of the analytic 1000"
+            );
+            assert!(
+                (blank_best - supply_best - 2000.0).abs() < 2.0,
+                "the supply override shifts the optimum by 2000 ohms: {blank_best} -> {supply_best}"
+            );
+            let records = ExperimentStore::read_history(root.path()).expect("read supply history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(supply_hash.as_str()),
+                "present pair extends the optimize descriptor last"
+            );
+            let kept_line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("kept optimize line")
+                .to_string();
+
+            // Source only: named inspector error, readout kept, no
+            // history line.
+            set_input_value(window, cx, &supply_volts_state, "");
+            window.click("inspector-simulate-opt-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unpaired supply error")
+                .to_string();
+            assert!(
+                error.contains("simulate corners supply source 'VDD' requires supply volts"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-summary")
+                    .value()
+                    .expect("optimize summary line")
+                    .to_string(),
+                kept_line,
+                "an unpaired pair keeps the previous optimize readout"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history after unpaired optimize run")
+                    .len(),
+                2,
+                "an unpaired pair records no history line"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Through-button sensitivity supply override on the VDD
+    /// divider fixture (both resistors nominal 1k): the blank-pair
+    /// nominal output is the analytic 0.9 V (`1.8 * 1k/(1k+1k)`)
+    /// with `rval` gradient `-4.5e-4`
+    /// (`-1.8 * 1000 / (2000)^2`); the (`VDD`, 0.9) pair halves both
+    /// the nominal output (0.45 V) and every gradient
+    /// (`-2.25e-4`) because nominal and perturbed evaluations alike
+    /// measure under the override. The history descriptor gains
+    /// the trailing supply members only for the paired run; an
+    /// unpaired pair then names itself in the inspector error
+    /// slot, keeps the previous readout, and records no history
+    /// line (sensitivity records only on success).
+    ///
+    /// Tall-window rationale: `vdd_corners_workbench`'s (the taller
+    /// window the Sensitivity row already needs).
+    #[gpui_kit::test]
+    fn simulate_sensitivity_supply_pair_halves_named_vdd_nominal_and_gradients(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = vdd_corners_workbench(cx, "simulate-sens-supply-demo");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let nominal_parameters: BTreeMap<String, f64> =
+            [("r2val".to_string(), 1000.0), ("rval".to_string(), 1000.0)]
+                .into_iter()
+                .collect();
+        let legacy_desc = experiment_history_sensitivity_descriptor(
+            "divider",
+            "out",
+            &nominal_parameters,
+            SIMULATE_SENSITIVITY_STEP_SCALE,
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy_desc);
+        let supply_hash = experiment_history_input_hash(&append_supply_to_descriptor(
+            legacy_desc.clone(),
+            Some(&("VDD".to_string(), 0.9)),
+        ));
+        assert_ne!(supply_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval,r2val",
+                "out",
+            );
+            // (nominal output, rval gradient, r2val gradient), parsed
+            // from the rendered readout lines.
+            let readout_values = |window: &Window| -> (f64, f64, f64) {
+                let nominal_line = window
+                    .find("inspector-simulate-sensitivity-nominal")
+                    .value()
+                    .expect("sensitivity nominal line")
+                    .to_string();
+                let nominal_text = nominal_line
+                    .strip_prefix("nominal out = ")
+                    .unwrap_or_else(|| panic!("nominal line names its measure: {nominal_line}"));
+                let nominal: f64 = nominal_text
+                    .split(" \u{00b7} ")
+                    .next()
+                    .expect("nominal value part")
+                    .parse()
+                    .unwrap_or_else(|_| panic!("nominal line shows a number: {nominal_line}"));
+                let gradient = |parameter: &str, window: &Window| -> f64 {
+                    let line = window
+                        .find(format!("inspector-simulate-sensitivity-{parameter}"))
+                        .value()
+                        .expect("sensitivity row")
+                        .to_string();
+                    let rest = line
+                        .strip_prefix(&format!("{parameter} = "))
+                        .unwrap_or_else(|| panic!("row {parameter} names its parameter: {line}"));
+                    let (_, gradient_and_nominal) = rest
+                        .split_once(" \u{00b7} gradient ")
+                        .unwrap_or_else(|| panic!("row {parameter} shows a gradient: {line}"));
+                    let (gradient_text, _) = gradient_and_nominal
+                        .split_once(" \u{00b7} nominal ")
+                        .unwrap_or_else(|| panic!("row {parameter} shows a nominal: {line}"));
+                    gradient_text
+                        .parse()
+                        .unwrap_or_else(|_| panic!("row {parameter} gradient: {line}"))
+                };
+                (nominal, gradient("rval", window), gradient("r2val", window))
+            };
+
+            // Blank pair: the legacy 1.8 V nominal point.
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let (nominal, rval_gradient, r2val_gradient) = readout_values(window);
+            assert!(
+                (nominal - 0.9).abs() < 1e-6,
+                "blank-pair nominal {nominal} vs analytic 0.9"
+            );
+            assert!(
+                (rval_gradient - (-4.5e-4)).abs() < 1e-6,
+                "blank-pair rval gradient {rval_gradient} vs analytic -4.5e-4"
+            );
+            assert!(
+                (r2val_gradient - 4.5e-4).abs() < 1e-6,
+                "blank-pair r2val gradient {r2val_gradient} vs analytic 4.5e-4"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank supply history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "blank pair keeps the legacy sensitivity descriptor hash"
+            );
+
+            // Pair (VDD, 0.9): nominal output and gradients halve.
+            set_input_value(window, cx, &supply_source_state, "VDD");
+            set_input_value(window, cx, &supply_volts_state, "0.9");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let (nominal, rval_gradient, r2val_gradient) = readout_values(window);
+            assert!(
+                (nominal - 0.45).abs() < 1e-6,
+                "0.9 V-pair nominal {nominal} vs analytic 0.45"
+            );
+            assert!(
+                (rval_gradient - (-2.25e-4)).abs() < 1e-6,
+                "0.9 V-pair rval gradient {rval_gradient} vs analytic -2.25e-4"
+            );
+            assert!(
+                (r2val_gradient - 2.25e-4).abs() < 1e-6,
+                "0.9 V-pair r2val gradient {r2val_gradient} vs analytic 2.25e-4"
+            );
+            let records = ExperimentStore::read_history(root.path()).expect("read supply history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(supply_hash.as_str()),
+                "present pair extends the sensitivity descriptor last"
+            );
+            let kept_line = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("kept sensitivity nominal line")
+                .to_string();
+
+            // Source only: named inspector error, readout kept, no
+            // history line.
+            set_input_value(window, cx, &supply_volts_state, "");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unpaired supply error")
+                .to_string();
+            assert!(
+                error.contains("simulate corners supply source 'VDD' requires supply volts"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-nominal")
+                    .value()
+                    .expect("sensitivity nominal line")
+                    .to_string(),
+                kept_line,
+                "an unpaired pair keeps the previous sensitivity readout"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history after unpaired sensitivity run")
+                    .len(),
+                2,
+                "an unpaired pair records no history line"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Through-button yield supply override on the VDD divider
+    /// fixture: seed-42 uniform draws over `rval`, spec
+    /// `0.6:0.9`. The expected passing counts are derived in-test
+    /// from the direct draws and the analytic divider formula at
+    /// each rail (`V * 1000 / (rval + 1000)`): some draws pass on
+    /// the blank-pair 1.8 V rail, while every draw's 0.9 V-pair
+    /// output is at most 0.45 V (at `rval = 1000`), below the spec
+    /// low bound, so the paired run passes none -- the override
+    /// reaches every sample measure and moves the count. The
+    /// history descriptor gains the trailing supply members only
+    /// for the paired run; an unpaired pair then names itself in
+    /// the inspector error slot, keeps the previous readout, and
+    /// records no history line.
+    ///
+    /// Tall-window rationale: `vdd_corners_workbench`'s (the taller
+    /// window the Yield row already needs).
+    #[gpui_kit::test]
+    fn simulate_yield_supply_pair_moves_named_vdd_passing_count(cx: &mut TestAppContext) {
+        let (root, window, content) = vdd_corners_workbench(cx, "simulate-yield-supply-demo");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let (spec_low, spec_high) = (0.6, 0.9);
+        let direct = MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![Variation {
+                parameter: "rval".to_string(),
+                distribution: Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        let passing_at = |rail_volts: f64| {
+            direct
+                .iter()
+                .filter(|draw| {
+                    let out = rail_volts * 1000.0 / (draw["rval"] + 1000.0);
+                    (spec_low..=spec_high).contains(&out)
+                })
+                .count()
+        };
+        let expected_blank = passing_at(1.8);
+        let expected_supply = passing_at(0.9);
+        assert!(
+            expected_blank > 0,
+            "seed-42 draws must pass {spec_low}:{spec_high} on the 1.8 V rail, got {expected_blank}"
+        );
+        assert_eq!(
+            expected_supply, 0,
+            "every 0.9 V-pair output (max 0.45) is below the spec low bound"
+        );
+        let variations =
+            parse_simulate_yield_variations("rval=uniform(1000,3000)").expect("variations");
+        let legacy_desc = experiment_history_yield_descriptor(
+            "divider",
+            "out",
+            42,
+            16,
+            &simulate_history_variations(&variations),
+            spec_low,
+            spec_high,
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy_desc);
+        let supply_hash = experiment_history_input_hash(&append_supply_to_descriptor(
+            legacy_desc.clone(),
+            Some(&("VDD".to_string(), 0.9)),
+        ));
+        assert_ne!(supply_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "16",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.6:0.9",
+            );
+
+            // Blank pair: the analytic 1.8 V passing count.
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (passing, samples, failed, _yielded, _low, _high) =
+                parse_yield_summary_line(&blank_line);
+            assert_eq!(
+                (passing, samples, failed),
+                (expected_blank, 16, 0),
+                "blank-pair yield: {blank_line}"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank supply history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "blank pair keeps the legacy yield descriptor hash"
+            );
+
+            // Pair (VDD, 0.9): every output halves below the spec.
+            set_input_value(window, cx, &supply_source_state, "VDD");
+            set_input_value(window, cx, &supply_volts_state, "0.9");
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let supply_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (passing, samples, failed, yielded, _low, _high) =
+                parse_yield_summary_line(&supply_line);
+            assert_eq!(
+                (passing, samples, failed),
+                (expected_supply, 16, 0),
+                "0.9 V-pair yield: {supply_line}"
+            );
+            assert_eq!(yielded, 0.0, "0.9 V-pair yield: {supply_line}");
+            let records = ExperimentStore::read_history(root.path()).expect("read supply history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(supply_hash.as_str()),
+                "present pair extends the yield descriptor last"
+            );
+
+            // Source only: named inspector error, readout kept, no
+            // history line.
+            set_input_value(window, cx, &supply_volts_state, "");
+            window.click("inspector-simulate-yield-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unpaired supply error")
+                .to_string();
+            assert!(
+                error.contains("simulate corners supply source 'VDD' requires supply volts"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .expect("yield summary line")
+                    .to_string(),
+                supply_line,
+                "an unpaired pair keeps the previous yield readout"
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("read history after unpaired yield run")
+                    .len(),
+                2,
+                "an unpaired pair records no history line"
+            );
+        })
+        .unwrap();
     }
 
     /// Headless Corners click path for the shared temperature field
@@ -55550,7 +56596,7 @@ END LIBRARY
         }
     }
 
-    /// Panel-load supply restoration (corners only): a present pair
+    /// Panel-load supply restoration (every kind): a present pair
     /// becomes the last two assignments (source verbatim, volts in
     /// exact stored text) after any temperature assignment; both
     /// absent produces no assignments (both fields stay untouched on
@@ -55558,9 +56604,11 @@ END LIBRARY
     /// empty source is the named load error in the
     /// [`experiment_load_error`] wrapper with no partial load. These
     /// are in-memory specs bypassing the store (like the temperature
-    /// wrong-type precedent): `ExperimentStore::open` may already
-    /// refuse such a spec at show time, and this extraction check is
-    /// the defensive half naming it identically.
+    /// wrong-type precedent): `ExperimentStore::open` refuses such a
+    /// spec at show time through the project validator (the same
+    /// named wording, on every kind since the validator flip), and
+    /// this extraction check is the defensive half naming it
+    /// identically.
     #[test]
     fn experiment_panel_load_restores_supply_pair_only_when_paired_present() {
         let stored = stored_experiment_for_load(
@@ -55635,6 +56683,103 @@ END LIBRARY
             let stored = stored_experiment_for_load("c-bad-supply", "corners", spec_text);
             let error = experiment_panel_load(&stored).expect_err("bad supply load");
             assert!(error.contains(needle), "{error}");
+        }
+        // Every other kind, same contract: a present pair is the
+        // last two assignments (after any temperature assignment --
+        // the montecarlo case here carries one), an absent pair
+        // assigns nothing, and unpaired / wrong-typed members name
+        // the same load errors under that kind's wrapper.
+        let bases: [(&str, &str, &str); 4] = [
+            (
+                "m-supply",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":20.1"#,
+            ),
+            (
+                "o-supply",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}]"#,
+            ),
+            (
+                "s-supply",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]"#,
+            ),
+            (
+                "y-supply",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6}"#,
+            ),
+        ];
+        for (name, kind, base) in bases {
+            // Present pair: last two assignments, exact texts.
+            let stored = stored_experiment_for_load(
+                name,
+                kind,
+                &format!(r#"{base},"supplySource":"VDD","supplyVolts":0.9}}"#),
+            );
+            let load = experiment_panel_load(&stored)
+                .unwrap_or_else(|error| panic!("{kind} supply load: {error}"));
+            if kind == "montecarlo" {
+                // seed/samples/variations/measure, temperature, pair.
+                assert_eq!(load.len(), 7, "{kind}: present-pair load shape: {load:?}");
+                assert_eq!(
+                    load[4],
+                    (
+                        SimulationPanelField::SimulateTemperature,
+                        "20.1".to_string()
+                    ),
+                    "montecarlo temperature assignment precedes the supply pair"
+                );
+            }
+            assert_eq!(
+                &load[load.len() - 2..],
+                [
+                    (SimulationPanelField::CornersSupplySource, "VDD".to_string()),
+                    (SimulationPanelField::CornersSupplyVolts, "0.9".to_string()),
+                ],
+                "{kind} supply assignments are last with exact stored texts"
+            );
+            // Absent pair: no assignments for either field.
+            let stored = stored_experiment_for_load(name, kind, &format!("{base}}}"));
+            let load = experiment_panel_load(&stored)
+                .unwrap_or_else(|error| panic!("{kind} plain load: {error}"));
+            assert!(
+                experiment_load_text(&load, SimulationPanelField::CornersSupplySource).is_none()
+                    && experiment_load_text(&load, SimulationPanelField::CornersSupplyVolts)
+                        .is_none(),
+                "{kind} without a supply pair assigns nothing: {load:?}"
+            );
+            // Unpaired (source only) and wrong-typed volts: named
+            // load errors under this kind's wrapper, no partial load.
+            for (suffix, needle) in [
+                (
+                    r#","supplySource":"VDD"}"#,
+                    "'supplySource' requires 'supplyVolts'",
+                ),
+                (
+                    r#","supplyVolts":0.9}"#,
+                    "'supplyVolts' requires 'supplySource'",
+                ),
+                (
+                    r#","supplySource":"VDD","supplyVolts":"high"}"#,
+                    "'supplyVolts' must be a finite number",
+                ),
+                (
+                    r#","supplySource":42,"supplyVolts":0.9}"#,
+                    "'supplySource' must be a string",
+                ),
+            ] {
+                let stored = stored_experiment_for_load(name, kind, &format!("{base}{suffix}"));
+                let error = experiment_panel_load(&stored).expect_err("bad supply load must fail");
+                assert!(
+                    error.starts_with(&format!(
+                        "invalid experiment '{name}': invalid spec for kind '{kind}':"
+                    )),
+                    "{kind}: {error}"
+                );
+                assert!(error.contains(needle), "{kind}: {error}");
+            }
         }
     }
 
@@ -56583,10 +57728,12 @@ END LIBRARY
         .unwrap();
     }
 
-    /// Immediate-path supply load (corners only): showing a spec
-    /// carrying the paired `supplySource`/`supplyVolts` fills both
-    /// corners supply fields with their exact stored texts, they join
-    /// the history-provenance bound exactly like the temperature
+    /// Immediate-path supply load (corners example; every kind
+    /// loads identically -- see the Monte Carlo supply load test
+    /// below): showing a spec carrying the paired
+    /// `supplySource`/`supplyVolts` fills both shared supply fields
+    /// with their exact stored texts, they join the
+    /// history-provenance bound exactly like the temperature
     /// (a run right after the load records the setup name with the
     /// supply-suffixed descriptor hash; editing the volts field
     /// invalidates it), and a spec without the pair leaves both
@@ -56702,10 +57849,122 @@ END LIBRARY
         .unwrap();
     }
 
-    /// Queued-path supply load (corners): a show clicked with no
-    /// schematic open queues the paired `supplySource`/`supplyVolts`,
-    /// and creating the next form seeds both supply fields with their
-    /// exact stored texts.
+    /// Immediate-path supply load for a non-corners kind (Monte
+    /// Carlo): showing a Monte Carlo spec carrying the paired
+    /// `supplySource`/`supplyVolts` fills both shared supply fields
+    /// with their exact stored texts, they join the
+    /// history-provenance bound (a Monte Carlo run right after the
+    /// load records the setup name with the supply-suffixed
+    /// descriptor hash; editing the volts field invalidates it),
+    /// and a Monte Carlo spec without the pair leaves both fields
+    /// untouched. The setup names source `V1` because this helper's
+    /// divider drives `in` from `V1`, so the provenance run exists.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_supply_pair_for_montecarlo(cx: &mut TestAppContext) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-supply-mc",
+            &[
+                (
+                    "mc-supply",
+                    "montecarlo",
+                    r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"supplySource":"V1","supplyVolts":0.5}"#,
+                ),
+                (
+                    "mc-plain",
+                    "montecarlo",
+                    r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                ),
+            ],
+        );
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let (seed_state, _samples_state, _variations_state, _measure_state) =
+            montecarlo_form_states(cx, &content);
+        let variations =
+            parse_simulate_montecarlo_variations("rval=uniform(1000,3000)").expect("variations");
+        let supply_hash = experiment_history_input_hash(&append_supply_to_descriptor(
+            experiment_history_montecarlo_descriptor(
+                "divider",
+                "out",
+                42,
+                4,
+                &simulate_history_variations(&variations),
+            ),
+            Some(&("V1".to_string(), 0.5)),
+        ));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Paired Monte Carlo spec: both supply fields fill with
+            // the exact stored texts (and the Monte Carlo fields
+            // load alongside them).
+            window.click("experiment-show-mc-supply", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(supply_source_state.read(cx).value().to_string(), "V1");
+            assert_eq!(supply_volts_state.read(cx).value().to_string(), "0.5");
+            assert_eq!(seed_state.read(cx).value().to_string(), "42");
+
+            // A Monte Carlo run of the loaded fields records the
+            // setup name and the supply-suffixed descriptor hash...
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read loaded supply run");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("mc-supply")
+            );
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(supply_hash.as_str())
+            );
+
+            // ...until the volts field is edited: the loaded pair
+            // is part of the provenance bound, so the next run
+            // records `setup: null`.
+            set_input_value(window, cx, &supply_volts_state, "0.6");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read edited supply run");
+            assert_eq!(records.len(), 2);
+            assert!(
+                matches!(records[1].get("setup"), Some(JsonValue::Null)),
+                "editing the loaded supply volts invalidates provenance: {:?}",
+                records[1].get("setup")
+            );
+
+            // Absent pair: both fields keep their sentinels untouched.
+            set_input_value(window, cx, &supply_source_state, "KEEP-SOURCE");
+            set_input_value(window, cx, &supply_volts_state, "111");
+            window.click("experiment-show-mc-plain", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                supply_source_state.read(cx).value().to_string(),
+                "KEEP-SOURCE",
+                "an absent supply pair leaves the source field untouched"
+            );
+            assert_eq!(
+                supply_volts_state.read(cx).value().to_string(),
+                "111",
+                "an absent supply pair leaves the volts field untouched"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Queued-path supply load (corners example; the yield queued
+    /// load below covers another kind through the same mechanism):
+    /// a show clicked with no schematic open queues the paired
+    /// `supplySource`/`supplyVolts`, and creating the next form
+    /// seeds both supply fields with their exact stored texts.
     #[gpui_kit::test]
     fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_supply_pair(
         cx: &mut TestAppContext,
@@ -56767,6 +58026,73 @@ END LIBRARY
         assert_eq!(volts_text, "0.9", "queued supplyVolts seeds the field");
     }
 
+    /// Queued-path supply load for a non-corners kind (yield): a
+    /// show clicked with no schematic open queues the paired
+    /// `supplySource`/`supplyVolts` from a yield spec, and creating
+    /// the next form seeds both supply fields with their exact
+    /// stored texts (the queued mechanism is shared by every kind;
+    /// the corners queued load above is the other example).
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_yield_supply_pair(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-yield-supply",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "yield-supply",
+            "yield",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"supplySource":"VDD","supplyVolts":0.9}"#,
+        );
+        // No schematic open: the tall window (see
+        // `saved_experiment_load_workbench`) keeps the Hierarchy Show
+        // button and the stored schematic row in view.
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-yield-supply", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            // Opening the schematic creates the form, applying the
+            // queued load as the fields' initial values.
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let (source_text, volts_text) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_supply_source.read(app).value().to_string(),
+                form.corners_supply_volts.read(app).value().to_string(),
+            )
+        });
+        assert_eq!(source_text, "VDD", "queued supplySource seeds the field");
+        assert_eq!(volts_text, "0.9", "queued supplyVolts seeds the field");
+    }
+
     /// Wrong-typed stored `supplyVolts`, via a direct file fixture
     /// bypassing `save_new` (the setup is seeded valid, the workbench
     /// lists it, then the file is overwritten): the show fails naming
@@ -56775,7 +58101,7 @@ END LIBRARY
     /// refusal comes from `ExperimentStore`'s open-time validation or
     /// from the panel extraction's defensive check, the named needle
     /// is the same; the pure extraction test covers the latter
-    /// directly (wrong types and unpaired pairs alike).
+    /// directly (wrong types and unpaired pairs alike, every kind).
     ///
     /// Tall-window rationale: `saved_experiment_load_workbench`'s.
     #[gpui_kit::test]
@@ -56832,6 +58158,75 @@ END LIBRARY
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(temperature_state.read(cx).value().to_string(), "999");
+            assert_eq!(
+                supply_source_state.read(cx).value().to_string(),
+                "KEEP-SOURCE"
+            );
+            assert_eq!(supply_volts_state.read(cx).value().to_string(), "111");
+        })
+        .unwrap();
+    }
+
+    /// Wrong-typed stored `supplyVolts` on a non-corners kind
+    /// (Monte Carlo), via a direct file fixture bypassing
+    /// `save_new` (the setup is seeded valid, the workbench lists
+    /// it, then the file is overwritten): the show fails naming
+    /// `'supplyVolts' must be a finite number` and leaves every
+    /// field -- both supply fields included -- untouched. Through
+    /// the store the project validator now refuses the pair at
+    /// `open` on every kind with the same named wording; the pure
+    /// extraction test covers the panel's defensive check directly
+    /// for every kind.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_wrong_typed_montecarlo_supply_names_it_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-bad-mc-supply",
+            &[(
+                "mc-supply",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            )],
+        );
+        let (seed_state, _samples_state, _variations_state, _measure_state) =
+            montecarlo_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &seed_state, "999");
+            set_input_value(window, cx, &supply_source_state, "KEEP-SOURCE");
+            set_input_value(window, cx, &supply_volts_state, "111");
+
+            // Corrupt the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "mc-supply")
+                    .expect("experiment path"),
+                r#"{"kind":"montecarlo","spec":{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"supplySource":"VDD","supplyVolts":"high"}}"#,
+            )
+            .expect("corrupt stored experiment");
+
+            window.click("experiment-show-mc-supply", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("'supplyVolts' must be a finite number"),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel.
+            assert_eq!(seed_state.read(cx).value().to_string(), "999");
             assert_eq!(
                 supply_source_state.read(cx).value().to_string(),
                 "KEEP-SOURCE"
@@ -57631,15 +59026,15 @@ END LIBRARY
         );
     }
 
-    /// Save-builder supply emission (corners only): a present valid
-    /// pair stores both keys on a corners save (after any
+    /// Save-builder supply emission (every kind): a present valid
+    /// pair stores both keys on a save of any kind (after any
     /// `modelPackage`, before `persist`; source trimmed; explicit
     /// `0` volts stored as a real 0 rail); a blank pair stores
-    /// neither key on any kind; the other kinds never emit either
-    /// key whatever the fields hold; an unpaired or invalid pair is
-    /// the shared parser's named error and no spec is produced.
+    /// neither key on any kind; an unpaired or invalid pair is the
+    /// shared parser's named error on every kind and no spec is
+    /// produced.
     #[test]
-    fn experiment_save_spec_emits_supply_pair_for_corners_only_when_both_set() {
+    fn experiment_save_spec_emits_supply_pair_for_every_kind_when_both_set() {
         let texts = experiment_save_texts_for_tests();
         for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
             let spec = experiment_save_spec(kind, &texts)
@@ -57652,33 +59047,33 @@ END LIBRARY
         let mut paired = texts.clone();
         paired.corners_supply_source = " VDD ".to_string();
         paired.corners_supply_volts = "0.9".to_string();
-        let spec = experiment_save_spec("corners", &paired).expect("paired corners spec");
-        assert_eq!(
-            spec.get("supplySource").and_then(JsonValue::as_str),
-            Some("VDD"),
-            "stored source is the trimmed field text: {spec:?}"
-        );
-        assert_eq!(
-            spec.get("supplyVolts").and_then(JsonValue::as_f64),
-            Some(0.9)
-        );
-        // Other kinds never emit supply keys, fields set or not.
-        for kind in ["montecarlo", "optimize", "sensitivity", "yield"] {
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
             let spec = experiment_save_spec(kind, &paired)
-                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
-            assert!(
-                spec.get("supplySource").is_none() && spec.get("supplyVolts").is_none(),
-                "a {kind} save never emits supply keys: {spec:?}"
+                .unwrap_or_else(|error| panic!("{kind} paired spec: {error}"));
+            assert_eq!(
+                spec.get("supplySource").and_then(JsonValue::as_str),
+                Some("VDD"),
+                "stored source is the trimmed field text on a {kind} save: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("supplyVolts").and_then(JsonValue::as_f64),
+                Some(0.9),
+                "{kind} save carries the supply volts: {spec:?}"
             );
         }
-        // Explicit 0 volts is a real stored rail, not an omission.
+        // Explicit 0 volts is a real stored rail, not an omission,
+        // on every kind.
         let mut zero = paired.clone();
         zero.corners_supply_volts = "0".to_string();
-        let spec = experiment_save_spec("corners", &zero).expect("zero-rail corners spec");
-        assert_eq!(
-            spec.get("supplyVolts").and_then(JsonValue::as_f64),
-            Some(0.0)
-        );
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &zero)
+                .unwrap_or_else(|error| panic!("{kind} zero-rail spec: {error}"));
+            assert_eq!(
+                spec.get("supplyVolts").and_then(JsonValue::as_f64),
+                Some(0.0),
+                "{kind} zero-rail save: {spec:?}"
+            );
+        }
         // Paired with a typed temperature and BSIM4: supply keys are
         // emitted after modelPackage, before persist.
         let mut full = paired.clone();
@@ -57699,24 +59094,58 @@ END LIBRARY
             Some("VDD")
         );
         assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
-        // Unpaired and invalid pairs fail the build by name.
+        // The same ordering on a non-corners kind: a montecarlo save
+        // with temperature + BSIM4 + supply + its own persist toggle
+        // carries all four, supply after modelPackage.
+        let mut full_mc = full.clone();
+        full_mc.corners_persist = false;
+        full_mc.monte_carlo_persist = true;
+        let spec = experiment_save_spec("montecarlo", &full_mc).expect("full montecarlo spec");
+        assert_eq!(
+            spec.get("temperatureCelsius").and_then(JsonValue::as_f64),
+            Some(125.0)
+        );
+        assert_eq!(
+            spec.get("modelPackage").and_then(JsonValue::as_str),
+            Some("open_demo_bsim4")
+        );
+        assert_eq!(
+            spec.get("supplySource").and_then(JsonValue::as_str),
+            Some("VDD")
+        );
+        assert_eq!(
+            spec.get("supplyVolts").and_then(JsonValue::as_f64),
+            Some(0.9)
+        );
+        assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
+        // Unpaired and invalid pairs fail the build by name on
+        // every kind (parsed after that kind's own fields and its
+        // temperature, so the supply error is the one reported).
         let mut source_only = texts.clone();
         source_only.corners_supply_source = "VDD".to_string();
-        let error = experiment_save_spec("corners", &source_only).expect_err("source-only save");
-        assert!(error.contains("must be given together"), "{error}");
         let mut volts_only = texts.clone();
         volts_only.corners_supply_volts = "0.9".to_string();
-        let error = experiment_save_spec("corners", &volts_only).expect_err("volts-only save");
-        assert!(error.contains("must be given together"), "{error}");
-        for bad in ["abc", "inf"] {
-            let mut invalid = paired.clone();
-            invalid.corners_supply_volts = bad.to_string();
-            let error =
-                experiment_save_spec("corners", &invalid).expect_err("invalid supply volts save");
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let error = experiment_save_spec(kind, &source_only).expect_err("source-only save");
             assert!(
-                error.contains("simulate corners supply volts must be a finite number"),
-                "{bad}: {error}"
+                error.contains("must be given together"),
+                "{kind} source-only: {error}"
             );
+            let error = experiment_save_spec(kind, &volts_only).expect_err("volts-only save");
+            assert!(
+                error.contains("must be given together"),
+                "{kind} volts-only: {error}"
+            );
+            for bad in ["abc", "inf"] {
+                let mut invalid = paired.clone();
+                invalid.corners_supply_volts = bad.to_string();
+                let error =
+                    experiment_save_spec(kind, &invalid).expect_err("invalid supply volts save");
+                assert!(
+                    error.contains("simulate corners supply volts must be a finite number"),
+                    "{kind} {bad}: {error}"
+                );
+            }
         }
     }
 
@@ -58006,6 +59435,186 @@ END LIBRARY
             opened.spec
         );
         let plain = icstudio_project::ExperimentStore::open(root.path(), "plain-supply")
+            .expect("reopen plain save");
+        assert!(
+            plain.spec.get("supplySource").is_none() && plain.spec.get("supplyVolts").is_none(),
+            "blank supply pair stores neither key: {:?}",
+            plain.spec
+        );
+    }
+
+    /// GUI saves with the shared supply pair typed, for the four
+    /// non-corners kinds (corners has its own save test above):
+    /// read back through `ExperimentStore::open` both keys are
+    /// stored on montecarlo, optimize, sensitivity, and yield
+    /// alike; an unpaired pair first refuses the Monte Carlo save
+    /// by name with nothing stored (the temperature save
+    /// discipline, now on every kind); a following blank-pair save
+    /// stores neither key.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s
+    /// (the Simulation Save buttons sit deep in the inspector; the
+    /// tall window keeps them in view).
+    #[gpui_kit::test]
+    fn simulation_save_with_supply_pair_stores_it_for_every_other_kind(cx: &mut TestAppContext) {
+        let (root, window, content) =
+            saved_experiment_load_workbench(cx, "save-supply-all-kinds", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (supply_source_state, supply_volts_state) = corners_supply_form_states(cx, &content);
+        let (seed_state, samples_state, variations_state, yield_measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let (opt_params_state, opt_target_state, opt_measure_state) =
+            optimize_form_states(cx, &content);
+        let (sens_params_state, sens_measure_state) = sensitivity_form_states(cx, &content);
+        let saves: [(&str, &str, &str); 4] = [
+            (
+                "supply-mc",
+                "montecarlo",
+                "inspector-simulate-mc-save-button",
+            ),
+            (
+                "supply-opt",
+                "optimize",
+                "inspector-simulate-opt-save-button",
+            ),
+            (
+                "supply-sens",
+                "sensitivity",
+                "inspector-simulate-sensitivity-save-button",
+            ),
+            (
+                "supply-yield",
+                "yield",
+                "inspector-simulate-yield-save-button",
+            ),
+        ];
+        let mc_path = icstudio_project::ExperimentStore::path(root.path(), "supply-mc")
+            .expect("supply setup path");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // One consistent set of panel fields valid for every kind
+            // (the temperature-save test's setup).
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &yield_measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000);r2val=normal(2000,100.25)",
+                "out",
+                "0.4:0.6",
+            );
+            set_optimize_fields(
+                window,
+                cx,
+                &opt_params_state,
+                &opt_target_state,
+                &opt_measure_state,
+                "rval=500:3000:1000;r2val=1000:2000",
+                "0.3333333333333333",
+                "out",
+            );
+            set_sensitivity_fields(
+                window,
+                cx,
+                &sens_params_state,
+                &sens_measure_state,
+                "rval,r2val",
+                "out",
+            );
+
+            // Source only: the Monte Carlo save is refused by name
+            // and stores nothing.
+            set_input_value(window, cx, &supply_source_state, "VDD");
+            set_input_value(window, cx, &supply_volts_state, "");
+            set_input_value(window, cx, &name_state, "supply-mc");
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("unpaired supply save error")
+                .to_string();
+            assert!(
+                error.contains("supply source 'VDD' requires supply volts"),
+                "{error}"
+            );
+            assert!(error.contains("must be given together"), "{error}");
+            assert!(window.try_find("experiment-save-confirmation").is_none());
+            assert!(!mc_path.exists(), "a refused save stores nothing");
+
+            // The valid pair now saves every non-corners kind under
+            // its own name (the failed attempt wrote no file, so no
+            // duplicate-name refusal on `supply-mc`).
+            set_input_value(window, cx, &supply_volts_state, "0.9");
+            for (name, kind, button) in &saves {
+                set_input_value(window, cx, &name_state, name);
+                window.click(*button, cx);
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("experiment-error").is_none(),
+                    "{name}: paired save must succeed"
+                );
+                assert_eq!(
+                    window
+                        .find("experiment-save-confirmation")
+                        .value()
+                        .expect("save confirmation label")
+                        .to_string(),
+                    format!("saved experiment '{name}' ({kind})")
+                );
+            }
+
+            // Blank pair: a following Monte Carlo save stores no keys.
+            set_input_value(window, cx, &supply_source_state, "");
+            set_input_value(window, cx, &supply_volts_state, "");
+            set_input_value(window, cx, &name_state, "plain-mc-supply");
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("plain save confirmation")
+                    .to_string(),
+                "saved experiment 'plain-mc-supply' (montecarlo)"
+            );
+        })
+        .unwrap();
+
+        // Read back through the shared store: both supply keys on
+        // every non-corners kind, neither on the blank save. (This
+        // also proves the project validator accepts the pair on
+        // these kinds at `open`.)
+        for (name, kind, _button) in &saves {
+            let opened = icstudio_project::ExperimentStore::open(root.path(), name)
+                .unwrap_or_else(|e| panic!("reopen {name}: {e}"));
+            assert_eq!(opened.kind, *kind, "{name}");
+            assert_eq!(
+                opened.spec.get("supplySource").and_then(JsonValue::as_str),
+                Some("VDD"),
+                "{name} stored spec carries the supply source: {:?}",
+                opened.spec
+            );
+            assert_eq!(
+                opened.spec.get("supplyVolts").and_then(JsonValue::as_f64),
+                Some(0.9),
+                "{name} stored spec carries the supply volts: {:?}",
+                opened.spec
+            );
+        }
+        let plain = icstudio_project::ExperimentStore::open(root.path(), "plain-mc-supply")
             .expect("reopen plain save");
         assert!(
             plain.spec.get("supplySource").is_none() && plain.spec.get("supplyVolts").is_none(),
