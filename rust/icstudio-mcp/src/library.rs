@@ -29,8 +29,18 @@
 //! records are per-library/per-cell assignments in a registry the
 //! manager fix-ups maintain: they are not the workspace-session
 //! record, and they never enter the authoritative project snapshot.
+//! The registry writers (`library.attachTechnology` and
+//! `library.detachTechnology`) serialize their load-modify-save
+//! under the public project commit lock
+//! ([`project_commit_lock`]), the same sentinel the transactional
+//! manager path holds across its registry fix-ups, so a registry
+//! writer never interleaves with a manager commit. Validation
+//! (snapshot and technology-store reads) runs outside that lock,
+//! as before; the workspace-session and per-layout sidecar writers
+//! (`technology.attach`/`detach`, `layout.attachTechnology`) are
+//! not under this lock and keep their existing semantics.
 
-use icstudio_command::{ManagerOperation, TransactionalProjectService};
+use icstudio_command::{ManagerOperation, TransactionalProjectService, project_commit_lock};
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{LibraryTechnologies, Revision, TechnologyStore};
 
@@ -541,9 +551,13 @@ impl McpServer {
     /// '<name>'`) -- all before anything is written, so an unknown
     /// library, cell, or technology, a malformed registry, or any
     /// store failure is a named `-32001` and leaves the registry
-    /// untouched. On success the assignment is persisted atomically
-    /// (replacing any previous assignment of the addressed rung) and
-    /// the structured result is
+    /// untouched. Once validation has passed, the registry
+    /// load-modify-save runs under the public project commit lock
+    /// ([`project_commit_lock`]): a lock failure (timeout or I/O) is
+    /// a `-32001` carrying the lock error's wording verbatim and
+    /// leaves the registry untouched. On success the assignment is
+    /// persisted atomically (replacing any previous assignment of
+    /// the addressed rung) and the structured result is
     /// `{"library":"<library>","technology":"<name>"}` for the library
     /// rung, or `{"library":"<library>","cell":"<cell>","technology":
     /// "<name>"}` for the cell rung. No project revision is bumped:
@@ -583,6 +597,17 @@ impl McpServer {
         if !technologies.contains(&name) {
             return error_response(id, -32001, &format!("unknown technology '{name}'"));
         }
+        // Validation (snapshot and technology store) ran outside the
+        // lock, as before. The registry load-modify-save below runs
+        // under the public project commit lock, held across the
+        // whole section, so it cannot interleave with a manager
+        // commit's registry fix-ups. A lock failure is a `-32001`
+        // with the lock error's wording verbatim, before the
+        // registry is touched.
+        let _commit_lock = match project_commit_lock(active) {
+            Ok(lock) => lock,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
         let mut registry = match LibraryTechnologies::load(active) {
             Ok(registry) => registry,
             Err(error) => return error_response(id, -32001, &error.to_string()),
@@ -634,7 +659,12 @@ impl McpServer {
     /// exist` as a `-32001`, an unknown cell is `cell
     /// '<library>/<cell>' does not exist`, as are a malformed registry
     /// and any save failure (with the registry wording verbatim), and
-    /// each leaves the registry untouched. The detach is idempotent:
+    /// each leaves the registry untouched. Once validation has
+    /// passed, the registry load (and the save, when an assignment
+    /// was cleared) runs under the public project commit lock
+    /// ([`project_commit_lock`]): a lock failure (timeout or I/O)
+    /// is a `-32001` carrying the lock error's wording verbatim
+    /// and leaves the registry untouched. The detach is idempotent:
     /// a library (or cell) with no assignment succeeds unchanged
     /// (nothing is written, and no registry file is created). On
     /// success the structured result is
@@ -665,6 +695,18 @@ impl McpServer {
         {
             return error_response(id, -32001, &message);
         }
+        // Validation (the authoritative snapshot) ran outside the
+        // lock, as before. The registry load-modify-save below runs
+        // under the public project commit lock, held across the
+        // whole section (the idempotent no-op path included: it
+        // still loads under the lock, it just saves nothing), so it
+        // cannot interleave with a manager commit's registry
+        // fix-ups. A lock failure is a `-32001` with the lock
+        // error's wording verbatim, before the registry is touched.
+        let _commit_lock = match project_commit_lock(active) {
+            Ok(lock) => lock,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
         let mut registry = match LibraryTechnologies::load(active) {
             Ok(registry) => registry,
             Err(error) => return error_response(id, -32001, &error.to_string()),

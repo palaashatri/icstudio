@@ -12,9 +12,12 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use icstudio_command::{
     AddCell, AddLibrary, AddView, CommitFailpoint, ProjectCommand, TransactionalProjectService,
+    project_commit_lock,
 };
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
@@ -1636,4 +1639,140 @@ fn library_v1_registry_fixture_resolves_the_library_rung() {
     assert_eq!(registry.get_cell("analog", "inv"), Some("other"));
     let text = std::fs::read_to_string(&registry_path).unwrap();
     assert!(text.contains("\"schemaVersion\": 2"), "{text}");
+}
+
+/// Drives one tool call on a worker thread while the test thread
+/// holds the public project commit lock
+/// ([`project_commit_lock`]).
+///
+/// Synchronization is channel-based, not sleep-based: the worker
+/// signals on `started` immediately before serving, and the test
+/// thread asserts the call is still pending (its `done` channel
+/// yields nothing within a short bounded window, which is a
+/// failure guard rather than a sync sleep), runs `while_blocked`,
+/// then drops the guard. The single response must then arrive
+/// within a generous bounded timeout (failure guard only) and the
+/// worker is joined.
+///
+/// No lock-timeout test lives here: the public helper's 30-second
+/// poll budget is deliberately untestable at that length, and the
+/// shortened-timeout seam behind it is private to `icstudio-command`
+/// (its unit tests cover the `WouldBlock` timeout wording).
+fn serve_blocked_by_commit_lock(
+    root: &std::path::Path,
+    request: String,
+    while_blocked: impl FnOnce(),
+) -> JsonValue {
+    let guard = project_commit_lock(root).expect("test thread acquires the commit lock");
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<Vec<JsonValue>>();
+    std::thread::scope(|scope| {
+        let worker_root = root.to_path_buf();
+        let worker = scope.spawn(move || {
+            let server = McpServer::new(worker_root.clone(), Some(worker_root));
+            let _ = started_tx.send(());
+            let responses = serve(&server, &[request]);
+            let _ = done_tx.send(responses);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker thread started");
+        match done_rx.recv_timeout(Duration::from_millis(500)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("worker exited without responding while the commit lock was held")
+            }
+            Ok(responses) => {
+                panic!("tool call completed while the commit lock was held: {responses:?}")
+            }
+        }
+        while_blocked();
+        drop(guard);
+        let responses = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("tool call completes after the commit lock is released");
+        worker.join().expect("worker thread join");
+        responses
+            .into_iter()
+            .next()
+            .expect("one response for one request")
+    })
+}
+
+#[test]
+fn library_attach_blocks_on_commit_lock_then_completes() {
+    let root = manager_project();
+    TechnologyStore::save_new(&root, "other", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    let registry_path = LibraryTechnologies::file_path(&root);
+    let registry_before = std::fs::read(&registry_path).unwrap();
+
+    let response = serve_blocked_by_commit_lock(
+        &root,
+        tool_call(
+            1,
+            "library.attachTechnology",
+            "{\"library\":\"analog\",\"name\":\"other\"}",
+        ),
+        || {
+            assert_eq!(
+                std::fs::read(&registry_path).unwrap(),
+                registry_before,
+                "registry untouched while the commit lock is held"
+            );
+        },
+    );
+
+    let attached = structured(&response).clone();
+    assert_eq!(
+        attached.get("library").and_then(|value| value.as_str()),
+        Some("analog")
+    );
+    assert_eq!(
+        attached.get("technology").and_then(|value| value.as_str()),
+        Some("other")
+    );
+    assert_eq!(
+        LibraryTechnologies::load(&root).unwrap().get("analog"),
+        Some("other"),
+        "attach persisted once the lock was released"
+    );
+    assert!(
+        !root.join(".icstudio").join("commit.lock").exists(),
+        "both guards released the commit lock sentinel"
+    );
+}
+
+#[test]
+fn library_detach_blocks_on_commit_lock_then_completes() {
+    let root = manager_project();
+    let registry_path = LibraryTechnologies::file_path(&root);
+    let registry_before = std::fs::read(&registry_path).unwrap();
+
+    let response = serve_blocked_by_commit_lock(
+        &root,
+        tool_call(1, "library.detachTechnology", "{\"library\":\"analog\"}"),
+        || {
+            assert_eq!(
+                std::fs::read(&registry_path).unwrap(),
+                registry_before,
+                "registry untouched while the commit lock is held"
+            );
+        },
+    );
+
+    let detached = structured(&response).clone();
+    assert_eq!(
+        detached.get("library").and_then(|value| value.as_str()),
+        Some("analog")
+    );
+    assert_eq!(detached.get("technology"), Some(&JsonValue::Null));
+    assert_eq!(
+        LibraryTechnologies::load(&root).unwrap().get("analog"),
+        None,
+        "detach persisted once the lock was released"
+    );
+    assert!(
+        !root.join(".icstudio").join("commit.lock").exists(),
+        "both guards released the commit lock sentinel"
+    );
 }
