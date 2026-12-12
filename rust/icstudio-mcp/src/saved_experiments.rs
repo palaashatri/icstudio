@@ -100,7 +100,9 @@ impl McpServer {
     /// optional boolean `persist` on every kind — a wrong-typed `persist`
     /// is refused by name as `'persist' must be a boolean` — and the
     /// paired optional `supplySource`/`supplyVolts` on every kind,
-    /// refused by name when unpaired or wrong-typed).
+    /// refused by name when unpaired or wrong-typed, and an optional
+    /// non-empty `devicePackage` with a `pdkRegistry` requiring it on
+    /// every kind, refused by name when unpaired or wrong-typed).
     /// With no
     /// active project the tool reports `-32003`. The store then saves
     /// create-only: a clobber (`experiment '<name>' already exists`), an
@@ -109,7 +111,8 @@ impl McpServer {
     /// result is the CLI save shape `{"name":...,"kind":...}`; the stored
     /// bytes are the canonical re-emission (extra spec keys preserved and
     /// ignored at run time, except a validated `persist` boolean on any
-    /// kind and the validated supply pair, which `experiment.run`
+    /// kind, the validated supply pair, and the validated
+    /// `devicePackage`/`pdkRegistry` selection, which `experiment.run`
     /// threads through).
     pub(crate) fn experiment_save_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
@@ -447,7 +450,10 @@ impl McpServer {
     /// passes through in its stored source text when present (absent
     /// stays absent) on every kind, so a saved supply-override run
     /// measures, persists, and records history exactly like the
-    /// direct call.
+    /// direct call. A spec's `devicePackage` (and its paired
+    /// `pdkRegistry`) likewise passes through in its stored text when
+    /// present (absent stays absent) on every kind, so a saved run
+    /// validates exactly like the direct call at the same selection.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -662,6 +668,48 @@ fn experiment_optional_supply(
     }
 }
 
+/// The `,"devicePackage":"<name>"` (and paired
+/// `,"pdkRegistry":"<text>"`) fragment for a stored spec, when
+/// `devicePackage` is present (absent stays absent); every kind's
+/// synthesis passes them through in their exact stored texts.
+/// `pdkRegistry` without `devicePackage` is an invalid-spec
+/// synthesis failure naming the missing partner, checked before
+/// either value, mirroring the validator; a wrong-typed or empty
+/// value is likewise an invalid-spec synthesis failure naming the
+/// argument (in integrated flows the store's open-time shallow
+/// validation reports it first, as a corrupt file). Whether the
+/// name is a known scaffold or a registered pack is left to the
+/// dispatched handler, exactly as for a direct call.
+fn experiment_optional_device_package(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match (spec.get("devicePackage"), spec.get("pdkRegistry")) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'pdkRegistry' requires 'devicePackage'".to_string(),
+        )),
+        (Some(package), registry) => {
+            let name = experiment_string_value(package, "devicePackage")?;
+            if name.is_empty() {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'devicePackage' must be a non-empty string".to_string(),
+                ));
+            }
+            let mut fragment = format!(",\"devicePackage\":{}", json_string(name));
+            if let Some(registry) = registry {
+                let registry = experiment_string_value(registry, "pdkRegistry")?;
+                if registry.is_empty() {
+                    return Err(ExperimentRunArgumentsError::InvalidSpec(
+                        "'pdkRegistry' must be a non-empty string".to_string(),
+                    ));
+                }
+                fragment.push_str(&format!(",\"pdkRegistry\":{}", json_string(registry)));
+            }
+            Ok(Some(fragment))
+        }
+    }
+}
+
 /// Converts a validated stored spec into the argument object of the
 /// corresponding one-shot experiment tool, mirroring the CLI's
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
@@ -686,7 +734,13 @@ fn experiment_optional_supply(
 /// one present, or a wrong-typed/empty `supplySource` or
 /// wrong-typed/non-finite `supplyVolts`, is an invalid-spec synthesis
 /// failure (in practice the store's open-time validation reports it
-/// first, as a corrupt stored file).
+/// first, as a corrupt stored file). Every kind's optional
+/// `devicePackage`, with its `pdkRegistry` requiring it, likewise
+/// passes through in its exact stored text when present (absent
+/// stays absent); a `pdkRegistry` alone, or a wrong-typed/empty
+/// value, is an invalid-spec synthesis failure (in practice the
+/// store's open-time validation reports it first, as a corrupt
+/// stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -727,6 +781,9 @@ fn experiment_run_arguments(
             // naming the argument or the missing partner).
             if let Some(supply) = experiment_optional_supply(spec)? {
                 text.push_str(&supply);
+            }
+            if let Some(device_package) = experiment_optional_device_package(spec)? {
+                text.push_str(&device_package);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -774,6 +831,9 @@ fn experiment_run_arguments(
             // argument or the missing partner).
             if let Some(supply) = experiment_optional_supply(spec)? {
                 text.push_str(&supply);
+            }
+            if let Some(device_package) = experiment_optional_device_package(spec)? {
+                text.push_str(&device_package);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -835,6 +895,9 @@ fn experiment_run_arguments(
             if let Some(supply) = experiment_optional_supply(spec)? {
                 text.push_str(&supply);
             }
+            if let Some(device_package) = experiment_optional_device_package(spec)? {
+                text.push_str(&device_package);
+            }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
             {
@@ -870,6 +933,9 @@ fn experiment_run_arguments(
             }
             if let Some(supply) = experiment_optional_supply(spec)? {
                 text.push_str(&supply);
+            }
+            if let Some(device_package) = experiment_optional_device_package(spec)? {
+                text.push_str(&device_package);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?

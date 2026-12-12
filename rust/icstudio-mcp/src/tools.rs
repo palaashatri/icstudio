@@ -770,13 +770,16 @@ impl McpServer {
     /// binding, and nothing is persisted. The package is
     /// validation-only in spice and is not folded into the run
     /// identity, so every passing design keeps byte-identical run ids
-    /// and summaries. The `experiment.*` arms are out of scope for
-    /// this selection: they keep threading their existing default
-    /// structural package the same way through their flatten and
-    /// measure/persist runs (per-arm error routing unchanged:
-    /// per-corner/sample slots, optimize objective failure, or the
-    /// sensitivity whole-call `-32001`); measure-first persistence is
-    /// preserved, so a validation failure stores no run.
+    /// and summaries. The `experiment.*` arms select the same way
+    /// through their own `devicePackage`/`pdkRegistry` arguments
+    /// (resolved once per call, threaded the same way through their
+    /// flatten and measure/persist runs, with per-arm error routing
+    /// unchanged: per-corner/sample slots, optimize objective
+    /// failure, or the sensitivity whole-call `-32001`);
+    /// measure-first persistence is preserved, so a validation
+    /// failure stores no run. Absent there keeps the shared default
+    /// scaffold byte-identically; the GUI experiment arms keep that
+    /// default (out of scope for this selection).
     ///
     /// Selection: neither new argument resolves the structural package
     /// through the legacy `package` argument (default `sky130_style`,
@@ -1507,7 +1510,18 @@ impl McpServer {
     /// validator), `supplySource` must be a non-empty string, and
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
-    /// is `-32602` naming the offending argument. With no
+    /// is `-32602` naming the offending argument.
+    /// `devicePackage`/`pdkRegistry` are the optional structural
+    /// selection, validated exactly like `simulate`'s (see
+    /// [`optional_structural_device_package`]): a scaffold name
+    /// alone, or a pack name with a project-relative `pdkRegistry`
+    /// (`pdkRegistry` without `devicePackage` is `-32602` naming the
+    /// missing partner; a missing/unreadable registry or unknown
+    /// pack is `-32001` after the active-project check, with the
+    /// pack wording verbatim). The selected package validates every
+    /// measure/persist evaluation and is validation-only (no run
+    /// identity or history-descriptor change), so absent and an
+    /// explicit default scaffold are byte-identical legacy. With no
     /// active project the tool reports `-32003`. An unknown schematic is a
     /// named `-32001` (`unknown schematic '<name>'; available: ...`, the
     /// CLI `open_stored_schematic` wording) before any simulation, and an
@@ -1531,7 +1545,7 @@ impl McpServer {
     /// measure closure mirrors the CLI exactly: overridden copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
     /// project library with the named schematic replaced by its overridden
-    /// copy, MOSFET model checks against the default device package and the
+    /// copy, MOSFET model checks against the selected structural device package and the
     /// selected model package, operating point via
     /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
@@ -1667,6 +1681,17 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional structural DevicePackage selection, validated
+        // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
+        // (`-32602` naming the argument, before the active-project
+        // check; see `optional_structural_device_package`). Absent
+        // keeps the shared default scaffold byte-identically; the
+        // selected package is resolved once below, before measuring.
+        let (device_package_arg, pdk_registry_arg) =
+            match optional_structural_device_package(arguments) {
+                Ok(selection) => selection,
+                Err(message) => return error_response(id, -32602, &message),
+            };
         if schematic_name.is_empty() {
             return error_response(
                 id,
@@ -1774,14 +1799,19 @@ impl McpServer {
                 ),
             );
         };
-        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
-            return error_response(
-                id,
-                -32001,
-                &format!(
-                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
-                ),
-            );
+        // The selected structural package, resolved once per call
+        // (see `resolve_selected_structural_device_package`): the
+        // default scaffold absent both arguments, the named scaffold
+        // for `devicePackage` alone, or the registry pack for the
+        // pair. Registry failures are `-32001` with the pack crate's
+        // wording, before any measure run.
+        let devices = match resolve_selected_structural_device_package(
+            active,
+            &device_package_arg,
+            &pdk_registry_arg,
+        ) {
+            Ok(devices) => devices,
+            Err(message) => return error_response(id, -32001, &message),
         };
         let base_library = match schematic_library(active) {
             Ok(library) => library,
@@ -2040,6 +2070,17 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `devicePackage`/`pdkRegistry` are the optional structural
+    /// selection, validated exactly like `simulate`'s (see
+    /// [`optional_structural_device_package`]): a scaffold name
+    /// alone, or a pack name with a project-relative `pdkRegistry`
+    /// (`pdkRegistry` without `devicePackage` is `-32602` naming the
+    /// missing partner; a missing/unreadable registry or unknown
+    /// pack is `-32001` after the active-project check, with the
+    /// pack wording verbatim). The selected package validates every
+    /// measure/persist evaluation and is validation-only (no run
+    /// identity or history-descriptor change), so absent and an
+    /// explicit default scaffold are byte-identical legacy.
     /// Each variation is exactly
     /// `{parameter, uniform:{low,high}}`
     /// or `{parameter, normal:{mean,stddev}}` — one distribution object
@@ -2058,7 +2099,7 @@ impl McpServer {
     /// formatted by `Display` in ABSOLUTE base units (no suffix scaling,
     /// so `uniform` 1000..3000 for a resistor draws ohms), flattened over
     /// the project library with the named schematic replaced by its
-    /// overridden copy, MOSFET model checks against the default device package and the
+    /// overridden copy, MOSFET model checks against the selected structural device package and the
     /// selected model package, operating point via
     /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
@@ -2205,6 +2246,17 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional structural DevicePackage selection, validated
+        // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
+        // (`-32602` naming the argument, before the active-project
+        // check; see `optional_structural_device_package`). Absent
+        // keeps the shared default scaffold byte-identically; the
+        // selected package is resolved once below, before measuring.
+        let (device_package_arg, pdk_registry_arg) =
+            match optional_structural_device_package(arguments) {
+                Ok(selection) => selection,
+                Err(message) => return error_response(id, -32602, &message),
+            };
         if schematic_name.is_empty() {
             return error_response(
                 id,
@@ -2300,14 +2352,19 @@ impl McpServer {
                 ),
             );
         };
-        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
-            return error_response(
-                id,
-                -32001,
-                &format!(
-                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
-                ),
-            );
+        // The selected structural package, resolved once per call
+        // (see `resolve_selected_structural_device_package`): the
+        // default scaffold absent both arguments, the named scaffold
+        // for `devicePackage` alone, or the registry pack for the
+        // pair. Registry failures are `-32001` with the pack crate's
+        // wording, before any measure run.
+        let devices = match resolve_selected_structural_device_package(
+            active,
+            &device_package_arg,
+            &pdk_registry_arg,
+        ) {
+            Ok(devices) => devices,
+            Err(message) => return error_response(id, -32001, &message),
         };
         let base_library = match schematic_library(active) {
             Ok(library) => library,
@@ -2553,6 +2610,17 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `devicePackage`/`pdkRegistry` are the optional structural
+    /// selection, validated exactly like `simulate`'s (see
+    /// [`optional_structural_device_package`]): a scaffold name
+    /// alone, or a pack name with a project-relative `pdkRegistry`
+    /// (`pdkRegistry` without `devicePackage` is `-32602` naming the
+    /// missing partner; a missing/unreadable registry or unknown
+    /// pack is `-32001` after the active-project check, with the
+    /// pack wording verbatim). The selected package validates every
+    /// measure/persist evaluation and is validation-only (no run
+    /// identity or history-descriptor change), so absent and an
+    /// explicit default scaffold are byte-identical legacy.
     /// `low == high` is allowed and
     /// means an exact-value pass.
     /// With no active project the
@@ -2572,7 +2640,7 @@ impl McpServer {
     /// suffix scaling, so `uniform` 1000..3000 for a resistor draws ohms),
     /// flattened over the project library with the named schematic
     /// replaced by its overridden copy, MOSFET model checks against the
-    /// default device package and the selected model package,
+    /// selected structural device package and the selected model package,
     /// operating point via
     /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
@@ -2750,6 +2818,17 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional structural DevicePackage selection, validated
+        // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
+        // (`-32602` naming the argument, before the active-project
+        // check; see `optional_structural_device_package`). Absent
+        // keeps the shared default scaffold byte-identically; the
+        // selected package is resolved once below, before measuring.
+        let (device_package_arg, pdk_registry_arg) =
+            match optional_structural_device_package(arguments) {
+                Ok(selection) => selection,
+                Err(message) => return error_response(id, -32602, &message),
+            };
         if schematic_name.is_empty() {
             return error_response(
                 id,
@@ -2847,14 +2926,19 @@ impl McpServer {
                 ),
             );
         };
-        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
-            return error_response(
-                id,
-                -32001,
-                &format!(
-                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
-                ),
-            );
+        // The selected structural package, resolved once per call
+        // (see `resolve_selected_structural_device_package`): the
+        // default scaffold absent both arguments, the named scaffold
+        // for `devicePackage` alone, or the registry pack for the
+        // pair. Registry failures are `-32001` with the pack crate's
+        // wording, before any measure run.
+        let devices = match resolve_selected_structural_device_package(
+            active,
+            &device_package_arg,
+            &pdk_registry_arg,
+        ) {
+            Ok(devices) => devices,
+            Err(message) => return error_response(id, -32001, &message),
         };
         let base_library = match schematic_library(active) {
             Ok(library) => library,
@@ -3086,6 +3170,17 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `devicePackage`/`pdkRegistry` are the optional structural
+    /// selection, validated exactly like `simulate`'s (see
+    /// [`optional_structural_device_package`]): a scaffold name
+    /// alone, or a pack name with a project-relative `pdkRegistry`
+    /// (`pdkRegistry` without `devicePackage` is `-32602` naming the
+    /// missing partner; a missing/unreadable registry or unknown
+    /// pack is `-32001` after the active-project check, with the
+    /// pack wording verbatim). The selected package validates every
+    /// measure/persist evaluation and is validation-only (no run
+    /// identity or history-descriptor change), so absent and an
+    /// explicit default scaffold are byte-identical legacy.
     /// With no active project
     /// the tool reports `-32003`.
     /// An unknown schematic is a named `-32001`
@@ -3123,7 +3218,7 @@ impl McpServer {
     /// (formatted with `Display` in ABSOLUTE base units, no suffix
     /// scaling, so 500 to 3000 for a resistor is ohms), flattened over
     /// the project library with the named schematic replaced by its
-    /// overridden copy, MOSFET model checks against the default device package and the
+    /// overridden copy, MOSFET model checks against the selected structural device package and the
     /// selected model package, operating point via
     /// `run_netlist_simulation_with_supply_verilog_a_and_device_package` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
@@ -3290,6 +3385,17 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional structural DevicePackage selection, validated
+        // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
+        // (`-32602` naming the argument, before the active-project
+        // check; see `optional_structural_device_package`). Absent
+        // keeps the shared default scaffold byte-identically; the
+        // selected package is resolved once below, before measuring.
+        let (device_package_arg, pdk_registry_arg) =
+            match optional_structural_device_package(arguments) {
+                Ok(selection) => selection,
+                Err(message) => return error_response(id, -32602, &message),
+            };
         if schematic_name.is_empty() {
             return error_response(
                 id,
@@ -3402,14 +3508,19 @@ impl McpServer {
                 ),
             );
         };
-        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
-            return error_response(
-                id,
-                -32001,
-                &format!(
-                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
-                ),
-            );
+        // The selected structural package, resolved once per call
+        // (see `resolve_selected_structural_device_package`): the
+        // default scaffold absent both arguments, the named scaffold
+        // for `devicePackage` alone, or the registry pack for the
+        // pair. Registry failures are `-32001` with the pack crate's
+        // wording, before any measure run.
+        let devices = match resolve_selected_structural_device_package(
+            active,
+            &device_package_arg,
+            &pdk_registry_arg,
+        ) {
+            Ok(devices) => devices,
+            Err(message) => return error_response(id, -32001, &message),
         };
         let base_library = match schematic_library(active) {
             Ok(library) => library,
@@ -3670,6 +3781,17 @@ impl McpServer {
     /// `supplyVolts` must be a finite number of any sign (including
     /// 0 and negatives); a wrong-typed, empty, or non-finite value
     /// is `-32602` naming the offending argument.
+    /// `devicePackage`/`pdkRegistry` are the optional structural
+    /// selection, validated exactly like `simulate`'s (see
+    /// [`optional_structural_device_package`]): a scaffold name
+    /// alone, or a pack name with a project-relative `pdkRegistry`
+    /// (`pdkRegistry` without `devicePackage` is `-32602` naming the
+    /// missing partner; a missing/unreadable registry or unknown
+    /// pack is `-32001` after the active-project check, with the
+    /// pack wording verbatim). The selected package validates every
+    /// measure/persist evaluation and is validation-only (no run
+    /// identity or history-descriptor change), so absent and an
+    /// explicit default scaffold are byte-identical legacy.
     /// With no active project
     /// the tool reports `-32003`. An
     /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
@@ -3688,7 +3810,7 @@ impl McpServer {
     /// strings. Every evaluation takes an in-memory copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
     /// project library with the named schematic replaced by its overridden
-    /// copy, MOSFET model checks against the default device package and the
+    /// copy, MOSFET model checks against the selected structural device package and the
     /// selected model package, operating point via
     /// `run_netlist_simulation_with_supply_verilog_a_and_device_package`
     /// at [`AccuracyMode::Moderate`] with the dense solver and this
@@ -3843,6 +3965,17 @@ impl McpServer {
             Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // Optional structural DevicePackage selection, validated
+        // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
+        // (`-32602` naming the argument, before the active-project
+        // check; see `optional_structural_device_package`). Absent
+        // keeps the shared default scaffold byte-identically; the
+        // selected package is resolved once below, before measuring.
+        let (device_package_arg, pdk_registry_arg) =
+            match optional_structural_device_package(arguments) {
+                Ok(selection) => selection,
+                Err(message) => return error_response(id, -32602, &message),
+            };
         if schematic_name.is_empty() {
             return error_response(
                 id,
@@ -3975,14 +4108,19 @@ impl McpServer {
                 ),
             );
         };
-        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
-            return error_response(
-                id,
-                -32001,
-                &format!(
-                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
-                ),
-            );
+        // The selected structural package, resolved once per call
+        // (see `resolve_selected_structural_device_package`): the
+        // default scaffold absent both arguments, the named scaffold
+        // for `devicePackage` alone, or the registry pack for the
+        // pair. Registry failures are `-32001` with the pack crate's
+        // wording, before any measure run.
+        let devices = match resolve_selected_structural_device_package(
+            active,
+            &device_package_arg,
+            &pdk_registry_arg,
+        ) {
+            Ok(devices) => devices,
+            Err(message) => return error_response(id, -32001, &message),
         };
         let base_library = match schematic_library(active) {
             Ok(library) => library,
@@ -5558,6 +5696,101 @@ fn validate_pdk_registry_path(value: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Reads the optional structural `devicePackage`/`pdkRegistry`
+/// arguments of an `experiment.*` tool, mirroring `simulate`'s
+/// argument discipline exactly: wrong-typed values (including a
+/// present `null`) name the argument, an empty `devicePackage` is
+/// refused, `pdkRegistry` must be a project-relative directory path
+/// ([`validate_pdk_registry_path`]), `pdkRegistry` without
+/// `devicePackage` names the missing partner, and a scaffold name
+/// given without a registry must resolve through
+/// [`device_package`] (an unknown name echoes the expected set in
+/// the `modelPackage` wording). Every refusal is the `-32602`
+/// message itself; callers validate before the active-project
+/// `-32003`, exactly like `simulate`. With a registry the name is a
+/// pack name, checked against the registry only after the
+/// active-project check (see
+/// [`resolve_selected_structural_device_package`]).
+fn optional_structural_device_package(
+    arguments: &JsonValue,
+) -> Result<(Option<String>, Option<String>), String> {
+    let device_package_arg = match optional_string(arguments, "devicePackage") {
+        Ok(name) => name,
+        Err(message) => {
+            return Err(format!(
+                "invalid 'devicePackage': {message}; expected a string"
+            ));
+        }
+    };
+    if device_package_arg.as_deref() == Some("") {
+        return Err("invalid 'devicePackage': 'devicePackage' must not be empty".to_string());
+    }
+    let pdk_registry_arg = match optional_string(arguments, "pdkRegistry") {
+        Ok(path) => path,
+        Err(message) => {
+            return Err(format!(
+                "invalid 'pdkRegistry': {message}; expected a string"
+            ));
+        }
+    };
+    if let Some(path) = &pdk_registry_arg {
+        validate_pdk_registry_path(path)?;
+    }
+    match (&pdk_registry_arg, &device_package_arg) {
+        (Some(_), None) => {
+            Err("invalid 'pdkRegistry': 'pdkRegistry' requires devicePackage".to_string())
+        }
+        (None, Some(name)) if device_package(name).is_none() => Err(format!(
+            "invalid 'devicePackage': unknown device package '{name}'; \
+             expected 'sky130_style' or 'gf180_style'"
+        )),
+        _ => Ok((device_package_arg, pdk_registry_arg)),
+    }
+}
+
+/// Resolves the structural package of one `experiment.*` call from
+/// the pre-validated `devicePackage`/`pdkRegistry` pair (see
+/// [`optional_structural_device_package`]): the named pack under
+/// the project-relative registry directory for the pair
+/// ([`icstudio_pdk::PdkPackRegistry::discover`], `open`, and
+/// [`icstudio_pdk::PdkPack::to_device_package`]), the named scaffold
+/// for `devicePackage` alone, and the shared default scaffold
+/// (`sky130_style`) when neither is given -- byte-identical to the
+/// legacy arms. Registry failures are the returned message with the
+/// pack crate's wording verbatim (`-32001` at the caller), raised
+/// once per call before any simulation, exactly like `simulate`;
+/// the package itself is validation-only and folds nothing into run
+/// identity or history descriptors.
+fn resolve_selected_structural_device_package(
+    active: &Path,
+    device_package_arg: &Option<String>,
+    pdk_registry_arg: &Option<String>,
+) -> Result<DevicePackage, String> {
+    match (device_package_arg, pdk_registry_arg) {
+        (Some(name), Some(path)) => {
+            let registry_root = active.join(Path::new(path));
+            let registry = icstudio_pdk::PdkPackRegistry::discover(&registry_root)
+                .map_err(|error| error.to_string())?;
+            let pack = registry.open(name).map_err(|error| error.to_string())?;
+            pack.to_device_package()
+                .map_err(|error| error.to_string())
+        }
+        (Some(name), None) => device_package(name).ok_or_else(|| {
+            format!(
+                "unknown device package '{name}'; expected 'sky130_style' or 'gf180_style'"
+            )
+        }),
+        (None, None) => device_package(DEFAULT_DEVICE_PACKAGE).ok_or_else(|| {
+            format!(
+                "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+            )
+        }),
+        (None, Some(_)) => Err(
+            "invalid 'pdkRegistry': 'pdkRegistry' requires devicePackage".to_string(),
+        ),
+    }
 }
 
 /// Loads every `verilogA` companion file under `active` into the

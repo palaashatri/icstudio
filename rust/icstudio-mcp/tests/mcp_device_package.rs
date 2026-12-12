@@ -5,13 +5,15 @@
 //! shared validator's verbatim message and nothing is persisted on
 //! failure. Passing designs keep byte-identical legacy output.
 //!
-//! Documented bound (asserted below): the only MCP-reachable
-//! structural packages are the `sky130_style`/`gf180_style`
-//! scaffolds, whose MOSFET `w`/`l` definitions are unbounded numbers
-//! and whose resistor/capacitor devices carry no definitions, so
-//! min/max bounds enforcement is unreachable via MCP until
-//! pack-sourced packages land. What fires today is each definition's
-//! type clause, exercised here with a non-number `w`.
+//! Documented bound (asserted below): the `sky130_style`/
+//! `gf180_style` scaffolds define MOSFET `w`/`l` as unbounded numbers
+//! and carry no resistor/capacitor definitions, so through a
+//! scaffold alone what fires is each definition's type clause,
+//! exercised here with a non-number `w`. Min/max bounds enforcement
+//! is reachable through the pack selection (`devicePackage` with
+//! `pdkRegistry`) on `simulate` and on the `experiment.*` arms, as
+//! the bounded-pack tests at the end of this file pin for
+//! `experiment.corners` (direct and saved).
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -348,6 +350,261 @@ fn corners_thread_package_validation_and_persist_nothing_for_the_failing_corner(
     assert_eq!(
         stored.parameters().get("pw").map(String::as_str),
         Some("2u")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Saves the bounded pack (`nmos.w` in `[100n, 10u]`) under
+/// `<root>/pdk-registry/bounded_pack` and returns the registry
+/// argument, relative to the active project as the tools require.
+fn save_bounded_pack(root: &std::path::Path) -> String {
+    let mut pack =
+        icstudio_pdk::PdkPack::from_device_package(&icstudio_pdk::DevicePackage::sky130_style())
+            .expect("scaffold pack");
+    pack.name = "bounded_pack".to_string();
+    for device in &mut pack.devices {
+        if device.name == "nmos" {
+            for definition in &mut device.parameter_defs {
+                if definition.name == "w" {
+                    definition.min = Some("100n".to_string());
+                    definition.max = Some("10u".to_string());
+                }
+            }
+        }
+    }
+    pack.validate().expect("bounded pack is valid");
+    icstudio_pdk::PdkPack::save(&root.join("pdk-registry").join("bounded_pack"), &pack)
+        .expect("bounded pack saves");
+    "pdk-registry".to_string()
+}
+
+#[test]
+fn experiment_corners_bounded_pack_rejects_999u_per_corner_and_stores_nothing() {
+    // The structural selection on `experiment.corners` mirrors
+    // `simulate`: a bounded registry pack makes the `w` max bound
+    // fire in the corner's error slot (the arm's usual checked
+    // channel), and `persist:true` stores nothing for the failed
+    // corner. Without the selection `999u` passes unbounded.
+    let root = fetdev_project("2u");
+    let registry = save_bounded_pack(&root);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"fetdev\",\"param\":\"pw\",\
+             \"values\":[\"999u\"],\"measure\":\"vdd\"}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            &format!(
+                "{{\"schematic\":\"fetdev\",\"param\":\"pw\",\
+                 \"values\":[\"999u\"],\"measure\":\"vdd\",\"persist\":true,\
+                 \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\"}}"
+            ),
+        )],
+    );
+    let body = structured(&responses[0]).clone();
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(1));
+    let corners = body
+        .get("corners")
+        .and_then(JsonValue::as_array)
+        .expect("corners array");
+    assert_eq!(corners.len(), 1);
+    assert_eq!(corners[0].get("value"), Some(&JsonValue::Null));
+    let error = corners[0]
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .expect("corner error");
+    assert!(
+        error.contains(
+            "instance 'M1' parameter 'w': expected a number <= '10u' \
+             (max bound of parameter definition 'w'), found '999u'"
+        ),
+        "{error}"
+    );
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0], JsonValue::Null);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn experiment_corners_device_package_arguments_and_byte_identical_scaffold() {
+    // Argument discipline mirrors `simulate`: wrong-typed, empty,
+    // unknown-scaffold, unpaired-registry, and escaping-registry
+    // shapes are `-32602` before the active-project `-32003`, and a
+    // well-formed selection without an active project is `-32003`.
+    let unconfigured = McpServer::new(unique_temp(), None);
+    for arguments in [
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"acme\"}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"pdkRegistry\":\"pdk-registry\"}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":42}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":null}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"bounded_pack\",\"pdkRegistry\":42}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"\"}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"bounded_pack\",\
+         \"pdkRegistry\":\"../outside\"}",
+    ] {
+        let responses = serve(
+            &unconfigured,
+            &[tool_call(1, "experiment.corners", arguments)],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32602,
+            "{arguments}: {:?}",
+            responses[0]
+        );
+    }
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+             \"measure\":\"vdd\",\"devicePackage\":\"acme\"}",
+        )],
+    );
+    assert!(error_message(&responses[0]).contains(
+        "invalid 'devicePackage': unknown device package 'acme'; \
+         expected 'sky130_style' or 'gf180_style'"
+    ));
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+             \"measure\":\"vdd\",\"pdkRegistry\":\"pdk-registry\"}",
+        )],
+    );
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("pdkRegistry") && message.contains("requires devicePackage"),
+        "{message}"
+    );
+    for arguments in [
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"gf180_style\"}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"bounded_pack\",\
+         \"pdkRegistry\":\"pdk-registry\"}",
+    ] {
+        let responses = serve(
+            &unconfigured,
+            &[tool_call(1, "experiment.corners", arguments)],
+        );
+        assert_eq!(error_code(&responses[0]), -32003, "{arguments}");
+    }
+
+    // Absent and explicit scaffolds are byte-identical (validation-only).
+    let root = fetdev_project("2u");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let run = |arguments: &str| {
+        let responses = serve(&server, &[tool_call(1, "experiment.corners", arguments)]);
+        structured(&responses[0]).clone()
+    };
+    let absent =
+        run("{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\"measure\":\"vdd\"}");
+    for arguments in [
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"sky130_style\"}",
+        "{\"schematic\":\"fetdev\",\"param\":\"pw\",\"values\":[\"2u\"],\
+         \"measure\":\"vdd\",\"devicePackage\":\"gf180_style\"}",
+    ] {
+        assert_eq!(run(arguments), absent, "{arguments}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn experiment_run_saved_device_package_synthesis_validates_and_refuses_unpaired() {
+    // A hand-written saved corners spec carrying the pair passes
+    // both through `experiment_run_arguments`: the bound fires per
+    // corner at run time and the spec's `persist:true` stores
+    // nothing. An unpaired saved spec is refused at open by the
+    // store validator, naming the missing partner.
+    let root = fetdev_project("2u");
+    let registry = save_bounded_pack(&root);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let experiments = root.join(".icstudio").join("experiments");
+    std::fs::create_dir_all(&experiments).unwrap();
+    std::fs::write(
+        experiments.join("bounded-corners.json"),
+        format!(
+            "{{\"kind\":\"corners\",\"spec\":{{\"schematic\":\"fetdev\",\
+             \"param\":\"pw\",\"values\":[\"999u\"],\"measure\":\"vdd\",\
+             \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":\"{registry}\",\
+             \"persist\":true}}}}"
+        ),
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.run",
+            "{\"name\":\"bounded-corners\"}",
+        )],
+    );
+    let body = structured(&responses[0]).clone();
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(1));
+    let corners = body
+        .get("corners")
+        .and_then(|value| value.as_array())
+        .expect("corners array");
+    let error = corners[0]
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .expect("corner error");
+    assert!(
+        error.contains("expected a number <= '10u' (max bound of parameter definition 'w')"),
+        "{error}"
+    );
+    assert!(!root.join(".icstudio/results").exists());
+
+    std::fs::write(
+        experiments.join("unpaired.json"),
+        format!(
+            "{{\"kind\":\"corners\",\"spec\":{{\"schematic\":\"fetdev\",\
+             \"param\":\"pw\",\"values\":[\"2u\"],\"measure\":\"vdd\",\
+             \"pdkRegistry\":\"{registry}\"}}}}"
+        ),
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(1, "experiment.run", "{\"name\":\"unpaired\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{:?}", responses[0]);
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains(
+            "invalid experiment 'unpaired': invalid spec for kind 'corners': \
+             'pdkRegistry' requires 'devicePackage'"
+        ),
+        "{message}"
     );
     let _ = std::fs::remove_dir_all(root);
 }

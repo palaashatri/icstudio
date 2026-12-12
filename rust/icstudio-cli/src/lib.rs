@@ -56,11 +56,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1088,10 +1088,10 @@ fn commit_manager_mutation(
 /// summary and run id are byte-identical to the legacy behaviour
 /// (explicit `sky130_style` equals absent), while a primitive parameter
 /// that violates its device definition is a named error before any run
-/// exists (and nothing is persisted). The `experiment` arms are out of
-/// scope for this selection: they keep threading the shared default
-/// scaffold through their measure flattenings and runs, exactly as
-/// before.
+/// exists (and nothing is persisted). The `experiment` arms select
+/// the same way through the same helper (each with its own command
+/// name in the pairing usage error); absent there also keeps the
+/// shared default scaffold byte-identically.
 /// `--solver dense|sparse` selects the real linear solver (default dense) and
 /// `--adaptive` enables adaptive LTE step control for a transient analysis
 /// only; using it with any other analysis is a usage error. Both are part of
@@ -1308,9 +1308,10 @@ fn simulate_command(
     // (the selected scaffold, or the default for a pack). Threaded into
     // every simulate branch below (source-circuit loads, the `--param`
     // flattening and its netlist run, the stored-schematic request run,
-    // and the `--netlist` execution entry); the experiment arms keep
-    // their own default resolution and are unaffected.
+    // and the `--netlist` execution entry); the experiment arms resolve
+    // the same helper with their own command name.
     let (devices, device_package_binding) = selected_structural_device_package(
+        "simulate",
         root,
         device_package_arg.as_deref(),
         pdk_registry_arg.as_deref(),
@@ -1744,16 +1745,21 @@ fn experiment_command(
 }
 
 /// Structural validation: every corner measure (and `--persist` re-run)
-/// also validates the resolved primitive parameters against the shared
-/// structural default (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there
-/// is no structural-selection flag -- `--package` is the model package
-/// only) through `netlist_with_package` at flattening and the spice
-/// package-aware netlist entry at the run. Validation is rejection-only
-/// and folds nothing into run identity or output, so a passing sweep is
-/// byte-identical to the legacy behaviour; a violation fails that corner
-/// by name through the usual per-corner error slot before any persist
-/// re-run, so nothing is stored for it. See `simulate_command` for the
-/// reachable-bounds bound.
+/// also validates the resolved primitive parameters against the
+/// structural selection resolved once here through
+/// [`selected_structural_device_package`] (`--device-package NAME`
+/// alone selects that scaffold, with `--pdk-registry DIR` it selects
+/// that pack; neither keeps the shared default scaffold -- distinct
+/// from `--package`, which is the model package only) through
+/// `netlist_with_package` at flattening and the spice package-aware
+/// netlist entry at the run. Validation is rejection-only and folds
+/// nothing into run identity, output, or the history descriptor, so a
+/// passing sweep (explicit default scaffold included) is
+/// byte-identical to the legacy behaviour; a violation fails that
+/// corner by name through the usual per-corner error slot before any
+/// persist re-run, so nothing is stored for it. See
+/// `simulate_command` for the reachable-bounds bound. The GUI
+/// experiment arms keep the default scaffold (out of scope here).
 fn experiment_corners_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1792,6 +1798,18 @@ fn experiment_corners_command(
     // Absent keeps the historical defaults exactly:
     // `Corner.supply_source: None` and carried `supply_volts: 0.0`.
     let supply = optional_supply(args, "experiment corners")?;
+    // Parsed here, before any schematic load or simulation, so a
+    // registry without a device package is the named usage error
+    // mirroring `simulate`; the selection itself is resolved once
+    // below through `selected_structural_device_package`. Absent
+    // keeps the shared default scaffold byte-identically.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage(
+            "experiment corners --pdk-registry requires --device-package",
+        ));
+    }
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -1846,7 +1864,12 @@ fn experiment_corners_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = default_structural_device_package()?;
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment corners",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Persisted run id per corner, in corner order (`None` for a failed
     // corner), collected beside the checked results `run_corners_checked`
@@ -2537,12 +2560,16 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// failures before the run (missing options, an unknown schematic, an
 /// undeclared varied parameter) still exit 1 with a named error.
 /// Structural validation: every sample measure (and `--persist` re-run)
-/// also validates the resolved primitive parameters against the shared
-/// structural default (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there
-/// is no structural-selection flag -- `--package` is the model package
-/// only) through `netlist_with_package` at flattening and the spice
+/// also validates the resolved primitive parameters against the
+/// structural selection resolved once here through
+/// [`selected_structural_device_package`] (`--device-package NAME`
+/// alone selects that scaffold, with `--pdk-registry DIR` it selects
+/// that pack; neither keeps the shared default scaffold -- distinct
+/// from `--package`, which is the model package only) through
+/// `netlist_with_package` at flattening and the spice
 /// package-aware netlist entry at the run. Validation is rejection-only
-/// and folds nothing into run identity or output, so a passing sweep is
+/// and folds nothing into run identity, output, or the history
+/// descriptor, so a passing sweep is
 /// byte-identical to the legacy behaviour; a violation fails that sample
 /// by name through the usual per-sample error slot before any persist
 /// re-run, so nothing is stored for it. See `simulate_command` for the
@@ -2585,6 +2612,18 @@ fn experiment_montecarlo_command(
     // Absent keeps the absent pair (`None`, carried volts 0.0) in the
     // measure runs below, exactly as before.
     let supply = optional_supply(args, "experiment montecarlo")?;
+    // Parsed here, before any schematic load or simulation, so a
+    // registry without a device package is the named usage error
+    // mirroring `simulate`; the selection itself is resolved once
+    // below through `selected_structural_device_package`. Absent
+    // keeps the shared default scaffold byte-identically.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage(
+            "experiment montecarlo --pdk-registry requires --device-package",
+        ));
+    }
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2662,7 +2701,12 @@ fn experiment_montecarlo_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = default_structural_device_package()?;
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment montecarlo",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one sample, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over the
@@ -3173,12 +3217,16 @@ fn experiment_montecarlo_json(
 /// schematic, an undeclared varied parameter) still exit 1 with a named
 /// error.
 /// Structural validation: every sample measure (and `--persist` re-run)
-/// also validates the resolved primitive parameters against the shared
-/// structural default (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there
-/// is no structural-selection flag -- `--package` is the model package
-/// only) through `netlist_with_package` at flattening and the spice
+/// also validates the resolved primitive parameters against the
+/// structural selection resolved once here through
+/// [`selected_structural_device_package`] (`--device-package NAME`
+/// alone selects that scaffold, with `--pdk-registry DIR` it selects
+/// that pack; neither keeps the shared default scaffold -- distinct
+/// from `--package`, which is the model package only) through
+/// `netlist_with_package` at flattening and the spice
 /// package-aware netlist entry at the run. Validation is rejection-only
-/// and folds nothing into run identity or output, so a passing sweep is
+/// and folds nothing into run identity, output, or the history
+/// descriptor, so a passing sweep is
 /// byte-identical to the legacy behaviour; a violation fails that sample's
 /// measure by name (counted as a failed measure) before any persist
 /// re-run, so nothing is stored for it. See `simulate_command` for the
@@ -3223,6 +3271,18 @@ fn experiment_yield_command(
     // Absent keeps the absent pair (`None`, carried volts 0.0) in the
     // measure runs below, exactly as before.
     let supply = optional_supply(args, "experiment yield")?;
+    // Parsed here, before any schematic load or simulation, so a
+    // registry without a device package is the named usage error
+    // mirroring `simulate`; the selection itself is resolved once
+    // below through `selected_structural_device_package`. Absent
+    // keeps the shared default scaffold byte-identically.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage(
+            "experiment yield --pdk-registry requires --device-package",
+        ));
+    }
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -3303,7 +3363,12 @@ fn experiment_yield_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = default_structural_device_package()?;
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment yield",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one sample, mirroring the per-sample closure of
     // `experiment_montecarlo_command`: the overridden copy, flattened over
@@ -3827,12 +3892,16 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// a named error.
 /// Structural validation: every objective evaluation (and the single
 /// persisted re-run of the best parameters) also validates the resolved
-/// primitive parameters against the shared structural default
-/// (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there is no
-/// structural-selection flag -- `--package` is the model package only)
-/// through `netlist_with_package` at flattening and the spice
+/// primitive parameters against the structural selection resolved
+/// once here through [`selected_structural_device_package`]
+/// (`--device-package NAME` alone selects that scaffold, with
+/// `--pdk-registry DIR` it selects that pack; neither keeps the
+/// shared default scaffold -- distinct from `--package`, which is
+/// the model package only) through `netlist_with_package` at
+/// flattening and the spice
 /// package-aware netlist entry at the run. Validation is rejection-only
-/// and folds nothing into run identity or output, so a passing
+/// and folds nothing into run identity, output, or the history
+/// descriptor, so a passing
 /// minimization is byte-identical to the legacy behaviour; a violation
 /// surfaces as that evaluation's named objective error before any
 /// persisted re-run, so nothing is stored for it. See `simulate_command`
@@ -3876,6 +3945,18 @@ fn experiment_optimize_command(
     // Absent keeps the absent pair (`None`, carried volts 0.0) in every
     // objective evaluation below, exactly as before.
     let supply = optional_supply(args, "experiment optimize")?;
+    // Parsed here, before any schematic load or simulation, so a
+    // registry without a device package is the named usage error
+    // mirroring `simulate`; the selection itself is resolved once
+    // below through `selected_structural_device_package`. Absent
+    // keeps the shared default scaffold byte-identically.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage(
+            "experiment optimize --pdk-registry requires --device-package",
+        ));
+    }
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -3983,7 +4064,12 @@ fn experiment_optimize_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = default_structural_device_package()?;
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment optimize",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // The measure: override every optimized parameter on an in-memory
     // copy, flatten over the project library with the named schematic
@@ -4542,12 +4628,15 @@ fn experiment_optimize_json(
 /// and no invalid JSON number (`inf`/`NaN`) is ever printed.
 /// Structural validation: every evaluation (nominal, perturbed, and the
 /// single persisted nominal re-run) also validates the resolved primitive
-/// parameters against the shared structural default
-/// (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there is no
-/// structural-selection flag -- `--package` is the model package only)
+/// parameters against the structural selection resolved once here
+/// through [`selected_structural_device_package`] (`--device-package
+/// NAME` alone selects that scaffold, with `--pdk-registry DIR` it
+/// selects that pack; neither keeps the shared default scaffold --
+/// distinct from `--package`, which is the model package only)
 /// through `netlist_with_package` at flattening and the spice
 /// package-aware netlist entry at the run. Validation is rejection-only
-/// and folds nothing into run identity or output, so a passing
+/// and folds nothing into run identity, output, or the history
+/// descriptor, so a passing
 /// sensitivity run is byte-identical to the legacy behaviour; a violation
 /// surfaces through this arm's usual named measure-error channel before
 /// any persisted re-run, so nothing is stored for it. See
@@ -4588,6 +4677,18 @@ fn experiment_sensitivity_command(
     // Absent keeps the absent pair (`None`, carried volts 0.0) in every
     // evaluation below, exactly as before.
     let supply = optional_supply(args, "experiment sensitivity")?;
+    // Parsed here, before any schematic load or simulation, so a
+    // registry without a device package is the named usage error
+    // mirroring `simulate`; the selection itself is resolved once
+    // below through `selected_structural_device_package`. Absent
+    // keeps the shared default scaffold byte-identically.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage(
+            "experiment sensitivity --pdk-registry requires --device-package",
+        ));
+    }
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -4690,7 +4791,12 @@ fn experiment_sensitivity_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = default_structural_device_package()?;
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment sensitivity",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one evaluation, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over
@@ -5207,7 +5313,8 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// name, including an explicit `open_demo_level1`, which the direct
 /// arm accepts identically to absent), in the same field ordering as
 /// the store validator (temperature, then `modelPackage`, then the
-/// supply pair, then `persist`); absent synthesizes no flag and keeps
+/// supply pair, then the device-package pair, then `persist`); absent
+/// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
 /// wrong-typed or unknown value is refused by name there (at save and
@@ -5217,7 +5324,14 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// both `--supply-source` and `--supply-volts` with the exact stored
 /// texts (see [`experiment_setup_supply_arg`]), so a saved run measures
 /// and hashes exactly as the direct arm at the same override does;
-/// absent synthesizes neither flag and keeps the legacy default. A spec of any kind with
+/// absent synthesizes neither flag and keeps the legacy default. A spec of
+/// any kind with a string `"devicePackage"` synthesizes
+/// `--device-package` with the exact stored text, and with
+/// `"pdkRegistry"` present also `--pdk-registry` with its exact stored
+/// text (see [`experiment_setup_device_package_arg`]), so a saved run
+/// validates exactly as the direct arm at the same selection does;
+/// absent synthesizes neither flag and keeps the legacy default
+/// scaffold. A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
 /// run(s) and stores runs exactly as the direct `--persist` arm does);
@@ -5326,6 +5440,49 @@ fn experiment_setup_supply_arg(spec: &JsonValue) -> Result<Option<(String, Strin
     }
 }
 
+/// The stored structural device-package selection of a saved
+/// experiment spec, when present: the stored `devicePackage` name
+/// verbatim and the stored `pdkRegistry` text verbatim (so a saved
+/// run validates exactly as the direct arm at the same selection
+/// does). Both absent is `None` (no flags synthesized, the legacy
+/// default scaffold). `pdkRegistry` without `devicePackage` is
+/// refused by name before either value is inspected, mirroring the
+/// saved-spec validator (`'pdkRegistry' requires 'devicePackage'`);
+/// a wrong-typed value is [`experiment_string_value`]'s
+/// `'<key>' must be a string` and an empty one
+/// `'<key>' must be a non-empty string`. Whether the name is a known
+/// scaffold or a registered pack is left to the arm's
+/// [`selected_structural_device_package`] resolution, exactly as for
+/// a direct `--device-package`. The store validator applies the same
+/// named refusals at save and at open on every kind, so this is the
+/// same refusal if a spec ever reaches synthesis unvalidated; the
+/// CLI never drops either key.
+fn experiment_setup_device_package_arg(
+    spec: &JsonValue,
+) -> Result<Option<(String, Option<String>)>, String> {
+    match (spec.get("devicePackage"), spec.get("pdkRegistry")) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err("'pdkRegistry' requires 'devicePackage'".to_string()),
+        (Some(package), registry) => {
+            let name = experiment_string_value(package, "devicePackage")?;
+            if name.is_empty() {
+                return Err("'devicePackage' must be a non-empty string".to_string());
+            }
+            let registry = match registry {
+                Some(value) => {
+                    let text = experiment_string_value(value, "pdkRegistry")?;
+                    if text.is_empty() {
+                        return Err("'pdkRegistry' must be a non-empty string".to_string());
+                    }
+                    Some(text.to_string())
+                }
+                None => None,
+            };
+            Ok(Some((name.to_string(), registry)))
+        }
+    }
+}
+
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -5402,6 +5559,17 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--supply-source", source);
                 experiment_push_arg(&mut argv, "--supply-volts", volts);
             }
+            // Structural device-package selection: both flags are
+            // synthesized (exact stored texts) only when the spec
+            // carries `devicePackage` (`--pdk-registry` only with it).
+            if let Some((package, registry)) =
+                experiment_setup_device_package_arg(spec).map_err(invalid)?
+            {
+                experiment_push_arg(&mut argv, "--device-package", package);
+                if let Some(registry) = registry {
+                    experiment_push_arg(&mut argv, "--pdk-registry", registry);
+                }
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -5432,6 +5600,17 @@ fn experiment_setup_argv(
             if let Some((source, volts)) = experiment_setup_supply_arg(spec).map_err(invalid)? {
                 experiment_push_arg(&mut argv, "--supply-source", source);
                 experiment_push_arg(&mut argv, "--supply-volts", volts);
+            }
+            // Structural device-package selection: both flags are
+            // synthesized (exact stored texts) only when the spec
+            // carries `devicePackage` (`--pdk-registry` only with it).
+            if let Some((package, registry)) =
+                experiment_setup_device_package_arg(spec).map_err(invalid)?
+            {
+                experiment_push_arg(&mut argv, "--device-package", package);
+                if let Some(registry) = registry {
+                    experiment_push_arg(&mut argv, "--pdk-registry", registry);
+                }
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -5512,6 +5691,17 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--supply-source", source);
                 experiment_push_arg(&mut argv, "--supply-volts", volts);
             }
+            // Structural device-package selection: both flags are
+            // synthesized (exact stored texts) only when the spec
+            // carries `devicePackage` (`--pdk-registry` only with it).
+            if let Some((package, registry)) =
+                experiment_setup_device_package_arg(spec).map_err(invalid)?
+            {
+                experiment_push_arg(&mut argv, "--device-package", package);
+                if let Some(registry) = registry {
+                    experiment_push_arg(&mut argv, "--pdk-registry", registry);
+                }
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -5546,6 +5736,17 @@ fn experiment_setup_argv(
             if let Some((source, volts)) = experiment_setup_supply_arg(spec).map_err(invalid)? {
                 experiment_push_arg(&mut argv, "--supply-source", source);
                 experiment_push_arg(&mut argv, "--supply-volts", volts);
+            }
+            // Structural device-package selection: both flags are
+            // synthesized (exact stored texts) only when the spec
+            // carries `devicePackage` (`--pdk-registry` only with it).
+            if let Some((package, registry)) =
+                experiment_setup_device_package_arg(spec).map_err(invalid)?
+            {
+                experiment_push_arg(&mut argv, "--device-package", package);
+                if let Some(registry) = registry {
+                    experiment_push_arg(&mut argv, "--pdk-registry", registry);
+                }
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -6324,12 +6525,14 @@ fn number_text(value: &JsonValue) -> Option<&str> {
 /// constructing a package here: the single hardcoded
 /// [`icstudio_spice::DEFAULT_DEVICE_PACKAGE`] (`sky130_style`).
 ///
-/// This is the selection the `experiment` arms and the `pdk symbols`
-/// scaffold fallback still use (both are out of scope for the
-/// `simulate` structural selection -- `--package` on every arm selects
-/// only the compact *model* package), and the selection
-/// [`selected_structural_device_package`] returns for a `simulate`
-/// invocation that names neither structural flag. The resolved package
+/// This is the selection the `pdk symbols` scaffold fallback still
+/// uses, and the selection [`selected_structural_device_package`]
+/// returns for an invocation (a `simulate` run or an `experiment`
+/// arm) that names neither structural flag; the `experiment` arms
+/// resolve through that helper instead, so they can select a
+/// scaffold or a registry pack exactly like `simulate` (the GUI
+/// experiment arms, out of scope for this slice, keep this default).
+/// The resolved package
 /// is passed as `Some(...)` to the package-aware spice/schematic entries
 /// (validation only: it is not folded into any run identity, so a
 /// passing run keeps its legacy run id and summary, and a violation is
@@ -6347,10 +6550,14 @@ fn default_structural_device_package() -> Result<icstudio_schematic::DevicePacka
     })
 }
 
-/// Resolves the structural selection of one `simulate` invocation --
-/// `--device-package NAME` with an optional `--pdk-registry DIR` --
-/// into the validation package and the binding scaffold name the spice
-/// schematic entries resolve through.
+/// Resolves the structural selection of one invocation (`simulate`
+/// or one `experiment` arm, named by `command` in the pairing usage
+/// error) -- `--device-package NAME` with an optional
+/// `--pdk-registry DIR` -- into the validation package and the
+/// binding scaffold name the spice schematic entries resolve through
+/// (the binding name is used by `simulate` only; the experiment arms
+/// thread the validation package through their flattenings and
+/// measure/persist runs and ignore it).
 ///
 /// * Neither flag: the shared default scaffold (see
 ///   [`default_structural_device_package`]) for both, byte-identical to
@@ -6372,16 +6579,19 @@ fn default_structural_device_package() -> Result<icstudio_schematic::DevicePacka
 ///   default scaffold, because a pack name is not a built-in name the
 ///   spice binding resolver accepts.
 /// * `--pdk-registry` without `--device-package` is the usage error
-///   `simulate --pdk-registry requires --device-package` (the `pdk
-///   symbols` both-or-neither rule); `simulate_command` also refuses it
-///   at parse time, before anything is read.
+///   `<command> --pdk-registry requires --device-package` (the `pdk
+///   symbols` both-or-neither rule); every caller also refuses it at
+///   parse time, before anything is read.
 fn selected_structural_device_package(
+    command: &str,
     root: &Path,
     device_package: Option<&str>,
     pdk_registry: Option<&str>,
 ) -> Result<(icstudio_schematic::DevicePackage, String), CliError> {
     match (device_package, pdk_registry) {
-        (None, Some(_)) => Err(usage("simulate --pdk-registry requires --device-package")),
+        (None, Some(_)) => Err(usage(format!(
+            "{command} --pdk-registry requires --device-package"
+        ))),
         (None, None) => Ok((
             default_structural_device_package()?,
             icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
@@ -13608,11 +13818,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -14615,6 +14825,179 @@ mod tests {
         }
         assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_device_package_selection_mirrors_simulate() {
+        // The structural selection on the experiment arms mirrors
+        // `simulate` through the shared helper: neither flag keeps
+        // the default scaffold byte-identically (explicit
+        // `sky130_style` included), a bounded registry pack makes the
+        // `w` max bound fire per corner with nothing persisted, the
+        // registry flag alone is the named usage error, an unknown
+        // scaffold is the named failure, and a saved spec carrying
+        // the pair synthesizes both flags at run time.
+        let root = bad_width_inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let registry = bounded_pack_registry();
+        let registry_arg = registry.to_string_lossy().to_string();
+
+        // Absent and explicit default scaffold: byte-identical output.
+        let (status, absent, err) = run_capture(&experiment_corners_args(
+            &path, "inverter", "wv", "2u", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        let mut explicit_args = experiment_corners_args(&path, "inverter", "wv", "2u", "out");
+        explicit_args.extend(["--device-package", "sky130_style"]);
+        let (status, explicit, err) = run_capture(&explicit_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit, absent);
+
+        // Control: `999u` passes unbounded without the selection.
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "inverter", "wv", "999u", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out).get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{out}"
+        );
+
+        // Bounded pack: the max bound fires in the corner's error
+        // slot, and `--persist` stores nothing for the failed corner.
+        let mut bounded_args = experiment_corners_args(&path, "inverter", "wv", "999u", "out");
+        bounded_args.extend([
+            "--persist",
+            "--device-package",
+            "bounded_pack",
+            "--pdk-registry",
+            &registry_arg,
+        ]);
+        let (status, out, err) = run_capture(&bounded_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        let error = corners[0]
+            .get("error")
+            .and_then(|value| value.as_str())
+            .expect("corner error");
+        assert!(
+            error.contains(
+                "instance 'MN' parameter 'w': expected a number <= '10u' \
+                 (max bound of parameter definition 'w'), found '999u'"
+            ),
+            "{error}"
+        );
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0], JsonValue::Null);
+        assert!(!root.join(".icstudio/results").exists());
+
+        // Registry without device package: the named usage error.
+        let mut unpaired_args = experiment_corners_args(&path, "inverter", "wv", "2u", "out");
+        unpaired_args.extend(["--pdk-registry", &registry_arg]);
+        let (status, out, err) = run_capture(&unpaired_args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.starts_with(
+                "icstudio: experiment corners --pdk-registry requires --device-package\n"
+            ),
+            "{err}"
+        );
+
+        // Unknown scaffold alone: the named failure, as on `simulate`.
+        let mut unknown_args = experiment_corners_args(&path, "inverter", "wv", "2u", "out");
+        unknown_args.extend(["--device-package", "acme"]);
+        let (status, out, err) = run_capture(&unknown_args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(
+            err,
+            "icstudio: unknown device package 'acme'; expected 'sky130_style' or 'gf180_style'\n"
+        );
+
+        // A hand-written saved spec carrying the pair synthesizes
+        // both flags at run time: the bound fires per corner and the
+        // spec's `persist:true` stores nothing for the failed corner.
+        let experiments = root.join(".icstudio").join("experiments");
+        std::fs::create_dir_all(&experiments).expect("create experiments dir");
+        std::fs::write(
+            experiments.join("bounded-corners.json"),
+            format!(
+                "{{\"kind\":\"corners\",\"spec\":{{\"schematic\":\"inverter\",\
+                 \"param\":\"wv\",\"values\":[\"999u\"],\"measure\":\"out\",\
+                 \"devicePackage\":\"bounded_pack\",\"pdkRegistry\":{},\
+                 \"persist\":true}}}}",
+                json_string(&registry_arg)
+            ),
+        )
+        .expect("write saved spec");
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "bounded-corners",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        let error = corners[0]
+            .get("error")
+            .and_then(|value| value.as_str())
+            .expect("corner error");
+        assert!(
+            error.contains("expected a number <= '10u' (max bound of parameter definition 'w')"),
+            "{error}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // An unpaired saved spec is refused at open by the store
+        // validator, naming the missing partner.
+        std::fs::write(
+            experiments.join("unpaired.json"),
+            format!(
+                "{{\"kind\":\"corners\",\"spec\":{{\"schematic\":\"inverter\",\
+                 \"param\":\"wv\",\"values\":[\"2u\"],\"measure\":\"out\",\
+                 \"pdkRegistry\":{}}}}}",
+                json_string(&registry_arg)
+            ),
+        )
+        .expect("write unpaired spec");
+        let (status, out, err) =
+            run_capture(&["experiment", "run", "--path", &path, "--name", "unpaired"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "invalid experiment 'unpaired': invalid spec for kind 'corners': \
+                 'pdkRegistry' requires 'devicePackage'"
+            ),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(registry);
     }
 
     /// A project root holding a stored RC step: a pulse source (0 until a

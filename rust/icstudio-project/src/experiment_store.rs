@@ -5,21 +5,21 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   persist?}`
+//!   devicePackage?, pdkRegistry?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
-//!   supplySource?, supplyVolts?, persist?}`
+//!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   persist?}`
+//!   devicePackage?, pdkRegistry?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   persist?}`
+//!   devicePackage?, pdkRegistry?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
-//!   supplySource?, supplyVolts?, persist?}`
+//!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -102,6 +102,31 @@
 //! before `persist`: temperature, then `modelPackage`, then supply,
 //! then `persist`.
 //!
+//! A spec of any kind may also carry the optional string
+//! `devicePackage`, together with the optional string `pdkRegistry`:
+//! the structural DevicePackage selection mirroring `simulate`'s
+//! `--device-package`/`--pdk-registry` (CLI) and
+//! `devicePackage`/`pdkRegistry` (MCP) arguments. `devicePackage`
+//! alone names a built-in scaffold (`sky130_style`/`gf180_style`);
+//! together with `pdkRegistry` it names a pack in that registry.
+//! `pdkRegistry` without `devicePackage` is refused at save (and at
+//! read) with `'pdkRegistry' requires 'devicePackage'`; that presence
+//! pairing is checked before either value. When present,
+//! `devicePackage` must be a non-empty string (a wrong-typed value is
+//! `'devicePackage' must be a string`, the wording of
+//! [`experiment_string_value`]; `""` is
+//! `'devicePackage' must be a non-empty string`) and `pdkRegistry`
+//! must likewise be a non-empty string. Both absent stays valid
+//! everywhere (byte-identical legacy specs, run with the default
+//! scaffold). The check applies on every kind (corners, montecarlo,
+//! optimize, sensitivity, and yield), at the same point in each
+//! branch's ordering after the supply pair and before `persist`:
+//! temperature, then `modelPackage`, then supply, then
+//! device-package pair, then `persist`. The store checks only the
+//! non-empty-string shape and the pairing: whether the name is a
+//! known scaffold or a registered pack is the surfaces' business at
+//! synthesis/handler time, exactly as `simulate` resolves it there.
+//!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
 //! (`"experiment"`, 1..=128 bytes of `[A-Za-z0-9_.-]`, never `.` or `..`),
@@ -122,8 +147,10 @@
 //! per variation, an optional boolean `persist` on every kind, an
 //! optional finite `temperatureCelsius` above absolute zero on every
 //! kind, and an optional string `modelPackage` naming a known model
-//! package on every kind, and a paired optional
-//! `supplySource`/`supplyVolts` on every kind). Full
+//! package on every kind, a paired optional
+//! `supplySource`/`supplyVolts` on every kind, and an optional
+//! non-empty `devicePackage` with an optional non-empty
+//! `pdkRegistry` requiring it on every kind). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -138,8 +165,9 @@
 //! rounding). Extra keys in the spec are preserved in the stored document
 //! and ignored at run time, except the validated `persist`,
 //! `temperatureCelsius`, and `modelPackage` handling above (all on
-//! every kind) and the validated paired `supplySource`/`supplyVolts`
-//! handling (also on every kind).
+//! every kind), the validated paired `supplySource`/`supplyVolts`
+//! handling (also on every kind), and the validated
+//! `devicePackage`/`pdkRegistry` selection (also on every kind).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1209,6 +1237,38 @@ fn experiment_validate_optional_supply_pair(spec: &JsonValue) -> Result<(), Stri
     }
 }
 
+/// Optional structural `devicePackage`/`pdkRegistry` selection on
+/// every kind: both absent is valid (the legacy default scaffold,
+/// byte-identical specs); `devicePackage` alone is valid (a built-in
+/// scaffold name); `pdkRegistry` without `devicePackage` is refused
+/// by name before either value is examined --
+/// `'pdkRegistry' requires 'devicePackage'`, mirroring `simulate`'s
+/// selection wording. When present, each must be a non-empty string
+/// ([`experiment_string_value`]'s `'<key>' must be a string` for a
+/// wrong-typed value, `'<key>' must be a non-empty string` for `""`).
+/// A present `null` counts as present for the pairing and is then
+/// wrong-typed. Every kind branch calls this after the supply pair
+/// and before `persist`.
+fn experiment_validate_optional_device_package_pair(spec: &JsonValue) -> Result<(), String> {
+    match (spec.get("devicePackage"), spec.get("pdkRegistry")) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err("'pdkRegistry' requires 'devicePackage'".to_string()),
+        (Some(package), registry) => {
+            let name = experiment_string_value(package, "devicePackage")?;
+            if name.is_empty() {
+                return Err("'devicePackage' must be a non-empty string".to_string());
+            }
+            if let Some(registry) = registry {
+                let registry = experiment_string_value(registry, "pdkRegistry")?;
+                if registry.is_empty() {
+                    return Err("'pdkRegistry' must be a non-empty string".to_string());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1346,6 +1406,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
+            experiment_validate_optional_device_package_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1358,6 +1419,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
+            experiment_validate_optional_device_package_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1411,6 +1473,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
+            experiment_validate_optional_device_package_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1427,6 +1490,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
             experiment_validate_optional_supply_pair(spec)?;
+            experiment_validate_optional_device_package_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2969,6 +3033,200 @@ mod tests {
                     "bad-volts-finite",
                     r#","supplySource":"vdd","supplyVolts":1e999"#,
                     "'supplyVolts' must be a finite number",
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn device_package_selection_is_validated_on_every_kind() {
+        // One valid-per-kind spec template per kind, with the device
+        // selection as a replaceable `__EXTRA__` segment (its leading
+        // comma included, so the absent form is the bare template).
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+
+        // Absent, scaffold-alone, and registry-pair forms all
+        // round-trip save/open on every kind with their exact texts.
+        let root = temporary("device-package-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [
+                ("absent", ""),
+                ("scaffold", r#","devicePackage":"sky130_style""#),
+                (
+                    "pack",
+                    r#","devicePackage":"bounded_pack","pdkRegistry":"pdk-registry""#,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                if suffix != "absent" {
+                    let text =
+                        std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap())
+                            .unwrap();
+                    assert!(
+                        text.contains("\"devicePackage\":"),
+                        "{kind} {suffix}: {text}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // `pdkRegistry` without `devicePackage` is the named pairing
+        // refusal (checked before either value, so a present `null`
+        // registry pairs the same way) on every kind, at validation
+        // and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for extra in [r#","pdkRegistry":"pdk-registry""#, r#","pdkRegistry":null"#] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    "'pdkRegistry' requires 'devicePackage'",
+                    "{kind} {extra}"
+                );
+                let directory = temporary("device-package-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "'pdkRegistry' requires 'devicePackage'",
+                    "{kind}"
+                );
+                assert!(!ExperimentStore::root(&directory).exists(), "{kind}");
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Wrong-typed and empty values are the named string errors on
+        // every kind, at validation and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (r#","devicePackage":42"#, "'devicePackage' must be a string"),
+                (
+                    r#","devicePackage":null"#,
+                    "'devicePackage' must be a string",
+                ),
+                (
+                    r#","devicePackage":"""#,
+                    "'devicePackage' must be a non-empty string",
+                ),
+                (
+                    r#","devicePackage":"sky130_style","pdkRegistry":42"#,
+                    "'pdkRegistry' must be a string",
+                ),
+                (
+                    r#","devicePackage":"sky130_style","pdkRegistry":null"#,
+                    "'pdkRegistry' must be a string",
+                ),
+                (
+                    r#","devicePackage":"sky130_style","pdkRegistry":"""#,
+                    "'pdkRegistry' must be a non-empty string",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("device-package-wrong-type");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(!ExperimentStore::root(&directory).exists(), "{kind}");
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering: the device-package check sits after supply and
+        // before persist -- an unpaired supply still wins over an
+        // unpaired registry, and a bad device package wins over a
+        // wrong-typed persist.
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","pdkRegistry":"pdk-registry"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+        );
+        let spec = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","devicePackage":"","persist":"yes"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            "'devicePackage' must be a non-empty string"
+        );
+
+        // The same refusals fire at open of a hand-written stored
+        // file on every kind, named as a corrupt setup.
+        let root = temporary("device-package-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (case, extra, needle) in [
+                (
+                    "unpaired",
+                    r#","pdkRegistry":"pdk-registry""#,
+                    "'pdkRegistry' requires 'devicePackage'",
+                ),
+                (
+                    "badtype",
+                    r#","devicePackage":42"#,
+                    "'devicePackage' must be a string",
+                ),
+                (
+                    "empty",
+                    r#","devicePackage":"""#,
+                    "'devicePackage' must be a non-empty string",
                 ),
             ] {
                 let name = format!("{case}-{kind}");
