@@ -3213,6 +3213,21 @@ enum ExperimentPssMeasure {
         /// Fixed step in seconds (finite positive).
         step: f64,
     },
+    /// Single-frequency AC: the node voltage magnitude `|V(node)|` at
+    /// the typed frequency; the measure value is that magnitude
+    /// through [`icstudio_spice::ac_node_magnitude`] (see
+    /// [`measure_op_with_overrides_persisted`]). The run is the
+    /// single-point AC sweep `start == stop == freq` with one point
+    /// (the `Analysis::Ac` arm of [`Self::analysis`]), which is the
+    /// only summary shape the helper accepts -- a multi-point
+    /// magnitude trace is its named error, never a silently chosen
+    /// endpoint. No source resolution is needed: the AC analysis
+    /// stamps every source's stored phasor, so the analysis passes
+    /// through unchanged.
+    Ac {
+        /// Frequency in hertz (finite positive; `acFreq`).
+        freq: f64,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -3224,7 +3239,8 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
-            | ExperimentPssMeasure::Tran { .. } => None,
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. } => None,
         }
     }
 
@@ -3238,7 +3254,8 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Hb { .. }
             | ExperimentPssMeasure::Dc { .. }
-            | ExperimentPssMeasure::Tran { .. } => None,
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. } => None,
         }
     }
 
@@ -3250,7 +3267,8 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Dc { .. }
-            | ExperimentPssMeasure::Tran { .. } => None,
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. } => None,
         }
     }
 
@@ -3267,7 +3285,8 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
-            | ExperimentPssMeasure::Tran { .. } => None,
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. } => None,
         }
     }
 
@@ -3279,7 +3298,21 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
-            | ExperimentPssMeasure::Dc { .. } => None,
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Ac { .. } => None,
+        }
+    }
+
+    /// The AC frequency in hertz, or `None` under any PSS/HB/DC/tran
+    /// mode (whose descriptor/store key is its pair/quad).
+    fn ac_freq(&self) -> Option<f64> {
+        match self {
+            ExperimentPssMeasure::Ac { freq } => Some(*freq),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. } => None,
         }
     }
 
@@ -3317,6 +3350,11 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Tran { stop, step } => icstudio_spice::Analysis::Tran {
                 time_step: *step,
                 stop_time: *stop,
+            },
+            ExperimentPssMeasure::Ac { freq } => icstudio_spice::Analysis::Ac {
+                start_frequency: *freq,
+                stop_frequency: *freq,
+                points: 1,
             },
         }
     }
@@ -3650,6 +3688,72 @@ fn parse_experiment_tran_measure(
     Ok(Some((stop, step)))
 }
 
+/// Parses the experiment AC frequency field
+/// (`inspector-simulate-ac-freq-input`, hertz): a finite, positive
+/// number.
+///
+/// There is no absent value: a single-frequency AC measure has no
+/// sane default frequency in this panel (no Simulate AC chip or
+/// editable AC frequency field existed to reuse -- the
+/// [`SimulationAnalysisChoice`] list has no AC chip, and the core
+/// sweep `start`/`stop` frequencies belong to the single-run
+/// surfaces' own requests), so the field is prefilled blank by the
+/// PSS-field precedent and a blank field is the named blank-field
+/// error under the AC toggle, never a silent default. A blank field,
+/// non-numeric text, a non-finite value such as `inf`/`NaN`, or a
+/// value at or below zero is a named error echoing the found text,
+/// mirroring [`parse_simulate_pss_seconds`] in GUI wording (hertz for
+/// seconds). Those are the only numeric bounds -- no frequency cap
+/// is imposed, mirroring the store validator and the core AC
+/// frequency validation exactly (`experiment_validate_optional_ac_freq`
+/// in `icstudio-project`: finite and positive, the
+/// `Circuit::ac`/`ac_frequencies` bound).
+fn parse_simulate_ac_freq(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate AC freq is required (blank field): enter a finite \
+             positive number of hertz, found ''"
+                .to_string(),
+        );
+    }
+    let hertz: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate AC freq must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        )
+    })?;
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return Err(format!(
+            "simulate AC freq must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        ));
+    }
+    Ok(hertz)
+}
+
+/// Parses the shared experiment AC field for one experiment-arm
+/// run, when the AC measure toggle (`inspector-experiment-ac-toggle`,
+/// session-only form state) is on: the frequency through
+/// [`parse_simulate_ac_freq`] -- the only numeric bound is the
+/// core-mirrored finite-and-positive rule there (the store
+/// validator's `acFreq` bound; see the parser's docs).
+///
+/// Toggle off is absent (`None`) and the field text is not parsed at
+/// all, so every arm takes its legacy (PSS/HB/DC/tran or
+/// operating-point) path byte-identically. Toggle on with a blank or
+/// invalid field is the named shared-parser error: the caller reports
+/// it in the inspector error slot (after temperature/supply/
+/// structural, at the PSS-choice parse site below), simulates and
+/// stores nothing, records no history line, and keeps the previous
+/// readout of that arm.
+fn parse_experiment_ac_measure(ac_on: bool, freq_text: &str) -> Result<Option<f64>, String> {
+    if !ac_on {
+        return Ok(None);
+    }
+    Ok(Some(parse_simulate_ac_freq(freq_text)?))
+}
+
 /// Parses the shared Simulate fields for one experiment-arm run under
 /// ANY of the three mutually exclusive measure toggles (the one parse
 /// site every runner and every kind's save builder shares, called
@@ -3764,6 +3868,7 @@ fn parse_experiment_pss_choice_with_dc(
 /// is kept delegating to this wrapper with the tran toggle off, so
 /// its landed callers and tests keep their exact behaviour.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // legacy five-mode entry kept delegating (see docs)
 fn parse_experiment_pss_choice_with_tran(
     driven_on: bool,
     auto_on: bool,
@@ -3779,6 +3884,66 @@ fn parse_experiment_pss_choice_with_tran(
     dc_step_text: &str,
     tran_stop_text: &str,
     tran_step_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_ac(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        false,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the six mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): any of the
+/// driven/autonomous/HB/DC/tran toggles on delegates to
+/// [`parse_experiment_pss_choice_with_tran`] verbatim (its landed
+/// precedence autonomous > HB > driven > DC > tran -- untouched);
+/// otherwise the AC toggle on reuses
+/// [`parse_experiment_ac_measure`] verbatim (the shared experiment
+/// AC freq field); all six toggles off parses nothing at all
+/// (absent -- the legacy operating-point path byte-identically, and
+/// the AC freq field is never parsed). A programmatically multi-on
+/// state resolves in the documented order autonomous > HB > driven >
+/// DC > tran > AC: AC is placed LAST so the legacy
+/// PSS/HB/DC/tran precedence is untouched, matching the six toggles'
+/// mutual-exclusion construction (the panel itself can never produce
+/// a multi-on state, and AC is unreachable beside any PSS/HB/DC/tran
+/// toggle from the UI). [`parse_experiment_pss_choice_with_tran`] is
+/// kept delegating to this wrapper with the AC toggle off, so its
+/// landed callers and tests keep their exact behaviour.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_ac(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_hb(
         driven_on,
@@ -3805,10 +3970,12 @@ fn parse_experiment_pss_choice_with_tran(
             step,
         }));
     }
-    Ok(
-        parse_experiment_tran_measure(tran_on, tran_stop_text, tran_step_text)?
-            .map(|(stop, step)| ExperimentPssMeasure::Tran { stop, step }),
-    )
+    if let Some(tran) = parse_experiment_tran_measure(tran_on, tran_stop_text, tran_step_text)? {
+        let (stop, step) = tran;
+        return Ok(Some(ExperimentPssMeasure::Tran { stop, step }));
+    }
+    Ok(parse_experiment_ac_measure(ac_on, ac_freq_text)?
+        .map(|freq| ExperimentPssMeasure::Ac { freq }))
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -3971,8 +4138,8 @@ fn append_dc_to_descriptor(legacy: String, dc: Option<(String, f64, f64, f64)>) 
 /// (`None`) returns `legacy` byte-identically, so every pre-tran
 /// descriptor and `inputHash` on every arm is unchanged. A sibling
 /// of [`append_dc_to_descriptor`], applied after it at every
-/// experiment runner's history site; the five measure toggles are
-/// mutually exclusive, so at most one of the five appends extends a
+/// experiment runner's history site; the six measure toggles are
+/// mutually exclusive, so at most one of the six appends extends a
 /// descriptor. Both values are spelled by
 /// [`experiment_history_number`], exactly like the sibling appends,
 /// matching the CLI/MCP descriptor for the same pair on every arm.
@@ -3995,6 +4162,40 @@ fn append_tran_to_descriptor(legacy: String, tran: Option<(f64, f64)>) -> String
                 experiment_history_number(stop),
                 experiment_history_number(step)
             )
+        }
+    }
+}
+
+/// Appends the presence-keyed `"acFreq"` member to any experiment
+/// arm's history descriptor, LAST -- after the tran
+/// `tranStop`/`tranStep` members when
+/// [`append_tran_to_descriptor`] added them, otherwise after the DC
+/// quad, the HB pair, the autonomous/driven PSS pair, the supply
+/// members, or the legacy final member -- and only when the AC
+/// measure toggle was on (the frequency is present). A toggle-off
+/// run (`None`) returns `legacy` byte-identically, so every pre-AC
+/// descriptor and `inputHash` on every arm is unchanged. A sibling
+/// of [`append_tran_to_descriptor`], applied after it at every
+/// experiment runner's history site; the six measure toggles are
+/// mutually exclusive, so at most one of the six appends extends a
+/// descriptor. The value is spelled by
+/// [`experiment_history_number`], exactly like the sibling appends,
+/// matching the CLI/MCP descriptor for the same frequency on every
+/// arm. Replay note: experiment history entries gain NO argv tokens
+/// for AC -- a recorded setup replays through the saved spec, whose
+/// saved-spec synthesis (CLI/MCP) carries the `acFreq` key (the
+/// `simulate ac` argv surface is the single-run Simulate surface's,
+/// unchanged).
+fn append_ac_to_descriptor(legacy: String, ac: Option<f64>) -> String {
+    match ac {
+        None => legacy,
+        Some(freq) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the acFreq member
+            // after the last member (the tran pair when present),
+            // before that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!("{body},\"acFreq\":{}}}", experiment_history_number(freq))
         }
     }
 }
@@ -7202,12 +7403,24 @@ fn measure_op_with_overrides(
 /// reads the tran endpoint (final time sample at `tranStop`)
 /// voltage through [`icstudio_spice::tran_endpoint_node_voltage`],
 /// whose named errors surface verbatim and route exactly as the PSS
+/// branch's do. `Some(Ac)` runs probe and persisted re-run alike as
+/// the single-point [`icstudio_spice::Analysis::Ac`] sweep
+/// `start == stop == freq` (one point; the same wrapper call,
+/// temperature/supply/package composition unchanged; no source
+/// resolution -- the AC analysis stamps every source's stored
+/// phasor) and reads the node voltage magnitude `|V(measure)|` at
+/// that one frequency through
+/// [`icstudio_spice::ac_node_magnitude`] -- the invented-but-precise
+/// magnitude-at-frequency definition the helper documents (never an
+/// interpolation between swept frequencies, never a fallback to
+/// another analysis; a multi-point trace is its named error) --
+/// whose named errors surface verbatim and route exactly as the PSS
 /// branch's do. `None`
-/// (all five toggles off, the default) keeps the historical
+/// (all six toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
 /// `pss` (driven) or `pss-auto` (autonomous), an HB run's is `hb`,
-/// and a tran run's is `tran`;
+/// a tran run's is `tran`, and an AC run's is `ac`;
 /// each run id folds the analysis line, through the same entry point
 /// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
@@ -7366,6 +7579,10 @@ fn measure_op_with_overrides_persisted(
         }
         if matches!(pss, Some(ExperimentPssMeasure::Tran { .. })) {
             return icstudio_spice::tran_endpoint_node_voltage(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        if matches!(pss, Some(ExperimentPssMeasure::Ac { .. })) {
+            return icstudio_spice::ac_node_magnitude(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         if pss.is_some() {
@@ -10763,6 +10980,25 @@ struct SchematicForm {
     /// (`inspector-simulate-tran-step-input`): see
     /// [`Self::simulate_tran_stop`] / [`parse_simulate_tran_step`].
     simulate_tran_step: Entity<InputState>,
+    /// Run-only AC frequency in hertz
+    /// (`inspector-simulate-ac-freq-input`): rendered only while the
+    /// AC measure toggle ([`Self::experiment_ac_measure`]) is on, and
+    /// parsed by every experiment-arm run only under that toggle (the
+    /// shared PSS/HB/DC/tran fields' precedent: when the toggle is
+    /// off no experiment runner parses this field at all), never
+    /// applied to the schematic. There is no Simulate AC analysis
+    /// chip in this panel (`SimulationAnalysisChoice` has no AC
+    /// variant) and no shared AC frequency field or parser existed to
+    /// reuse -- the core `Analysis::Ac` sweep bounds belong to the
+    /// single-run surfaces' own requests -- so this experiment-only
+    /// field is its own home, on the DC/tran fields' precedent (their
+    /// parsers mirror [`parse_simulate_pss_seconds`]' grammar in
+    /// hertz wording). Prefilled blank by the PSS precedent's inverse:
+    /// an AC measure frequency has no sane experiment default in this
+    /// panel, so a blank field under the toggle is the named
+    /// blank-field error, never a silent default (see
+    /// [`parse_simulate_ac_freq`]).
+    simulate_ac_freq: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -10878,6 +11114,30 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent pair leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_tran_measure: bool,
+    /// Experiment AC measure toggle
+    /// (`inspector-experiment-ac-toggle`, label "AC measure"):
+    /// session-only form state, off by default, and MUTUALLY
+    /// EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`],
+    /// [`Self::experiment_hb_measure`], [`Self::experiment_dc_measure`],
+    /// and [`Self::experiment_tran_measure`] (enabling any of the six
+    /// toggles clears the other five -- see
+    /// [`Workbench::toggle_experiment_ac_measure`]). When on, every
+    /// experiment-arm run (probe and persisted re-runs alike) parses
+    /// the shared experiment AC field ([`Self::simulate_ac_freq`])
+    /// and measures the node voltage magnitude `|V(measure)|` at that
+    /// one frequency of a single-point AC run instead of the
+    /// operating point (see [`parse_experiment_ac_measure`] and
+    /// [`icstudio_spice::ac_node_magnitude`]); when off the AC field
+    /// is not parsed by any experiment runner at all and -- with all
+    /// other measure toggles also off -- every arm is byte-identical
+    /// to its legacy operating-point behaviour. A saved-experiment
+    /// save of any kind stores `acFreq` iff this toggle is on at save
+    /// time (see [`experiment_save_spec`]), and showing a spec that
+    /// carries `acFreq` turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent key leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_ac_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -19018,6 +19278,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -19055,6 +19316,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -19093,6 +19355,7 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -19133,6 +19396,7 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -19174,6 +19438,50 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_ac_measure = false;
+            }
+        }
+    }
+
+    /// Toggles AC measure mode for the experiment arms
+    /// (the "AC measure" chip, `inspector-experiment-ac-toggle`,
+    /// on its own micro-row below the HB/DC/tran chips' -- see
+    /// [`experiment_ac_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_ac_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared experiment AC field (freq) and measures
+    /// the node voltage magnitude `|V(measure)|` at that one
+    /// frequency instead of the operating point (see
+    /// [`parse_experiment_ac_measure`]); when off the AC field is not
+    /// parsed for AC mode at all. MUTUALLY EXCLUSIVE with all five
+    /// PSS/HB/DC/tran toggles: turning AC on clears driven,
+    /// autonomous, HB, DC, and tran (and turning any of those on
+    /// clears AC -- see [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`] /
+    /// [`Self::toggle_experiment_hb_measure`] /
+    /// [`Self::toggle_experiment_dc_measure`] /
+    /// [`Self::toggle_experiment_tran_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly).
+    fn toggle_experiment_ac_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_ac_measure = !form.experiment_ac_measure;
+            // Mutually exclusive with all five PSS/HB/DC/tran toggles
+            // (see `toggle_experiment_pss_measure`).
+            if form.experiment_ac_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -20365,6 +20673,8 @@ impl Workbench {
             tran_stop_text,
             tran_step_text,
             tran_measure,
+            ac_freq_text,
+            ac_measure,
             persist,
             model_package,
             controls,
@@ -20399,6 +20709,8 @@ impl Workbench {
                 form.simulate_tran_stop.read(cx).value().to_string(),
                 form.simulate_tran_step.read(cx).value().to_string(),
                 form.experiment_tran_measure,
+                form.simulate_ac_freq.read(cx).value().to_string(),
+                form.experiment_ac_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20515,12 +20827,13 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_tran(
+        let pss = match parse_experiment_pss_choice_with_ac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
+            ac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -20530,6 +20843,7 @@ impl Workbench {
             &dc_step_text,
             &tran_stop_text,
             &tran_step_text,
+            &ac_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20545,6 +20859,7 @@ impl Workbench {
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
+        let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         match run_simulate_corners(
             &root,
             &name,
@@ -20589,33 +20904,37 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_tran_to_descriptor(
-                        append_dc_to_descriptor(
-                            append_hb_to_descriptor(
-                                append_pss_auto_to_descriptor(
-                                    append_pss_to_descriptor(
-                                        append_supply_to_descriptor(
-                                            append_model_package_to_descriptor(
-                                                simulate_corners_descriptor(
-                                                    &name,
-                                                    parameter,
-                                                    &values,
-                                                    measure,
-                                                    temperature.map(|(celsius, _kelvin)| celsius),
+                    &append_ac_to_descriptor(
+                        append_tran_to_descriptor(
+                            append_dc_to_descriptor(
+                                append_hb_to_descriptor(
+                                    append_pss_auto_to_descriptor(
+                                        append_pss_to_descriptor(
+                                            append_supply_to_descriptor(
+                                                append_model_package_to_descriptor(
+                                                    simulate_corners_descriptor(
+                                                        &name,
+                                                        parameter,
+                                                        &values,
+                                                        measure,
+                                                        temperature
+                                                            .map(|(celsius, _kelvin)| celsius),
+                                                    ),
+                                                    model_package,
                                                 ),
-                                                model_package,
+                                                supply.as_ref(),
                                             ),
-                                            supply.as_ref(),
+                                            pss_driven,
                                         ),
-                                        pss_driven,
+                                        pss_auto,
                                     ),
-                                    pss_auto,
+                                    pss_hb,
                                 ),
-                                pss_hb,
+                                pss_dc,
                             ),
-                            pss_dc,
+                            pss_tran,
                         ),
-                        pss_tran,
+                        pss_ac,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -20820,6 +21139,8 @@ impl Workbench {
             tran_stop_text,
             tran_step_text,
             tran_measure,
+            ac_freq_text,
+            ac_measure,
             persist,
             model_package,
             controls,
@@ -20857,6 +21178,8 @@ impl Workbench {
                 form.simulate_tran_stop.read(cx).value().to_string(),
                 form.simulate_tran_step.read(cx).value().to_string(),
                 form.experiment_tran_measure,
+                form.simulate_ac_freq.read(cx).value().to_string(),
+                form.experiment_ac_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21008,12 +21331,13 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_tran(
+        let pss = match parse_experiment_pss_choice_with_ac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
+            ac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -21023,6 +21347,7 @@ impl Workbench {
             &dc_step_text,
             &tran_stop_text,
             &tran_step_text,
+            &ac_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21041,6 +21366,7 @@ impl Workbench {
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
+        let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -21082,36 +21408,42 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_tran_to_descriptor(
-                        append_dc_to_descriptor(
-                            append_hb_to_descriptor(
-                                append_pss_auto_to_descriptor(
-                                    append_pss_to_descriptor(
-                                        append_supply_to_descriptor(
-                                            append_model_package_to_descriptor(
-                                                append_temperature_celsius_to_descriptor(
-                                                    experiment_history_montecarlo_descriptor(
-                                                        &name,
-                                                        measure,
-                                                        seed,
-                                                        samples_count,
-                                                        &simulate_history_variations(&variations),
+                    &append_ac_to_descriptor(
+                        append_tran_to_descriptor(
+                            append_dc_to_descriptor(
+                                append_hb_to_descriptor(
+                                    append_pss_auto_to_descriptor(
+                                        append_pss_to_descriptor(
+                                            append_supply_to_descriptor(
+                                                append_model_package_to_descriptor(
+                                                    append_temperature_celsius_to_descriptor(
+                                                        experiment_history_montecarlo_descriptor(
+                                                            &name,
+                                                            measure,
+                                                            seed,
+                                                            samples_count,
+                                                            &simulate_history_variations(
+                                                                &variations,
+                                                            ),
+                                                        ),
+                                                        temperature
+                                                            .map(|(celsius, _kelvin)| celsius),
                                                     ),
-                                                    temperature.map(|(celsius, _kelvin)| celsius),
+                                                    model_package,
                                                 ),
-                                                model_package,
+                                                supply.as_ref(),
                                             ),
-                                            supply.as_ref(),
+                                            pss_driven,
                                         ),
-                                        pss_driven,
+                                        pss_auto,
                                     ),
-                                    pss_auto,
+                                    pss_hb,
                                 ),
-                                pss_hb,
+                                pss_dc,
                             ),
-                            pss_dc,
+                            pss_tran,
                         ),
-                        pss_tran,
+                        pss_ac,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -21325,6 +21657,8 @@ impl Workbench {
             tran_stop_text,
             tran_step_text,
             tran_measure,
+            ac_freq_text,
+            ac_measure,
             persist,
             model_package,
             controls,
@@ -21364,6 +21698,8 @@ impl Workbench {
                 form.simulate_tran_stop.read(cx).value().to_string(),
                 form.simulate_tran_step.read(cx).value().to_string(),
                 form.experiment_tran_measure,
+                form.simulate_ac_freq.read(cx).value().to_string(),
+                form.experiment_ac_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21494,12 +21830,13 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_tran(
+        let pss = match parse_experiment_pss_choice_with_ac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
+            ac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -21509,6 +21846,7 @@ impl Workbench {
             &dc_step_text,
             &tran_stop_text,
             &tran_step_text,
+            &ac_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21522,6 +21860,7 @@ impl Workbench {
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
+        let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         match run_simulate_yield(
             &root,
             &name,
@@ -21567,38 +21906,44 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_tran_to_descriptor(
-                        append_dc_to_descriptor(
-                            append_hb_to_descriptor(
-                                append_pss_auto_to_descriptor(
-                                    append_pss_to_descriptor(
-                                        append_supply_to_descriptor(
-                                            append_model_package_to_descriptor(
-                                                append_temperature_celsius_to_descriptor(
-                                                    experiment_history_yield_descriptor(
-                                                        &name,
-                                                        measure,
-                                                        seed,
-                                                        samples_count,
-                                                        &simulate_history_variations(&variations),
-                                                        spec.0,
-                                                        spec.1,
+                    &append_ac_to_descriptor(
+                        append_tran_to_descriptor(
+                            append_dc_to_descriptor(
+                                append_hb_to_descriptor(
+                                    append_pss_auto_to_descriptor(
+                                        append_pss_to_descriptor(
+                                            append_supply_to_descriptor(
+                                                append_model_package_to_descriptor(
+                                                    append_temperature_celsius_to_descriptor(
+                                                        experiment_history_yield_descriptor(
+                                                            &name,
+                                                            measure,
+                                                            seed,
+                                                            samples_count,
+                                                            &simulate_history_variations(
+                                                                &variations,
+                                                            ),
+                                                            spec.0,
+                                                            spec.1,
+                                                        ),
+                                                        temperature
+                                                            .map(|(celsius, _kelvin)| celsius),
                                                     ),
-                                                    temperature.map(|(celsius, _kelvin)| celsius),
+                                                    model_package,
                                                 ),
-                                                model_package,
+                                                supply.as_ref(),
                                             ),
-                                            supply.as_ref(),
+                                            pss_driven,
                                         ),
-                                        pss_driven,
+                                        pss_auto,
                                     ),
-                                    pss_auto,
+                                    pss_hb,
                                 ),
-                                pss_hb,
+                                pss_dc,
                             ),
-                            pss_dc,
+                            pss_tran,
                         ),
-                        pss_tran,
+                        pss_ac,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -21815,6 +22160,8 @@ impl Workbench {
             tran_stop_text,
             tran_step_text,
             tran_measure,
+            ac_freq_text,
+            ac_measure,
             persist,
             model_package,
             controls,
@@ -21853,6 +22200,8 @@ impl Workbench {
                 form.simulate_tran_stop.read(cx).value().to_string(),
                 form.simulate_tran_step.read(cx).value().to_string(),
                 form.experiment_tran_measure,
+                form.simulate_ac_freq.read(cx).value().to_string(),
+                form.experiment_ac_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21992,12 +22341,13 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_tran(
+        let pss = match parse_experiment_pss_choice_with_ac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
+            ac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -22007,6 +22357,7 @@ impl Workbench {
             &dc_step_text,
             &tran_stop_text,
             &tran_step_text,
+            &ac_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -22020,6 +22371,7 @@ impl Workbench {
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
+        let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         match run_simulate_optimize(
             &root,
             &name,
@@ -22066,37 +22418,41 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_tran_to_descriptor(
-                        append_dc_to_descriptor(
-                            append_hb_to_descriptor(
-                                append_pss_auto_to_descriptor(
-                                    append_pss_to_descriptor(
-                                        append_supply_to_descriptor(
-                                            append_model_package_to_descriptor(
-                                                append_temperature_celsius_to_descriptor(
-                                                    experiment_history_optimize_descriptor(
-                                                        &name,
-                                                        measure,
-                                                        target,
-                                                        &specs.descriptor_specs,
-                                                        max_iterations,
-                                                        tolerance,
+                    &append_ac_to_descriptor(
+                        append_tran_to_descriptor(
+                            append_dc_to_descriptor(
+                                append_hb_to_descriptor(
+                                    append_pss_auto_to_descriptor(
+                                        append_pss_to_descriptor(
+                                            append_supply_to_descriptor(
+                                                append_model_package_to_descriptor(
+                                                    append_temperature_celsius_to_descriptor(
+                                                        experiment_history_optimize_descriptor(
+                                                            &name,
+                                                            measure,
+                                                            target,
+                                                            &specs.descriptor_specs,
+                                                            max_iterations,
+                                                            tolerance,
+                                                        ),
+                                                        temperature
+                                                            .map(|(celsius, _kelvin)| celsius),
                                                     ),
-                                                    temperature.map(|(celsius, _kelvin)| celsius),
+                                                    model_package,
                                                 ),
-                                                model_package,
+                                                supply.as_ref(),
                                             ),
-                                            supply.as_ref(),
+                                            pss_driven,
                                         ),
-                                        pss_driven,
+                                        pss_auto,
                                     ),
-                                    pss_auto,
+                                    pss_hb,
                                 ),
-                                pss_hb,
+                                pss_dc,
                             ),
-                            pss_dc,
+                            pss_tran,
                         ),
-                        pss_tran,
+                        pss_ac,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -22308,6 +22664,8 @@ impl Workbench {
             tran_stop_text,
             tran_step_text,
             tran_measure,
+            ac_freq_text,
+            ac_measure,
             persist,
             model_package,
             controls,
@@ -22344,6 +22702,8 @@ impl Workbench {
                 form.simulate_tran_stop.read(cx).value().to_string(),
                 form.simulate_tran_step.read(cx).value().to_string(),
                 form.experiment_tran_measure,
+                form.simulate_ac_freq.read(cx).value().to_string(),
+                form.experiment_ac_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -22489,12 +22849,13 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_tran(
+        let pss = match parse_experiment_pss_choice_with_ac(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
             tran_measure,
+            ac_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -22504,6 +22865,7 @@ impl Workbench {
             &dc_step_text,
             &tran_stop_text,
             &tran_step_text,
+            &ac_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -22522,6 +22884,7 @@ impl Workbench {
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
         let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
+        let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -22562,35 +22925,39 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_tran_to_descriptor(
-                        append_dc_to_descriptor(
-                            append_hb_to_descriptor(
-                                append_pss_auto_to_descriptor(
-                                    append_pss_to_descriptor(
-                                        append_supply_to_descriptor(
-                                            append_model_package_to_descriptor(
-                                                append_temperature_celsius_to_descriptor(
-                                                    experiment_history_sensitivity_descriptor(
-                                                        &name,
-                                                        measure,
-                                                        &readout.nominal_parameters,
-                                                        step_scale,
+                    &append_ac_to_descriptor(
+                        append_tran_to_descriptor(
+                            append_dc_to_descriptor(
+                                append_hb_to_descriptor(
+                                    append_pss_auto_to_descriptor(
+                                        append_pss_to_descriptor(
+                                            append_supply_to_descriptor(
+                                                append_model_package_to_descriptor(
+                                                    append_temperature_celsius_to_descriptor(
+                                                        experiment_history_sensitivity_descriptor(
+                                                            &name,
+                                                            measure,
+                                                            &readout.nominal_parameters,
+                                                            step_scale,
+                                                        ),
+                                                        temperature
+                                                            .map(|(celsius, _kelvin)| celsius),
                                                     ),
-                                                    temperature.map(|(celsius, _kelvin)| celsius),
+                                                    model_package,
                                                 ),
-                                                model_package,
+                                                supply.as_ref(),
                                             ),
-                                            supply.as_ref(),
+                                            pss_driven,
                                         ),
-                                        pss_driven,
+                                        pss_auto,
                                     ),
-                                    pss_auto,
+                                    pss_hb,
                                 ),
-                                pss_hb,
+                                pss_dc,
                             ),
-                            pss_dc,
+                            pss_tran,
                         ),
-                        pss_tran,
+                        pss_ac,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -23362,6 +23729,8 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulateTranStop);
         let simulate_tran_step =
             experiment_load_text(pending_fields, SimulationPanelField::SimulateTranStep);
+        let simulate_ac_freq =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateAcFreq);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -23430,6 +23799,21 @@ impl Workbench {
             && !experiment_hb_measure
             && !experiment_pss_measure
             && !experiment_dc_measure;
+        // The queued load's AC measure restoration, the mirror of
+        // the toggles above: `Some(true)` when the spec carried
+        // `acFreq`, `None` (the off default on a new form) when it
+        // did not. AC is seeded last (the documented programmatic
+        // precedence autonomous > HB > driven > DC > tran > AC), so
+        // it turns on only when no other queued measure toggle did.
+        let experiment_ac_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.ac_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure
+            && !experiment_dc_measure
+            && !experiment_tran_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -23532,6 +23916,17 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The AC freq field likewise starts blank (no sane
+            // experiment default; see the form-field docs). A queued
+            // saved-experiment load naming `acFreq` replaces the blank
+            // with its exact stored text (and turns the AC measure
+            // toggle on, below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills it with
+            // `set_value` on an existing form.
+            simulate_ac_freq: cx.new(|cx| match simulate_ac_freq {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -23560,6 +23955,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_tran_measure,
+            // The AC measure toggle likewise starts off; a queued
+            // load carrying `acFreq` turns it on at creation (see
+            // above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_ac_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -30989,6 +31390,7 @@ impl Workbench {
         let hb_measure = experiment_hb_measure(&stored)?;
         let dc_measure = experiment_dc_measure(&stored)?;
         let tran_measure = experiment_tran_measure(&stored)?;
+        let ac_measure = experiment_ac_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -31011,6 +31413,7 @@ impl Workbench {
             hb_measure,
             dc_measure,
             tran_measure,
+            ac_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -31056,6 +31459,7 @@ impl Workbench {
         let hb_measure = load.hb_measure;
         let dc_measure = load.dc_measure;
         let tran_measure = load.tran_measure;
+        let ac_measure = load.ac_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -31065,6 +31469,7 @@ impl Workbench {
         self.apply_loaded_hb_measure(hb_measure);
         self.apply_loaded_dc_measure(dc_measure);
         self.apply_loaded_tran_measure(tran_measure);
+        self.apply_loaded_ac_measure(ac_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -31161,6 +31566,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -31193,6 +31599,7 @@ impl Workbench {
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -31225,6 +31632,7 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_dc_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -31257,6 +31665,7 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
             }
         }
     }
@@ -31289,6 +31698,40 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_ac_measure = false;
+            }
+        }
+    }
+
+    /// Sets the AC measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::ac_measure`] and
+    /// [`experiment_ac_measure`]) on the open form: a present
+    /// `acFreq` (`Some(true)`) turns the AC toggle on AND all five
+    /// PSS/HB/DC/tran toggles off (the six modes are mutually
+    /// exclusive; a multi-mode spec never reaches application -- it
+    /// is refused at extraction). `None` (the spec carried no
+    /// `acFreq`) leaves the toggle untouched, exactly as absent
+    /// optionals leave their fields untouched (a PSS/HB/DC/tran-pair
+    /// load applied just before this one has already set its
+    /// toggle). A no-op with no form open (the queued path seeds the
+    /// toggle at form creation instead; see `ensure_form`).
+    fn apply_loaded_ac_measure(&mut self, ac_measure: Option<bool>) {
+        let Some(value) = ac_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_ac_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -31384,6 +31827,14 @@ impl Workbench {
         let tran_intact = provenance
             .tran_measure
             .is_none_or(|value| form.experiment_tran_measure == value);
+        // A carried `acFreq` joins the bound exactly like the tran
+        // pair above (its text already rides `fields` in the
+        // experiment AC panel field): turning AC measure off after
+        // the load invalidates provenance, restoring it revalidates
+        // it. An absent `acFreq` (`None`) binds no toggle.
+        let ac_intact = provenance
+            .ac_measure
+            .is_none_or(|value| form.experiment_ac_measure == value);
         (intact
             && package_intact
             && structural_intact
@@ -31391,7 +31842,8 @@ impl Workbench {
             && pss_auto_intact
             && hb_intact
             && dc_intact
-            && tran_intact)
+            && tran_intact
+            && ac_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -31654,6 +32106,8 @@ impl Workbench {
             simulate_tran_stop: form.simulate_tran_stop.read(cx).value().to_string(),
             simulate_tran_step: form.simulate_tran_step.read(cx).value().to_string(),
             experiment_tran_measure: form.experiment_tran_measure,
+            simulate_ac_freq: form.simulate_ac_freq.read(cx).value().to_string(),
+            experiment_ac_measure: form.experiment_ac_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -35898,6 +36352,21 @@ struct LoadedExperimentProvenance {
     /// load); an absent tran pair binds no toggle, exactly as for
     /// any absent optional.
     tran_measure: Option<bool>,
+    /// AC-measure restoration for application: `Some(true)` when a
+    /// spec of any kind carried `acFreq` (see
+    /// [`experiment_ac_measure`]), `None` when it carried none.
+    /// Beside `fields` exactly like `tran_measure` above and part of
+    /// the same record bound: the freq text (when present) is an
+    /// ordinary `fields` entry in the experiment AC panel field, and
+    /// this toggle is compared against the form's AC toggle --
+    /// turning it off after application invalidates provenance,
+    /// restoring it revalidates it -- because the history descriptor
+    /// hashes `acFreq` for an AC-toggle-on run. At most one of
+    /// `pss_measure` / `pss_auto_measure` / `hb_measure` /
+    /// `dc_measure` / `tran_measure` / `ac_measure` is `Some` (a
+    /// multi-mode spec is refused at load); an absent `acFreq` binds
+    /// no toggle, exactly as for any absent optional.
+    ac_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -35965,6 +36434,9 @@ enum SimulationPanelField {
     /// Shared experiment tran step (loaded only with
     /// `SimulateTranStop`).
     SimulateTranStep,
+    /// Shared experiment AC freq (loaded only when the spec sets
+    /// `acFreq`; every kind).
+    SimulateAcFreq,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -36013,6 +36485,7 @@ impl SimulationPanelField {
             SimulationPanelField::SimulateDcStep => form.simulate_dc_step.clone(),
             SimulationPanelField::SimulateTranStop => form.simulate_tran_stop.clone(),
             SimulationPanelField::SimulateTranStep => form.simulate_tran_step.clone(),
+            SimulationPanelField::SimulateAcFreq => form.simulate_ac_freq.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -36719,6 +37192,51 @@ fn experiment_push_pss_load(
             (None, None) => {}
         }
     }
+    // The single `acFreq`, checked after the tran pair exactly as
+    // the store validator calls `experiment_validate_optional_ac_freq`
+    // after `experiment_validate_optional_tran_pair` on every kind:
+    // any acFreq beside a driven key is the driven/AC
+    // mutual-exclusion error, beside only an autonomous key the
+    // autonomous/AC one, beside only an HB key the HB/AC one, beside
+    // only a DC key the DC/AC one, beside only a tran key the
+    // tran/AC one -- all before the acFreq value is examined. A
+    // present acFreq must be a finite number ('acFreq' must be a
+    // finite number) and positive ('acFreq' must be positive, found
+    // '<text>') -- the core AC frequency bound, with no frequency cap
+    // (the validator's explicit choice) -- every one the validator's
+    // wording, wrapped in [`experiment_load_error`]. The text rides
+    // its experiment AC panel field verbatim (the exact-stored-text
+    // rule; the run-time AC parser trims and re-validates).
+    if let Some(freq) = stored.spec.get("acFreq") {
+        if driven_present {
+            return Err(experiment_ac_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_ac_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_ac_both_pairs_error(stored, "hb"));
+        }
+        if dc_present {
+            return Err(experiment_ac_both_pairs_error(stored, "dc"));
+        }
+        if tran_present {
+            return Err(experiment_ac_both_pairs_error(stored, "tran"));
+        }
+        let text = experiment_number_value(freq, "acFreq")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        // `experiment_number_value` already proved the text is a
+        // finite number; the positivity bound is the core AC
+        // frequency bound (the validator's wording).
+        let hertz = text.parse::<f64>().unwrap_or(f64::NAN);
+        if !hertz.is_finite() || hertz <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'acFreq' must be positive, found '{text}'"),
+            ));
+        }
+        load.push((SimulationPanelField::SimulateAcFreq, text.to_string()));
+    }
     Ok(())
 }
 
@@ -36803,7 +37321,7 @@ fn experiment_dc_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Stri
 /// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when
 /// `"autonomous"`, beside `hbPeriod`/`hbHarmonics` when `"hb"`, or
 /// beside `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`): the
-/// five measure modes are mutually exclusive, mirroring the project
+/// six measure modes are mutually exclusive, mirroring the project
 /// store validator's wording exactly
 /// (`experiment_validate_optional_tran_pair`, called after the DC
 /// quad validation on every kind). Shared by
@@ -36828,6 +37346,39 @@ fn experiment_tran_both_pairs_error(stored: &StoredExperiment, mode: &str) -> St
             "'pssPeriod'/'tranStop'",
             "pssPeriod/pssTimeStep and tranStop/tranStep",
         ),
+    };
+    experiment_load_error(
+        stored,
+        format!("{lead} are mutually exclusive; {pairs} must not be given together"),
+    )
+}
+
+/// The named load error for a spec carrying `acFreq` beside a
+/// PSS/HB/DC/tran mode (`acFreq` beside driven `pssPeriod`/
+/// `pssTimeStep` when `mode` is `"driven"`, beside autonomous
+/// `pssAutoPeriod`/`pssAutoTimeStep` when `"autonomous"`, beside
+/// `hbPeriod`/`hbHarmonics` when `"hb"`, beside
+/// `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`, or beside
+/// `tranStop`/`tranStep` when `"tran"`): the six measure modes are
+/// mutually exclusive, mirroring the project store validator's
+/// wording exactly (`experiment_validate_optional_ac_freq`, called
+/// after the tran pair validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_ac_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_ac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    let (lead, pairs) = match mode {
+        "autonomous" => (
+            "'pssAutoPeriod'/'acFreq'",
+            "pssAutoPeriod/pssAutoTimeStep and acFreq",
+        ),
+        "hb" => ("'hbPeriod'/'acFreq'", "hbPeriod/hbHarmonics and acFreq"),
+        "dc" => (
+            "'dcSource'/'acFreq'",
+            "dcSource/dcStart/dcStop/dcStep and acFreq",
+        ),
+        "tran" => ("'tranStop'/'acFreq'", "tranStop/tranStep and acFreq"),
+        _ => ("'pssPeriod'/'acFreq'", "pssPeriod/pssTimeStep and acFreq"),
     };
     experiment_load_error(
         stored,
@@ -36944,6 +37495,17 @@ struct ExperimentSaveTexts {
     /// toggles above, so at most one measure mode is stored).
     /// Shared by every arm, like the fields it parses.
     experiment_tran_measure: bool,
+    /// Shared experiment AC freq field text (hertz): stored as
+    /// `"acFreq":<num>` only under the AC measure toggle on any
+    /// kind's save; toggle off never parses it.
+    simulate_ac_freq: String,
+    /// AC measure toggle state at save time (the form's
+    /// `experiment_ac_measure`, set by the "AC measure" chip):
+    /// a save of any kind stores `acFreq` iff this is on
+    /// (mutually exclusive with all five PSS/HB/DC/tran toggles
+    /// above, so at most one measure mode is stored). Shared by
+    /// every arm, like the field it parses.
+    experiment_ac_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -37284,12 +37846,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_tran(
+        parse_experiment_pss_choice_with_ac(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
             texts.experiment_dc_measure,
             texts.experiment_tran_measure,
+            texts.experiment_ac_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
@@ -37299,6 +37862,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_dc_step,
             &texts.simulate_tran_stop,
             &texts.simulate_tran_step,
+            &texts.simulate_ac_freq,
         )
     };
     let text = match kind {
@@ -37411,6 +37975,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
+                }
+                Some(ExperimentPssMeasure::Ac { freq }) => {
+                    text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -37526,6 +38093,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
+                }
+                Some(ExperimentPssMeasure::Ac { freq }) => {
+                    text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -37645,6 +38215,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
+                }
+                Some(ExperimentPssMeasure::Ac { freq }) => {
+                    text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -37799,6 +38372,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(step)
                     ));
                 }
+                Some(ExperimentPssMeasure::Ac { freq }) => {
+                    text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -37927,6 +38503,9 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
+                }
+                Some(ExperimentPssMeasure::Ac { freq }) => {
+                    text.push_str(&format!(",\"acFreq\":{}", experiment_json_number(freq)));
                 }
                 None => {}
             }
@@ -38956,6 +39535,62 @@ fn experiment_tran_measure(stored: &StoredExperiment) -> Result<Option<bool>, St
             ))
         }
     }
+}
+
+/// The AC-measure toggle restoration one stored experiment's spec
+/// carries: `Some(true)` for a spec of any kind carrying `acFreq`,
+/// `None` when it carries none -- the mirror of
+/// [`experiment_tran_measure`] for the single `acFreq` key (a present
+/// key turns the AC toggle on when the load applies, see
+/// [`Workbench::apply_loaded_ac_measure`], and clears all five
+/// PSS/HB/DC/tran toggles by the mutual-exclusion construction; an
+/// absent key leaves the toggle untouched). The freq text rides the
+/// ordinary `fields` through [`experiment_push_pss_load`] (in the
+/// experiment AC panel field); this helper is the sole reader of the
+/// toggle half on the load path. Its errors mirror the store
+/// validator's ordering (`experiment_validate_optional_ac_freq`,
+/// called after the driven pair, the driven/autonomous mutual
+/// exclusion, the autonomous pair, the PSS/HB mutual exclusion, the
+/// HB pair, the DC mutual exclusions, the DC quad, the tran mutual
+/// exclusion, and the tran pair on every kind): every prior mode is
+/// validated first -- by delegating to [`experiment_tran_measure`],
+/// whose checks are exactly those validators in that order (pairing
+/// and mutual exclusions; values are the push helper's half) -- then
+/// any `acFreq` beside a driven key is the driven/AC
+/// mutual-exclusion error, beside only an autonomous key the
+/// autonomous/AC one, beside only an HB key the HB/AC one, beside
+/// only a DC key the DC/AC one, beside only a tran key the tran/AC
+/// one. Through the store a spec carrying any of those shapes is
+/// already refused at `open` by the project validator before a spec
+/// can be shown; this is the defensive half for direct callers.
+fn experiment_ac_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Every prior mode first (the validator's ordering): pairing and
+    // mutual-exclusion errors among the PSS/HB/DC/tran modes win over
+    // the AC mutual exclusion, exactly as in the store.
+    let _ = experiment_tran_measure(stored)?;
+    let Some(_) = stored.spec.get("acFreq") else {
+        return Ok(None);
+    };
+    if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
+        return Err(experiment_ac_both_pairs_error(stored, "driven"));
+    }
+    if stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some() {
+        return Err(experiment_ac_both_pairs_error(stored, "autonomous"));
+    }
+    if stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some() {
+        return Err(experiment_ac_both_pairs_error(stored, "hb"));
+    }
+    if stored.spec.get("dcSource").is_some()
+        || stored.spec.get("dcStart").is_some()
+        || stored.spec.get("dcStop").is_some()
+        || stored.spec.get("dcStep").is_some()
+    {
+        return Err(experiment_ac_both_pairs_error(stored, "dc"));
+    }
+    if stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some() {
+        return Err(experiment_ac_both_pairs_error(stored, "tran"));
+    }
+    Ok(Some(true))
 }
 
 /// One-line summary of a shown saved experiment:
@@ -48552,6 +49187,25 @@ fn tran_fields_row(form: &SchematicForm) -> impl IntoElement {
     ])
 }
 
+/// The experiment AC field, shown only while the AC measure toggle
+/// is on: the single freq field on one micro-row (the
+/// measured-in-view field-row shape -- see `pss_fields_row`'s
+/// placement note). Blank stays a named error under the toggle on
+/// every experiment arm (see [`parse_simulate_ac_freq`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn ac_fields_row(form: &SchematicForm) -> impl IntoElement {
+    field_row([text_field(
+        "inspector-simulate-ac-freq-input",
+        "ac freq (Hz)",
+        &form.simulate_ac_freq,
+    )])
+}
+
 /// The shared experiment "HB measure" chip
 /// (`inspector-experiment-hb-toggle`) on its own micro-row directly
 /// below [`corners_persist_and_pss_measure_row`]: the joined-row
@@ -48563,9 +49217,12 @@ fn tran_fields_row(form: &SchematicForm) -> impl IntoElement {
 /// (`pss_rc_workbench` and kin; see their tall-window rationale).
 /// The toggle is shared by every experiment arm (like the PSS
 /// toggles beside it, the temperature-field precedent); its handler
-/// (`toggle_experiment_hb_measure`) names every arm, and the three
-/// measure toggles are mutually exclusive (enabling any one clears
-/// the other two).
+/// (`toggle_experiment_hb_measure`) names every arm, and the measure
+/// toggles are mutually exclusive (enabling any one clears the
+/// others). The AC measure chip
+/// (`inspector-experiment-ac-toggle`) was measured joining this row
+/// first and does not fit either (see [`experiment_ac_measure_row`]);
+/// it gets its own micro-row below this one.
 ///
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the same frame-size discipline
@@ -48609,6 +49266,48 @@ fn experiment_hb_measure_row(
             true,
             cx,
             |workbench| workbench.toggle_experiment_tran_measure(),
+        ))
+}
+
+/// The shared experiment "AC measure" chip
+/// (`inspector-experiment-ac-toggle`) on its own micro-row directly
+/// below [`experiment_hb_measure_row`]: joining that row was
+/// measured first and does not fit the 288 px inspector (the
+/// headless harness finds the element but reports it not visible
+/// and clicks at its centre miss it entirely, so the toggle never
+/// turns on -- measured by
+/// `experiment_ac_toggles_are_mutually_exclusive` against the
+/// joined row, where every AC click left the toggle off and the
+/// chip was not visible), so the AC chip gets this minimum row
+/// that stays clickable, the HB precedent. The row gains one row
+/// of height over the pre-AC panel, so the AC experiment tests run
+/// in the taller window (`ac_rc_workbench` and kin; see their
+/// tall-window rationale). The toggle is shared by every
+/// experiment arm (like the other measure toggles beside it, the
+/// temperature-field precedent); its handler
+/// (`toggle_experiment_ac_measure`) names every arm, and the six
+/// measure toggles are mutually exclusive (enabling any one clears
+/// the other five).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the same frame-size discipline
+/// as the row above: this row's construction must not grow either
+/// caller's stack frame (the chop test at the default stack is the
+/// regressor that pins it).
+#[inline(never)]
+fn experiment_ac_measure_row(ac_measure: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.xs))
+        .child(simulation_chip(
+            "inspector-experiment-ac-toggle",
+            "AC measure",
+            ac_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_ac_measure(),
         ))
 }
 
@@ -49077,6 +49776,14 @@ fn simulation_section(
                 form.experiment_tran_measure,
                 cx,
             ));
+            // The AC measure chip on its own micro-row below (see
+            // `experiment_ac_measure_row`: joining the row above was
+            // measured and does not fit the 288 px inspector, so this
+            // row is the minimum that stays clickable; the experiment
+            // tests use the taller window helper for the added
+            // height -- see `ac_rc_workbench`).
+            simulation =
+                simulation.child(experiment_ac_measure_row(form.experiment_ac_measure, cx));
             // DC sweep fields (only while the DC measure toggle is
             // on -- no Simulate DC chip exists in this panel, so
             // these experiment-only fields render here): two
@@ -49099,6 +49806,18 @@ fn simulation_section(
             // byte-identical and no runner parses the fields.
             if form.experiment_tran_measure {
                 simulation = simulation.child(tran_fields_row(form));
+            }
+            // AC field (only while the AC measure toggle is on -- no
+            // Simulate AC chip exists in this panel, so this
+            // experiment-only field renders here; see
+            // `ac_fields_row`): one single-field micro-row directly
+            // below the tran fields' position, the measured-in-view
+            // field-row shape. Construction lives in
+            // `ac_fields_row` (`#[inline(never)]`, outside
+            // `inspector`). Toggle off keeps the panel height
+            // byte-identical and no runner parses the field.
+            if form.experiment_ac_measure {
+                simulation = simulation.child(ac_fields_row(form));
             }
             simulation = simulation.child(
                 div()
@@ -65472,6 +66191,1522 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// Unit-phasor RC fixture for the AC corners analytic test: a
+    /// voltage source with DC value 0 and an `ac` instance parameter
+    /// of 1 (the CLI AC experiment fixture's shape, whose binder
+    /// precedent this mirrors) through `rval` (declared parameter,
+    /// 1k) into 1uF. The operating point reads the source's 0 V DC
+    /// value (every OP corner is 0), while the AC magnitude at the
+    /// 1k cutoff differs by construction.
+    fn ac_rc_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("rcac")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .expect("V1")
+                    .with_parameter("ac", "1")
+                    .expect("V1 ac"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .expect("C1"),
+            )
+            .expect("add C1")
+    }
+
+    /// Temp project holding the stored unit-phasor RC schematic,
+    /// opened in a tall workbench: the AC analogue of
+    /// `tran_rc_workbench` (the AC field renders only while the AC
+    /// toggle is on, below the measure chips).
+    fn ac_rc_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &ac_rc_fixture()).expect("save rcac");
+        let workbench = Workbench::open_schematic(root.path(), "rcac").expect("open rcac");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    /// The single AC frequency of the analytic AC tests: the RC
+    /// lowpass cutoff at the nominal rval = 1k into 1 uF,
+    /// `fc = 1 / (2 pi * 1k * 1u)` (the CLI AC tests' derivation).
+    fn ac_rc_freq() -> f64 {
+        1.0 / (2.0 * std::f64::consts::PI * 1000.0 * 1e-6)
+    }
+
+    /// Closed-form magnitude at [`ac_rc_freq`] of the unit-phasor RC
+    /// lowpass fixture with series resistance `r_ohms` into 1 uF:
+    /// `|H| = 1 / sqrt(1 + (2 pi f r C)^2)`. At r = 1k the frequency
+    /// is the cutoff, so `|H| = 1 / sqrt(2)`; the operating-point
+    /// value of the same circuit is 0 (the source's 0 V DC value) at
+    /// every R.
+    fn ac_rc_magnitude_exact(r_ohms: f64) -> f64 {
+        let omega_rc = 2.0 * std::f64::consts::PI * ac_rc_freq() * r_ohms * 1e-6;
+        1.0 / (1.0 + omega_rc * omega_rc).sqrt()
+    }
+
+    /// d|H|/dR of [`ac_rc_magnitude_exact`] at `r_ohms`: with
+    /// x = omega * R * C, `|H| = (1 + x^2)^(-1/2)` gives
+    /// `d|H|/dR = -x * omega * C / (1 + x^2)^(3/2)` -- negative: the
+    /// magnitude falls as R grows past any fixed frequency.
+    fn ac_rc_magnitude_gradient_exact(r_ohms: f64) -> f64 {
+        let omega = 2.0 * std::f64::consts::PI * ac_rc_freq();
+        let x = omega * r_ohms * 1e-6;
+        -x * omega * 1e-6 / (1.0 + x * x).powf(1.5)
+    }
+
+    /// Analytic-error band for AC magnitudes of
+    /// [`ac_rc_magnitude_exact`] at the arms' Moderate accuracy,
+    /// derived from the AC solve tolerance: the magnitude is the
+    /// closed form of this linear circuit's phasor solution, so
+    /// there is no discretization error to budget (unlike the tran
+    /// BE band); the remaining errors are the `GMIN = 1e-12` shunt
+    /// (~1e-9 relative here), the Moderate Newton stopping rule (the
+    /// operating point here is identically zero and the complex AC
+    /// solve itself is a direct LU), and the numeric rendering. The
+    /// asserted `1e-5` band keeps an order of magnitude of margin
+    /// over that combined bound while staying far tighter than any
+    /// operating-point confusion (the OP value here is 0).
+    const AC_RC_MAGNITUDE_BAND: f64 = 1.0e-5;
+
+    /// AC choice parse: AC off parses nothing (garbage tolerated);
+    /// AC on parses the shared freq field (trimmed, finite positive;
+    /// the validator's only numeric bounds -- no frequency cap);
+    /// a programmatically multi-on state resolves
+    /// autonomous > HB > driven > DC > tran > AC (AC last, so the
+    /// legacy five-mode precedence is untouched -- the panel itself
+    /// can never produce a multi-on state). The legacy
+    /// `parse_experiment_pss_choice_with_tran` delegation keeps its
+    /// landed behaviour. Accessors, analysis mapping, and the
+    /// descriptor append (absent byte-identical, present LAST after
+    /// the tran pair, hash-distinct) ride along.
+    #[test]
+    fn experiment_ac_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_ac(
+                false, false, false, false, false, false, "abc", "def", "abc", "abc", "def", "ghi",
+                "jkl", "abc", "def", "abc"
+            ),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_ac(
+                false, false, false, false, false, true, "abc", "def", "abc", "abc", "def", "ghi",
+                "jkl", "abc", "def", " 1000 "
+            ),
+            Ok(Some(ExperimentPssMeasure::Ac { freq: 1000.0 })),
+            "ac on parses the shared freq field (trimmed, other fields ignored)"
+        );
+        // Multi-on precedence: ac last.
+        assert_eq!(
+            parse_experiment_pss_choice_with_ac(
+                true, false, false, false, false, true, "1e-3", "2e-6", "abc", "abc", "def", "ghi",
+                "jkl", "abc", "def", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven+ac resolves to driven (ac last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_ac(
+                false, false, false, false, true, true, "abc", "def", "abc", "abc", "def", "ghi",
+                "jkl", "2e-3", "1e-6", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Tran {
+                stop: 2e-3,
+                step: 1e-6,
+            })),
+            "tran+ac resolves to tran (ac last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_ac(
+                true, true, true, true, true, true, "8e-9", "4e-11", "3", "V1", "0", "2", "0.5",
+                "2e-3", "1e-6", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Legacy five-mode wrapper kept delegating, behaviour intact
+        // (an AC freq beside a tran toggle never parses there).
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                false, false, false, false, true, "abc", "def", "abc", "abc", "def", "ghi", "jkl",
+                "2e-3", "1e-6",
+            ),
+            Ok(Some(ExperimentPssMeasure::Tran {
+                stop: 2e-3,
+                step: 1e-6,
+            })),
+            "legacy with_tran still parses the tran pair"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                false, false, false, false, false, "abc", "def", "abc", "abc", "def", "ghi", "jkl",
+                "abc", "def"
+            ),
+            Ok(None),
+            "legacy with_tran all-off still parses nothing"
+        );
+        // Named errors (blank, non-numeric, non-finite, zero/negative).
+        let error = parse_experiment_ac_measure(true, "  ").expect_err("blank freq under ac");
+        assert!(
+            error.contains("simulate AC freq is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_ac_measure(true, "abc").expect_err("non-numeric freq");
+        assert!(
+            error.contains("simulate AC freq") && error.contains("'abc'"),
+            "{error}"
+        );
+        let error = parse_experiment_ac_measure(true, "0").expect_err("zero freq under ac");
+        assert!(
+            error.contains("simulate AC freq")
+                && error.contains("finite positive")
+                && error.contains("'0'"),
+            "{error}"
+        );
+        let error = parse_experiment_ac_measure(true, "-5").expect_err("negative freq");
+        assert!(
+            error.contains("simulate AC freq") && error.contains("finite positive"),
+            "{error}"
+        );
+        let error = parse_experiment_ac_measure(true, "inf").expect_err("non-finite freq");
+        assert!(
+            error.contains("simulate AC freq") && error.contains("finite positive"),
+            "{error}"
+        );
+        // Toggle off never parses, even over garbage.
+        assert_eq!(parse_experiment_ac_measure(false, "abc"), Ok(None));
+        // Accessors + analysis mapping (single-point sweep).
+        let ac = ExperimentPssMeasure::Ac { freq: 1000.0 };
+        assert_eq!(ac.ac_freq(), Some(1000.0));
+        assert_eq!(ac.driven_pair(), None);
+        assert_eq!(ac.auto_pair(), None);
+        assert_eq!(ac.hb_pair(), None);
+        assert_eq!(ac.dc_quad(), None);
+        assert_eq!(ac.tran_pair(), None);
+        assert_eq!(
+            ac.analysis(),
+            icstudio_spice::Analysis::Ac {
+                start_frequency: 1000.0,
+                stop_frequency: 1000.0,
+                points: 1,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // acFreq LAST (after a tran pair when chained in runner
+        // order).
+        let legacy = r#"{"schematic":"rcac"}"#;
+        assert_eq!(
+            append_ac_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "ac toggle off leaves the descriptor byte-identical"
+        );
+        let extended = append_ac_to_descriptor(
+            append_tran_to_descriptor(legacy.to_string(), Some((1e-3, 2e-6))),
+            Some(1000.0),
+        );
+        assert!(
+            extended.ends_with(r#","tranStop":0.001,"tranStep":0.000002,"acFreq":1000}"#),
+            "acFreq appends last, after the tran pair: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "acFreq hashes distinctly"
+        );
+    }
+
+    /// Save-builder AC emission (every kind): toggle on stores
+    /// `acFreq` (after the tran pair's position, before `persist`);
+    /// toggle off stores no key and never parses the freq field;
+    /// toggle on with a blank/invalid/zero freq field fails the
+    /// build by the shared parser's named error (nothing stored).
+    #[test]
+    fn experiment_save_spec_emits_ac_freq_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("acFreq").is_none(),
+                "toggle-off {kind} save stores no acFreq: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field text: still no key, no parse.
+        texts.simulate_ac_freq = "abc".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec over garbage: {error}"));
+            assert!(
+                spec.get("acFreq").is_none(),
+                "toggle-off {kind} save over garbage stores no acFreq: {spec:?}"
+            );
+        }
+        // Toggle on: the key on every kind, no PSS/HB/DC/tran keys.
+        texts.experiment_ac_measure = true;
+        texts.simulate_ac_freq = "1000".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} ac spec: {error}"));
+            assert_eq!(
+                spec.get("acFreq").and_then(JsonValue::as_f64),
+                Some(1000.0),
+                "{kind} acFreq: {spec:?}"
+            );
+            assert!(
+                spec.get("pssPeriod").is_none()
+                    && spec.get("pssAutoPeriod").is_none()
+                    && spec.get("hbPeriod").is_none()
+                    && spec.get("dcSource").is_none()
+                    && spec.get("tranStop").is_none(),
+                "{kind} ac save stores no pss/hb/dc/tran keys: {spec:?}"
+            );
+        }
+        // Invalid fields under the toggle: named refusal, no spec.
+        for (bad, needle) in [
+            ("", "simulate AC freq is required"),
+            ("abc", "simulate AC freq"),
+            ("0", "simulate AC freq"),
+            ("-5", "simulate AC freq"),
+        ] {
+            let saved = texts.simulate_ac_freq.clone();
+            texts.simulate_ac_freq = bad.to_string();
+            let error = experiment_save_spec("corners", &texts)
+                .expect_err("invalid ac freq under the ac toggle");
+            assert!(error.contains(needle), "{bad:?}: {error}");
+            texts.simulate_ac_freq = saved;
+        }
+    }
+
+    /// Panel-load AC restoration (every kind's shared
+    /// `experiment_push_pss_load`): a present `acFreq` fills the AC
+    /// field with its exact stored text and restores only the AC
+    /// toggle; an absent key assigns nothing; a wrong-typed or
+    /// non-positive `acFreq` is the named validator-wording load
+    /// error; a hand-written spec carrying `acFreq` beside any
+    /// PSS/HB/DC/tran pair is the named mutual-exclusion error on
+    /// every load reader. In-memory specs bypassing the store (the
+    /// precedents above): through the store, `open` refuses such
+    /// specs first with the same wording.
+    #[test]
+    fn experiment_panel_load_restores_ac_freq_and_refuses_modes_beside_ac() {
+        for (name, kind, spec_text) in [
+            (
+                "c-ac",
+                "corners",
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":1000}"#,
+            ),
+            (
+                "m-ac",
+                "montecarlo",
+                r#"{"schematic":"rcac","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"acFreq":1000}"#,
+            ),
+            (
+                "o-ac",
+                "optimize",
+                r#"{"schematic":"rcac","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"acFreq":1000}"#,
+            ),
+            (
+                "s-ac",
+                "sensitivity",
+                r#"{"schematic":"rcac","measure":"out","parameters":["rval"],"acFreq":1000}"#,
+            ),
+            (
+                "y-ac",
+                "yield",
+                r#"{"schematic":"rcac","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"acFreq":1000}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateAcFreq).as_deref(),
+                Some("1000"),
+                "{kind} acFreq exact text"
+            );
+            assert_eq!(
+                experiment_ac_measure(&stored).expect("ac toggle"),
+                Some(true),
+                "{kind} ac toggle restoration"
+            );
+            assert_eq!(experiment_pss_measure(&stored).expect("pss toggle"), None);
+            assert_eq!(
+                experiment_pss_auto_measure(&stored).expect("auto toggle"),
+                None
+            );
+            assert_eq!(experiment_hb_measure(&stored).expect("hb toggle"), None);
+            assert_eq!(experiment_dc_measure(&stored).expect("dc toggle"), None);
+            assert_eq!(
+                experiment_tran_measure(&stored).expect("tran toggle"),
+                None,
+                "{kind} tran toggle stays off beside ac"
+            );
+        }
+        // Absent acFreq: no assignment, no toggle.
+        let stored = stored_experiment_for_load(
+            "plain",
+            "corners",
+            r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("plain load");
+        assert!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAcFreq).is_none(),
+            "absent acFreq assigns nothing"
+        );
+        assert_eq!(experiment_ac_measure(&stored).expect("ac toggle"), None);
+        // AC beside tran (hand-written): the named mutual-exclusion
+        // error on the push reader and the toggle reader alike.
+        let stored = stored_experiment_for_load(
+            "both-tran-ac",
+            "corners",
+            r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","tranStop":0.002,"tranStep":0.00001,"acFreq":1000}"#,
+        );
+        let needle = "'tranStop'/'acFreq' are mutually exclusive; \
+                      tranStop/tranStep and acFreq must not be \
+                      given together";
+        let error = experiment_panel_load(&stored).expect_err("tran beside ac refused");
+        assert!(error.contains(needle), "{error}");
+        let error = experiment_ac_measure(&stored).expect_err("tran beside ac toggle refused");
+        assert!(error.contains(needle), "{error}");
+        // AC beside driven PSS: the driven wording.
+        let stored = stored_experiment_for_load(
+            "both-pss-ac",
+            "corners",
+            r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"acFreq":1000}"#,
+        );
+        let error = experiment_ac_measure(&stored).expect_err("driven beside ac refused");
+        assert!(
+            error.contains(
+                "'pssPeriod'/'acFreq' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and acFreq must not be \
+                 given together"
+            ),
+            "{error}"
+        );
+        // AC beside DC: the dc wording.
+        let stored = stored_experiment_for_load(
+            "both-dc-ac",
+            "corners",
+            r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5,"acFreq":1000}"#,
+        );
+        let error = experiment_ac_measure(&stored).expect_err("dc beside ac refused");
+        assert!(
+            error.contains(
+                "'dcSource'/'acFreq' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and acFreq must not be \
+                 given together"
+            ),
+            "{error}"
+        );
+        // Invalid acFreq members: validator wordings.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":0}"#,
+                "'acFreq' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":-1}"#,
+                "'acFreq' must be positive, found '-1'",
+            ),
+            (
+                r#"{"schematic":"rcac","param":"rval","values":["1k"],"measure":"out","acFreq":"1000"}"#,
+                "'acFreq' must be a finite number",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-ac", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid acFreq refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+    }
+
+    /// The six experiment measure toggles are mutually exclusive:
+    /// each chip starts off; enabling any one clears the other
+    /// five (and the form bools mirror the chips); toggling the on
+    /// one off leaves all off.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s. This test
+    /// is also the 288 px row-fit measurement for the sixth chip:
+    /// joining the HB/DC/tran micro-row (three chips: "HB measure" +
+    /// "DC sweep measure" + "Tran measure") was measured first and
+    /// misses (the chip was not visible and clicks at its centre
+    /// left the toggle off, the HB/DC/tran precedent), so the AC
+    /// chip stands on its own micro-row below
+    /// (`experiment_ac_measure_row`) -- asserted visible and
+    /// clickable there.
+    #[gpui_kit::test]
+    fn experiment_ac_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-ac-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                (
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                    window.find("inspector-experiment-dc-toggle").selected(),
+                    window.find("inspector-experiment-tran-toggle").selected(),
+                    window.find("inspector-experiment-ac-toggle").selected(),
+                )
+            };
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "all six chips off"
+            );
+            assert!(
+                window.find("inspector-experiment-ac-toggle").visible(),
+                "ac chip stands on its own micro-row at 288px (joining the hb/dc/tran row measured not-visible)"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true)
+                ),
+                "ac on, others off"
+            );
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling driven clears ac"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true)
+                ),
+                "enabling ac clears driven"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false)
+                ),
+                "enabling tran clears ac"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling dc clears ac"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling hb clears ac"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling auto clears ac"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            window.click("inspector-experiment-ac-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "all off again"
+            );
+            window.click("inspector-experiment-ac-toggle", cx);
+            let (driven, auto, hb, dc, tran, ac) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                    form.experiment_tran_measure,
+                    form.experiment_ac_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb, dc, tran, ac),
+                (false, false, false, false, false, true),
+                "form bools mirror the chips, six-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with AC measure on (unit-phasor RC fixture): the
+    /// magnitude at the 1k cutoff differs from the operating-point
+    /// readout (the source's 0 V DC value, so the OP readout is 0),
+    /// matches the closed-form RC lowpass magnitude
+    /// `1 / sqrt(1 + (2 pi f R C)^2)` in the derived band, and the
+    /// history descriptor hashes with the trailing `acFreq`.
+    /// Toggle off first proves the legacy OP readout.
+    ///
+    /// Tall-window rationale: `ac_rc_workbench`'s (plus the AC
+    /// field's micro-row that renders while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_ac_measure_magnitude_differs_from_op_and_hashes_ac(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = ac_rc_workbench(cx, "experiment-ac-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point at the
+            // source's 0 V DC value.
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false),
+                "ac measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for (name, result) in &baseline.corners {
+                let value = *result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-9,
+                    "baseline OP {name} is the source's 0 V DC, got {value}"
+                );
+            }
+
+            // AC measure on: the 1k/1uF cutoff frequency.
+            window.click("inspector-experiment-ac-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(true),
+                "ac measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false),
+                "enabling ac keeps tran off"
+            );
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-freq-input",
+                &format!("{}", ac_rc_freq()),
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("ac corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("ac corner ok");
+                let exact = ac_rc_magnitude_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= AC_RC_MAGNITUDE_BAND,
+                    "ac {name} magnitude {value} vs closed-form {exact} ({} band)",
+                    AC_RC_MAGNITUDE_BAND
+                );
+                assert!(
+                    value > 0.1,
+                    "ac {name} magnitude {value} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the ac-extended
+            // hash (`acFreq` last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcac",
+                "rval",
+                &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let ac_hash = experiment_history_input_hash(&append_ac_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcac",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some(ac_rc_freq()),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(ac_hash.as_str()),
+                "ac run hashes with the trailing acFreq"
+            );
+        })
+        .unwrap();
+    }
+
+    /// AC toggle on with blank/invalid freq fields (blank, abc,
+    /// zero, negative): the named shared-parser error in the
+    /// inspector slot, the previous corners readout kept verbatim,
+    /// and no history line recorded. (There is no frequency cap in
+    /// the core or the validator, so no over-range case exists.)
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_ac_toggle_on_invalid_freq_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-ac-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, freq_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_ac_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // AC on; then each invalid text in turn.
+            window.click("inspector-experiment-ac-toggle", cx);
+            for (bad, needle) in [
+                ("", "simulate AC freq is required (blank field)"),
+                ("abc", "simulate AC freq must be a finite positive number"),
+                ("0", "simulate AC freq must be a finite positive number"),
+                ("-5", "simulate AC freq must be a finite positive number"),
+                ("inf", "simulate AC freq must be a finite positive number"),
+            ] {
+                set_input_value(window, cx, &freq_state, bad);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid ac freq error")
+                    .to_string();
+                assert!(error.contains(needle), "{bad:?}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid ac freq {bad:?} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid ac freq")
+                        .len(),
+                    history_len,
+                    "invalid ac freq {bad:?} records no history"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with AC measure on (spot-check): every sample
+    /// measures the closed-form RC magnitude at its drawn
+    /// resistance (the `ac_rc_magnitude_exact` band).
+    ///
+    /// Tall-window rationale: `ac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_ac_measure_matches_closed_form_magnitudes(cx: &mut TestAppContext) {
+        let (_root, window, content) = ac_rc_workbench(cx, "experiment-ac-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-ac-toggle", cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-freq-input",
+                &format!("{}", ac_rc_freq()),
+            );
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("ac monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "ac samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("ac sample ok");
+                let exact = ac_rc_magnitude_exact(draw["rval"]);
+                assert!(
+                    (value - exact).abs() <= AC_RC_MAGNITUDE_BAND,
+                    "draw rval={} magnitude {value} vs closed-form {exact} ({} band)",
+                    draw["rval"],
+                    AC_RC_MAGNITUDE_BAND
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with AC measure on: every objective evaluation
+    /// (and the search) runs the single-point AC sweep, reaching a
+    /// finite objective at a finite best point near the analytic
+    /// optimum for the target (the RC magnitude at rval=2000 at the
+    /// 1k cutoff).
+    ///
+    /// Tall-window rationale: `ac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_ac_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = ac_rc_workbench(cx, "experiment-ac-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10}", ac_rc_magnitude_exact(2000.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-ac-toggle", cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-freq-input",
+                &format!("{}", ac_rc_freq()),
+            );
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("ac optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "ac objective is finite (not the objective-none failure): {readout:?}"
+            );
+            assert!(
+                readout.objective < 1e-6,
+                "ac objective {} reached the target magnitude",
+                readout.objective
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (1800.0..=2200.0).contains(&best),
+                "ac best rval {best} near the analytic 2000 optimum: {readout:?}"
+            );
+            assert!(readout.iterations > 0, "ac optimize iterated: {readout:?}");
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with AC measure on: the nominal output is the
+    /// closed-form RC magnitude at the declared rval, and the
+    /// central-difference gradient/sensitivity match the analytic
+    /// derivative (sign and magnitude).
+    ///
+    /// Tall-window rationale: `ac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_ac_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = ac_rc_workbench(cx, "experiment-ac-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-ac-toggle", cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-freq-input",
+                &format!("{}", ac_rc_freq()),
+            );
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("ac sensitivity readout");
+            let exact_nominal = ac_rc_magnitude_exact(1000.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= AC_RC_MAGNITUDE_BAND,
+                "ac nominal {} vs closed-form {exact_nominal} ({} band)",
+                readout.nominal_output,
+                AC_RC_MAGNITUDE_BAND
+            );
+            let gradient = readout.gradient["rval"];
+            let analytic_grad = ac_rc_magnitude_gradient_exact(1000.0);
+            assert!(
+                gradient < 0.0,
+                "magnitude falls with rval: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "ac gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (negative gradient over positive magnitude): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "ac sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted AC corners: each successful corner stores a run
+    /// whose manifest analysis is `ac`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `ac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_persisted_ac_corners_manifest_is_ac_and_auto_collects(cx: &mut TestAppContext) {
+        let (root, window, content) = ac_rc_workbench(cx, "experiment-ac-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-ac-toggle", cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-freq-input",
+                &format!("{}", ac_rc_freq()),
+            );
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("ac corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two ac corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("rcac-ac-"),
+                    "persisted ac run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted ac corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "ac",
+                "persisted run {run_id} manifest analysis is ac"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, divider fixture): with the AC
+    /// toggle on, Save stores `acFreq` (builder-emitted last among
+    /// the measure keys, before `persist`); scrambling the field +
+    /// toggle off and Showing the setup restores the toggle and the
+    /// stored text (immediate path). The freq text is the short
+    /// spelling `1000` so the restored field text is exact (the
+    /// save/show path never runs the sweep).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_ac_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-ac-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, freq_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_ac_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-ac-toggle", cx);
+            type_into(window, cx, "inspector-simulate-ac-freq-input", "1000");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "ac-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "ac corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored freq restores both.
+            set_input_value(window, cx, &freq_state, "9");
+            window.click("inspector-experiment-ac-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-ac-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(true),
+                "shown ac setup restores the toggle on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "shown ac setup keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "shown ac setup keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "shown ac setup keeps the hb toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "shown ac setup keeps the dc toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false),
+                "shown ac setup keeps the tran toggle off"
+            );
+            assert_eq!(freq_state.read(cx).value().to_string(), "1000");
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "ac-corners").expect("open saved ac");
+        assert_eq!(
+            stored.spec.get("acFreq").and_then(JsonValue::as_f64),
+            Some(1000.0),
+            "saved acFreq: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none()
+                && stored.spec.get("dcSource").is_none()
+                && stored.spec.get("tranStop").is_none(),
+            "ac save stores no pss/hb/dc/tran keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "ac-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""acFreq":1000"#),
+            "stored file carries acFreq: {text}"
+        );
+    }
+
+    /// Queued-path AC load: a show clicked with no schematic open
+    /// queues `acFreq` + toggle, and creating the next form seeds
+    /// the AC field with the exact stored text and the AC toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_ac_freq(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-ac",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-ac",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","acFreq":1000}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-ac", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(true),
+                "queued acFreq turns the ac toggle on at form creation"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "queued acFreq keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "queued acFreq keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "queued acFreq keeps the hb toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "queued acFreq keeps the dc toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false),
+                "queued acFreq keeps the tran toggle off"
+            );
+        })
+        .unwrap();
+
+        let (freq_text, driven, auto, hb, dc, tran, ac) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_ac_freq.read(app).value().to_string(),
+                form.experiment_pss_measure,
+                form.experiment_pss_auto_measure,
+                form.experiment_hb_measure,
+                form.experiment_dc_measure,
+                form.experiment_tran_measure,
+                form.experiment_ac_measure,
+            )
+        });
+        assert_eq!(freq_text, "1000", "queued acFreq seeds its field");
+        assert!(ac, "queued acFreq seeds the ac toggle on");
+        assert!(
+            !driven && !auto && !hb && !dc && !tran,
+            "queued acFreq leaves all five pss/hb/dc/tran toggles off"
+        );
+    }
+
+    /// Tran-beside-AC hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten with a spec
+    /// carrying both the tran pair and `acFreq`): the show fails
+    /// naming the tran/AC mutual exclusion (the store validator's
+    /// wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above
+    /// covers the latter directly) and leaves every field and
+    /// toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_ac_beside_tran_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-ac-beside-tran",
+            &[(
+                "corner-both-ac",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, freq_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+                form.simulate_ac_freq.clone(),
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &freq_state, "old-freq");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-ac")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","tranStop":0.002,"tranStep":0.00001,"acFreq":1000}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-ac", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'tranStop'/'acFreq' are mutually exclusive; \
+                     tranStop/tranStep and acFreq must not be \
+                     given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(freq_state.read(cx).value().to_string(), "old-freq");
+            assert_eq!(
+                window.find("inspector-experiment-ac-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
                 Some(false)
             );
         })
@@ -87265,6 +89500,8 @@ END LIBRARY
             simulate_tran_stop: "".to_string(),
             simulate_tran_step: "".to_string(),
             experiment_tran_measure: false,
+            simulate_ac_freq: "".to_string(),
+            experiment_ac_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
