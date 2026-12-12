@@ -32,8 +32,9 @@ use icstudio_spice::{
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SimulationSummary, SolverKind, Sparams, VerilogAModule,
     ac_node_magnitude, dc_endpoint_node_voltage, device_model_package, device_package,
-    hb_endpoint_node_voltage, load_circuit, mosfet_model, parse_spice_value, parse_verilog_a,
-    pss_endpoint_node_voltage, run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    hb_endpoint_node_voltage, load_circuit, mosfet_model, noise_node_density, parse_spice_value,
+    parse_verilog_a, pss_endpoint_node_voltage,
+    run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
     tran_endpoint_node_voltage,
 };
@@ -1634,7 +1635,10 @@ impl McpServer {
     /// the core transient range 1 to 10000000, any PSS/HB/DC/Tran
     /// key together with `acFreq` is `-32602` mutually exclusive
     /// naming both modes (driven wording first), and `acFreq` is a
-    /// finite positive number of hertz.
+    /// finite positive number of hertz. Any
+    /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
+    /// `-32602` mutually exclusive naming both modes (driven wording
+    /// first), and `noiseFreq` is a finite positive number of hertz.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -1645,10 +1649,12 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`) ([`experiment_measure_voltage`]),
+    /// `acFreq`), or for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs, the DC quad, the Tran pair, and
-    /// `acFreq`), every run is the
+    /// Absent (all three pairs, the DC quad, the Tran pair,
+    /// `acFreq`, and `noiseFreq`), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -1845,7 +1851,7 @@ impl McpServer {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss.clone());
+        let analysis = experiment_analysis(pss.clone(), &measure);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -2259,7 +2265,10 @@ impl McpServer {
     /// the core transient range 1 to 10000000, any PSS/HB/DC/Tran
     /// key together with `acFreq` is `-32602` mutually exclusive
     /// naming both modes (driven wording first), and `acFreq` is a
-    /// finite positive number of hertz.
+    /// finite positive number of hertz. Any
+    /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
+    /// `-32602` mutually exclusive naming both modes (driven wording
+    /// first), and `noiseFreq` is a finite positive number of hertz.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2270,10 +2279,12 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`) ([`experiment_measure_voltage`]),
+    /// `acFreq`), or for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs, the DC quad, the Tran pair, and
-    /// `acFreq`), every run is the
+    /// Absent (all three pairs, the DC quad, the Tran pair,
+    /// `acFreq`, and `noiseFreq`), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -2476,7 +2487,7 @@ impl McpServer {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss.clone());
+        let analysis = experiment_analysis(pss.clone(), &measure);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -2865,7 +2876,10 @@ impl McpServer {
     /// the core transient range 1 to 10000000, any PSS/HB/DC/Tran
     /// key together with `acFreq` is `-32602` mutually exclusive
     /// naming both modes (driven wording first), and `acFreq` is a
-    /// finite positive number of hertz.
+    /// finite positive number of hertz. Any
+    /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
+    /// `-32602` mutually exclusive naming both modes (driven wording
+    /// first), and `noiseFreq` is a finite positive number of hertz.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2876,10 +2890,12 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`) ([`experiment_measure_voltage`]),
+    /// `acFreq`), or for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs, the DC quad, the Tran pair, and
-    /// `acFreq`), every run is the
+    /// Absent (all three pairs, the DC quad, the Tran pair,
+    /// `acFreq`, and `noiseFreq`), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -3114,7 +3130,7 @@ impl McpServer {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss.clone());
+        let analysis = experiment_analysis(pss.clone(), &measure);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -3491,7 +3507,10 @@ impl McpServer {
     /// the core transient range 1 to 10000000, any PSS/HB/DC/Tran
     /// key together with `acFreq` is `-32602` mutually exclusive
     /// naming both modes (driven wording first), and `acFreq` is a
-    /// finite positive number of hertz.
+    /// finite positive number of hertz. Any
+    /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
+    /// `-32602` mutually exclusive naming both modes (driven wording
+    /// first), and `noiseFreq` is a finite positive number of hertz.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3502,10 +3521,12 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`) ([`experiment_measure_voltage`]),
+    /// `acFreq`), or for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs, the DC quad, the Tran pair, and
-    /// `acFreq`), every run is the
+    /// Absent (all three pairs, the DC quad, the Tran pair,
+    /// `acFreq`, and `noiseFreq`), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -3747,7 +3768,7 @@ impl McpServer {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss.clone());
+        let analysis = experiment_analysis(pss.clone(), &measure);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -4159,7 +4180,10 @@ impl McpServer {
     /// the core transient range 1 to 10000000, any PSS/HB/DC/Tran
     /// key together with `acFreq` is `-32602` mutually exclusive
     /// naming both modes (driven wording first), and `acFreq` is a
-    /// finite positive number of hertz.
+    /// finite positive number of hertz. Any
+    /// PSS/HB/DC/Tran/AC key together with `noiseFreq` is likewise
+    /// `-32602` mutually exclusive naming both modes (driven wording
+    /// first), and `noiseFreq` is a finite positive number of hertz.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -4170,10 +4194,12 @@ impl McpServer {
     /// [`dc_endpoint_node_voltage`] (the final sweep sample), or for
     /// Tran [`tran_endpoint_node_voltage`] (the final time sample), or
     /// for AC [`ac_node_magnitude`] (the node voltage magnitude at
-    /// `acFreq`) ([`experiment_measure_voltage`]),
+    /// `acFreq`), or for Noise [`noise_node_density`] (the
+    /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`)
+    /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
-    /// Absent (all three pairs, the DC quad, the Tran pair, and
-    /// `acFreq`), every run is the
+    /// Absent (all three pairs, the DC quad, the Tran pair,
+    /// `acFreq`, and `noiseFreq`), every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -4384,7 +4410,7 @@ impl McpServer {
             Ok(pss) => pss,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let analysis = experiment_analysis(pss.clone());
+        let analysis = experiment_analysis(pss.clone(), &measure);
         // Optional structural DevicePackage selection, validated
         // exactly like `simulate`'s `devicePackage`/`pdkRegistry`
         // (`-32602` naming the argument, before the active-project
@@ -6743,6 +6769,56 @@ pub(crate) const EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION: &str = "'tranStop'/'acFreq
     mutually exclusive; tranStop/tranStep and acFreq must not be \
     given together";
 
+/// The driven-PSS/Noise both-modes refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's Noise check
+/// (`experiment_validate_optional_noise_freq` in `icstudio-project`):
+/// the driven pair and `noiseFreq` are mutually exclusive, naming
+/// both modes (driven wording first).
+pub(crate) const EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'noiseFreq' are \
+    mutually exclusive; pssPeriod/pssTimeStep and noiseFreq must not be \
+    given together";
+
+/// The autonomous-PSS/Noise both-modes refusal, verbatim from the
+/// project validator's Noise check (the autonomous analog of
+/// [`EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION`]): the autonomous pair and
+/// `noiseFreq` are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'noiseFreq' \
+    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and noiseFreq must not be \
+    given together";
+
+/// The HB/Noise both-modes refusal, verbatim from the project
+/// validator's Noise check (the HB analog of
+/// [`EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION`]): the HB pair and
+/// `noiseFreq` are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'noiseFreq' are \
+    mutually exclusive; hbPeriod/hbHarmonics and noiseFreq must not be \
+    given together";
+
+/// The DC-quad/Noise both-modes refusal, verbatim from the project
+/// validator's Noise check (the DC analog of
+/// [`EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION`]): the DC quad and
+/// `noiseFreq` are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION: &str = "'dcSource'/'noiseFreq' are \
+    mutually exclusive; dcSource/dcStart/dcStop/dcStep and noiseFreq must not be \
+    given together";
+
+/// The Tran-pair/Noise both-modes refusal, verbatim from the project
+/// validator's Noise check (the Tran analog of
+/// [`EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION`]): the Tran pair and
+/// `noiseFreq` are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION: &str = "'tranStop'/'noiseFreq' are \
+    mutually exclusive; tranStop/tranStep and noiseFreq must not be \
+    given together";
+
+/// The AC/Noise both-modes refusal, verbatim from the project
+/// validator's Noise check (the AC analog of
+/// [`EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION`]): `acFreq` and
+/// `noiseFreq` are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION: &str = "'acFreq'/'noiseFreq' are \
+    mutually exclusive; acFreq and noiseFreq must not be \
+    given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -6791,9 +6867,12 @@ fn pss_autonomous_steps_per_period(
 /// (`dcSource`/`dcStart`/`dcStop`/`dcStep`, a named independent source
 /// swept from `dcStart` to `dcStop`), or the transient pair
 /// (`tranStop`/`tranStep`, a fixed-step transient to `tranStop` in
-/// `tranStep` increments), or the single-frequency AC argument
-/// (`acFreq`, the node voltage magnitude at that one frequency).
-/// All six are mutually
+/// `tranStep` increments), the single-frequency AC argument
+/// (`acFreq`, the node voltage magnitude at that one frequency), or
+/// the single-frequency noise argument (`noiseFreq`, the
+/// output-referred noise density in V/sqrt(Hz) at that one
+/// frequency).
+/// All seven are mutually
 /// exclusive by construction ([`optional_experiment_pss`] refuses any
 /// two together), so one enum value carries whichever is present.
 #[derive(Debug, Clone, PartialEq)]
@@ -6864,6 +6943,17 @@ enum ExperimentPss {
         /// Frequency in hertz (`acFreq`), finite and positive.
         freq: f64,
     },
+    /// Single-frequency noise: the output-referred noise density
+    /// (V/sqrt(Hz), [`noise_node_density`]) at the measure node at
+    /// `freq` hertz (finite and positive). The run is the
+    /// single-point noise sweep `start == stop == freq` with one
+    /// point whose output node is the measure node (see
+    /// [`experiment_analysis`]'s single-point bound); the input
+    /// source keeps the core default (the first independent source).
+    Noise {
+        /// Frequency in hertz (`noiseFreq`), finite and positive.
+        freq: f64,
+    },
 }
 
 /// Reads the paired optional periodic-measure arguments of the
@@ -6925,8 +7015,17 @@ enum ExperimentPss {
 /// before the `acFreq` value; then `acFreq` as a finite positive
 /// number ([`required_positive_finite_number`], mirroring the
 /// core AC sweep bounds in `ac_frequencies`), mirroring the project
-/// validator's AC check exactly. Callers validate this
-/// before the active-project check, exactly like `temperatureCelsius`.
+/// validator's AC check exactly. Finally the single-frequency
+/// noise argument: `noiseFreq` with any driven key (driven wording
+/// first), autonomous key, HB key, DC key, Tran key, or AC key is
+/// refused naming both modes
+/// ([`EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION`] and analogs), before the
+/// `noiseFreq` value; then `noiseFreq` as a finite positive number
+/// ([`required_positive_finite_number`], mirroring the core noise
+/// frequency bounds in `ac_frequencies`, with no frequency cap),
+/// mirroring the project validator's Noise check exactly. Callers
+/// validate this before the active-project check, exactly like
+/// `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
     let driven = match (object.get("pssPeriod"), object.get("pssTimeStep")) {
         (None, None) => None,
@@ -7215,7 +7314,41 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     } else {
         None
     };
-    Ok(ac_values
+    // The Noise mutual exclusions, mirroring the project validator's
+    // Noise check (which runs immediately after the AC check):
+    // `noiseFreq` together with any key of a mode validated above is
+    // refused naming both modes, driven wording first, before the
+    // `noiseFreq` value. A present prior mode that was invalid already
+    // refused above (its pairing/values stage), so validated-value
+    // presence here is exactly the prior mode's presence.
+    let noise_present = object.get("noiseFreq").is_some();
+    if noise_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if noise_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if noise_present && hb_values.is_some() {
+        return Err(EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if noise_present && dc_values.is_some() {
+        return Err(EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if noise_present && tran_values.is_some() {
+        return Err(EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if noise_present && ac_values.is_some() {
+        return Err(EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    let noise_values = if noise_present {
+        Some(ExperimentPss::Noise {
+            freq: required_positive_finite_number(object, "noiseFreq")?,
+        })
+    } else {
+        None
+    };
+    Ok(noise_values
+        .or(ac_values)
         .or(tran_values)
         .or(dc_values)
         .or(hb_values)
@@ -7261,8 +7394,13 @@ fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
 /// endpoint is the trace value at the final sweep sample), or a
 /// fixed-step transient to `stop` seconds in `step` increments (the
 /// endpoint is the trace value at the final time sample, `tranStop`),
-/// or a single-frequency AC sweep at `freq` hertz (the measure is
-/// the node voltage magnitude at `freq`, [`ac_node_magnitude`]).
+/// a single-frequency AC sweep at `freq` hertz (the measure is
+/// the node voltage magnitude at `freq`, [`ac_node_magnitude`]), or
+/// a single-point noise sweep at `freq` hertz (the measure is the
+/// output-referred noise density in V/sqrt(Hz) at `freq`,
+/// [`noise_node_density`]; the sweep's output node is `measure`,
+/// the only node the helper defines a density for, and its input
+/// source keeps the core default).
 /// The DC
 /// `source` here is the caller's schematic instance name; each
 /// evaluation resolves it to the flattened bound element name with
@@ -7271,7 +7409,7 @@ fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
 /// Temperature/supply/verilog-A/package composition is unchanged by
 /// the switch (the same wrapper call arguments thread through either
 /// way).
-fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
+fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
     match pss {
         Some(ExperimentPss::Driven { period, time_step }) => Analysis::Pss { period, time_step },
         Some(ExperimentPss::Autonomous {
@@ -7302,6 +7440,13 @@ fn experiment_analysis(pss: Option<ExperimentPss>) -> Analysis {
             start_frequency: freq,
             stop_frequency: freq,
             points: 1,
+        },
+        Some(ExperimentPss::Noise { freq }) => Analysis::Noise {
+            start_frequency: freq,
+            stop_frequency: freq,
+            points: 1,
+            output_node: Some(measure.to_string()),
+            input_source: None,
         },
         None => Analysis::Op,
     }
@@ -7353,7 +7498,10 @@ fn bound_experiment_analysis<'a>(
 /// `,"tranStop":<number>,"tranStep":<number>` last, after the DC
 /// quad's position, with both numbers in the shared history spelling;
 /// the AC argument appends `,"acFreq":<number>` last, after the Tran
-/// pair's position, with the number in the shared history spelling.
+/// pair's position, with the number in the shared history spelling;
+/// the Noise argument appends `,"noiseFreq":<number>` last, after the
+/// AC argument's position, with the number in the shared history
+/// spelling.
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -7433,6 +7581,16 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             ));
             extended
         }
+        Some(ExperimentPss::Noise { freq }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"noiseFreq\":{}}}",
+                experiment_history_number(*freq)
+            ));
+            extended
+        }
         None => descriptor,
     }
 }
@@ -7448,8 +7606,10 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
 /// [`dc_endpoint_node_voltage`] for the DC quad (the trace value at
 /// the final DC sweep sample), [`tran_endpoint_node_voltage`] for
 /// the Tran pair (the trace value at the final time sample,
-/// `tranStop`), or [`ac_node_magnitude`] for `acFreq` (the node
-/// voltage magnitude at `acFreq`). Each helper's named runtime errors
+/// `tranStop`), [`ac_node_magnitude`] for `acFreq` (the node
+/// voltage magnitude at `acFreq`), or [`noise_node_density`] for
+/// `noiseFreq` (the output-referred noise density in V/sqrt(Hz) at
+/// `noiseFreq`). Each helper's named runtime errors
 /// surface verbatim, so each arm's existing
 /// per-slot/objective/whole-call failure routing carries them
 /// unchanged.
@@ -7460,6 +7620,10 @@ fn experiment_measure_voltage(
     pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Noise { .. }) => {
+            return noise_node_density(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Ac { .. }) => {
             return ac_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
