@@ -44489,6 +44489,42 @@ fn device_symbol_diagonal_segment(
         )
 }
 
+/// Paints one stored-symbol text graphic inside an instance card, in
+/// the same card-local coordinates and element-id/`test_support`
+/// scheme as the other [`device_symbol_shape`] arms.
+///
+/// The stored text graphic carries only a position and the string
+/// (no size, font, or anchor), so the style is the fixed schematic
+/// label convention `net_label` paints with: a `Label` at
+/// `type_.caption` size (the same caption size the bus-glyph label,
+/// pin annotations, and the symbol editor's text shapes use) in
+/// `palette.text` (the unhighlighted label colour), with its
+/// top-left at the mapped position — the anchor the draw list's
+/// text primitive documents. Kept in its own `#[inline(never)]`
+/// helper, like the diagonal segment above, so the arm itself
+/// stays a one-line dispatch.
+#[inline(never)]
+fn device_symbol_text(
+    instance: &SceneInstance,
+    index: usize,
+    position: ScenePoint,
+    text: String,
+    rect: crate::schematic_scene::Rect,
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    div()
+        .id(format!("schematic-symbol-{}-{index}", instance.name()))
+        .test_support()
+        .absolute()
+        .left(gpui_kit::px(position.x - rect.x))
+        .top(gpui_kit::px(position.y - rect.y))
+        .child(
+            Label::new(text)
+                .id(format!("schematic-symbol-{}-{index}-text", instance.name()))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.text)),
+        )
+}
+
 /// One device-symbol primitive inside an instance card, positioned in
 /// card-local coordinates (the card sits at the instance rectangle origin).
 fn device_symbol_shape(
@@ -44564,6 +44600,9 @@ fn device_symbol_shape(
             .rounded(gpui_kit::px(radii.full))
             .border(gpui_kit::px(space.hairline))
             .border_color(ink(stroke)),
+        DeviceShape::Text { position, text } => {
+            device_symbol_text(instance, index, position, text, rect)
+        }
     }
 }
 
@@ -85316,6 +85355,44 @@ END LIBRARY
         SchematicStore::save(root.path(), 0, &top).expect("save top");
     }
 
+    /// Stored `invcell` symbol whose graphics are an outline rect
+    /// plus the text graphic (0,0) "hi", bound to a schematic whose
+    /// X1 is a subcircuit instance of it (the draw-list text
+    /// fixture, through the store).
+    fn save_bound_text_invcell(root: &TempRoot) {
+        let symbol = Symbol::new("invcell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: false,
+            })
+            .expect("rect")
+            .with_shape(SymbolShape::Text {
+                position: (0, 0),
+                text: "hi".to_string(),
+            })
+            .expect("text");
+        SymbolStore::save(root.path(), 0, &symbol).expect("save symbol");
+        let top = Schematic::new("toptext")
+            .expect("top")
+            .with_instance(
+                Instance::subcircuit("X1", "invcell", vec!["a".to_string(), "y".to_string()])
+                    .expect("X1"),
+            )
+            .expect("add X1");
+        SchematicStore::save(root.path(), 0, &top).expect("save top");
+    }
+
     fn bound_scene_instance(workbench: &Workbench, name: &str) -> SceneInstance {
         workbench
             .schematic
@@ -85512,6 +85589,66 @@ END LIBRARY
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn bound_stored_text_paints_as_a_label_on_the_schematic_canvas(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        save_bound_text_invcell(&root);
+        let workbench = Workbench::open_schematic(root.path(), "toptext").expect("open top");
+        let instance = bound_scene_instance(&workbench, "X1");
+        assert!(instance.uses_stored_symbol());
+        let rect = instance.rect();
+        let shapes = instance.symbol_shapes();
+        let (index, position) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| match shape {
+                DeviceShape::Text { position, text } if text == "hi" => Some((index, *position)),
+                _ => None,
+            })
+            .expect("stored text shape");
+        // Hand-mapped R0 expectation (0,0) at the 0.25 scale.
+        assert_eq!(
+            position,
+            ScenePoint::new(
+                crate::schematic_scene::MARGIN + 25.0,
+                crate::schematic_scene::MARGIN + 47.0
+            )
+        );
+        let (anchor_left, anchor_top) = match shapes[0] {
+            DeviceShape::Rect { rect: outline, .. } => (outline.x - rect.x, outline.y - rect.y),
+            ref other => panic!("shape 0 is the bound rect, got {other:?}"),
+        };
+        let expected_left = position.x - rect.x;
+        let expected_top = position.y - rect.y;
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("schematic-instance-X1").visible());
+            // The painted element sits at the text's mapped
+            // position relative to the shape-0 rect element (the
+            // diagonal test's anchor accounting) and carries the
+            // stored string as a caption label.
+            let anchor = window.find("schematic-symbol-X1-0").bounds();
+            let element_id = format!("schematic-symbol-X1-{index}");
+            let element = window.find(element_id);
+            assert!(element.visible());
+            let bounds = element.bounds();
+            assert_eq!(
+                bounds.origin.x,
+                anchor.origin.x + px(expected_left - anchor_left)
+            );
+            assert_eq!(
+                bounds.origin.y,
+                anchor.origin.y + px(expected_top - anchor_top)
+            );
+            let label_id = format!("schematic-symbol-X1-{index}-text");
+            assert_eq!(window.find(label_id).value(), Some("hi"));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

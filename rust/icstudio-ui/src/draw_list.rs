@@ -528,6 +528,24 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
                         .collect();
                     (points, format!("{} symbol {index} circle", instance.name()))
                 }
+                // Stored-symbol text paints as a plain text
+                // primitive at its mapped position (the primitive's
+                // documented top-left anchor), in the same plain-text
+                // colour every other text primitive here uses (net
+                // labels, bus labels, annotations). The primitive
+                // carries no size field — like all existing text
+                // constructions — so the fixed caption size is
+                // pinned by the canvas consumer, mirroring the
+                // schematic labels there.
+                SymbolShape::Text { position, text } => {
+                    list.push(DrawPrimitive::Text {
+                        x: position.x,
+                        y: position.y,
+                        text,
+                        color: TEXT_COLOR,
+                    });
+                    continue;
+                }
             };
             list.push(DrawPrimitive::Polyline {
                 points,
@@ -1243,6 +1261,74 @@ mod tests {
                 )
             }),
             "diagonal segment polyline missing from draw list: {:?}",
+            list.primitives(),
+        );
+    }
+
+    #[test]
+    fn bound_stored_text_paints_as_a_text_primitive() {
+        // The stored text at (0,0) in the 640x288 fixture extent
+        // maps to (49,71) at the same 0.25 scale as the diagonal
+        // fixture. It paints as a text primitive at that (top-left)
+        // position carrying the string verbatim in the plain-text
+        // colour; the primitive has no size field, so size is the
+        // canvas consumer's fixed caption (see the match arm).
+        let x1 = Instance::subcircuit("X1", "invcell", vec!["a".to_string(), "y".to_string()])
+            .expect("X1");
+        let schematic = Schematic::new("boundtext")
+            .expect("schematic")
+            .with_instance(x1)
+            .expect("add X1");
+        let symbol = Symbol::new("invcell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: false,
+            })
+            .expect("rect")
+            .with_shape(SymbolShape::Text {
+                position: (0, 0),
+                text: "hi".to_string(),
+            })
+            .expect("text");
+        let bound = BTreeMap::from([("X1".to_string(), symbol)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        assert!(
+            scene.instance("X1").expect("X1").uses_stored_symbol(),
+            "stored text symbol fell back to the glyph"
+        );
+        let list = schematic_draw_list(&scene);
+        let margin = crate::schematic_scene::MARGIN;
+        assert!(
+            list.primitives().iter().any(|primitive| {
+                matches!(
+                    primitive,
+                    DrawPrimitive::Text { x, y, text, color }
+                        if *x == margin + 25.0
+                            && *y == margin + 47.0
+                            && text == "hi"
+                            && *color == TEXT_COLOR
+                )
+            }),
+            "stored text primitive missing from draw list: {:?}",
+            list.primitives(),
+        );
+        // The rect graphic of the same symbol still paints.
+        assert!(
+            list.primitives().iter().any(|primitive| {
+                matches!(primitive, DrawPrimitive::Polyline { label, .. } if label == "X1 symbol 0 rect")
+            }),
+            "stored rect missing from draw list: {:?}",
             list.primitives(),
         );
     }

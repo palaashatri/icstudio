@@ -97,13 +97,20 @@
 //! byte-identical to the unrotated mapping); the connectors are then
 //! recomputed from each rotated endpoint to the (already rotated)
 //! terminal, so they keep following the terminals exactly as before.
-//! A text graphic is skipped on its own (see
-//! `stored_symbol_shapes`): the scene shape model has no text
-//! variant, so only the text is dropped and every renderable graphic
-//! still paints. Only a bound symbol with no renderable graphic at
-//! all, a pin-count mismatch with the instance, or a degenerate
-//! extent falls back to the hardcoded glyph for that instance;
-//! instances with no bound entry keep the glyphs exactly as before.
+//! A text graphic paints as a [`SymbolShape::Text`] at the same
+//! mapped, oriented position (see `stored_symbol_shapes`): the
+//! stored format carries only a position and the string (no size
+//! or anchor), so the position becomes the top-left anchor of the
+//! draw-list text primitive / canvas label and the size and style
+//! are the fixed conventions those consumers already use for
+//! schematic labels (see [`SymbolShape::Text`]). An empty text
+//! string renders nothing and does not count as a renderable
+//! graphic (the stored format rejects empty text when the shape
+//! is added, so the scene guard is defensive). Only a bound
+//! symbol with no renderable graphic at all, a pin-count mismatch
+//! with the instance, or a degenerate extent falls back to the
+//! hardcoded glyph for that instance; instances with no bound
+//! entry keep the glyphs exactly as before.
 //!
 //! Consecutive pins whose terminals parse (via
 //! [`NetRef`](icstudio_schematic::NetRef)) to bit-selects or bus ranges
@@ -502,6 +509,26 @@ pub enum SymbolShape {
         center: Point,
         /// Radius.
         radius: f32,
+    },
+    /// Text label, from a bound stored symbol's text graphic (the
+    /// hardcoded glyphs carry no text).
+    ///
+    /// The stored text graphic carries only its position and the
+    /// string — no size, font, or anchor field exists in the stored
+    /// format — so this variant carries exactly the mapped position
+    /// and the string verbatim, and the downstream consumers pin
+    /// the style from their existing schematic-label conventions:
+    /// the draw list emits a `Text` primitive at this position
+    /// (its documented top-left anchor) in its plain-text colour,
+    /// and the canvas paints a caption-size label with its top-left
+    /// at this position, like the net/bus labels. No per-symbol
+    /// metric is invented and none is stored.
+    Text {
+        /// Mapped, oriented position in canvas coordinates; the
+        /// top-left anchor for the downstream text consumers.
+        position: Point,
+        /// Text content, verbatim from the stored graphic.
+        text: String,
     },
 }
 
@@ -1850,19 +1877,26 @@ fn layout_instances(
 /// whole instance: `Line` is already segment-capable in the scene
 /// and the draw list paints any `Line` as a two-point polyline
 /// (the stored graphic carries only its endpoints — no thickness
-/// or colour field to preserve). A text graphic is skipped on its
-/// own, not fatal: the scene [`SymbolShape`] model has no text
-/// variant (only `Line`/`Rect`/`Circle`), the stored text carries
-/// only a position and the string (no size to honour), and the
-/// draw list's text primitive sits downstream of the scene shapes,
-/// so a text graphic cannot flow through the scene without a new
-/// scene variant. All renderable graphics still paint.
+/// or colour field to preserve).
+///
+/// A text graphic renders as a [`SymbolShape::Text`] at its mapped
+/// position, rotated by `orientation` around the box centre exactly
+/// like every other graphic (position only — the text itself is
+/// never rotated, because the consumers paint axis-aligned labels):
+/// the stored text carries only a position and the string (no size
+/// or anchor to honour), so the mapped position is the top-left
+/// anchor the draw list and the canvas already use for schematic
+/// labels, and those consumers pin the fixed caption size/style
+/// documented on [`SymbolShape::Text`]. An empty text string
+/// renders nothing and does not count as a renderable graphic; the
+/// stored format already rejects empty text when a shape is added,
+/// so this guard is defensive only.
 ///
 /// `None` (the caller then keeps the hardcoded glyph) only when
 /// the symbol cannot render at all: a pin-count mismatch, no
 /// extent or a degenerate (zero-width or zero-height) extent to
-/// scale, or no renderable graphic (every graphic is text, or
-/// there are none).
+/// scale, or no renderable graphic (there are none, or every one
+/// is an empty text).
 #[inline(never)]
 fn stored_symbol_shapes(
     symbol: &StoredSymbol,
@@ -1937,11 +1971,20 @@ fn stored_symbol_shapes(
                     radius: *radius as f32 * scale,
                 });
             }
-            // Skip only the text graphic (see the doc comment
-            // above): every renderable graphic around it still
-            // paints, and the whole-instance glyph fallback below
-            // applies only when no renderable graphic remains.
-            StoredShape::Text { .. } => {}
+            StoredShape::Text { position, text } => {
+                // An empty string renders nothing and does not make
+                // the symbol renderable on its own (see the doc
+                // comment above); a non-empty text is renderable
+                // by itself, so a text-only symbol paints its text
+                // instead of falling back to the glyph.
+                if !text.is_empty() {
+                    has_renderable_graphic = true;
+                    shapes.push(SymbolShape::Text {
+                        position: orient(map(position.0, position.1)),
+                        text: text.clone(),
+                    });
+                }
+            }
         }
     }
     if !has_renderable_graphic {
@@ -4634,6 +4677,9 @@ mod tests {
                         Point::new(center.x - radius, center.y - radius),
                         Point::new(center.x + radius, center.y + radius),
                     ],
+                    // The hardcoded glyphs carry no text; this arm
+                    // keeps the match exhaustive over the variant.
+                    SymbolShape::Text { position, .. } => vec![*position],
                 };
                 for point in points {
                     assert!(
@@ -4880,11 +4926,11 @@ mod tests {
     fn unrenderable_bound_symbols_fall_back_to_the_glyph() {
         // Only pin-count mismatch and degenerate extent fall back
         // as a whole instance now: a diagonal line renders as a
-        // segment and a text graphic is skipped on its own (see
+        // segment and a text graphic renders as a text shape (see
         // `diagonal_line_stored_symbol_renders_segment_without_glyph`
-        // and `text_graphic_is_skipped_but_renderable_graphics_paint`
-        // below; a text-only symbol still falls back, see
-        // `text_only_stored_symbol_falls_back_to_the_glyph`).
+        // and `text_graphic_renders_at_mapped_position_with_rect`
+        // below; a text-only symbol renders its text, see
+        // `text_only_stored_symbol_renders_its_text_without_glyph`).
         let schematic = stored_inv_schematic();
         let glyph = symbol_shapes(
             SymbolKind::Subcircuit,
@@ -5010,11 +5056,12 @@ mod tests {
     }
 
     #[test]
-    fn text_graphic_is_skipped_but_renderable_graphics_paint() {
-        // Skip branch (see `stored_symbol_shapes`): the scene
-        // shape model has no text variant, so only the text
-        // graphic is dropped. The mixed symbol renders exactly
-        // the shapes of the same symbol without the text.
+    fn text_graphic_renders_at_mapped_position_with_rect() {
+        // R0: the stored text at (0,0) maps through the same
+        // 0.25 scale / y-flip as the rect and line (see
+        // `stored_inv_symbol`): (49,71) in canvas coordinates.
+        // The mixed symbol renders the plain symbol's shapes plus
+        // this text shape, in drawing order after the line.
         let schematic = stored_inv_schematic();
         let plain_bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
         let plain =
@@ -5029,18 +5076,91 @@ mod tests {
         let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
         let instance = scene.instance("X1").expect("X1");
         assert!(instance.uses_stored_symbol());
+        let shapes = instance.symbol_shapes();
         assert_eq!(
-            instance.symbol_shapes(),
-            plain.instance("X1").expect("X1 plain").symbol_shapes()
+            shapes[0],
+            SymbolShape::Rect {
+                rect: Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                filled: true,
+            },
+            "mixed symbol still paints its rect: {shapes:?}"
+        );
+        assert!(
+            shapes.contains(&SymbolShape::Text {
+                position: Point::new(MARGIN + 25.0, MARGIN + 47.0),
+                text: "hi".to_string(),
+            }),
+            "mapped text shape missing: {shapes:?}"
+        );
+        let without_text: Vec<SymbolShape> = shapes
+            .iter()
+            .filter(|shape| !matches!(shape, SymbolShape::Text { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            without_text,
+            plain.instance("X1").expect("X1 plain").symbol_shapes(),
+            "text must only add its own shape, in drawing order"
         );
         assert_pin_connectors_end_at_terminals(instance);
     }
 
     #[test]
-    fn text_only_stored_symbol_falls_back_to_the_glyph() {
-        // No renderable graphic remains (the only graphic is
-        // text), so the whole instance keeps the hardcoded glyph
-        // even though the pins alone give a non-degenerate extent.
+    fn rotated_text_position_follows_the_body_rotation_r90() {
+        // Hand-computed (not via `orient_point`): the unrotated
+        // mapped position of stored (0,0) is (49,71) (see the R0
+        // test above); the box centre is (104,60), so the offset
+        // is (-55,+11). R90 maps an offset (dx,dy) to (dy,-dx) =
+        // (+11,+55), giving (115,115) = (MARGIN+91, MARGIN+91).
+        let schematic = stored_inv_schematic()
+            .with_orientation("X1", Orientation::R90)
+            .expect("orientation X1");
+        let with_text = stored_inv_symbol()
+            .with_shape(StoredShape::Text {
+                position: (0, 0),
+                text: "hi".to_string(),
+            })
+            .expect("text");
+        let bound = BTreeMap::from([("X1".to_string(), with_text)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("X1").expect("X1");
+        assert!(instance.uses_stored_symbol());
+        assert!(
+            instance.symbol_shapes().contains(&SymbolShape::Text {
+                position: Point::new(MARGIN + 91.0, MARGIN + 91.0),
+                text: "hi".to_string(),
+            }),
+            "R90-rotated text position missing: {:?}",
+            instance.symbol_shapes()
+        );
+        assert_pin_connectors_end_at_terminals(instance);
+    }
+
+    #[test]
+    fn empty_text_graphic_is_rejected_by_the_stored_format() {
+        // The stored format rejects an empty text string when the
+        // shape is added, so no scene can ever receive one through
+        // a validated symbol; `stored_symbol_shapes` additionally
+        // skips (and does not count) an empty string defensively.
+        let error = stored_inv_symbol()
+            .with_shape(StoredShape::Text {
+                position: (0, 0),
+                text: String::new(),
+            })
+            .expect_err("empty text must be rejected");
+        assert!(error.0.contains("empty"), "{error:?}");
+    }
+
+    #[test]
+    fn text_only_stored_symbol_renders_its_text_without_glyph() {
+        // A non-empty text graphic is itself renderable, so a
+        // text-only symbol paints its stored text (plus the pin
+        // bodies/connectors) instead of the hardcoded glyph.
+        // Hand-computed mapping: pins/endpoints and the text point
+        // give bounds (0,-100)..(500,100), span 500x200, uniform
+        // scale 0.32 into the 160x72 box, insets (24,28); stored
+        // (0,0) therefore maps to (24, 28+100*0.32) = (24,60) =
+        // (MARGIN, MARGIN+36).
         let schematic = stored_inv_schematic();
         let symbol = StoredSymbol::new("buscell")
             .expect("symbol")
@@ -5061,11 +5181,21 @@ mod tests {
         let bound = BTreeMap::from([("X1".to_string(), symbol)]);
         let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
         let instance = scene.instance("X1").expect("X1");
-        assert!(!instance.uses_stored_symbol());
+        assert!(instance.uses_stored_symbol());
         assert_eq!(
+            instance.symbol_shapes()[0],
+            SymbolShape::Text {
+                position: Point::new(MARGIN, MARGIN + 36.0),
+                text: "hi".to_string(),
+            },
+            "text-only symbol must paint its stored text first: {:?}",
+            instance.symbol_shapes()
+        );
+        assert_ne!(
             instance.symbol_shapes(),
             symbol_shapes(SymbolKind::Subcircuit, instance.rect())
         );
+        assert_pin_connectors_end_at_terminals(instance);
     }
 
     #[test]
