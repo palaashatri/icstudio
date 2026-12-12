@@ -172,9 +172,13 @@
 //! moves. Via evidence is the first qualifying `VIA` in file order: one with
 //! a rect on each endpoint layer and a rect on a `CUT` layer, sized by the
 //! largest scaled `CUT`-rect extent. Spacing, width, grid and via cost are
-//! NOT derived from LEF (it offers no honest source for the router's typed
-//! values); surfaces keep those as they synthesize them today. The exact-pair
-//! mapping reduces mislabelling but cannot eliminate it: a coincidental
+//! NOT derived from LEF for the router (it offers no honest source for the
+//! router's typed values); surfaces keep those as they synthesize them today
+//! in the router methods above. The only spacing/width derivation in this
+//! module is the explicit, opt-in [`LefLibrary::drc_deck_text`] base-rule
+//! generator documented below, which surfaces must call deliberately; it
+//! does not feed the router helpers. The exact-pair mapping reduces
+//! mislabelling but cannot eliminate it: a coincidental
 //! foreign-layout pair such as `(1, 0)` can match a LEF layer it does not
 //! denote, so these overrides are truthful only under DEF-import provenance
 //! (the layout's numbering came from this LEF) or an asserted LEF-order
@@ -200,6 +204,57 @@
 //! flattened bounds of the shapes reachable from the top cell, with
 //! instance transforms applied recursively, or `(0, 0)-(0, 0)` when no
 //! reachable shape contributes a bound.
+//!
+//! # Generated DRC deck (partial, opt-in)
+//!
+//! [`LefLibrary::drc_deck_text`] is a pure generator for a *partial* base
+//! deck, recorded here as an integrator decision: LEF `WIDTH` and `SPACING`
+//! are treated as minima (public LEF semantics) for GENERATED BASE rules
+//! only — `ROUTING` layers only, `min_width` from `WIDTH` and same-layer
+//! `min_spacing` from `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`.
+//! Layer numbers reuse the [`LefLibrary::to_technology`] included order
+//! (MASTERSLICE layers excluded before indexing; CUT layers counted in the
+//! index but emitting nothing): a routing layer at included index `i` is
+//! emitted as `(i + 1, i)` and only when at least one of its rules survives.
+//!
+//! This deck is partial by construction and is never complete signoff:
+//! there are no enclosure rules, no cross-layer spacing, no spacing tables
+//! or conditional/contextual spacing (for example end-of-line or
+//! parallel-run conditions), and CUT layers are excluded entirely rather
+//! than given width/spacing rules. Modifiers that this parser already
+//! discards are lost before generation — extra tokens on a known
+//! `WIDTH`/`SPACING` statement are skipped to the `;` (see above) — so a
+//! generated rule is only the base minimum the model retained, never the
+//! full LEF constraint.
+//!
+//! Numbering provenance: the deck's `(i + 1, i)` pairs denote the LEF layer
+//! only under the same condition as the exact-pair router helpers above —
+//! the exact-pair mapping reduces mislabelling but cannot eliminate it: a
+//! coincidental foreign-layout pair such as `(1, 0)` can match a LEF layer
+//! it does not denote, so generated numbering (like those overrides) is
+//! truthful only under DEF-import provenance (the layout's numbering came
+//! from this LEF) or an asserted LEF-order numbering. Do not apply a
+//! generated deck to a layout whose layer numbering has another origin
+//! without asserting that correspondence first.
+//!
+//! Scaling: the caller supplies `dbu_per_micron` explicitly (for a
+//! [`Layout`], [`layout_dbu_per_micron`] derives the exact integer or
+//! errors), and `WIDTH`/`SPACING` micrometres scale with the same rounding
+//! as the rest of this module (nearest DBU). A positive value below half a
+//! DBU therefore rounds to `0` and its rule is omitted as vacuous (the
+//! layer is omitted too when no rule survives); other values may shift by
+//! under half a DBU, so a generated minimum can differ from the LEF
+//! micrometre value by that rounding. A scaled value outside `i64` range
+//! (or a negative/non-finite field) is a named [`LefDefError`], not a
+//! silent omission; a deck with zero surviving rules is likewise an error,
+//! never a header-only deck.
+//!
+//! Deriving these DRC base rules does not change the router position
+//! above: router spacing, width, grid and via-cost values are still NOT
+//! derived from LEF. This generator is a pure, explicit opt-in surface —
+//! no router helper or technology view calls it — and CLI/MCP surfaces
+//! must invoke it deliberately (a later slice) rather than receiving it
+//! automatically.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1481,6 +1536,111 @@ impl LefLibrary {
             .collect()
     }
 
+    /// Generate a partial ICStudio DRC deck text from this library's
+    /// `ROUTING`-layer `WIDTH`/`SPACING` minima; see the module
+    /// documentation for the integrator decision, the exact-pair
+    /// provenance caveat, and why this is never complete signoff.
+    ///
+    /// Emits the `ICSTUDIO_DRC\t1` header and, in LEF file order, one
+    /// `layer` line `(i + 1, i)` per routing layer with at least one
+    /// surviving rule (included index `i` counts CUT layers and excludes
+    /// MASTERSLICE layers, exactly as [`Self::to_technology`]), followed by
+    /// its `min_width` rule when `WIDTH` is present and scales to a
+    /// positive DBU value and its same-layer `min_spacing` rule when
+    /// `SPACING` does. CUT layers are counted but emit nothing.
+    ///
+    /// Named [`LefDefError`]s (never a header-only deck) for:
+    /// non-positive `dbu_per_micron`; a layer that would emit a rule whose
+    /// name is not a usable deck name (non-empty printable ASCII without
+    /// whitespace — predicate duplicated locally, see
+    /// `is_usable_drc_deck_name`) or that duplicates an already-emitted
+    /// layer name (parsed libraries already have unique names; this guards
+    /// hand-built models); an included index outside the deck's `u16`
+    /// layer/datatype range; a negative, non-finite or out-of-`i64` field
+    /// (scaling failures are errors, not omissions); and zero surviving
+    /// rules overall. A present field that scales to `0` — exactly zero or
+    /// below half a DBU, rounding to nearest — is omitted as vacuous.
+    pub fn drc_deck_text(&self, dbu_per_micron: i64) -> Result<String, LefDefError> {
+        if dbu_per_micron <= 0 {
+            return Err(LefDefError::new(format!(
+                "dbu_per_micron for generated DRC deck must be positive, found {dbu_per_micron}"
+            )));
+        }
+        let mut out = String::from("ICSTUDIO_DRC\t1\n");
+        let mut included_index = 0usize;
+        let mut rule_count = 0usize;
+        let mut emitted_layer_names: BTreeSet<&str> = BTreeSet::new();
+        for layer in &self.layers {
+            if layer.layer_type == LefLayerType::Masterslice {
+                continue;
+            }
+            let index = included_index;
+            included_index += 1;
+            if layer.layer_type != LefLayerType::Routing {
+                continue;
+            }
+            let width_rule = match layer.width {
+                Some(value) => {
+                    let scaled =
+                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, "WIDTH")?;
+                    (scaled > 0).then_some(scaled)
+                }
+                None => None,
+            };
+            let spacing_rule = match layer.spacing {
+                Some(value) => {
+                    let scaled =
+                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, "SPACING")?;
+                    (scaled > 0).then_some(scaled)
+                }
+                None => None,
+            };
+            if width_rule.is_none() && spacing_rule.is_none() {
+                continue;
+            }
+            if !is_usable_drc_deck_name(&layer.name) {
+                return Err(LefDefError::new(format!(
+                    "layer name '{}' cannot be used in generated DRC deck: layer names must be non-empty printable ASCII without whitespace",
+                    layer.name
+                )));
+            }
+            if !emitted_layer_names.insert(layer.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate layer name '{}' in generated DRC deck",
+                    layer.name
+                )));
+            }
+            let gds_layer = index + 1;
+            if gds_layer > usize::from(u16::MAX) || index > usize::from(u16::MAX) {
+                return Err(LefDefError::new(format!(
+                    "included layer index {index} for layer '{}' exceeds the generated DRC deck layer/datatype range 0..=65535",
+                    layer.name
+                )));
+            }
+            out.push_str(&format!("layer\t{}\t{gds_layer}\t{index}\n", layer.name));
+            if let Some(value) = width_rule {
+                out.push_str(&format!(
+                    "rule\t{}.WIDTH\tmin_width\t{}\t{value}\n",
+                    layer.name, layer.name
+                ));
+                rule_count += 1;
+            }
+            if let Some(value) = spacing_rule {
+                out.push_str(&format!(
+                    "rule\t{}.SPACE\tmin_spacing\t{}\t{}\t{value}\n",
+                    layer.name, layer.name, layer.name
+                ));
+                rule_count += 1;
+            }
+        }
+        if rule_count == 0 {
+            return Err(LefDefError::new(
+                "generated DRC deck would contain no rules: no ROUTING layer has a WIDTH or SPACING scaling to a positive DBU value",
+            ));
+        }
+        Ok(out)
+    }
+
     /// Largest scaled CUT-rect extent of `via` in DBU, or `None` when the via
     /// has no CUT rect or an extent cannot be scaled into range.
     fn via_cut_size_dbu(&self, via: &LefVia) -> Option<i64> {
@@ -2559,6 +2719,42 @@ fn scale_microns(value: f64, dbu_per_micron: i64, context: &str) -> Result<i64, 
     Ok(scaled.round() as i64)
 }
 
+/// Whether `name` can appear as a layer name in a generated DRC deck:
+/// non-empty, every byte printable ASCII (`is_ascii_graphic`, so no
+/// whitespace or tab separators). Derived rule names (`<name>.WIDTH` /
+/// `<name>.SPACE`) inherit this.
+///
+/// Duplicated locally from the `icstudio-drc` deck compiler's name
+/// validation: `icstudio-drc` depends on this crate, so this crate cannot
+/// import that predicate without a dependency cycle. Keep in sync with
+/// `validate_name` in `icstudio-drc/src/deck.rs`.
+fn is_usable_drc_deck_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Scale one `WIDTH`/`SPACING` field for [`LefLibrary::drc_deck_text`].
+/// Negative fields are named errors (as the writers reject them); the
+/// `scale_microns` rounding then applies, so a positive sub-half-DBU value
+/// scales to `0` (the caller omits that rule as vacuous) while a
+/// non-finite or out-of-`i64` result is a named error, not an omission.
+fn scale_generated_drc_field(
+    value: f64,
+    dbu_per_micron: i64,
+    layer_name: &str,
+    field: &str,
+) -> Result<i64, LefDefError> {
+    if value < 0.0 {
+        return Err(LefDefError::new(format!(
+            "{field} of LEF layer '{layer_name}' must be non-negative for generated DRC deck, found {value}"
+        )));
+    }
+    scale_microns(
+        value,
+        dbu_per_micron,
+        &format!("{field} of LEF layer '{layer_name}'"),
+    )
+}
+
 fn microns_rect_to_dbu(
     rect: (f64, f64, f64, f64),
     dbu_per_micron: i64,
@@ -2679,14 +2875,20 @@ fn layout_bound_to_i64(value: i128, axis: &str, layout_name: &str) -> Result<i64
     })
 }
 
-/// Exact DEF `dbu_per_micron` for a layout: `1e-6 / dbu_in_meters` must be
-/// a positive integer that is exactly representable as an `f64` (and fits
-/// `i64`). Binary floating-point division is not exact for the usual
-/// decimal units — `1e-6 / 1e-9` is `999.9999999999999`, not `1000` — so
-/// the quotient must lie within a relative `1e-12` of the nearest integer;
-/// anything further away (for example `333.333...` for a `3e-9` database
-/// unit) is rejected with a named error rather than silently rounded.
-fn exact_dbu_per_micron(layout: &Layout) -> Result<i64, LefDefError> {
+/// Exact integer DBU per micrometre for a layout: `1e-6 / dbu_in_meters`
+/// must be a positive integer that is exactly representable as an `f64`
+/// (and fits `i64`). Binary floating-point division is not exact for the
+/// usual decimal units — `1e-6 / 1e-9` is `999.9999999999999`, not `1000`
+/// — so the quotient must lie within a relative `1e-12` of the nearest
+/// integer; anything further away (for example `333.333...` for a `3e-9`
+/// database unit) is rejected with a named [`LefDefError`] rather than
+/// silently rounded.
+///
+/// Neutral derivation shared by DEF conversion
+/// ([`DefDesign::from_layout`]) and generated DRC decks
+/// ([`LefLibrary::drc_deck_text`]); callers that need a deck for a layout
+/// pass this value as its `dbu_per_micron`.
+pub fn layout_dbu_per_micron(layout: &Layout) -> Result<i64, LefDefError> {
     let quotient = 1e-6 / layout.dbu_in_meters;
     let rounded = quotient.round();
     let valid = quotient.is_finite()
@@ -2696,7 +2898,7 @@ fn exact_dbu_per_micron(layout: &Layout) -> Result<i64, LefDefError> {
         && (quotient - rounded).abs() <= quotient.abs() * 1e-12;
     if !valid {
         return Err(LefDefError::new(format!(
-            "cannot convert layout '{}' to DEF: dbu_in_meters {} does not give an exact positive integer dbu_per_micron (1e-6 / dbu_in_meters = {quotient}); DEF UNITS require an integer number of database units per micron",
+            "cannot derive dbu_per_micron for layout '{}': dbu_in_meters {} does not give an exact positive integer dbu_per_micron (1e-6 / dbu_in_meters = {quotient}); an integer number of database units per micron is required",
             layout.name, layout.dbu_in_meters
         )));
     }
@@ -2899,7 +3101,7 @@ impl DefDesign {
     /// [`DefDesign::to_layout`] for the component placements it carries.
     ///
     /// - `design` is the layout name and `dbu_per_micron` is derived from
-    ///   `layout.dbu_in_meters` by [`exact_dbu_per_micron`]: the quotient
+    ///   `layout.dbu_in_meters` by [`layout_dbu_per_micron`]: the quotient
     ///   `1e-6 / dbu_in_meters` must be a positive integer exactly
     ///   representable as an `f64`, else a named error.
     /// - `die_area` is the flattened bounds in DBU of every shape
@@ -2929,7 +3131,7 @@ impl DefDesign {
                 layout.name
             ))
         })?;
-        let dbu_per_micron = exact_dbu_per_micron(layout)?;
+        let dbu_per_micron = layout_dbu_per_micron(layout)?;
         let top = layout.cells.get(&layout.top).ok_or_else(|| {
             LefDefError::new(format!(
                 "top cell '{}' is not defined in layout '{}'",
@@ -3230,6 +3432,165 @@ END DESIGN
         assert_eq!(via1.purpose, "cut");
         assert_eq!(via1.gds_layer, 3);
         assert_eq!(via1.gds_datatype, 2);
+    }
+
+    const LEF_DRC_SAMPLE: &str = r#"LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+  SPACING 0.10 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.10 ;
+END metal2
+"#;
+
+    fn lef_drc_sample() -> LefLibrary {
+        parse_lef(LEF_DRC_SAMPLE).unwrap()
+    }
+
+    #[test]
+    fn lef_drc_deck_text_exact_routing_only_included_order() {
+        let lef = lef_drc_sample();
+        // OVERLAP (MASTERSLICE) is excluded before indexing; via1 (CUT)
+        // counts as included index 1 but emits nothing, so metal2 is
+        // index 2 -> (3, 2). metal2 has no SPACING, so no metal2.SPACE.
+        assert_eq!(
+            lef.drc_deck_text(1000).unwrap(),
+            "ICSTUDIO_DRC\t1\n\
+             layer\tmetal1\t1\t0\n\
+             rule\tmetal1.WIDTH\tmin_width\tmetal1\t200\n\
+             rule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\n\
+             layer\tmetal2\t3\t2\n\
+             rule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n"
+        );
+        assert_eq!(
+            lef.drc_deck_text(2000).unwrap(),
+            "ICSTUDIO_DRC\t1\n\
+             layer\tmetal1\t1\t0\n\
+             rule\tmetal1.WIDTH\tmin_width\tmetal1\t400\n\
+             rule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t200\n\
+             layer\tmetal2\t3\t2\n\
+             rule\tmetal2.WIDTH\tmin_width\tmetal2\t200\n"
+        );
+    }
+
+    #[test]
+    fn lef_drc_deck_text_rejects_bad_dbu_no_rules_and_bad_names() {
+        let lef = lef_drc_sample();
+        for dbu_per_micron in [0, -1000] {
+            let error = lef.drc_deck_text(dbu_per_micron).unwrap_err().to_string();
+            assert!(error.contains("dbu_per_micron"), "{error}");
+            assert!(error.contains(&dbu_per_micron.to_string()), "{error}");
+        }
+
+        let no_rules = parse_lef("LAYER m1\n TYPE ROUTING ;\n PITCH 0.5 ;\nEND m1\n").unwrap();
+        let error = no_rules.drc_deck_text(1000).unwrap_err().to_string();
+        assert!(error.contains("no rules"), "{error}");
+
+        for bad_name in ["bad name", "", "bad\tname", "métal"] {
+            let mut lef = lef_drc_sample();
+            lef.layers[1].name = bad_name.to_string();
+            let error = lef.drc_deck_text(1000).unwrap_err().to_string();
+            assert!(error.contains("printable ASCII"), "{error}");
+        }
+
+        // Hand-built duplicate emitted layer names are guard-checked too
+        // (parsed libraries already reject duplicates).
+        let mut lef = lef_drc_sample();
+        lef.layers[3].name = "metal1".to_string();
+        let error = lef.drc_deck_text(1000).unwrap_err().to_string();
+        assert!(error.contains("duplicate layer name 'metal1'"), "{error}");
+    }
+
+    #[test]
+    fn lef_drc_deck_text_omits_sub_half_dbu_rules() {
+        let mut lef = lef_drc_sample();
+        // 0.0004 um at 1000 DBU/um is 0.4 DBU, rounding to 0: the WIDTH
+        // rule is omitted as vacuous, but SPACING keeps the layer.
+        lef.layers[1].width = Some(0.0004);
+        assert_eq!(
+            lef.drc_deck_text(1000).unwrap(),
+            "ICSTUDIO_DRC\t1\n\
+             layer\tmetal1\t1\t0\n\
+             rule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\n\
+             layer\tmetal2\t3\t2\n\
+             rule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n"
+        );
+
+        // When every field is sub-half-DBU, omission reaches zero rules.
+        lef.layers[1].spacing = Some(0.0004);
+        lef.layers[3].width = Some(0.0001);
+        let error = lef.drc_deck_text(1000).unwrap_err().to_string();
+        assert!(error.contains("no rules"), "{error}");
+    }
+
+    #[test]
+    fn lef_drc_deck_text_rejects_scale_overflow_and_negative_fields() {
+        // CUT fields are excluded before scaling, so even huge CUT values
+        // neither emit nor error.
+        let mut lef = lef_drc_sample();
+        lef.layers[2].width = Some(1e19);
+        lef.layers[2].spacing = Some(1e19);
+        assert!(lef.drc_deck_text(1000).is_ok());
+
+        lef.layers[1].width = Some(1e19);
+        let error = lef.drc_deck_text(1000).unwrap_err().to_string();
+        assert!(error.contains("out of range"), "{error}");
+        assert!(error.contains("WIDTH"), "{error}");
+        assert!(error.contains("metal1"), "{error}");
+
+        let mut lef = lef_drc_sample();
+        lef.layers[1].width = Some(-0.1);
+        let error = lef.drc_deck_text(1000).unwrap_err().to_string();
+        assert!(error.contains("non-negative"), "{error}");
+        assert!(error.contains("metal1"), "{error}");
+    }
+
+    #[test]
+    fn layout_dbu_per_micron_exact_round_trip_and_non_integer_error() {
+        let mut layout = layout_for_def();
+        for (dbu_in_meters, expected) in [(1e-9, 1000), (2e-9, 500), (1e-7, 10), (1e-6, 1)] {
+            layout.dbu_in_meters = dbu_in_meters;
+            assert_eq!(layout_dbu_per_micron(&layout).unwrap(), expected);
+        }
+
+        // 1e-6 / 3e-9 = 333.333... is not an integer number of DBU/um.
+        layout.dbu_in_meters = 3e-9;
+        let error = layout_dbu_per_micron(&layout).unwrap_err().to_string();
+        assert!(error.contains("mydesign"), "{error}");
+        assert!(error.contains("dbu_in_meters"), "{error}");
+        assert!(
+            error.contains("exact positive integer dbu_per_micron"),
+            "{error}"
+        );
+        assert!(error.contains("333."), "{error}");
+
+        layout.dbu_in_meters = 4e-6;
+        let error = layout_dbu_per_micron(&layout).unwrap_err().to_string();
+        assert!(
+            error.contains("exact positive integer dbu_per_micron"),
+            "{error}"
+        );
+
+        // The derived value feeds the deck generator directly.
+        layout.dbu_in_meters = 1e-9;
+        let lef = lef_drc_sample();
+        let deck = lef
+            .drc_deck_text(layout_dbu_per_micron(&layout).unwrap())
+            .unwrap();
+        assert!(
+            deck.contains("rule\tmetal1.WIDTH\tmin_width\tmetal1\t200\n"),
+            "{deck}"
+        );
     }
 
     #[test]
