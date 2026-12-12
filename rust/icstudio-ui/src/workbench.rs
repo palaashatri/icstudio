@@ -3198,6 +3198,21 @@ enum ExperimentPssMeasure {
         /// Sweep step in volts (finite positive).
         step: f64,
     },
+    /// Transient: the typed (shared experiment Tran) stop/step pair
+    /// sweeping time from 0 to `stop` in `step` increments; the
+    /// measure value is the tran endpoint (final time sample at
+    /// `tranStop`) node voltage through
+    /// [`icstudio_spice::tran_endpoint_node_voltage`] (see
+    /// [`measure_op_with_overrides_persisted`]). No source resolution
+    /// is needed: the transient stamps every source's waveform, so
+    /// the analysis passes through unchanged (the `Analysis::Tran`
+    /// arm of [`Self::analysis`]).
+    Tran {
+        /// Last simulated time in seconds (finite positive).
+        stop: f64,
+        /// Fixed step in seconds (finite positive).
+        step: f64,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -3208,7 +3223,8 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Driven { period, time_step } => Some((*period, *time_step)),
             ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
-            | ExperimentPssMeasure::Dc { .. } => None,
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. } => None,
         }
     }
 
@@ -3221,7 +3237,8 @@ impl ExperimentPssMeasure {
             } => Some((*period, *time_step)),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Hb { .. }
-            | ExperimentPssMeasure::Dc { .. } => None,
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. } => None,
         }
     }
 
@@ -3232,7 +3249,8 @@ impl ExperimentPssMeasure {
             ExperimentPssMeasure::Hb { period, harmonics } => Some((*period, *harmonics)),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
-            | ExperimentPssMeasure::Dc { .. } => None,
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. } => None,
         }
     }
 
@@ -3248,7 +3266,20 @@ impl ExperimentPssMeasure {
             } => Some((source.clone(), *start, *stop, *step)),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
-            | ExperimentPssMeasure::Hb { .. } => None,
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Tran { .. } => None,
+        }
+    }
+
+    /// The tran `(stop, step)` pair, or `None` under any PSS/HB/DC
+    /// mode (whose descriptor/store keys are the PSS/HB/DC pairs).
+    fn tran_pair(&self) -> Option<(f64, f64)> {
+        match self {
+            ExperimentPssMeasure::Tran { stop, step } => Some((*stop, *step)),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. } => None,
         }
     }
 
@@ -3282,6 +3313,10 @@ impl ExperimentPssMeasure {
                 start: *start,
                 stop: *stop,
                 step: *step,
+            },
+            ExperimentPssMeasure::Tran { stop, step } => icstudio_spice::Analysis::Tran {
+                time_step: *step,
+                stop_time: *stop,
             },
         }
     }
@@ -3520,6 +3555,101 @@ fn parse_experiment_dc_measure(
     Ok(Some((source, start, stop, step)))
 }
 
+/// Parses one Tran seconds field of the experiment panel
+/// (`inspector-simulate-tran-stop-input` /
+/// `inspector-simulate-tran-step-input`, seconds): a finite, positive
+/// number.
+///
+/// There is no absent value: a transient measure has no sane default
+/// stop/step in this panel (the Simulate Tran chip's fixed
+/// [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`] defaults belong to that
+/// chip's own run, not to these experiment fields -- no editable
+/// Simulate Tran stop/step fields or parsers existed to reuse, only
+/// the constants behind the `inspector-simulate-tran-defaults`
+/// readout), so both fields are prefilled blank by the PSS-field
+/// precedent and a blank field is the named blank-field error under
+/// the tran toggle, never a silent default. A blank field,
+/// non-numeric text, a non-finite value such as `inf`/`NaN`, or a
+/// value at or below zero is a named error echoing the field and the
+/// found text, mirroring [`parse_simulate_pss_seconds`] in GUI
+/// wording. `field` is the short field name the error names
+/// (`stop` / `step`).
+fn parse_simulate_tran_seconds(field: &str, text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "simulate Tran {field} is required (blank field): enter a finite \
+             positive number of seconds, found ''"
+        ));
+    }
+    let seconds: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate Tran {field} must be a finite positive number of \
+             seconds, found '{trimmed}'"
+        )
+    })?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(format!(
+            "simulate Tran {field} must be a finite positive number of \
+             seconds, found '{trimmed}'"
+        ));
+    }
+    Ok(seconds)
+}
+
+/// Parses the tran stop field (`inspector-simulate-tran-stop-input`,
+/// seconds): see [`parse_simulate_tran_seconds`].
+fn parse_simulate_tran_stop(text: &str) -> Result<f64, String> {
+    parse_simulate_tran_seconds("stop", text)
+}
+
+/// Parses the tran step field (`inspector-simulate-tran-step-input`,
+/// seconds): see [`parse_simulate_tran_seconds`].
+fn parse_simulate_tran_step(text: &str) -> Result<f64, String> {
+    parse_simulate_tran_seconds("step", text)
+}
+
+/// Parses the shared experiment Tran fields for one experiment-arm
+/// run, when the tran measure toggle
+/// (`inspector-experiment-tran-toggle`, session-only form state) is
+/// on: the stop through [`parse_simulate_tran_stop`] and the step
+/// through [`parse_simulate_tran_step`] -- in that field order, stop
+/// first -- then the core-mirrored bound the store validator
+/// applies: the core transient step count (`round(stop / step)`,
+/// the `Circuit::transient_waveforms` count in `icstudio-spice`)
+/// must lie inside the core range (at least 1 and at most
+/// 10000000). No `step <= stop` rule is imposed beyond that count
+/// (the landed validator's explicit choice): equal stop/step and a
+/// step larger than the stop stay valid whenever the ratio still
+/// rounds to at least one step.
+///
+/// Toggle off is absent (`None`) and neither field text is parsed at
+/// all, so every arm takes its legacy (PSS/HB/DC or operating-point)
+/// path byte-identically. Toggle on with a blank or invalid field is
+/// the named shared-parser error: the caller reports it in the
+/// inspector error slot (after temperature/supply/structural, at the
+/// PSS-choice parse site below), simulates and stores nothing,
+/// records no history line, and keeps the previous readout of that
+/// arm.
+fn parse_experiment_tran_measure(
+    tran_on: bool,
+    stop_text: &str,
+    step_text: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    if !tran_on {
+        return Ok(None);
+    }
+    let stop = parse_simulate_tran_stop(stop_text)?;
+    let step = parse_simulate_tran_step(step_text)?;
+    let steps = (stop / step).round();
+    if steps < 1.0 || steps > 10_000_000.0 {
+        return Err(format!(
+            "simulate Tran stop/step transient step count is out of range, found stop {stop:e} s, step {step:e} s"
+        ));
+    }
+    Ok(Some((stop, step)))
+}
+
 /// Parses the shared Simulate fields for one experiment-arm run under
 /// ANY of the three mutually exclusive measure toggles (the one parse
 /// site every runner and every kind's save builder shares, called
@@ -3580,6 +3710,7 @@ fn parse_experiment_pss_choice_with_hb(
 /// never produce a multi-on state, and DC is unreachable beside any
 /// PSS/HB toggle from the UI).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // legacy four-mode entry kept delegating (see docs)
 fn parse_experiment_pss_choice_with_dc(
     driven_on: bool,
     auto_on: bool,
@@ -3593,6 +3724,62 @@ fn parse_experiment_pss_choice_with_dc(
     dc_stop_text: &str,
     dc_step_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_tran(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        false,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        "",
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the five mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): any of the
+/// driven/autonomous/HB/DC toggles on delegates to
+/// [`parse_experiment_pss_choice_with_dc`] verbatim (its landed
+/// precedence autonomous > HB > driven > DC -- untouched);
+/// otherwise the tran toggle on reuses
+/// [`parse_experiment_tran_measure`] verbatim (shared experiment
+/// Tran stop/step fields); all five toggles off parses nothing at
+/// all (absent -- the legacy operating-point path
+/// byte-identically, and the tran fields are never parsed). A
+/// programmatically multi-on state resolves in the documented order
+/// autonomous > HB > driven > DC > tran: tran is placed LAST so the
+/// legacy PSS/HB/DC precedence is untouched, matching the five
+/// toggles' mutual-exclusion construction (the panel itself can
+/// never produce a multi-on state, and tran is unreachable beside
+/// any PSS/HB/DC toggle from the UI). [`parse_experiment_pss_choice_with_dc`]
+/// is kept delegating to this wrapper with the tran toggle off, so
+/// its landed callers and tests keep their exact behaviour.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_tran(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_hb(
         driven_on,
         auto_on,
@@ -3603,19 +3790,25 @@ fn parse_experiment_pss_choice_with_dc(
     )? {
         return Ok(Some(measure));
     }
-    Ok(parse_experiment_dc_measure(
+    if let Some(dc) = parse_experiment_dc_measure(
         dc_on,
         dc_source_text,
         dc_start_text,
         dc_stop_text,
         dc_step_text,
-    )?
-    .map(|(source, start, stop, step)| ExperimentPssMeasure::Dc {
-        source,
-        start,
-        stop,
-        step,
-    }))
+    )? {
+        let (source, start, stop, step) = dc;
+        return Ok(Some(ExperimentPssMeasure::Dc {
+            source,
+            start,
+            stop,
+            step,
+        }));
+    }
+    Ok(
+        parse_experiment_tran_measure(tran_on, tran_stop_text, tran_step_text)?
+            .map(|(stop, step)| ExperimentPssMeasure::Tran { stop, step }),
+    )
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -3761,6 +3954,44 @@ fn append_dc_to_descriptor(legacy: String, dc: Option<(String, f64, f64, f64)>) 
                 "{body},\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}}}",
                 experiment_json_string(&source),
                 experiment_history_number(start),
+                experiment_history_number(stop),
+                experiment_history_number(step)
+            )
+        }
+    }
+}
+
+/// Appends the presence-keyed `"tranStop"`/`"tranStep"` members to
+/// any experiment arm's history descriptor, LAST -- after the DC
+/// `dcSource`/`dcStart`/`dcStop`/`dcStep` members when
+/// [`append_dc_to_descriptor`] added them, otherwise after the HB
+/// pair, the autonomous/driven PSS pair, the supply members, or the
+/// legacy final member -- and only when the tran measure toggle was
+/// on (the `(stop, step)` pair is present). A toggle-off run
+/// (`None`) returns `legacy` byte-identically, so every pre-tran
+/// descriptor and `inputHash` on every arm is unchanged. A sibling
+/// of [`append_dc_to_descriptor`], applied after it at every
+/// experiment runner's history site; the five measure toggles are
+/// mutually exclusive, so at most one of the five appends extends a
+/// descriptor. Both values are spelled by
+/// [`experiment_history_number`], exactly like the sibling appends,
+/// matching the CLI/MCP descriptor for the same pair on every arm.
+/// Replay note: experiment history entries gain NO argv tokens for
+/// tran -- a recorded setup replays through the saved spec, whose
+/// saved-spec synthesis (CLI/MCP) carries the
+/// `tranStop`/`tranStep` keys (the `simulate tran` argv surface is
+/// the single-run Simulate surface's, unchanged).
+fn append_tran_to_descriptor(legacy: String, tran: Option<(f64, f64)>) -> String {
+    match tran {
+        None => legacy,
+        Some((stop, step)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the tran members
+            // after the last member (the DC quad when present),
+            // before that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!(
+                "{body},\"tranStop\":{},\"tranStep\":{}}}",
                 experiment_history_number(stop),
                 experiment_history_number(step)
             )
@@ -6962,11 +7193,21 @@ fn measure_op_with_overrides(
 /// (the same wrapper call, temperature/supply/package composition
 /// unchanged) and reads the HB endpoint (`tau = T`) voltage through
 /// [`icstudio_spice::hb_endpoint_node_voltage`], whose named errors
-/// surface verbatim and route exactly as the PSS branch's do. `None`
-/// (all three toggles off, the default) keeps the historical
+/// surface verbatim and route exactly as the PSS branch's do.
+/// `Some(Tran)` runs probe and persisted re-run alike as a fixed-step
+/// [`icstudio_spice::Analysis::Tran`] to the typed stop in typed
+/// step increments (the same wrapper call,
+/// temperature/supply/package composition unchanged; no source
+/// resolution -- the transient stamps every source's waveform) and
+/// reads the tran endpoint (final time sample at `tranStop`)
+/// voltage through [`icstudio_spice::tran_endpoint_node_voltage`],
+/// whose named errors surface verbatim and route exactly as the PSS
+/// branch's do. `None`
+/// (all five toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
-/// `pss` (driven) or `pss-auto` (autonomous) and an HB run's is `hb`;
+/// `pss` (driven) or `pss-auto` (autonomous), an HB run's is `hb`,
+/// and a tran run's is `tran`;
 /// each run id folds the analysis line, through the same entry point
 /// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
@@ -7121,6 +7362,10 @@ fn measure_op_with_overrides_persisted(
         }
         if matches!(pss, Some(ExperimentPssMeasure::Hb { .. })) {
             return icstudio_spice::hb_endpoint_node_voltage(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        if matches!(pss, Some(ExperimentPssMeasure::Tran { .. })) {
+            return icstudio_spice::tran_endpoint_node_voltage(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         if pss.is_some() {
@@ -10493,6 +10738,31 @@ struct SchematicForm {
     /// (`inspector-simulate-dc-step-input`): see
     /// [`Self::simulate_dc_source`] / [`parse_simulate_dc_step`].
     simulate_dc_step: Entity<InputState>,
+    /// Run-only tran stop in seconds
+    /// (`inspector-simulate-tran-stop-input`): rendered only while
+    /// the tran measure toggle ([`Self::experiment_tran_measure`])
+    /// is on, and parsed by every experiment-arm run only under that
+    /// toggle (the shared PSS/HB/DC fields' precedent: when the
+    /// toggle is off no experiment runner parses these fields at
+    /// all), never applied to the schematic. There were no editable
+    /// Simulate Tran stop/step fields to reuse -- the Simulate Tran
+    /// chip runs at the fixed [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`]
+    /// defaults behind the `inspector-simulate-tran-defaults`
+    /// readout, with no input fields or parsers -- so these
+    /// experiment-only fields are their own home, on the DC fields'
+    /// precedent (their parsers mirror
+    /// [`parse_simulate_pss_seconds`]' grammar in tran wording, plus
+    /// the core-mirrored step-count bound).
+    /// Prefilled blank by the PSS precedent's inverse: a transient
+    /// measure stop has no sane experiment default in this panel, so
+    /// a blank field under the toggle is the named blank-field
+    /// error, never a silent default (see
+    /// [`parse_simulate_tran_stop`]).
+    simulate_tran_stop: Entity<InputState>,
+    /// Run-only tran step in seconds
+    /// (`inspector-simulate-tran-step-input`): see
+    /// [`Self::simulate_tran_stop`] / [`parse_simulate_tran_step`].
+    simulate_tran_step: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -10582,6 +10852,32 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent quad leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_dc_measure: bool,
+    /// Experiment tran measure toggle
+    /// (`inspector-experiment-tran-toggle`, label "Tran measure"):
+    /// session-only form state, off by default, and MUTUALLY
+    /// EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`],
+    /// [`Self::experiment_hb_measure`], and
+    /// [`Self::experiment_dc_measure`] (enabling any of the five
+    /// toggles clears the other four -- see
+    /// [`Workbench::toggle_experiment_tran_measure`]). When on,
+    /// every experiment-arm run (probe and persisted re-runs alike)
+    /// parses the shared experiment tran fields
+    /// ([`Self::simulate_tran_stop`] / [`Self::simulate_tran_step`])
+    /// and measures the tran endpoint (final time sample at
+    /// `tranStop`) node voltage of a fixed-step transient run
+    /// instead of the operating point (see
+    /// [`parse_experiment_tran_measure`]); when off neither tran
+    /// field is parsed by any experiment runner at all and -- with
+    /// all other measure toggles also off -- every arm is
+    /// byte-identical to its legacy operating-point behaviour. A
+    /// saved-experiment save of any kind stores
+    /// `tranStop`/`tranStep` iff this toggle is on at save time
+    /// (see [`experiment_save_spec`]), and showing a spec that
+    /// carries the pair turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent pair leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_tran_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -18721,6 +19017,7 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -18757,6 +19054,7 @@ impl Workbench {
                 form.experiment_pss_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -18794,6 +19092,7 @@ impl Workbench {
                 form.experiment_pss_measure = false;
                 form.experiment_pss_auto_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -18833,6 +19132,48 @@ impl Workbench {
                 form.experiment_pss_measure = false;
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
+                form.experiment_tran_measure = false;
+            }
+        }
+    }
+
+    /// Toggles tran measure mode for the experiment arms
+    /// (the "Tran measure" chip, `inspector-experiment-tran-toggle`,
+    /// joining the HB/DC measure chips' micro-row -- see
+    /// [`experiment_hb_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_tran_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared experiment tran fields (stop/step) and
+    /// measures the tran endpoint (final time sample at `tranStop`)
+    /// voltage instead of the operating point (see
+    /// [`parse_experiment_tran_measure`]); when off neither tran
+    /// field is parsed for tran mode at all. MUTUALLY EXCLUSIVE with
+    /// all four PSS/HB/DC toggles: turning tran on clears driven,
+    /// autonomous, HB, and DC (and turning any of those on clears
+    /// tran -- see [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`] /
+    /// [`Self::toggle_experiment_hb_measure`] /
+    /// [`Self::toggle_experiment_dc_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly).
+    fn toggle_experiment_tran_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_tran_measure = !form.experiment_tran_measure;
+            // Mutually exclusive with all four PSS/HB/DC toggles (see
+            // `toggle_experiment_pss_measure`).
+            if form.experiment_tran_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
             }
         }
     }
@@ -20021,6 +20362,9 @@ impl Workbench {
             dc_stop_text,
             dc_step_text,
             dc_measure,
+            tran_stop_text,
+            tran_step_text,
+            tran_measure,
             persist,
             model_package,
             controls,
@@ -20052,6 +20396,9 @@ impl Workbench {
                 form.simulate_dc_stop.read(cx).value().to_string(),
                 form.simulate_dc_step.read(cx).value().to_string(),
                 form.experiment_dc_measure,
+                form.simulate_tran_stop.read(cx).value().to_string(),
+                form.simulate_tran_step.read(cx).value().to_string(),
+                form.experiment_tran_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20168,11 +20515,12 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_dc(
+        let pss = match parse_experiment_pss_choice_with_tran(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
+            tran_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -20180,6 +20528,8 @@ impl Workbench {
             &dc_start_text,
             &dc_stop_text,
             &dc_step_text,
+            &tran_stop_text,
+            &tran_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20194,6 +20544,7 @@ impl Workbench {
         let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
+        let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         match run_simulate_corners(
             &root,
             &name,
@@ -20238,30 +20589,33 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_dc_to_descriptor(
-                        append_hb_to_descriptor(
-                            append_pss_auto_to_descriptor(
-                                append_pss_to_descriptor(
-                                    append_supply_to_descriptor(
-                                        append_model_package_to_descriptor(
-                                            simulate_corners_descriptor(
-                                                &name,
-                                                parameter,
-                                                &values,
-                                                measure,
-                                                temperature.map(|(celsius, _kelvin)| celsius),
+                    &append_tran_to_descriptor(
+                        append_dc_to_descriptor(
+                            append_hb_to_descriptor(
+                                append_pss_auto_to_descriptor(
+                                    append_pss_to_descriptor(
+                                        append_supply_to_descriptor(
+                                            append_model_package_to_descriptor(
+                                                simulate_corners_descriptor(
+                                                    &name,
+                                                    parameter,
+                                                    &values,
+                                                    measure,
+                                                    temperature.map(|(celsius, _kelvin)| celsius),
+                                                ),
+                                                model_package,
                                             ),
-                                            model_package,
+                                            supply.as_ref(),
                                         ),
-                                        supply.as_ref(),
+                                        pss_driven,
                                     ),
-                                    pss_driven,
+                                    pss_auto,
                                 ),
-                                pss_auto,
+                                pss_hb,
                             ),
-                            pss_hb,
+                            pss_dc,
                         ),
-                        pss_dc,
+                        pss_tran,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -20463,6 +20817,9 @@ impl Workbench {
             dc_stop_text,
             dc_step_text,
             dc_measure,
+            tran_stop_text,
+            tran_step_text,
+            tran_measure,
             persist,
             model_package,
             controls,
@@ -20497,6 +20854,9 @@ impl Workbench {
                 form.simulate_dc_stop.read(cx).value().to_string(),
                 form.simulate_dc_step.read(cx).value().to_string(),
                 form.experiment_dc_measure,
+                form.simulate_tran_stop.read(cx).value().to_string(),
+                form.simulate_tran_step.read(cx).value().to_string(),
+                form.experiment_tran_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -20648,11 +21008,12 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_dc(
+        let pss = match parse_experiment_pss_choice_with_tran(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
+            tran_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -20660,6 +21021,8 @@ impl Workbench {
             &dc_start_text,
             &dc_stop_text,
             &dc_step_text,
+            &tran_stop_text,
+            &tran_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -20677,6 +21040,7 @@ impl Workbench {
         let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
+        let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -20718,33 +21082,36 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_dc_to_descriptor(
-                        append_hb_to_descriptor(
-                            append_pss_auto_to_descriptor(
-                                append_pss_to_descriptor(
-                                    append_supply_to_descriptor(
-                                        append_model_package_to_descriptor(
-                                            append_temperature_celsius_to_descriptor(
-                                                experiment_history_montecarlo_descriptor(
-                                                    &name,
-                                                    measure,
-                                                    seed,
-                                                    samples_count,
-                                                    &simulate_history_variations(&variations),
+                    &append_tran_to_descriptor(
+                        append_dc_to_descriptor(
+                            append_hb_to_descriptor(
+                                append_pss_auto_to_descriptor(
+                                    append_pss_to_descriptor(
+                                        append_supply_to_descriptor(
+                                            append_model_package_to_descriptor(
+                                                append_temperature_celsius_to_descriptor(
+                                                    experiment_history_montecarlo_descriptor(
+                                                        &name,
+                                                        measure,
+                                                        seed,
+                                                        samples_count,
+                                                        &simulate_history_variations(&variations),
+                                                    ),
+                                                    temperature.map(|(celsius, _kelvin)| celsius),
                                                 ),
-                                                temperature.map(|(celsius, _kelvin)| celsius),
+                                                model_package,
                                             ),
-                                            model_package,
+                                            supply.as_ref(),
                                         ),
-                                        supply.as_ref(),
+                                        pss_driven,
                                     ),
-                                    pss_driven,
+                                    pss_auto,
                                 ),
-                                pss_auto,
+                                pss_hb,
                             ),
-                            pss_hb,
+                            pss_dc,
                         ),
-                        pss_dc,
+                        pss_tran,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -20955,6 +21322,9 @@ impl Workbench {
             dc_stop_text,
             dc_step_text,
             dc_measure,
+            tran_stop_text,
+            tran_step_text,
+            tran_measure,
             persist,
             model_package,
             controls,
@@ -20991,6 +21361,9 @@ impl Workbench {
                 form.simulate_dc_stop.read(cx).value().to_string(),
                 form.simulate_dc_step.read(cx).value().to_string(),
                 form.experiment_dc_measure,
+                form.simulate_tran_stop.read(cx).value().to_string(),
+                form.simulate_tran_step.read(cx).value().to_string(),
+                form.experiment_tran_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21121,11 +21494,12 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_dc(
+        let pss = match parse_experiment_pss_choice_with_tran(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
+            tran_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -21133,6 +21507,8 @@ impl Workbench {
             &dc_start_text,
             &dc_stop_text,
             &dc_step_text,
+            &tran_stop_text,
+            &tran_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21145,6 +21521,7 @@ impl Workbench {
         let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
+        let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         match run_simulate_yield(
             &root,
             &name,
@@ -21190,35 +21567,38 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_dc_to_descriptor(
-                        append_hb_to_descriptor(
-                            append_pss_auto_to_descriptor(
-                                append_pss_to_descriptor(
-                                    append_supply_to_descriptor(
-                                        append_model_package_to_descriptor(
-                                            append_temperature_celsius_to_descriptor(
-                                                experiment_history_yield_descriptor(
-                                                    &name,
-                                                    measure,
-                                                    seed,
-                                                    samples_count,
-                                                    &simulate_history_variations(&variations),
-                                                    spec.0,
-                                                    spec.1,
+                    &append_tran_to_descriptor(
+                        append_dc_to_descriptor(
+                            append_hb_to_descriptor(
+                                append_pss_auto_to_descriptor(
+                                    append_pss_to_descriptor(
+                                        append_supply_to_descriptor(
+                                            append_model_package_to_descriptor(
+                                                append_temperature_celsius_to_descriptor(
+                                                    experiment_history_yield_descriptor(
+                                                        &name,
+                                                        measure,
+                                                        seed,
+                                                        samples_count,
+                                                        &simulate_history_variations(&variations),
+                                                        spec.0,
+                                                        spec.1,
+                                                    ),
+                                                    temperature.map(|(celsius, _kelvin)| celsius),
                                                 ),
-                                                temperature.map(|(celsius, _kelvin)| celsius),
+                                                model_package,
                                             ),
-                                            model_package,
+                                            supply.as_ref(),
                                         ),
-                                        supply.as_ref(),
+                                        pss_driven,
                                     ),
-                                    pss_driven,
+                                    pss_auto,
                                 ),
-                                pss_auto,
+                                pss_hb,
                             ),
-                            pss_hb,
+                            pss_dc,
                         ),
-                        pss_dc,
+                        pss_tran,
                     ),
                 );
                 // Auto-collect the successful persisted samples, in
@@ -21432,6 +21812,9 @@ impl Workbench {
             dc_stop_text,
             dc_step_text,
             dc_measure,
+            tran_stop_text,
+            tran_step_text,
+            tran_measure,
             persist,
             model_package,
             controls,
@@ -21467,6 +21850,9 @@ impl Workbench {
                 form.simulate_dc_stop.read(cx).value().to_string(),
                 form.simulate_dc_step.read(cx).value().to_string(),
                 form.experiment_dc_measure,
+                form.simulate_tran_stop.read(cx).value().to_string(),
+                form.simulate_tran_step.read(cx).value().to_string(),
+                form.experiment_tran_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -21606,11 +21992,12 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_dc(
+        let pss = match parse_experiment_pss_choice_with_tran(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
+            tran_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -21618,6 +22005,8 @@ impl Workbench {
             &dc_start_text,
             &dc_stop_text,
             &dc_step_text,
+            &tran_stop_text,
+            &tran_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -21630,6 +22019,7 @@ impl Workbench {
         let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
+        let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         match run_simulate_optimize(
             &root,
             &name,
@@ -21676,34 +22066,37 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_dc_to_descriptor(
-                        append_hb_to_descriptor(
-                            append_pss_auto_to_descriptor(
-                                append_pss_to_descriptor(
-                                    append_supply_to_descriptor(
-                                        append_model_package_to_descriptor(
-                                            append_temperature_celsius_to_descriptor(
-                                                experiment_history_optimize_descriptor(
-                                                    &name,
-                                                    measure,
-                                                    target,
-                                                    &specs.descriptor_specs,
-                                                    max_iterations,
-                                                    tolerance,
+                    &append_tran_to_descriptor(
+                        append_dc_to_descriptor(
+                            append_hb_to_descriptor(
+                                append_pss_auto_to_descriptor(
+                                    append_pss_to_descriptor(
+                                        append_supply_to_descriptor(
+                                            append_model_package_to_descriptor(
+                                                append_temperature_celsius_to_descriptor(
+                                                    experiment_history_optimize_descriptor(
+                                                        &name,
+                                                        measure,
+                                                        target,
+                                                        &specs.descriptor_specs,
+                                                        max_iterations,
+                                                        tolerance,
+                                                    ),
+                                                    temperature.map(|(celsius, _kelvin)| celsius),
                                                 ),
-                                                temperature.map(|(celsius, _kelvin)| celsius),
+                                                model_package,
                                             ),
-                                            model_package,
+                                            supply.as_ref(),
                                         ),
-                                        supply.as_ref(),
+                                        pss_driven,
                                     ),
-                                    pss_driven,
+                                    pss_auto,
                                 ),
-                                pss_auto,
+                                pss_hb,
                             ),
-                            pss_hb,
+                            pss_dc,
                         ),
-                        pss_dc,
+                        pss_tran,
                     ),
                 );
                 // Auto-collect the persisted best point when the
@@ -21912,6 +22305,9 @@ impl Workbench {
             dc_stop_text,
             dc_step_text,
             dc_measure,
+            tran_stop_text,
+            tran_step_text,
+            tran_measure,
             persist,
             model_package,
             controls,
@@ -21945,6 +22341,9 @@ impl Workbench {
                 form.simulate_dc_stop.read(cx).value().to_string(),
                 form.simulate_dc_step.read(cx).value().to_string(),
                 form.experiment_dc_measure,
+                form.simulate_tran_stop.read(cx).value().to_string(),
+                form.simulate_tran_step.read(cx).value().to_string(),
+                form.experiment_tran_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -22090,11 +22489,12 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_dc(
+        let pss = match parse_experiment_pss_choice_with_tran(
             pss_measure,
             pss_auto_measure,
             hb_measure,
             dc_measure,
+            tran_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -22102,6 +22502,8 @@ impl Workbench {
             &dc_start_text,
             &dc_stop_text,
             &dc_step_text,
+            &tran_stop_text,
+            &tran_step_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -22119,6 +22521,7 @@ impl Workbench {
         let pss_auto = pss.as_ref().and_then(ExperimentPssMeasure::auto_pair);
         let pss_hb = pss.as_ref().and_then(ExperimentPssMeasure::hb_pair);
         let pss_dc = pss.as_ref().and_then(ExperimentPssMeasure::dc_quad);
+        let pss_tran = pss.as_ref().and_then(ExperimentPssMeasure::tran_pair);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -22159,32 +22562,35 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_dc_to_descriptor(
-                        append_hb_to_descriptor(
-                            append_pss_auto_to_descriptor(
-                                append_pss_to_descriptor(
-                                    append_supply_to_descriptor(
-                                        append_model_package_to_descriptor(
-                                            append_temperature_celsius_to_descriptor(
-                                                experiment_history_sensitivity_descriptor(
-                                                    &name,
-                                                    measure,
-                                                    &readout.nominal_parameters,
-                                                    step_scale,
+                    &append_tran_to_descriptor(
+                        append_dc_to_descriptor(
+                            append_hb_to_descriptor(
+                                append_pss_auto_to_descriptor(
+                                    append_pss_to_descriptor(
+                                        append_supply_to_descriptor(
+                                            append_model_package_to_descriptor(
+                                                append_temperature_celsius_to_descriptor(
+                                                    experiment_history_sensitivity_descriptor(
+                                                        &name,
+                                                        measure,
+                                                        &readout.nominal_parameters,
+                                                        step_scale,
+                                                    ),
+                                                    temperature.map(|(celsius, _kelvin)| celsius),
                                                 ),
-                                                temperature.map(|(celsius, _kelvin)| celsius),
+                                                model_package,
                                             ),
-                                            model_package,
+                                            supply.as_ref(),
                                         ),
-                                        supply.as_ref(),
+                                        pss_driven,
                                     ),
-                                    pss_driven,
+                                    pss_auto,
                                 ),
-                                pss_auto,
+                                pss_hb,
                             ),
-                            pss_hb,
+                            pss_dc,
                         ),
-                        pss_dc,
+                        pss_tran,
                     ),
                 );
                 // Auto-collect the persisted nominal point when the
@@ -22952,6 +23358,10 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulateDcStop);
         let simulate_dc_step =
             experiment_load_text(pending_fields, SimulationPanelField::SimulateDcStep);
+        let simulate_tran_stop =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateTranStop);
+        let simulate_tran_step =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateTranStep);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -23005,6 +23415,21 @@ impl Workbench {
             && !experiment_pss_auto_measure
             && !experiment_hb_measure
             && !experiment_pss_measure;
+        // The queued load's tran measure restoration, the mirror of
+        // the toggles above: `Some(true)` when the spec carried the
+        // `tranStop`/`tranStep` pair, `None` (the off default on a
+        // new form) when it did not. Tran is seeded last (the
+        // documented programmatic precedence autonomous > HB >
+        // driven > DC > tran), so it turns on only when no other
+        // queued measure toggle did.
+        let experiment_tran_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.tran_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure
+            && !experiment_dc_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -23092,6 +23517,21 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The tran stop/step fields likewise start blank (no
+            // sane experiment default; see the form-field docs). A
+            // queued saved-experiment load naming the tran pair
+            // replaces the blanks with their exact stored texts (and
+            // turns the tran measure toggle on, below), exactly as
+            // the immediate `apply_experiment_panel_load` path fills
+            // them with `set_value` on an existing form.
+            simulate_tran_stop: cx.new(|cx| match simulate_tran_stop {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            simulate_tran_step: cx.new(|cx| match simulate_tran_step {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -23114,6 +23554,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_dc_measure,
+            // The tran measure toggle likewise starts off; a queued
+            // load carrying the tran pair turns it on at creation
+            // (see above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_tran_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -30542,6 +30988,7 @@ impl Workbench {
         let pss_auto_measure = experiment_pss_auto_measure(&stored)?;
         let hb_measure = experiment_hb_measure(&stored)?;
         let dc_measure = experiment_dc_measure(&stored)?;
+        let tran_measure = experiment_tran_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -30563,6 +31010,7 @@ impl Workbench {
             pss_auto_measure,
             hb_measure,
             dc_measure,
+            tran_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -30607,6 +31055,7 @@ impl Workbench {
         let pss_auto_measure = load.pss_auto_measure;
         let hb_measure = load.hb_measure;
         let dc_measure = load.dc_measure;
+        let tran_measure = load.tran_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -30615,6 +31064,7 @@ impl Workbench {
         self.apply_loaded_pss_auto_measure(pss_auto_measure);
         self.apply_loaded_hb_measure(hb_measure);
         self.apply_loaded_dc_measure(dc_measure);
+        self.apply_loaded_tran_measure(tran_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -30710,6 +31160,7 @@ impl Workbench {
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -30741,6 +31192,7 @@ impl Workbench {
                 form.experiment_pss_measure = false;
                 form.experiment_hb_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -30772,6 +31224,7 @@ impl Workbench {
                 form.experiment_pss_measure = false;
                 form.experiment_pss_auto_measure = false;
                 form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
             }
         }
     }
@@ -30803,6 +31256,39 @@ impl Workbench {
                 form.experiment_pss_measure = false;
                 form.experiment_pss_auto_measure = false;
                 form.experiment_hb_measure = false;
+                form.experiment_tran_measure = false;
+            }
+        }
+    }
+
+    /// Sets the tran measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::tran_measure`] and
+    /// [`experiment_tran_measure`]) on the open form: a present pair
+    /// (`Some(true)`) turns the tran toggle on AND all four
+    /// PSS/HB/DC toggles off (the five modes are mutually
+    /// exclusive; a multi-mode spec never reaches application -- it
+    /// is refused at extraction). `None` (the spec carried no tran
+    /// pair) leaves the toggle untouched, exactly as absent
+    /// optionals leave their fields untouched (a PSS/HB/DC-pair load
+    /// applied just before this one has already set its toggle). A
+    /// no-op with no form open (the queued path seeds the toggle at
+    /// form creation instead; see `ensure_form`).
+    fn apply_loaded_tran_measure(&mut self, tran_measure: Option<bool>) {
+        let Some(value) = tran_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_tran_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
             }
         }
     }
@@ -30889,13 +31375,23 @@ impl Workbench {
         let dc_intact = provenance
             .dc_measure
             .is_none_or(|value| form.experiment_dc_measure == value);
+        // A carried tran pair joins the bound exactly like the DC
+        // quad above (its texts already ride `fields` in the
+        // experiment tran panel fields): turning tran measure off
+        // after the load invalidates provenance, restoring it
+        // revalidates it. An absent tran pair (`None`) binds no
+        // toggle.
+        let tran_intact = provenance
+            .tran_measure
+            .is_none_or(|value| form.experiment_tran_measure == value);
         (intact
             && package_intact
             && structural_intact
             && pss_intact
             && pss_auto_intact
             && hb_intact
-            && dc_intact)
+            && dc_intact
+            && tran_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -31155,6 +31651,9 @@ impl Workbench {
             simulate_dc_stop: form.simulate_dc_stop.read(cx).value().to_string(),
             simulate_dc_step: form.simulate_dc_step.read(cx).value().to_string(),
             experiment_dc_measure: form.experiment_dc_measure,
+            simulate_tran_stop: form.simulate_tran_stop.read(cx).value().to_string(),
+            simulate_tran_step: form.simulate_tran_step.read(cx).value().to_string(),
+            experiment_tran_measure: form.experiment_tran_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -35383,6 +35882,22 @@ struct LoadedExperimentProvenance {
     /// refused at load); an absent DC quad binds no toggle, exactly
     /// as for any absent optional.
     dc_measure: Option<bool>,
+    /// Tran-measure restoration for application: `Some(true)` when
+    /// a spec of any kind carried the `tranStop`/`tranStep` pair
+    /// (see [`experiment_tran_measure`]), `None` when it carried
+    /// neither key. Beside `fields` exactly like `dc_measure` above
+    /// and part of the same record bound: the pair's texts (when
+    /// present) are ordinary `fields` entries in the experiment
+    /// tran panel fields, and this toggle is compared against the
+    /// form's tran toggle -- turning it off after application
+    /// invalidates provenance, restoring it revalidates it --
+    /// because the history descriptor hashes the tran pair for a
+    /// tran-toggle-on run. At most one of `pss_measure` /
+    /// `pss_auto_measure` / `hb_measure` / `dc_measure` /
+    /// `tran_measure` is `Some` (a multi-mode spec is refused at
+    /// load); an absent tran pair binds no toggle, exactly as for
+    /// any absent optional.
+    tran_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -35444,6 +35959,12 @@ enum SimulationPanelField {
     SimulateDcStop,
     /// Shared Simulate DC step (loaded only with `SimulateDcSource`).
     SimulateDcStep,
+    /// Shared experiment tran stop (loaded only when the spec sets
+    /// the paired `tranStop`/`tranStep` keys; every kind).
+    SimulateTranStop,
+    /// Shared experiment tran step (loaded only with
+    /// `SimulateTranStop`).
+    SimulateTranStep,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -35490,6 +36011,8 @@ impl SimulationPanelField {
             SimulationPanelField::SimulateDcStart => form.simulate_dc_start.clone(),
             SimulationPanelField::SimulateDcStop => form.simulate_dc_stop.clone(),
             SimulationPanelField::SimulateDcStep => form.simulate_dc_step.clone(),
+            SimulationPanelField::SimulateTranStop => form.simulate_tran_stop.clone(),
+            SimulationPanelField::SimulateTranStep => form.simulate_tran_step.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -36104,6 +36627,98 @@ fn experiment_push_pss_load(
         load.push((SimulationPanelField::SimulateDcStop, texts[1].clone()));
         load.push((SimulationPanelField::SimulateDcStep, texts[2].clone()));
     }
+    // The tran pair, checked after the DC quad exactly as the store
+    // validator calls `experiment_validate_optional_tran_pair` after
+    // `experiment_validate_optional_dc_quad` on every kind: any tran
+    // key beside a driven key is the driven/tran mutual-exclusion
+    // error, beside only an autonomous key the autonomous/tran one,
+    // beside only an HB key the HB/tran one, beside only a DC key
+    // the DC/tran one -- all before the tran pair's own pairing or
+    // values are examined. Exactly one tran key present is the
+    // named pairing error (`'tranStop' requires 'tranStep';
+    // tranStop and tranStep must be given together`, or the mirrored
+    // wording). When both are present: tranStop/tranStep must be
+    // finite numbers ('<key>' must be a finite number) and positive
+    // ('<key>' must be positive, found '<text>'); and the core
+    // transient step count round(tranStop/tranStep) must lie inside
+    // the core range 1..=10000000 ('tranStop'/'tranStep' transient
+    // step count is out of range, found tranStop '<text>', tranStep
+    // '<text>' -- no tranStep <= tranStop rule beyond that count, so
+    // a step larger than the stop stays valid whenever the ratio
+    // still rounds to at least one step)
+    // -- every one the validator's wording, wrapped in
+    // [`experiment_load_error`]. The two texts ride their experiment
+    // tran panel fields verbatim (the exact-stored-text rule; the
+    // run-time tran parsers trim and re-validate).
+    let tran_present =
+        stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some();
+    if tran_present {
+        if driven_present {
+            return Err(experiment_tran_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_tran_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_tran_both_pairs_error(stored, "hb"));
+        }
+        if dc_present {
+            return Err(experiment_tran_both_pairs_error(stored, "dc"));
+        }
+        match (stored.spec.get("tranStop"), stored.spec.get("tranStep")) {
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'tranStep' requires 'tranStop'; tranStop and tranStep must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            (Some(stop), Some(step)) => {
+                let mut texts: Vec<String> = Vec::with_capacity(2);
+                let mut values: Vec<f64> = Vec::with_capacity(2);
+                for (value, key) in [(stop, "tranStop"), (step, "tranStep")] {
+                    let text = experiment_number_value(value, key)
+                        .map_err(|reason| experiment_load_error(stored, reason))?;
+                    // `experiment_number_value` already proved the
+                    // text is a finite number; the positivity and
+                    // step-count bounds are
+                    // this pair's own (the validator's wording).
+                    let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+                    if !seconds.is_finite() || seconds <= 0.0 {
+                        return Err(experiment_load_error(
+                            stored,
+                            format!("'{key}' must be positive, found '{text}'"),
+                        ));
+                    }
+                    values.push(seconds);
+                    texts.push(text.to_string());
+                }
+                let (stop_value, step_value) = (values[0], values[1]);
+                let steps = (stop_value / step_value).round();
+                if steps < 1.0 || steps > 10_000_000.0 {
+                    return Err(experiment_load_error(
+                        stored,
+                        format!(
+                            "'tranStop'/'tranStep' transient step count is out of range, found tranStop '{}', tranStep '{}'",
+                            texts[0], texts[1]
+                        ),
+                    ));
+                }
+                load.push((SimulationPanelField::SimulateTranStop, texts[0].clone()));
+                load.push((SimulationPanelField::SimulateTranStep, texts[1].clone()));
+            }
+            (None, None) => {}
+        }
+    }
     Ok(())
 }
 
@@ -36179,6 +36794,44 @@ fn experiment_dc_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Stri
              {first_keys}/{second_keys} and dcSource/dcStart/dcStop/dcStep must not be \
              given together"
         ),
+    )
+}
+
+/// The named load error for a spec carrying a tran pair beside a
+/// PSS/HB/DC pair (`tranStop`/`tranStep` beside driven
+/// `pssPeriod`/`pssTimeStep` when `mode` is `"driven"`, beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when
+/// `"autonomous"`, beside `hbPeriod`/`hbHarmonics` when `"hb"`, or
+/// beside `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`): the
+/// five measure modes are mutually exclusive, mirroring the project
+/// store validator's wording exactly
+/// (`experiment_validate_optional_tran_pair`, called after the DC
+/// quad validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_tran_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_tran_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    let (lead, pairs) = match mode {
+        "autonomous" => (
+            "'pssAutoPeriod'/'tranStop'",
+            "pssAutoPeriod/pssAutoTimeStep and tranStop/tranStep",
+        ),
+        "hb" => (
+            "'hbPeriod'/'tranStop'",
+            "hbPeriod/hbHarmonics and tranStop/tranStep",
+        ),
+        "dc" => (
+            "'dcSource'/'tranStop'",
+            "dcSource/dcStart/dcStop/dcStep and tranStop/tranStep",
+        ),
+        _ => (
+            "'pssPeriod'/'tranStop'",
+            "pssPeriod/pssTimeStep and tranStop/tranStep",
+        ),
+    };
+    experiment_load_error(
+        stored,
+        format!("{lead} are mutually exclusive; {pairs} must not be given together"),
     )
 }
 
@@ -36276,6 +36929,21 @@ struct ExperimentSaveTexts {
     /// at most one measure mode is stored). Shared by every arm,
     /// like the fields it parses.
     experiment_dc_measure: bool,
+    /// Shared experiment tran stop field text (seconds): stored as
+    /// `"tranStop":<num>` (with `simulate_tran_step`) only under the
+    /// tran measure toggle on any kind's save; toggle off never
+    /// parses it.
+    simulate_tran_stop: String,
+    /// Shared experiment tran step field text (seconds): stored as
+    /// `"tranStep":<num>` only paired under the tran toggle.
+    simulate_tran_step: String,
+    /// Tran measure toggle state at save time (the form's
+    /// `experiment_tran_measure`, set by the "Tran measure" chip):
+    /// a save of any kind stores the `tranStop`/`tranStep` pair iff
+    /// this is on (mutually exclusive with all four PSS/HB/DC
+    /// toggles above, so at most one measure mode is stored).
+    /// Shared by every arm, like the fields it parses.
+    experiment_tran_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -36616,11 +37284,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_dc(
+        parse_experiment_pss_choice_with_tran(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
             texts.experiment_dc_measure,
+            texts.experiment_tran_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
@@ -36628,6 +37297,8 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_dc_start,
             &texts.simulate_dc_stop,
             &texts.simulate_dc_step,
+            &texts.simulate_tran_stop,
+            &texts.simulate_tran_step,
         )
     };
     let text = match kind {
@@ -36730,6 +37401,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
                         experiment_json_string(&source),
                         experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Tran { stop, step }) => {
+                    text.push_str(&format!(
+                        ",\"tranStop\":{},\"tranStep\":{}",
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
@@ -36842,6 +37520,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(step)
                     ));
                 }
+                Some(ExperimentPssMeasure::Tran { stop, step }) => {
+                    text.push_str(&format!(
+                        ",\"tranStop\":{},\"tranStep\":{}",
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -36950,6 +37635,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
                         experiment_json_string(&source),
                         experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Tran { stop, step }) => {
+                    text.push_str(&format!(
+                        ",\"tranStop\":{},\"tranStep\":{}",
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
@@ -37100,6 +37792,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(step)
                     ));
                 }
+                Some(ExperimentPssMeasure::Tran { stop, step }) => {
+                    text.push_str(&format!(
+                        ",\"tranStop\":{},\"tranStep\":{}",
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -37218,6 +37917,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         ",\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}",
                         experiment_json_string(&source),
                         experiment_json_number(start),
+                        experiment_json_number(stop),
+                        experiment_json_number(step)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Tran { stop, step }) => {
+                    text.push_str(&format!(
+                        ",\"tranStop\":{},\"tranStep\":{}",
                         experiment_json_number(stop),
                         experiment_json_number(step)
                     ));
@@ -38031,6 +38737,224 @@ fn experiment_dc_measure(stored: &StoredExperiment) -> Result<Option<bool>, Stri
         Ok(Some(true))
     } else {
         Ok(None)
+    }
+}
+
+/// The tran-measure toggle restoration one stored experiment's
+/// spec carries: `Some(true)` for a spec of any kind carrying the
+/// `tranStop`/`tranStep` pair, `None` when it carries neither key
+/// -- the mirror of [`experiment_dc_measure`] for the tran pair (a
+/// present pair turns the tran toggle on when the load applies, see
+/// [`Workbench::apply_loaded_tran_measure`], and clears all four
+/// PSS/HB/DC toggles by the mutual-exclusion construction; an
+/// absent pair leaves the toggle untouched). The pair's texts ride
+/// the ordinary `fields` through [`experiment_push_pss_load`] (in
+/// the experiment tran panel fields); this helper is the sole
+/// reader of the toggle half on the load path. Its errors mirror
+/// the store validator's ordering
+/// (`experiment_validate_optional_tran_pair`, called after the
+/// driven pair, the driven/autonomous mutual exclusion, the
+/// autonomous pair, the PSS/HB mutual exclusion, the HB pair, the
+/// PSS/DC and HB/DC mutual exclusions, and the DC quad on every
+/// kind): an unpaired driven or autonomous pair names its own
+/// pairing error first, a whole driven pair beside any tran key the
+/// driven/tran mutual-exclusion error, a whole autonomous pair
+/// beside any tran key the autonomous/tran one, a whole HB pair
+/// beside any tran key the HB/tran one, a whole DC quad beside any
+/// tran key the DC/tran one, and only then the tran pair's own
+/// pairing error. Through the store a spec carrying any of those
+/// shapes is already refused at `open` by the project validator
+/// before a spec can be shown; this is the defensive half for
+/// direct callers. Value validation (finite numbers, positivity,
+/// step count) is [`experiment_push_pss_load`]'s
+/// half, exactly as the DC quad's values are the push helper's.
+fn experiment_tran_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Driven pair first (its pairing errors, then the
+    // driven/autonomous mutual exclusion), mirroring the validator.
+    match (stored.spec.get("pssPeriod"), stored.spec.get("pssTimeStep")) {
+        (Some(_), None) => {
+            return Err(experiment_load_error(
+                stored,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(experiment_load_error(
+                stored,
+                "'pssTimeStep' requires 'pssPeriod'; pssPeriod and pssTimeStep must be \
+                 given together"
+                    .to_string(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            if stored.spec.get("pssAutoPeriod").is_some()
+                || stored.spec.get("pssAutoTimeStep").is_some()
+            {
+                return Err(experiment_pss_both_pairs_error(stored));
+            }
+        }
+        (None, None) => {}
+    }
+    let driven_present =
+        stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some();
+    let auto_present =
+        stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some();
+    // Autonomous pair next (its pairing errors win over the HB/DC/tran
+    // mutual exclusions, as in the validator).
+    if !driven_present {
+        match (
+            stored.spec.get("pssAutoPeriod"),
+            stored.spec.get("pssAutoTimeStep"),
+        ) {
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'pssAutoTimeStep' requires 'pssAutoPeriod'; pssAutoPeriod and \
+                     pssAutoTimeStep must be given together"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    // HB pair next (its mutual exclusion and pairing win over the
+    // DC/tran mutual exclusions, as in the validator).
+    let hb_present =
+        stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some();
+    if hb_present && driven_present {
+        return Err(experiment_hb_both_pairs_error(stored, true));
+    }
+    if hb_present && auto_present {
+        return Err(experiment_hb_both_pairs_error(stored, false));
+    }
+    if !driven_present && !auto_present {
+        match (stored.spec.get("hbPeriod"), stored.spec.get("hbHarmonics")) {
+            (Some(_), None) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(experiment_load_error(
+                    stored,
+                    "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    // DC quad next (its mutual exclusion and pairing win over the
+    // tran mutual exclusion, as in the validator).
+    let dc_keys = ["dcSource", "dcStart", "dcStop", "dcStep"];
+    let dc_any_present = dc_keys.iter().any(|key| stored.spec.get(key).is_some());
+    if dc_any_present && driven_present {
+        return Err(experiment_dc_both_pairs_error(stored, "driven"));
+    }
+    if dc_any_present && auto_present {
+        return Err(experiment_dc_both_pairs_error(stored, "autonomous"));
+    }
+    if dc_any_present && hb_present {
+        return Err(experiment_dc_both_pairs_error(stored, "hb"));
+    }
+    if dc_any_present && !driven_present && !auto_present && !hb_present {
+        let present: Vec<bool> = dc_keys
+            .iter()
+            .map(|key| stored.spec.get(key).is_some())
+            .collect();
+        if !present.iter().all(|present| *present) {
+            let first_present = dc_keys[present
+                .iter()
+                .position(|present| *present)
+                .expect("some DC key present")];
+            let first_missing = dc_keys[present
+                .iter()
+                .position(|present| !*present)
+                .expect("some DC key missing")];
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'{first_present}' requires '{first_missing}'; dcSource, dcStart, \
+                     dcStop and dcStep must be given together"
+                ),
+            ));
+        }
+    }
+    // Tran mutual exclusion (any tran key beside a driven key wins,
+    // then beside an autonomous key, then beside an HB key, then
+    // beside a DC key, as in the validator), then the tran pair's
+    // own all-or-none pairing.
+    match (stored.spec.get("tranStop"), stored.spec.get("tranStep")) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => {
+            if driven_present {
+                return Err(experiment_tran_both_pairs_error(stored, "driven"));
+            }
+            if auto_present {
+                return Err(experiment_tran_both_pairs_error(stored, "autonomous"));
+            }
+            if hb_present {
+                return Err(experiment_tran_both_pairs_error(stored, "hb"));
+            }
+            if dc_any_present {
+                return Err(experiment_tran_both_pairs_error(stored, "dc"));
+            }
+            Ok(Some(true))
+        }
+        (Some(_), None) => {
+            if driven_present {
+                return Err(experiment_tran_both_pairs_error(stored, "driven"));
+            }
+            if auto_present {
+                return Err(experiment_tran_both_pairs_error(stored, "autonomous"));
+            }
+            if hb_present {
+                return Err(experiment_tran_both_pairs_error(stored, "hb"));
+            }
+            if dc_any_present {
+                return Err(experiment_tran_both_pairs_error(stored, "dc"));
+            }
+            Err(experiment_load_error(
+                stored,
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            ))
+        }
+        (None, Some(_)) => {
+            if driven_present {
+                return Err(experiment_tran_both_pairs_error(stored, "driven"));
+            }
+            if auto_present {
+                return Err(experiment_tran_both_pairs_error(stored, "autonomous"));
+            }
+            if hb_present {
+                return Err(experiment_tran_both_pairs_error(stored, "hb"));
+            }
+            if dc_any_present {
+                return Err(experiment_tran_both_pairs_error(stored, "dc"));
+            }
+            Err(experiment_load_error(
+                stored,
+                "'tranStep' requires 'tranStop'; tranStop and tranStep must be \
+                 given together"
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -47601,6 +48525,33 @@ fn dc_fields_row(form: &SchematicForm) -> impl IntoElement {
         ]))
 }
 
+/// The experiment tran fields, shown only while the tran measure
+/// toggle is on: the stop/step pair on one two-field micro-row (the
+/// measured-in-view shape at the 288 px inspector -- see
+/// `pss_fields_row`'s placement note). Blank stays a named error
+/// under the toggle on every experiment arm (see
+/// [`parse_simulate_tran_stop`] and kin).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn tran_fields_row(form: &SchematicForm) -> impl IntoElement {
+    field_row([
+        text_field(
+            "inspector-simulate-tran-stop-input",
+            "tran stop (s)",
+            &form.simulate_tran_stop,
+        ),
+        text_field(
+            "inspector-simulate-tran-step-input",
+            "tran step (s)",
+            &form.simulate_tran_step,
+        ),
+    ])
+}
+
 /// The shared experiment "HB measure" chip
 /// (`inspector-experiment-hb-toggle`) on its own micro-row directly
 /// below [`corners_persist_and_pss_measure_row`]: the joined-row
@@ -47625,6 +48576,7 @@ fn dc_fields_row(form: &SchematicForm) -> impl IntoElement {
 fn experiment_hb_measure_row(
     hb_measure: bool,
     dc_measure: bool,
+    tran_measure: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     div()
@@ -47648,6 +48600,15 @@ fn experiment_hb_measure_row(
             true,
             cx,
             |workbench| workbench.toggle_experiment_dc_measure(),
+        ))
+        .child(simulation_chip(
+            "inspector-experiment-tran-toggle",
+            "Tran measure",
+            tran_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_tran_measure(),
         ))
 }
 
@@ -48113,6 +49074,7 @@ fn simulation_section(
             simulation = simulation.child(experiment_hb_measure_row(
                 form.experiment_hb_measure,
                 form.experiment_dc_measure,
+                form.experiment_tran_measure,
                 cx,
             ));
             // DC sweep fields (only while the DC measure toggle is
@@ -48125,6 +49087,18 @@ fn simulation_section(
             // byte-identical and no runner parses the fields.
             if form.experiment_dc_measure {
                 simulation = simulation.child(dc_fields_row(form));
+            }
+            // Tran fields (only while the tran measure toggle is on
+            // -- the Simulate Tran chip's fixed defaults keep their
+            // own readout above and are not these fields; see
+            // `tran_fields_row`): one two-field micro-row directly
+            // below the DC fields' position, the measured-in-view
+            // field-row shape. Construction lives in
+            // `tran_fields_row` (`#[inline(never)]`, outside
+            // `inspector`). Toggle off keeps the panel height
+            // byte-identical and no runner parses the fields.
+            if form.experiment_tran_measure {
+                simulation = simulation.child(tran_fields_row(form));
             }
             simulation = simulation.child(
                 div()
@@ -62973,6 +63947,1527 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// Step-driven RC fixture for the tran corners analytic test: a
+    /// pulse source (`pulse:0,1,1n,0,0,10m,20m` -- 0 V, then a 1 V
+    /// step 1 ns in, held past any test stop; the delay keeps the
+    /// operating point at the initial 0 V, since the OP reads the
+    /// source value at t = 0) through `rval` (declared
+    /// parameter, 1k) into 1uF: tau = 1 ms at the declared value.
+    /// The operating point reads the pulse's initial 0 V (the
+    /// capacitor discharged), so the tran endpoint at `t = tau`
+    /// (1 - 1/e ~ 0.632 V) differs from the OP readout by
+    /// construction.
+    fn tran_rc_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("rcstep")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .expect("V1")
+                    .with_parameter("waveform", "pulse:0,1,1n,0,0,10m,20m")
+                    .expect("V1 waveform"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .expect("C1"),
+            )
+            .expect("add C1")
+    }
+
+    /// Temp project holding the stored RC-step schematic, opened in
+    /// a tall workbench: the tran analogue of `dc_divider_workbench`
+    /// (the tran fields render only while the tran toggle is on,
+    /// below the measure chips).
+    fn tran_rc_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &tran_rc_fixture()).expect("save rcstep");
+        let workbench = Workbench::open_schematic(root.path(), "rcstep").expect("open rcstep");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    /// Tran choice parse: tran off parses nothing (garbage
+    /// tolerated); tran on parses the shared tran pair (trimmed,
+    /// finite positive) with the core-mirrored step-count bound
+    /// named (at least 1 and at most 10000000 steps; no
+    /// step <= stop rule beyond that count -- a step larger than
+    /// the stop stays valid when the ratio still rounds to at
+    /// least one step, the landed validator's choice); a
+    /// programmatically multi-on state resolves
+    /// autonomous > HB > driven > DC > tran (tran last, so the
+    /// legacy four-mode precedence is untouched -- the panel
+    /// itself can never produce a multi-on state). The legacy
+    /// `parse_experiment_pss_choice_with_dc` delegation keeps its
+    /// landed behaviour. Accessors, analysis mapping, and the
+    /// descriptor append (absent byte-identical, present LAST
+    /// after the DC quad, hash-distinct) ride along.
+    #[test]
+    fn experiment_tran_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                false, false, false, false, false, "abc", "def", "abc", "abc", "def", "ghi", "jkl",
+                "abc", "def"
+            ),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                false, false, false, false, true, "abc", "def", "abc", "abc", "def", "ghi", "jkl",
+                " 1e-3 ", "2e-6",
+            ),
+            Ok(Some(ExperimentPssMeasure::Tran {
+                stop: 1e-3,
+                step: 2e-6,
+            })),
+            "tran on parses the shared pair (stop trimmed, other fields ignored)"
+        );
+        // Multi-on precedence: tran last.
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                true, false, false, false, true, "1e-3", "2e-6", "abc", "abc", "def", "ghi", "jkl",
+                "2e-3", "1e-6",
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven+tran resolves to driven (tran last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                false, false, true, false, true, "1e-3", "2e-6", "3", "abc", "def", "ghi", "jkl",
+                "2e-3", "1e-6",
+            ),
+            Ok(Some(ExperimentPssMeasure::Hb {
+                period: 1e-3,
+                harmonics: 3,
+            })),
+            "hb+tran resolves to hb (tran last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                false, false, false, true, true, "abc", "def", "abc", "V1", "0", "2", "0.5",
+                "2e-3", "1e-6",
+            ),
+            Ok(Some(ExperimentPssMeasure::Dc {
+                source: "V1".to_string(),
+                start: 0.0,
+                stop: 2.0,
+                step: 0.5,
+            })),
+            "dc+tran resolves to dc (tran last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_tran(
+                true, true, true, true, true, "8e-9", "4e-11", "3", "V1", "0", "2", "0.5", "2e-3",
+                "1e-6",
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Legacy four-mode wrapper kept delegating, behaviour intact.
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                false, false, false, true, "abc", "def", "abc", "V1", "0", "2", "0.5"
+            ),
+            Ok(Some(ExperimentPssMeasure::Dc {
+                source: "V1".to_string(),
+                start: 0.0,
+                stop: 2.0,
+                step: 0.5,
+            })),
+            "legacy with_dc still parses the dc quad"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_dc(
+                false, false, false, false, "abc", "def", "abc", "abc", "def", "ghi", "jkl"
+            ),
+            Ok(None),
+            "legacy with_dc all-off still parses nothing"
+        );
+        // Named errors, in field order (stop first, then step, then
+        // the step-count bound).
+        let error =
+            parse_experiment_tran_measure(true, "  ", "2e-6").expect_err("blank stop under tran");
+        assert!(
+            error.contains("simulate Tran stop is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_tran_measure(true, "1e-3", "abc")
+            .expect_err("non-numeric step under tran");
+        assert!(
+            error.contains("simulate Tran step") && error.contains("'abc'"),
+            "{error}"
+        );
+        let error =
+            parse_experiment_tran_measure(true, "1e-3", "0").expect_err("zero step under tran");
+        assert!(
+            error.contains("simulate Tran step")
+                && error.contains("finite positive")
+                && error.contains("'0'"),
+            "{error}"
+        );
+        let error = parse_experiment_tran_measure(true, "1", "1e-8")
+            .expect_err("over-long step count under tran");
+        assert!(error.contains("step count is out of range"), "{error}");
+        let error = parse_experiment_tran_measure(true, "1e-9", "1")
+            .expect_err("sub-one step count under tran");
+        assert!(error.contains("step count is out of range"), "{error}");
+        // No step <= stop rule beyond the count: a step larger than
+        // the stop (ratio rounds to one step) and equal stop/step
+        // stay valid (the landed validator's choice).
+        assert_eq!(
+            parse_experiment_tran_measure(true, "1", "1.5"),
+            Ok(Some((1.0, 1.5))),
+            "step larger than stop with a one-step ratio stays valid"
+        );
+        assert_eq!(
+            parse_experiment_tran_measure(true, "1", "1"),
+            Ok(Some((1.0, 1.0))),
+            "equal stop/step stays valid"
+        );
+        // Accessors + analysis mapping.
+        let tran = ExperimentPssMeasure::Tran {
+            stop: 2e-3,
+            step: 1e-6,
+        };
+        assert_eq!(tran.tran_pair(), Some((2e-3, 1e-6)));
+        assert_eq!(tran.driven_pair(), None);
+        assert_eq!(tran.auto_pair(), None);
+        assert_eq!(tran.hb_pair(), None);
+        assert_eq!(tran.dc_quad(), None);
+        assert_eq!(
+            tran.analysis(),
+            icstudio_spice::Analysis::Tran {
+                time_step: 1e-6,
+                stop_time: 2e-3,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // the pair LAST (after a DC quad when chained in runner
+        // order).
+        let legacy = r#"{"schematic":"rcstep"}"#;
+        assert_eq!(
+            append_tran_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "tran toggle off leaves the descriptor byte-identical"
+        );
+        let extended = append_tran_to_descriptor(
+            append_dc_to_descriptor(legacy.to_string(), Some(("V1".to_string(), 0.0, 2.0, 0.5))),
+            Some((1e-3, 2e-6)),
+        );
+        assert!(
+            extended.ends_with(
+                r#","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5,"tranStop":0.001,"tranStep":0.000002}"#
+            ),
+            "tran members append last, after the dc quad: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "tran pair hashes distinctly"
+        );
+    }
+
+    /// Save-builder tran emission (every kind): toggle on stores
+    /// the pair (after the DC quad's position, before `persist`);
+    /// toggle off stores no keys and never parses the tran fields;
+    /// toggle on with a blank/invalid stop/step field (or an
+    /// out-of-range step count) fails the build by the shared
+    /// parser's named error (nothing would be stored).
+    #[test]
+    fn experiment_save_spec_emits_tran_pair_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("tranStop").is_none() && spec.get("tranStep").is_none(),
+                "toggle-off {kind} save stores no tran keys: {spec:?}"
+            );
+        }
+        // Toggle off over garbage field texts: still no keys, no parse.
+        texts.simulate_tran_stop = "".to_string();
+        texts.simulate_tran_step = "abc".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec over garbage: {error}"));
+            assert!(
+                spec.get("tranStop").is_none() && spec.get("tranStep").is_none(),
+                "toggle-off {kind} save over garbage stores no tran keys: {spec:?}"
+            );
+        }
+        // Toggle on: both keys on every kind, no PSS/HB/DC keys.
+        texts.experiment_tran_measure = true;
+        texts.simulate_tran_stop = "0.002".to_string();
+        texts.simulate_tran_step = "0.00001".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} tran spec: {error}"));
+            assert_eq!(
+                spec.get("tranStop").and_then(JsonValue::as_f64),
+                Some(0.002),
+                "{kind} tranStop: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("tranStep").and_then(JsonValue::as_f64),
+                Some(0.00001),
+                "{kind} tranStep: {spec:?}"
+            );
+            assert!(
+                spec.get("pssPeriod").is_none()
+                    && spec.get("pssAutoPeriod").is_none()
+                    && spec.get("hbPeriod").is_none()
+                    && spec.get("dcSource").is_none(),
+                "{kind} tran save stores no pss/hb/dc keys: {spec:?}"
+            );
+        }
+        // Invalid fields under the toggle: named refusal, no spec.
+        for (field, bad, needle) in [
+            ("stop", "", "simulate Tran stop is required"),
+            ("step", "abc", "simulate Tran step"),
+            ("zero", "0", "simulate Tran step"),
+        ] {
+            let saved = texts.clone();
+            match field {
+                "stop" => texts.simulate_tran_stop = bad.to_string(),
+                "step" => texts.simulate_tran_step = bad.to_string(),
+                _ => texts.simulate_tran_step = bad.to_string(),
+            }
+            let error = experiment_save_spec("corners", &texts)
+                .expect_err("invalid tran field under the tran toggle");
+            assert!(error.contains(needle), "{field} {bad:?}: {error}");
+            texts = saved;
+        }
+        texts.simulate_tran_stop = "1".to_string();
+        texts.simulate_tran_step = "1e-8".to_string();
+        let error = experiment_save_spec("corners", &texts)
+            .expect_err("step count over the core cap under the tran toggle");
+        assert!(error.contains("step count is out of range"), "{error}");
+    }
+
+    /// Panel-load tran restoration (every kind's shared
+    /// `experiment_push_pss_load`): a present pair fills the two
+    /// tran fields with their exact stored texts and restores only
+    /// the tran toggle; an absent pair assigns nothing;
+    /// an unpaired/wrong-typed/non-positive/sub-one-step tran member
+    /// is the named validator-wording load error; a hand-written
+    /// spec carrying tran beside any PSS/HB/DC pair is the named
+    /// mutual-exclusion error on every load reader. In-memory specs
+    /// bypassing the store (the precedents above): through the
+    /// store, `open` refuses such specs first with the same wording.
+    #[test]
+    fn experiment_panel_load_restores_tran_pair_and_refuses_modes_beside_tran() {
+        for (name, kind, spec_text) in [
+            (
+                "c-tran",
+                "corners",
+                r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","tranStop":0.002,"tranStep":0.00001}"#,
+            ),
+            (
+                "m-tran",
+                "montecarlo",
+                r#"{"schematic":"rcstep","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"tranStop":0.002,"tranStep":0.00001}"#,
+            ),
+            (
+                "o-tran",
+                "optimize",
+                r#"{"schematic":"rcstep","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"tranStop":0.002,"tranStep":0.00001}"#,
+            ),
+            (
+                "s-tran",
+                "sensitivity",
+                r#"{"schematic":"rcstep","measure":"out","parameters":["rval"],"tranStop":0.002,"tranStep":0.00001}"#,
+            ),
+            (
+                "y-tran",
+                "yield",
+                r#"{"schematic":"rcstep","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"tranStop":0.002,"tranStep":0.00001}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateTranStop).as_deref(),
+                Some("0.002"),
+                "{kind} tranStop exact text"
+            );
+            assert_eq!(
+                experiment_load_text(&load, SimulationPanelField::SimulateTranStep).as_deref(),
+                Some("0.00001"),
+                "{kind} tranStep exact text"
+            );
+            assert_eq!(
+                experiment_tran_measure(&stored).expect("tran toggle"),
+                Some(true),
+                "{kind} tran toggle restoration"
+            );
+            assert_eq!(experiment_pss_measure(&stored).expect("pss toggle"), None);
+            assert_eq!(
+                experiment_pss_auto_measure(&stored).expect("auto toggle"),
+                None
+            );
+            assert_eq!(experiment_hb_measure(&stored).expect("hb toggle"), None);
+            assert_eq!(
+                experiment_dc_measure(&stored).expect("dc toggle"),
+                None,
+                "{kind} dc toggle stays off beside tran"
+            );
+        }
+        // Tran beside DC (hand-written): the named mutual-exclusion
+        // error on the push reader and the toggle reader alike.
+        let stored = stored_experiment_for_load(
+            "both-dc-tran",
+            "corners",
+            r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5,"tranStop":0.002,"tranStep":0.00001}"#,
+        );
+        let needle = "'dcSource'/'tranStop' are mutually exclusive; \
+                      dcSource/dcStart/dcStop/dcStep and tranStop/tranStep must not be \
+                      given together";
+        let error = experiment_panel_load(&stored).expect_err("dc beside tran refused");
+        assert!(error.contains(needle), "{error}");
+        let error = experiment_tran_measure(&stored).expect_err("dc beside tran toggle refused");
+        assert!(error.contains(needle), "{error}");
+        // Tran beside driven PSS: the driven wording.
+        let stored = stored_experiment_for_load(
+            "both-pss-tran",
+            "corners",
+            r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":0.000002,"tranStop":0.002,"tranStep":0.00001}"#,
+        );
+        let error = experiment_tran_measure(&stored).expect_err("driven beside tran refused");
+        assert!(
+            error.contains(
+                "'pssPeriod'/'tranStop' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and tranStop/tranStep must not be \
+                 given together"
+            ),
+            "{error}"
+        );
+        // Unpaired / invalid pair members: validator wordings.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","tranStop":0.002}"#,
+                "'tranStop' requires 'tranStep'; tranStop and tranStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","tranStop":0.002,"tranStep":0}"#,
+                "'tranStep' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","tranStop":1,"tranStep":3}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, \
+                 found tranStop '1', tranStep '3'",
+            ),
+            (
+                r#"{"schematic":"rcstep","param":"rval","values":["1k"],"measure":"out","tranStop":10000001,"tranStep":1}"#,
+                "'tranStop'/'tranStep' transient step count is out of range, \
+                 found tranStop '10000001', tranStep '1'",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-tran", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid tran pair refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+    }
+
+    /// The five experiment measure toggles are mutually exclusive:
+    /// each chip starts off; enabling any one clears the other
+    /// four (and the form bools mirror the chips); toggling the on
+    /// one off leaves all off.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s. This test
+    /// is also the 288 px row-fit measurement for the fifth chip:
+    /// joining the HB/DC micro-row (two chips: "HB measure" + "DC
+    /// sweep measure") is measured here first -- asserted visible
+    /// and clickable there (a click miss would leave the tran
+    /// toggle off and fail the first tran assertion below, the
+    /// HB/DC precedent).
+    #[gpui_kit::test]
+    fn experiment_tran_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-tran-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                (
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                    window.find("inspector-experiment-dc-toggle").selected(),
+                    window.find("inspector-experiment-tran-toggle").selected(),
+                )
+            };
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "all five chips off"
+            );
+            assert!(
+                window.find("inspector-experiment-tran-toggle").visible(),
+                "tran chip joins the hb/dc micro-row at 288px (third chip on that row)"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true)
+                ),
+                "tran on, others off"
+            );
+            window.click("inspector-experiment-pss-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling driven clears tran"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true)
+                ),
+                "enabling tran clears driven"
+            );
+            window.click("inspector-experiment-hb-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling hb clears tran"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            window.click("inspector-experiment-dc-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false)
+                ),
+                "enabling dc clears tran"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            window.click("inspector-experiment-pss-auto-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "enabling auto clears tran"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                toggles(window),
+                (
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false)
+                ),
+                "all off again"
+            );
+            window.click("inspector-experiment-tran-toggle", cx);
+            let (driven, auto, hb, dc, tran) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                    form.experiment_tran_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb, dc, tran),
+                (false, false, false, false, true),
+                "form bools mirror the chips, five-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with tran measure on (RC step fixture): the
+    /// endpoint differs from the operating-point readout (the
+    /// discharged capacitor at the pulse's initial 0 V), matches
+    /// the backward-Euler step response derived in-test
+    /// (`v_n = 1 - (1 + dt/tau)^-n` at `n = round(stop/step)`)
+    /// inside a derived band around the continuous analytic
+    /// `1 - exp(-stop/tau)`, and the history descriptor hashes
+    /// with the trailing tran pair. Toggle off first proves the
+    /// legacy OP readout.
+    ///
+    /// Tall-window rationale: `tran_rc_workbench`'s (plus the tran
+    /// fields' micro-row that renders while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_tran_measure_endpoint_differs_from_op_and_hashes_tran(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = tran_rc_workbench(cx, "experiment-tran-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point at
+            // the pulse's initial 0 V -- the capacitor discharged.
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false),
+                "tran measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for (name, result) in &baseline.corners {
+                let value = *result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-9,
+                    "baseline OP {name} is the discharged 0 V, got {value}"
+                );
+            }
+
+            // Tran measure on: stop 1 ms in 2 us steps (500 steps).
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(true),
+                "tran measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "enabling tran keeps hb off"
+            );
+            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-tran-step-input", "2e-6");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("tran corners readout");
+            // Backward-Euler band derived in-test: the core's
+            // fixed-step integration advances the RC node by
+            // `v <- v + (dt/tau)(1 - v)` per output step, so after
+            // `n = round(stop/step)` steps the discrete endpoint
+            // is `1 - (1 + dt/tau)^-n` (tau = R * 1uF); the
+            // continuous analytic endpoint is `1 - exp(-stop/tau)`.
+            // dt/tau is 0.002 (1k) / 0.000667 (3k), where BE tracks
+            // the continuous curve to ~3e-4, so a 2e-3 band around
+            // both derived values is the honest BE band.
+            let (stop, step): (f64, f64) = (1e-3, 2e-6);
+            let steps = (stop / step).round();
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result.as_ref().expect("tran corner ok");
+                let tau = ohms * 1e-6;
+                let be = 1.0 - (1.0 + step / tau).powf(-steps);
+                let exact = 1.0 - (-stop / tau).exp();
+                assert!(
+                    (value - be).abs() <= 2e-3,
+                    "tran {name} endpoint {value} vs BE-derived {be} (2e-3 band)"
+                );
+                assert!(
+                    (value - exact).abs() <= 2e-3,
+                    "tran {name} endpoint {value} vs continuous analytic {exact} (2e-3 band)"
+                );
+                assert!(
+                    value > 0.1,
+                    "tran {name} endpoint {value} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the tran-extended
+            // hash (pair last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcstep",
+                "rval",
+                &["1k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let tran_hash = experiment_history_input_hash(&append_tran_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcstep",
+                    "rval",
+                    &["1k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((1e-3, 2e-6)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(tran_hash.as_str()),
+                "tran run hashes with the trailing tran pair"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Tran toggle on with blank/invalid tran fields (blank stop,
+    /// non-numeric step, zero step, a step count over the core cap,
+    /// a sub-one step count): the named shared-parser error in the
+    /// inspector slot, the previous corners readout kept verbatim,
+    /// and no history line recorded.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_tran_toggle_on_invalid_fields_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-tran-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, stop_state, step_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // Tran on with valid fields; then each invalid text in
+            // turn: named error, readout kept, no history.
+            window.click("inspector-experiment-tran-toggle", cx);
+            set_input_value(window, cx, &stop_state, "1e-6");
+            set_input_value(window, cx, &step_state, "1e-8");
+            for (apply, needle) in [
+                ("stop", "simulate Tran stop is required (blank field)"),
+                (
+                    "step",
+                    "simulate Tran step must be a finite positive number",
+                ),
+                (
+                    "zero",
+                    "simulate Tran step must be a finite positive number",
+                ),
+                ("cap", "step count is out of range"),
+                ("subone", "step count is out of range"),
+            ] {
+                // Restore valid fields first, then break one.
+                set_input_value(window, cx, &stop_state, "1e-6");
+                set_input_value(window, cx, &step_state, "1e-8");
+                match apply {
+                    "stop" => set_input_value(window, cx, &stop_state, ""),
+                    "step" => set_input_value(window, cx, &step_state, "abc"),
+                    "zero" => set_input_value(window, cx, &step_state, "0"),
+                    "cap" => {
+                        set_input_value(window, cx, &stop_state, "1");
+                        set_input_value(window, cx, &step_state, "1e-8");
+                    }
+                    _ => {
+                        set_input_value(window, cx, &stop_state, "1e-9");
+                        set_input_value(window, cx, &step_state, "1");
+                    }
+                }
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid tran field error")
+                    .to_string();
+                assert!(error.contains(needle), "{apply}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid tran field {apply} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid tran field")
+                        .len(),
+                    history_len,
+                    "invalid tran field {apply} records no history"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with tran measure on (spot-check): every sample
+    /// measures the tran endpoint at its drawn resistance; on the
+    /// resistive divider fixture (constant 1 V source, no reactive
+    /// element) the tran endpoint is the divider value
+    /// `1000 / (rval + 1000)` in a 1e-6 band.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_tran_measure_matches_closed_form_endpoints(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-tran-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-tran-toggle", cx);
+            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
+            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("tran monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "tran samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("tran sample ok");
+                // Divider tran endpoint at the constant 1 V source:
+                // the closed-form divider value at stop volts = 1.
+                let exact = dc_divider_endpoint_exact(draw["rval"], 1.0);
+                assert!(
+                    (value - exact).abs() <= 1e-6,
+                    "draw rval={} endpoint {value} vs closed-form {exact} (1e-6 band)",
+                    draw["rval"]
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with tran measure on: every objective evaluation
+    /// (and the search) runs the fixed-step transient, reaching a
+    /// finite objective at a finite best point near the analytic
+    /// optimum for the target (the divider endpoint at rval=2000
+    /// with the constant 1 V source: 1000/3000).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_tran_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-tran-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10}", dc_divider_endpoint_exact(2000.0, 1.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-tran-toggle", cx);
+            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
+            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("tran optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "tran objective is finite (not the objective-none failure): {readout:?}"
+            );
+            assert!(
+                readout.objective < 1e-6,
+                "tran objective {} reached the target endpoint",
+                readout.objective
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (1800.0..=2200.0).contains(&best),
+                "tran best rval {best} near the analytic 2000 optimum: {readout:?}"
+            );
+            assert!(
+                readout.iterations > 0,
+                "tran optimize iterated: {readout:?}"
+            );
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with tran measure on: the nominal output is the
+    /// tran endpoint at the declared rval, and the
+    /// central-difference gradient/sensitivity match the analytic
+    /// divider derivative (sign and magnitude).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_tran_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = dc_divider_workbench(cx, "experiment-tran-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-tran-toggle", cx);
+            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
+            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("tran sensitivity readout");
+            let exact_nominal = dc_divider_endpoint_exact(1000.0, 1.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= 1e-6,
+                "tran nominal {} vs closed-form {exact_nominal} (1e-6 band)",
+                readout.nominal_output
+            );
+            // Analytic central-difference gradient of the endpoint.
+            let h = 1e-3;
+            let analytic_grad = (dc_divider_endpoint_exact(1000.0 + h, 1.0)
+                - dc_divider_endpoint_exact(1000.0 - h, 1.0))
+                / (2.0 * h);
+            let gradient = readout.gradient["rval"];
+            assert!(
+                gradient < 0.0,
+                "endpoint falls with rval: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "tran gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (negative gradient over positive output): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "tran sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted tran corners: each successful corner stores a run
+    /// whose manifest analysis is `tran`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_persisted_tran_corners_manifest_is_tran_and_auto_collects(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-tran-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-tran-toggle", cx);
+            type_into(window, cx, "inspector-simulate-tran-stop-input", "1e-6");
+            type_into(window, cx, "inspector-simulate-tran-step-input", "1e-8");
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("tran corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two tran corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("divider-tran-"),
+                    "persisted tran run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted tran corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "tran",
+                "persisted run {run_id} manifest analysis is tran"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, divider fixture): with the
+    /// tran toggle on, Save stores the pair (builder-emitted last,
+    /// before `persist`); scrambling the fields + toggle off and
+    /// Showing the setup restores the toggle and the stored texts
+    /// (immediate path). The stop/step texts are the short
+    /// spellings `2`/`0.5` so the restored field texts are exact
+    /// (the save/show path never runs the transient).
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_tran_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-tran-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, stop_state, step_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_tran_stop.clone(),
+                    form.simulate_tran_step.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-tran-toggle", cx);
+            type_into(window, cx, "inspector-simulate-tran-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-tran-step-input", "0.5");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "tran-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "tran corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored pair restores both.
+            set_input_value(window, cx, &stop_state, "9");
+            set_input_value(window, cx, &step_state, "9");
+            window.click("inspector-experiment-tran-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-tran-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(true),
+                "shown tran setup restores the toggle on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "shown tran setup keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "shown tran setup keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "shown tran setup keeps the hb toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "shown tran setup keeps the dc toggle off"
+            );
+            assert_eq!(stop_state.read(cx).value().to_string(), "2");
+            assert_eq!(step_state.read(cx).value().to_string(), "0.5");
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "tran-corners").expect("open saved tran");
+        assert_eq!(
+            stored.spec.get("tranStop").and_then(JsonValue::as_f64),
+            Some(2.0),
+            "saved tranStop: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("tranStep").and_then(JsonValue::as_f64),
+            Some(0.5),
+            "saved tranStep: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none()
+                && stored.spec.get("dcSource").is_none(),
+            "tran save stores no pss/hb/dc keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "tran-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""tranStop":2"#) && text.contains(r#""tranStep":0.5"#),
+            "stored file carries the tran pair: {text}"
+        );
+    }
+
+    /// Queued-path tran load: a show clicked with no schematic open
+    /// queues the pair + toggle, and creating the next form seeds
+    /// the two tran fields with the exact stored texts and the tran
+    /// toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_tran_pair(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-tran",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-tran",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","tranStop":2,"tranStep":0.5}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-tran", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
+                Some(true),
+                "queued tran pair turns the tran toggle on at form creation"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pss-toggle").selected(),
+                Some(false),
+                "queued tran pair keeps the driven toggle off"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-experiment-pss-auto-toggle")
+                    .selected(),
+                Some(false),
+                "queued tran pair keeps the auto toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-hb-toggle").selected(),
+                Some(false),
+                "queued tran pair keeps the hb toggle off"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-dc-toggle").selected(),
+                Some(false),
+                "queued tran pair keeps the dc toggle off"
+            );
+        })
+        .unwrap();
+
+        let (stop_text, step_text, driven, auto, hb, dc, tran) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_tran_stop.read(app).value().to_string(),
+                form.simulate_tran_step.read(app).value().to_string(),
+                form.experiment_pss_measure,
+                form.experiment_pss_auto_measure,
+                form.experiment_hb_measure,
+                form.experiment_dc_measure,
+                form.experiment_tran_measure,
+            )
+        });
+        assert_eq!(stop_text, "2", "queued tranStop seeds its field");
+        assert_eq!(step_text, "0.5", "queued tranStep seeds its field");
+        assert!(tran, "queued tran pair seeds the tran toggle on");
+        assert!(
+            !driven && !auto && !hb && !dc,
+            "queued tran pair leaves all four pss/hb/dc toggles off"
+        );
+    }
+
+    /// DC-beside-tran hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten with a spec
+    /// carrying both the DC quad and the tran pair): the show fails
+    /// naming the DC/tran mutual exclusion (the store validator's
+    /// wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above
+    /// covers the latter directly) and leaves every field and
+    /// toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_tran_beside_dc_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-tran-beside-dc",
+            &[(
+                "corner-both-tran",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, stop_state, step_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+                form.simulate_tran_stop.clone(),
+                form.simulate_tran_step.clone(),
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &stop_state, "old-stop");
+            set_input_value(window, cx, &step_state, "old-step");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-tran")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.5,"tranStop":0.002,"tranStep":0.00001}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-tran", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'dcSource'/'tranStop' are mutually exclusive; \
+                     dcSource/dcStart/dcStop/dcStep and tranStop/tranStep must not be \
+                     given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(stop_state.read(cx).value().to_string(), "old-stop");
+            assert_eq!(step_state.read(cx).value().to_string(), "old-step");
+            assert_eq!(
+                window.find("inspector-experiment-tran-toggle").selected(),
                 Some(false)
             );
             assert_eq!(
@@ -84767,6 +87262,9 @@ END LIBRARY
             simulate_dc_stop: "".to_string(),
             simulate_dc_step: "".to_string(),
             experiment_dc_measure: false,
+            simulate_tran_stop: "".to_string(),
+            simulate_tran_step: "".to_string(),
+            experiment_tran_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
