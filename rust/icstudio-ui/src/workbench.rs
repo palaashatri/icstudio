@@ -10301,6 +10301,84 @@ impl Workbench {
         }
     }
 
+    /// Toggles the currently shown stored technology's assignment
+    /// to the cell `(library, cell)` in the per-cell registry rung
+    /// (`library-technology.json`, `cell` entry), through a fresh
+    /// [`LibraryTechnologies::load`] / `set_cell`/`clear_cell` /
+    /// [`LibraryTechnologies::save`] round-trip on disk; the cached
+    /// registry is replaced with the saved one and the LSW names are
+    /// refreshed from the effective attachment.
+    ///
+    /// Mirrors [`Workbench::toggle_library_technology`]: the shown
+    /// name is [`Workbench::technology_selected`], so a technology
+    /// deleted from the store since it was shown is still recordable
+    /// here (the cell label then renders it `(missing)`);
+    /// toggling when the shown name already is the cell's assignment
+    /// clears only the cell entry (the library rung of the same
+    /// library is untouched, so the effective technology falls back
+    /// to it); any other shown name replaces the cell entry. With no
+    /// technology shown this is the named error `no technology is
+    /// selected to attach to cell '<library>/<cell>'`; an unknown
+    /// library is `library '<name>' does not exist` and an unknown
+    /// cell `cell '<library>/<cell>' does not exist`. Success returns
+    /// `attached technology '<shown>' to cell '<library>/<cell>'`
+    /// (or the `detached …` wording) and clears the shared Hierarchy
+    /// error slots; failure records its message there and writes
+    /// nothing.
+    pub fn toggle_cell_technology(&mut self, library: &str, cell: &str) -> Result<String, String> {
+        let outcome = self.toggle_cell_technology_inner(library, cell);
+        match &outcome {
+            Ok(_) => {
+                self.view_link_error = None;
+                self.last_error = None;
+            }
+            Err(message) => {
+                self.view_link_error = Some(message.clone());
+                self.last_error = Some(message.clone());
+            }
+        }
+        outcome
+    }
+
+    fn toggle_cell_technology_inner(
+        &mut self,
+        library: &str,
+        cell: &str,
+    ) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        if let Some(snapshot) = &self.snapshot {
+            let Some(found_library) = snapshot.libraries.get(library) else {
+                return Err(format!("library '{library}' does not exist"));
+            };
+            if !found_library.cells.contains_key(cell) {
+                return Err(format!("cell '{library}/{cell}' does not exist"));
+            }
+        }
+        let shown = self.technology_selected.clone().ok_or_else(|| {
+            format!("no technology is selected to attach to cell '{library}/{cell}'")
+        })?;
+        let mut registry = LibraryTechnologies::load(&root).map_err(|error| error.to_string())?;
+        let confirmation = if registry.get_cell(library, cell) == Some(shown.as_str()) {
+            registry
+                .clear_cell(library, cell)
+                .map_err(|error| error.to_string())?;
+            LibraryTechnologies::save(&root, &registry).map_err(|error| error.to_string())?;
+            format!("detached technology '{shown}' from cell '{library}/{cell}'")
+        } else {
+            registry
+                .set_cell(library, cell, &shown)
+                .map_err(|error| error.to_string())?;
+            LibraryTechnologies::save(&root, &registry).map_err(|error| error.to_string())?;
+            format!("attached technology '{shown}' to cell '{library}/{cell}'")
+        };
+        self.library_technologies = registry;
+        self.refresh_attached_lef_layer_names();
+        Ok(confirmation)
+    }
+
     /// Opens the stored design a view link points at, in the editor for
     /// its kind.
     pub fn open_linked_design(&mut self, kind: LinkKind, name: &str) {
@@ -13800,10 +13878,11 @@ impl Workbench {
     /// snapshot's own fields, verbatim. With no snapshot in memory
     /// (the `open_layout` entry point and headless constructions)
     /// this is an empty project with no libraries, so the resolver's
-    /// per-library rung can verify no linked library against the
-    /// snapshot and contributes nothing -- exactly the resolver's
-    /// stale-library rule (a library the snapshot does not contain
-    /// is ignored), never an error.
+    /// per-cell and per-library rungs can verify no linked library
+    /// or cell against the snapshot and contribute nothing --
+    /// exactly the resolver's stale-library/cell rule (a library or
+    /// cell the snapshot does not contain is ignored), never an
+    /// error.
     fn snapshot_project(&self) -> icstudio_project::Project {
         match &self.snapshot {
             Some(snapshot) => icstudio_project::Project {
@@ -13827,12 +13906,16 @@ impl Workbench {
     /// `icstudio-project` -- the one implementation CLI, MCP, and
     /// this GUI share, in precedence: the open layout's per-layout
     /// sidecar ([`LayoutStore::technology`] for the open layout
-    /// session) first, then the per-library registry rung (the
-    /// libraries that link to this layout, reverse-looked-up in the
-    /// view links, each contributing its
+    /// session) first, then the per-cell registry rung (the cells
+    /// that link to this layout, reverse-looked-up in the view links,
+    /// each contributing its
+    /// [`LibraryTechnologies::get_cell`](icstudio_project::LibraryTechnologies::get_cell)
+    /// assignment), then the per-library registry rung (the linked
+    /// libraries, each contributing its
     /// [`LibraryTechnologies`](icstudio_project::LibraryTechnologies)
     /// assignment), then the canvas workspace attachment
-    /// ([`Workbench::technology_attached`]), then `None`.
+    /// ([`Workbench::technology_attached`]), then `None` -- sidecar >
+    /// cell > library > workspace, resolved inside the shared helper.
     ///
     /// Inputs are loaded FRESH from the open layout session's root
     /// on every call -- the view links and the per-library registry
@@ -13854,8 +13937,9 @@ impl Workbench {
     ///
     /// Resolution is strictly first-hit with NO fallback past a
     /// broken rung: a corrupt sidecar (non-UTF-8, or content that
-    /// is not a valid technology name) or an ambiguous per-library
-    /// rung (linked libraries naming different technologies) is a
+    /// is not a valid technology name) or an ambiguous per-cell or
+    /// per-library rung (linked cells/libraries naming different
+    /// technologies) is a
     /// named `Err` carrying the resolver error's own wording
     /// verbatim ([`icstudio_project::EffectiveTechnologyError`]'s
     /// `Display`) after the routing-context prefix `attached
@@ -13864,10 +13948,10 @@ impl Workbench {
     /// paths (the signoff caller rewrites the `for routing` context
     /// to `for signoff`, as before). Only a missing or
     /// whitespace-only sidecar falls through; an unlinked layout
-    /// (no kind-`layout` link naming it, or linked libraries absent
-    /// from the snapshot or unassigned in the registry) skips the
-    /// library rung silently to the workspace record, and a blank
-    /// workspace name likewise counts as no attachment.
+    /// (no kind-`layout` link naming it, or linked cells/libraries
+    /// absent from the snapshot or unassigned in the registry) skips
+    /// the cell and library rungs silently to the workspace record,
+    /// and a blank workspace name likewise counts as no attachment.
     ///
     /// With no editable layout open there is no layout to resolve
     /// FOR (the shared resolver needs a layout name), so this keeps
@@ -13907,8 +13991,9 @@ impl Workbench {
 
     /// The LEF library of the EFFECTIVE attached technology (see
     /// [`Workbench::effective_attached_technology_name`]: the open
-    /// layout's sidecar, then its per-library assignment, then the
-    /// canvas workspace attachment), opened at route time:
+    /// layout's sidecar, then its per-cell assignment, then its
+    /// per-library assignment, then the canvas workspace attachment),
+    /// opened at route time:
     /// `Ok(None)` when no rung attaches anything (the legacy
     /// routing behaviour, byte-identical), `Ok(Some(library))` when
     /// the effective name names a stored technology that opens
@@ -13969,11 +14054,12 @@ impl Workbench {
     /// EFFECTIVE attachment, the names opened once through
     /// [`Workbench::attached_lef_library`].
     ///
-    /// Called only at attach-toggle points (workspace and
-    /// per-layout), layout open/install, and session-restore points
+    /// Called only at attach-toggle points (workspace, per-layout,
+    /// and per-cell), layout open/install, and session-restore points
     /// -- never per render, so rendering opens no store. With a
     /// layout open the effective name resolves through the shared
-    /// resolver (sidecar, then per-library, then workspace; see
+    /// resolver (sidecar, then per-cell, then per-library, then
+    /// workspace; see
     /// [`Workbench::effective_attached_technology_name`]), loading
     /// the view links and per-library registry fresh at exactly
     /// these points; with no layout open (restore before any layout
@@ -28066,6 +28152,14 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                         cell_selected,
                     ));
                     if cell_selected {
+                        content = content.child(cell_technology_controls(
+                            cx,
+                            &library.name,
+                            &cell.name,
+                            library_technologies,
+                            &stored.technologies,
+                            technology_selected,
+                        ));
                         let armed = manager_delete_confirm.is_some_and(|target| {
                             *target
                                 == ManagerDeleteTarget::Cell(
@@ -31441,6 +31535,89 @@ fn library_technology_controls(
                           _: &mut Window,
                           cx: &mut Context<Workbench>| {
                         let _ = this.toggle_library_technology(&toggle_library);
+                        cx.notify();
+                    },
+                )),
+        )
+}
+
+/// `tech:` label text for one cell, mirroring
+/// [`library_technology_label`]: `tech: <name>` while the cell's
+/// assigned technology is in the current store listing,
+/// `tech: <name> (missing)` once it no longer is (deleted
+/// externally -- the assignment is kept, never auto-detached), and
+/// `tech: none` with no cell assignment (the library assignment, if
+/// any, is a separate entry and does not change this label).
+#[inline(never)]
+fn cell_technology_label(
+    library: &str,
+    cell: &str,
+    registry: &LibraryTechnologies,
+    technologies: &[String],
+) -> String {
+    match registry.get_cell(library, cell) {
+        Some(name) if technologies.iter().any(|listed| listed == name) => {
+            format!("tech: {name}")
+        }
+        Some(name) => format!("tech: {name} (missing)"),
+        None => "tech: none".to_string(),
+    }
+}
+
+/// Per-cell technology attach toggle under a selected cell row: the
+/// `tech:` label plus a button that attaches the currently shown
+/// stored technology to this cell (or detaches it when that same
+/// technology is already the cell's assignment), through
+/// [`Workbench::toggle_cell_technology`]. A shown technology since
+/// deleted from the store is still recordable and renders
+/// `(missing)`. Rendered by its own `#[inline(never)]` helper so
+/// its frame stays off the hierarchy panel's render path.
+#[inline(never)]
+fn cell_technology_controls(
+    cx: &mut Context<Workbench>,
+    library: &str,
+    cell: &str,
+    registry: &LibraryTechnologies,
+    technologies: &[String],
+    technology_selected: Option<&str>,
+) -> impl IntoElement {
+    let assigned = registry.get_cell(library, cell).map(str::to_string);
+    let attached = technology_selected.is_some() && assigned.as_deref() == technology_selected;
+    let toggle_library = library.to_string();
+    let toggle_cell = cell.to_string();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .pl(gpui_kit::px(space.xs + 2.0 * space.lg))
+        .pr(gpui_kit::px(space.xs))
+        .child(
+            Label::new(cell_technology_label(library, cell, registry, technologies))
+                .id(format!("hierarchy-cell-tech-{library}/{cell}"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Button::new("hierarchy-manager-cell-tech-toggle")
+                .label(if attached {
+                    "Detach tech"
+                } else {
+                    "Attach tech"
+                })
+                .compact()
+                .tooltip("Attach the shown stored technology to this cell, or detach it")
+                .accessibility_label(format!(
+                    "{} shown technology {} cell {library}/{cell}",
+                    if attached { "Detach" } else { "Attach" },
+                    if attached { "from" } else { "to" }
+                ))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let _ = this.toggle_cell_technology(&toggle_library, &toggle_cell);
                         cx.notify();
                     },
                 )),
@@ -76017,6 +76194,18 @@ END LIBRARY
         LibraryTechnologies::save(root, &registry).expect("save library technologies");
     }
 
+    /// Persists per-cell technology assignments through
+    /// `LibraryTechnologies::save` (`set_cell`).
+    fn write_cell_technologies(root: &Path, entries: &[(&str, &str, &str)]) {
+        let mut registry = LibraryTechnologies::load(root).expect("load registry");
+        for (library, cell, technology) in entries {
+            registry
+                .set_cell(library, cell, technology)
+                .expect("set cell technology");
+        }
+        LibraryTechnologies::save(root, &registry).expect("save cell technologies");
+    }
+
     /// Stores `techA` ([`ROUTE_LEF_OVERRIDES`], CUT via 100 DBU,
     /// `metal*` names) and `techB` ([`ROUTE_LEF_OVERRIDES_B`], CUT
     /// via 50 DBU, `mb*` names) under `root`.
@@ -76278,6 +76467,260 @@ END LIBRARY
             workbench.attached_lef_layer_names,
             expected_route_lef_names(),
             "layout open refreshed the LSW names from the library rung"
+        );
+        assert_eq!(
+            workbench
+                .effective_attached_technology_name()
+                .expect("effective name resolves"),
+            Some("techA".to_string())
+        );
+    }
+
+    /// Cell rung routing: a linked layout with NO sidecar routes
+    /// with its cell's technology -- here the CUT via rectangles
+    /// carry the cell technology's 100-DBU size, geometrically
+    /// distinct from both the library rung's and the workspace
+    /// attachment's 50-DBU technology.
+    #[test]
+    fn route_net_with_cell_technology_beats_library_and_workspace_geometrically() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techB")]);
+        write_cell_technologies(root.path(), &[("analog", "inv", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            None,
+            "no sidecar in this test"
+        );
+        workbench.technology_attached = Some("techB".to_string());
+        assert_eq!(
+            workbench
+                .effective_attached_technology_name()
+                .expect("effective name resolves"),
+            Some("techA".to_string()),
+            "the cell rung supplies the name over library and workspace"
+        );
+
+        workbench
+            .route_selected_net()
+            .expect("route with cell LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                // The cell rung's 100-DBU CUT size wins geometrically
+                // over the library/workspace 50-DBU size.
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_ne!(
+                    rect.max_x - rect.min_x,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+    }
+
+    /// Sidecar beats cell: with a sidecar naming techB, a cell
+    /// assignment naming techA, a library assignment naming techA,
+    /// and a workspace attachment also naming techA, the committed
+    /// via rectangles carry the sidecar's 50-DBU CUT size.
+    #[test]
+    fn route_net_with_sidecar_beats_cell_technology_geometrically() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techA")]);
+        write_cell_technologies(root.path(), &[("analog", "inv", "techA")]);
+        LayoutStore::set_technology(root.path(), "route", Some("techB"))
+            .expect("write sidecar attachment");
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            Some("techB")
+        );
+        workbench.technology_attached = Some("techA".to_string());
+
+        workbench
+            .route_selected_net()
+            .expect("route with sidecar LEF overrides");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                // The sidecar's 50-DBU CUT size wins geometrically
+                // over the cell rung's 100-DBU size.
+                assert_eq!(
+                    rect.max_x - rect.min_x,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+                assert_eq!(
+                    rect.max_y - rect.min_y,
+                    ROUTE_LEF_VIA_SIZE_B_DBU,
+                    "{shape:?}"
+                );
+                assert_ne!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+    }
+
+    /// Detaching a cell assignment falls back to the library rung:
+    /// with the cell entry cleared through the toggle, the library
+    /// entry is untouched and supplies the effective technology.
+    #[test]
+    fn cell_technology_detach_falls_back_to_library_rung() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techB")]);
+        write_cell_technologies(root.path(), &[("analog", "inv", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        workbench.technology_attached = Some("techA".to_string());
+        assert_eq!(
+            workbench
+                .effective_attached_technology_name()
+                .expect("effective name resolves"),
+            Some("techA".to_string()),
+            "cell rung before detach"
+        );
+
+        workbench.technology_selected = Some("techA".to_string());
+        let confirmation = workbench
+            .toggle_cell_technology("analog", "inv")
+            .expect("detach cell technology");
+        assert_eq!(
+            confirmation,
+            "detached technology 'techA' from cell 'analog/inv'"
+        );
+        let registry = LibraryTechnologies::load(root.path()).expect("load registry after detach");
+        assert_eq!(registry.get_cell("analog", "inv"), None);
+        assert_eq!(
+            registry.get("analog"),
+            Some("techB"),
+            "library entry survives the cell detach"
+        );
+        assert_eq!(
+            workbench
+                .effective_attached_technology_name()
+                .expect("effective name resolves"),
+            Some("techB".to_string()),
+            "effective technology falls back to the library rung"
+        );
+        assert_eq!(
+            cell_technology_label("analog", "inv", &registry, &["techB".to_string()]),
+            "tech: none",
+            "the cell label itself has no assignment after detach"
+        );
+        assert_eq!(
+            library_technology_label("analog", &registry, &["techB".to_string()]),
+            "tech: techB",
+            "the library label falls back to the library technology"
+        );
+    }
+
+    /// Routing through the Route button with a cell assignment: the
+    /// clicked route commits vias carrying the cell technology's
+    /// 100-DBU CUT size over the library/workspace 50-DBU size.
+    #[gpui_kit::test]
+    fn route_net_with_cell_technology_through_button(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "route")]);
+        write_library_technologies(root.path(), &[("analog", "techB")]);
+        write_cell_technologies(root.path(), &[("analog", "inv", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = diagonal_route_workbench(&root, snapshot);
+        workbench.technology_attached = Some("techB".to_string());
+
+        // The taller window: the Route-net click needs the headroom
+        // (see `route_net_commits_one_revision_detouring_the_obstacle`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_ne!(window.find("layout-route-net").disabled(), Some(true));
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        let mut via_rectangles = 0usize;
+        for shape in routed {
+            if let Geometry::Rectangle(rect) = &shape.geometry {
+                via_rectangles += 1;
+                assert_eq!(rect.max_x - rect.min_x, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+            }
+        }
+        assert!(
+            via_rectangles > 0,
+            "the button route hops layers with the cell tech size: {routed:?}"
+        );
+    }
+
+    /// LSW names from the cell rung on layout open: with no
+    /// sidecar, opening a linked layout whose cell assigns techA
+    /// refreshes the cached LSW names from techA even though the
+    /// library rung and the workspace record name techB (whose `mb*`
+    /// names differ).
+    #[test]
+    fn attached_lef_names_refresh_on_layout_open_from_cell() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &lef_lsw_layout()).expect("save LSW layout");
+        store_route_techs(&root);
+        write_layout_view_links(root.path(), &[("analog", "leflsw")]);
+        write_library_technologies(root.path(), &[("analog", "techB")]);
+        write_cell_technologies(root.path(), &[("analog", "inv", "techA")]);
+        let snapshot = library_rung_snapshot(&["analog"]);
+        let mut workbench = Workbench::new(Some(snapshot), Some(root.path().to_path_buf()));
+        workbench.technology_attached = Some("techB".to_string());
+        let workbench = workbench
+            .with_layout(root.path(), "leflsw")
+            .expect("open layout");
+
+        assert_eq!(
+            workbench.attached_technology(),
+            Some("techB"),
+            "workspace record untouched"
+        );
+        assert_eq!(
+            workbench.attached_technology_to_open_layout(),
+            None,
+            "no sidecar in this test"
+        );
+        assert_eq!(
+            workbench.attached_lef_layer_names,
+            expected_route_lef_names(),
+            "layout open refreshed the LSW names from the cell rung"
         );
         assert_eq!(
             workbench
@@ -77428,6 +77871,173 @@ END LIBRARY
             workbench.view_link_error.as_deref(),
             Some("no technology is selected to attach to library 'analog'")
         );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_cell_technology_toggle_round_trips_via_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        let library = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &library)
+            .expect("store fixture technology");
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-cell-analog/inverter", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-cell-tech-analog/inverter").value(),
+                Some("tech: none")
+            );
+
+            // Show tech1 (the shown selection the toggle attaches),
+            // then attach it to the cell.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            window.click("hierarchy-manager-cell-tech-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-cell-tech-analog/inverter").value(),
+                Some("tech: tech1")
+            );
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+
+            // Toggle again: detach the cell entry.
+            window.click("hierarchy-manager-cell-tech-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-cell-tech-analog/inverter").value(),
+                Some("tech: none")
+            );
+
+            // Attach once more so the file assertion below sees the
+            // persisted cell entry.
+            window.click("hierarchy-manager-cell-tech-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("hierarchy-cell-tech-analog/inverter").value(),
+                Some("tech: tech1")
+            );
+        })
+        .unwrap();
+
+        // The registry file on disk contains the cell entry, read
+        // back through `LibraryTechnologies::load`.
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get_cell("analog", "inverter"), Some("tech1"));
+        assert_eq!(registry.get("analog"), None, "no library-rung entry");
+        let text = std::fs::read_to_string(icstudio_project::LibraryTechnologies::file_path(
+            root.path(),
+        ))
+        .expect("registry file text");
+        assert!(text.contains("\"cell\": \"inverter\""), "{text}");
+        assert!(text.contains("\"schemaVersion\": 2"), "{text}");
+    }
+
+    #[test]
+    fn cell_technology_toggle_records_deleted_since_shown_and_labels_missing() {
+        let root = view_link_root();
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+
+        // A library-rung assignment that the cell toggles must not
+        // disturb.
+        let mut seed = icstudio_project::LibraryTechnologies::new();
+        seed.set("analog", "techLib").expect("seed library tech");
+        icstudio_project::LibraryTechnologies::save(root.path(), &seed)
+            .expect("save seed registry");
+
+        // A technology shown and then deleted from the store since:
+        // the remembered selection still records (GUI stance), and
+        // the cell label renders it `(missing)`.
+        workbench.technology_selected = Some("ghost".to_string());
+        let confirmation = workbench
+            .toggle_cell_technology("analog", "inverter")
+            .expect("attach deleted-since-shown technology to cell");
+        assert_eq!(
+            confirmation,
+            "attached technology 'ghost' to cell 'analog/inverter'"
+        );
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get_cell("analog", "inverter"), Some("ghost"));
+        assert_eq!(
+            registry.get("analog"),
+            Some("techLib"),
+            "library entry untouched by the cell attach"
+        );
+        assert_eq!(
+            cell_technology_label("analog", "inverter", &registry, &["tech1".to_string()]),
+            "tech: ghost (missing)"
+        );
+        assert_eq!(
+            cell_technology_label("analog", "inverter", &registry, &["ghost".to_string()]),
+            "tech: ghost"
+        );
+        assert_eq!(
+            cell_technology_label(
+                "analog",
+                "inverter",
+                &icstudio_project::LibraryTechnologies::new(),
+                &[]
+            ),
+            "tech: none"
+        );
+
+        let confirmation = workbench
+            .toggle_cell_technology("analog", "inverter")
+            .expect("detach ghost technology from cell");
+        assert_eq!(
+            confirmation,
+            "detached technology 'ghost' from cell 'analog/inverter'"
+        );
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get_cell("analog", "inverter"), None);
+        assert_eq!(
+            registry.get("analog"),
+            Some("techLib"),
+            "detach leaves the library entry in place"
+        );
+        assert_eq!(
+            cell_technology_label("analog", "inverter", &registry, &["techLib".to_string()]),
+            "tech: none"
+        );
+        assert_eq!(
+            library_technology_label("analog", &registry, &["techLib".to_string()]),
+            "tech: techLib",
+            "the library label falls back to the library technology"
+        );
+
+        // No technology shown: the named error, nothing written.
+        workbench.technology_selected = None;
+        let error = workbench
+            .toggle_cell_technology("analog", "inverter")
+            .expect_err("toggle without a shown technology");
+        assert_eq!(
+            error,
+            "no technology is selected to attach to cell 'analog/inverter'"
+        );
+        assert_eq!(
+            workbench.view_link_error.as_deref(),
+            Some("no technology is selected to attach to cell 'analog/inverter'")
+        );
+
+        // An unknown cell is named and writes nothing, even with a
+        // technology shown.
+        workbench.technology_selected = Some("tech1".to_string());
+        let error = workbench
+            .toggle_cell_technology("analog", "nosuchcell")
+            .expect_err("toggle for an unknown cell");
+        assert_eq!(error, "cell 'analog/nosuchcell' does not exist");
+        let registry =
+            icstudio_project::LibraryTechnologies::load(root.path()).expect("load registry");
+        assert_eq!(registry.get_cell("analog", "nosuchcell"), None);
+        assert_eq!(registry.get("analog"), Some("techLib"));
     }
 
     #[gpui_kit::test]
