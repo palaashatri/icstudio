@@ -6,7 +6,7 @@
 //! `dev.icstudio.results` per ADR-0002, conformance-first against the recorded
 //! `oracle/results` corpus. No `unsafe`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub mod export;
@@ -66,11 +66,29 @@ pub struct Signal {
     pub values: Vec<f64>,
 }
 
+/// A variable present in a source hierarchy but not carried as a [`Signal`]
+/// because its values cannot be represented as `f64` samples (currently an
+/// FST `GEN_STRING`, type 21, variable). A skipped entry carries no axis,
+/// values, or unit: only the flattened name and the source variable-type
+/// tag, persisted as provenance so the skip is never silent data loss.
+///
+/// `var_type` is the hierarchy type tag as written in the source. The FST
+/// reader only emits 21 (`GEN_STRING`); sparse-array (19) variables decode
+/// as kept vector signals and are never skipped. The validating setter
+/// ([`ResultSet::set_skipped`]) accepts any `var_type` value, since the tag
+/// is provenance metadata rather than a decoded value kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedSignal {
+    pub name: String,
+    pub var_type: u8,
+}
+
 /// Immutable result manifest plus named signals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultSet {
     manifest: RunManifest,
     signals: BTreeMap<String, Signal>,
+    skipped: Vec<SkippedSignal>,
 }
 
 impl ResultSet {
@@ -88,7 +106,11 @@ impl ResultSet {
                 return Err(invalid(format!("duplicate signal '{}'", signal.name)));
             }
         }
-        let set = ResultSet { manifest, signals };
+        let set = ResultSet {
+            manifest,
+            signals,
+            skipped: Vec::new(),
+        };
         set.validate()?;
         Ok(set)
     }
@@ -99,6 +121,29 @@ impl ResultSet {
 
     pub fn signals(&self) -> &BTreeMap<String, Signal> {
         &self.signals
+    }
+
+    /// Variables skipped on import (see [`SkippedSignal`]), in the order
+    /// they were attached. Empty for sets built by [`Self::new`].
+    pub fn skipped(&self) -> &[SkippedSignal] {
+        &self.skipped
+    }
+
+    /// Attaches the skipped-variable list, validating it first.
+    ///
+    /// This is the validating setter used by the FST reader and by the
+    /// result codec's deserializer. On validation failure the previous
+    /// list is left unchanged. Validation (via [`Self::validate`]) requires
+    /// each name to be a 1-to-256 printable token, unique among the skipped
+    /// entries, and distinct from every kept signal name; `var_type` values
+    /// are accepted as written (the reader only emits 21).
+    pub fn set_skipped(&mut self, skipped: Vec<SkippedSignal>) -> Result<(), ResultError> {
+        let previous = std::mem::replace(&mut self.skipped, skipped);
+        if let Err(error) = self.validate() {
+            self.skipped = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ResultError> {
@@ -134,6 +179,26 @@ impl ResultSet {
                 return Err(invalid(format!(
                     "signal '{}' exceeds the M1 sample limit",
                     signal.name
+                )));
+            }
+        }
+        // Skipped entries carry no axis or values, so there is no length
+        // or monotonicity check to apply: only the name token, uniqueness
+        // among skipped entries, and disjointness from kept signals.
+        // `var_type` is accepted as written (the FST reader only emits 21).
+        let mut skipped_names: BTreeSet<&str> = BTreeSet::new();
+        for skipped in &self.skipped {
+            validate_token("skipped signal", &skipped.name)?;
+            if self.signals.contains_key(&skipped.name) {
+                return Err(invalid(format!(
+                    "skipped signal '{}' duplicates a kept signal",
+                    skipped.name
+                )));
+            }
+            if !skipped_names.insert(skipped.name.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate skipped signal '{}'",
+                    skipped.name
                 )));
             }
         }
@@ -179,18 +244,35 @@ fn escape_json(value: &str) -> String {
         .replace('\t', "\\t")
 }
 
-/// Deterministic codec for result manifests and exact-bit sample vectors (format version 1).
+/// Deterministic codec for result manifests and exact-bit sample vectors.
+///
+/// Format version 1 is emitted whenever the set has no skipped signals, so
+/// all-numeric sets serialize byte-identically to the original version-1
+/// format. Format version 2 is emitted if and only if the skipped list is
+/// non-empty: its header is `ICSTUDIO_RESULTS\t2` and it carries one
+/// `skipped\tNAME\tTYPE` record per skipped signal, in stored order,
+/// immediately after the `run` record and before the `signal` records.
+/// Both versions read back; version 1 yields an empty skipped list. A
+/// version-2 header with no `skipped` records is refused as an unsupported
+/// header, because the serializer never emits that shape (and the recorded
+/// oracle `bad-header` case pins exactly that refusal).
 pub struct ResultCodec;
 
 impl ResultCodec {
     const MAGIC: &'static str = "ICSTUDIO_RESULTS";
     const VERSION: u32 = 1;
+    const VERSION_2: u32 = 2;
 
     pub fn serialize(results: &ResultSet) -> Result<String, ResultError> {
         results.validate()?;
         let manifest = results.manifest();
+        let version = if results.skipped().is_empty() {
+            Self::VERSION
+        } else {
+            Self::VERSION_2
+        };
         let mut output = String::new();
-        output.push_str(&format!("{}\t{}\n", Self::MAGIC, Self::VERSION));
+        output.push_str(&format!("{}\t{}\n", Self::MAGIC, version));
         output.push_str(&format!(
             "run\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             escape(&manifest.run_id),
@@ -201,6 +283,22 @@ impl ResultCodec {
             escape(&manifest.solver),
             escape(&manifest.solver_version)
         ));
+        for skipped in results.skipped() {
+            // `validate` above already rejects control characters in the
+            // name token; this guard names the refusal at the point of
+            // serialization for any name the field codec could not carry.
+            if skipped.name.chars().any(char::is_control) {
+                return Err(invalid(format!(
+                    "cannot serialize skipped signal '{}': name contains control characters the result field codec cannot represent",
+                    skipped.name
+                )));
+            }
+            output.push_str(&format!(
+                "skipped\t{}\t{}\n",
+                escape(&skipped.name),
+                skipped.var_type
+            ));
+        }
         for signal in results.signals().values() {
             output.push_str(&format!(
                 "signal\t{}\t{}\t{}\n",
@@ -224,9 +322,13 @@ impl ResultCodec {
         let Some(header) = lines.first() else {
             return Err(invalid("result database is empty"));
         };
-        if *header != format!("{}\t{}", Self::MAGIC, Self::VERSION) {
+        let version = if *header == format!("{}\t{}", Self::MAGIC, Self::VERSION) {
+            Self::VERSION
+        } else if *header == format!("{}\t{}", Self::MAGIC, Self::VERSION_2) {
+            Self::VERSION_2
+        } else {
             return Err(invalid(format!("unsupported result header '{header}'")));
-        }
+        };
         if lines.len() < 2 {
             return Err(invalid("result run record is missing"));
         }
@@ -244,8 +346,37 @@ impl ResultCodec {
             solver_version: unescape(run[7])?,
         };
 
-        let mut signals = Vec::new();
+        let mut skipped = Vec::new();
         let mut cursor = 2usize;
+        if version == Self::VERSION_2 {
+            // `skipped` records sit between the run record and the first
+            // signal record. The serializer emits version 2 only with at
+            // least one such record, so a version-2 text with none is
+            // refused below with the unsupported-header error the recorded
+            // oracle `bad-header` case pins.
+            while cursor < lines.len() {
+                let fields: Vec<&str> = lines[cursor].split('\t').collect();
+                if fields.first().copied() != Some("skipped") {
+                    break;
+                }
+                if fields.len() != 3 {
+                    return Err(invalid(format!(
+                        "invalid skipped record at line {}",
+                        cursor + 1
+                    )));
+                }
+                skipped.push(SkippedSignal {
+                    name: unescape(fields[1])?,
+                    var_type: parse_skipped_var_type(fields[2])?,
+                });
+                cursor += 1;
+            }
+            if skipped.is_empty() {
+                return Err(invalid(format!("unsupported result header '{header}'")));
+            }
+        }
+
+        let mut signals = Vec::new();
         while cursor < lines.len() {
             let fields: Vec<&str> = lines[cursor].split('\t').collect();
             if fields.len() != 4 || fields[0] != "signal" {
@@ -282,7 +413,9 @@ impl ResultCodec {
                 values,
             });
         }
-        ResultSet::new(manifest, signals)
+        let mut set = ResultSet::new(manifest, signals)?;
+        set.set_skipped(skipped)?;
+        Ok(set)
     }
 }
 
@@ -290,6 +423,12 @@ fn parse_revision(value: &str) -> Result<u64, ResultError> {
     value
         .parse::<u64>()
         .map_err(|_| invalid(format!("invalid project revision '{value}'")))
+}
+
+fn parse_skipped_var_type(value: &str) -> Result<u8, ResultError> {
+    value
+        .parse::<u8>()
+        .map_err(|_| invalid(format!("invalid skipped signal type '{value}'")))
 }
 
 fn parse_count(value: &str) -> Result<u32, ResultError> {
@@ -459,6 +598,128 @@ mod tests {
             (-0.0f64).to_bits(),
             decoded.signals()["i(vdd)"].axis[0].to_bits()
         );
+    }
+
+    #[test]
+    fn codec_v2_round_trip_preserves_skipped_in_order() {
+        let mut set = fixture();
+        // Stored order is deliberately not name order: the codec preserves
+        // attachment order verbatim.
+        set.set_skipped(vec![
+            SkippedSignal {
+                name: "top.zeta".into(),
+                var_type: 21,
+            },
+            SkippedSignal {
+                name: "top.alpha".into(),
+                var_type: 21,
+            },
+        ])
+        .unwrap();
+        let text = ResultCodec::serialize(&set).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("ICSTUDIO_RESULTS\t2"));
+        assert!(lines.next().unwrap().starts_with("run\t"));
+        assert_eq!(lines.next(), Some("skipped\ttop.zeta\t21"));
+        assert_eq!(lines.next(), Some("skipped\ttop.alpha\t21"));
+        assert!(lines.next().unwrap().starts_with("signal\t"));
+        let decoded = ResultCodec::deserialize(&text).unwrap();
+        assert_eq!(decoded.skipped(), set.skipped());
+        assert_eq!(decoded.signals(), set.signals());
+        assert_eq!(text, ResultCodec::serialize(&decoded).unwrap());
+        // The oracle-frozen summary shape does not mention skipped entries.
+        assert_eq!(
+            set.summary_json().unwrap(),
+            fixture().summary_json().unwrap()
+        );
+    }
+
+    #[test]
+    fn codec_v1_is_unchanged_for_all_numeric_sets() {
+        let text = ResultCodec::serialize(&fixture()).unwrap();
+        assert!(
+            text.starts_with("ICSTUDIO_RESULTS\t1\n"),
+            "header: {text:?}"
+        );
+        assert!(!text.contains("skipped\t"), "{text}");
+        let decoded = ResultCodec::deserialize(&text).unwrap();
+        assert!(decoded.skipped().is_empty());
+        assert_eq!(text, ResultCodec::serialize(&decoded).unwrap());
+        // A version-2 header with no skipped records is refused as an
+        // unsupported header: the serializer never emits that shape, and
+        // the recorded oracle `bad-header` case pins this refusal.
+        let v2 = format!(
+            "ICSTUDIO_RESULTS\t2{}",
+            &text["ICSTUDIO_RESULTS\t1".len()..]
+        );
+        let error = ResultCodec::deserialize(&v2).unwrap_err();
+        assert_eq!(error.0, "unsupported result header 'ICSTUDIO_RESULTS\t2'");
+    }
+
+    #[test]
+    fn set_skipped_validates_and_leaves_previous_list_on_error() {
+        let mut set = fixture();
+        set.set_skipped(vec![SkippedSignal {
+            name: "top.label".into(),
+            var_type: 21,
+        }])
+        .unwrap();
+        // Duplicate within the list.
+        let error = set
+            .set_skipped(vec![
+                SkippedSignal {
+                    name: "top.a".into(),
+                    var_type: 21,
+                },
+                SkippedSignal {
+                    name: "top.a".into(),
+                    var_type: 21,
+                },
+            ])
+            .unwrap_err();
+        assert_eq!(error.0, "duplicate skipped signal 'top.a'");
+        // Collision with a kept signal.
+        let error = set
+            .set_skipped(vec![SkippedSignal {
+                name: "v(out)".into(),
+                var_type: 21,
+            }])
+            .unwrap_err();
+        assert_eq!(error.0, "skipped signal 'v(out)' duplicates a kept signal");
+        // Empty name.
+        let error = set
+            .set_skipped(vec![SkippedSignal {
+                name: String::new(),
+                var_type: 21,
+            }])
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            "skipped signal must be 1 to 256 printable characters"
+        );
+        assert_eq!(
+            set.skipped(),
+            [SkippedSignal {
+                name: "top.label".into(),
+                var_type: 21,
+            }]
+        );
+    }
+
+    #[test]
+    fn save_and_open_preserve_skipped() {
+        let mut set = fixture();
+        set.set_skipped(vec![SkippedSignal {
+            name: "top.label".into(),
+            var_type: 21,
+        }])
+        .unwrap();
+        let directory = temporary("save-skipped");
+        ResultStore::save(&directory, &set).unwrap();
+        let opened = ResultStore::open(&directory).unwrap();
+        assert_eq!(opened.skipped(), set.skipped());
+        assert_eq!(opened.signals(), set.signals());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

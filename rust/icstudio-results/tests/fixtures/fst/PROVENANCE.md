@@ -214,15 +214,32 @@ are valid external FST.
    waves, and the exact memory field are intended writer format changes;
    the reader accepts both hierarchy forms.
 
+## Update — sparray reads as a vector; strings skip with metadata (F0/F1)
+
+Findings 2 and 3 above are superseded (the census and refusal wording
+quoted there remain the record of that earlier state): sparse-array
+(type 19) variables now decode with vector wire semantics matching
+GTKWave `fst2vcd`; type tag not preserved (unit is `logic`) -- NOT
+sparse-array semantics, so `sparray.fst` reads `top.sparse = [1, 2]` over
+axis `[0, 10]` (with `top.flag = [0, 1]`). String (type 21) variables are
+skipped with persisted metadata instead of failing the read:
+`string.fst` reads `top.flag = [0, 1]` over axis `[0, 10]` with
+`top.label` (type 21) recorded in `ResultSet::skipped`, hierarchy
+encounter order. The result codec emits version 2
+(`ICSTUDIO_RESULTS\t2` plus `skipped\tNAME\tTYPE` records after the run
+record) if and only if the skipped list is non-empty; all-numeric sets
+still serialize byte-identically as version 1.
+
 ## Tests
 
 In `vcd.rs` (`mod tests`, appended):
 `fst_gtkwave_supported_fixture_reads_exact_values` (exact axis/clk/bus/
-voltage values above), `fst_gtkwave_string_fixture_refused_by_name_at_gen_string_21`,
-`fst_gtkwave_sparray_fixture_refused_by_name_at_vcd_sparray_19`, and
+voltage values above),
+`fst_gtkwave_string_fixture_skips_label_and_reads_flag_exact`,
+`fst_gtkwave_sparray_fixture_reads_exact_values`, and
 `fst_write_output_accepted_by_real_fst2vcd` (named skip without a binary;
-the former `*_blocked_at_gzip_hierarchy` / `*_currently_rejected_*` tests
-were flipped to these assertions). Targeted verification only:
+the former `*_blocked_at_gzip_hierarchy` / `*_currently_rejected_*` and
+`*_refused_by_name_*` tests were flipped to these assertions). Targeted verification only:
 `cargo test -p icstudio-results` (with the helpers directory on PATH so
 the external `fst2vcd` test runs rather than skips), `cargo clippy -p
 icstudio-results`, `rustfmt --check` on `vcd.rs`. No workspace-wide test

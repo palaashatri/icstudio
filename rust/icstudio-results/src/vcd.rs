@@ -46,8 +46,10 @@
 //! otherwise, as this crate's earlier synthetic fixtures do),
 //! zlib/raw geometry/bits/waves/time tables, and `FST_BL_VCDATA` /
 //! `FST_BL_VCDATA_DYN_ALIAS` / `FST_BL_VCDATA_DYN_ALIAS2` value-change
-//! blocks. Unsupported block, pack, or variable types fail the whole read
-//! with a named error rather than dropping a signal.
+//! blocks. Unsupported block and pack types fail the whole read with a
+//! named error; string (`GEN_STRING`, 21) variables are the one documented
+//! exception to "no dropped signal": they are skipped with their name and
+//! type tag persisted in [`ResultSet::skipped`], never silently dropped.
 //!
 //! FST export ([`write_fst`]) emits the scalar, integer-vector, and real
 //! subset that reader accepts: at most [`VCD_MAX_SIGNALS`] signals whose
@@ -61,12 +63,13 @@
 //! fractional, infinite, or above-2^53 values) is a real, emitted as raw
 //! native-order `f64` bits, so every `f64` value — infinities and NaN
 //! bit patterns included — is representable and round-trips bitwise.
-//! String (`GEN_STRING`, 21) and sparse-array (`VCD_SPARRAY`, 19) variables
-//! remain outside the subset (named whole-read errors on import; the writer
-//! never emits them): the public spec sections this reader relies on do not
-//! pin down their geometry or value-change encodings, and a Waveform signal
-//! carries only `f64` values, so arbitrary strings and sparse multi-element
-//! arrays could not be represented without silent data loss. The writer
+//! On import, sparse-array (`VCD_SPARRAY`, 19) variables decode with vector
+//! wire semantics matching GTKWave `fst2vcd`; type tag not preserved (unit
+//! is `logic`) -- NOT sparse-array semantics. String (`GEN_STRING`, 21)
+//! variables cannot be held by an `f64`-only signal without loss, so they
+//! are skipped on import and recorded in [`ResultSet::skipped`] (flattened
+//! name and type tag only, in hierarchy encounter order); the writer never
+//! emits either type. The writer
 //! declares timescale exponent 0 (1s units), so axis numbers are written
 //! verbatim as timescale units and are not converted. The writer emits the
 //! hierarchy as a gzip stream (libfst reads the hierarchy via `gzread`;
@@ -78,7 +81,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{ResultError, ResultSet, RunManifest, Signal};
+use crate::{ResultError, ResultSet, RunManifest, Signal, SkippedSignal};
 
 /// Maximum number of nets a VCD file may declare.
 pub const VCD_MAX_SIGNALS: usize = 256;
@@ -279,7 +282,10 @@ pub fn float_signal_threshold(signal: &Signal, threshold: Option<f64>) -> f64 {
 /// verbatim — VCD timescale units of the written file (declared `1ns` by
 /// [`write_vcd`]), not converted to seconds — so a re-import with
 /// [`read_vcd`] samples each net at exactly the original axis times. Signals
-/// appear in sorted-name order (the result map order).
+/// appear in sorted-name order (the result map order). Skipped entries
+/// ([`ResultSet::skipped`]) carry no samples and are not emitted: the
+/// conversion proceeds over the kept signals only, exactly as
+/// [`write_fst`] does.
 pub fn float_signals_to_vcd_trace(results: &ResultSet, threshold: Option<f64>) -> VcdTrace {
     let mut trace = VcdTrace::new();
     for signal in results.signals().values() {
@@ -728,8 +734,9 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
     reader.into_results(text)
 }
 
-/// Reads FST (Fast Signal Trace) bytes into one [`Signal`] per hierarchy
-/// variable.
+/// Reads FST (Fast Signal Trace) bytes into one [`Signal`] per kept
+/// hierarchy variable; `GEN_STRING` variables are skipped with persisted
+/// metadata (see below).
 ///
 /// # Bounded subset and spec sources
 ///
@@ -812,32 +819,40 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 ///
 /// Unsupported inputs fail the whole read with a named error (never a
 /// silently dropped signal): the LZ4 hierarchy blocks (6, 7), the
-/// whole-file wrapper (254), unknown block
-/// types, fastlz/lz4 wave pack types, and string (`GEN_STRING`, 21) or
-/// sparse-array (`VCD_SPARRAY`, 19) variable types. Those two variable types
-/// are refused for two independent reasons, both verified against the public
-/// sources above rather than guessed from a sample (real GTKWave-generated
-/// samples for both now exist as fixtures in `tests/fixtures/fst/` and reach
-/// this refusal by name, but the representability reason below is unchanged):
-/// the geometry, bits-array, and waves sections of Tim Hutt's draft and
-/// `block_format.txt` pin the 1-bit, multi-bit vector, and real encodings
-/// used here but do not pin down a variable-length string's geometry marker
-/// or value-change length framing, nor a sparse array's element width,
-/// indices, defaults, or sparse value-change framing; and the Waveform
-/// model (`Signal.values` is `Vec<f64>`, with no string or array value kind
-/// anywhere in this crate) cannot hold arbitrary-length strings or sparse
-/// multi-element arrays without silent loss or invented packing. Decoding
-/// either would therefore require a loss-aware string/array value kind in
-/// the model (the real samples in `tests/fixtures/fst/` confirm the refusal
-/// path, not a decoding); neither is added here, and the writer never
-/// emits types 19 or 21. The same bounds as VCD
-/// apply ([`VCD_MAX_SIGNALS`] flattened names, [`VCD_MAX_SAMPLES`] changes
-/// and samples). Non-real values map
+/// whole-file wrapper (254), unknown block types, and fastlz/lz4 wave pack
+/// types.
+///
+/// Sparse-array (`VCD_SPARRAY`, 19) variables decode with vector wire
+/// semantics matching GTKWave `fst2vcd`; type tag not preserved (unit is
+/// `logic`) -- NOT sparse-array semantics. Their geometry length is used
+/// exactly like a wider vector's, and their bits/wave changes flow through
+/// the generic wider-vector decoder, which is how the committed
+/// `sparray.fst` fixture (plain vector-style changes) reads. True
+/// sparse-array element/index semantics are not claimed and not decoded.
+///
+/// String (`GEN_STRING`, 21) variables are skipped with persisted
+/// metadata, the one deliberate exception to "no dropped signal": the
+/// Waveform model (`Signal.values` is `Vec<f64>`, with no string value kind
+/// anywhere in this crate) cannot hold arbitrary-length strings without
+/// silent loss. The hierarchy allocates a placeholder handle for a string
+/// variable (its geometry length, 0 in the committed `string.fst` fixture,
+/// is the dummy bits-array length), declares no signal for it, and records
+/// its flattened name and type tag 21 in [`ResultSet::skipped`], in
+/// hierarchy encounter order. The bits-array loop discards the dummy bytes
+/// for a skipped handle and the wave loop ignores its chains, so kept
+/// signals sharing the block decode at the correct offsets and times. A
+/// structural alias to or from a skipped string variable, and a dynamic
+/// alias from a kept signal to a skipped handle, are malformed inputs and
+/// fail the whole read with named errors. The writer never emits types 19
+/// or 21, and both writers proceed over the kept signals of a set that
+/// carries skipped entries. The same bounds as VCD apply
+/// ([`VCD_MAX_SIGNALS`] kept-plus-skipped flattened names,
+/// [`VCD_MAX_SAMPLES`] changes and samples). Non-real values map
 /// like VCD: `0`→0, `1`→1, `x`/`z` (and the other IEEE-1164 letters)→NaN;
 /// a vector is its unsigned value, or NaN when any bit is not `0`/`1`.
-/// Every variable is sampled over the union of the bits-array begin times
-/// and all change times, holding its last value; at a given time a wave
-/// change overrides the bits-array snapshot. Structural aliases become
+/// Every kept variable is sampled over the union of the bits-array begin
+/// times and all change times, holding its last value; at a given time a
+/// wave change overrides the bits-array snapshot. Structural aliases become
 /// separate signals sharing one handle's changes. The manifest mirrors the
 /// VCD import (`run_id`/`project_id` `fst-import`, `analysis` `digital`,
 /// `solver` `fst`, FNV-1a input hash over the file bytes).
@@ -866,7 +881,9 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
     // Effective bit length per distinct handle: geometry wins when present.
     // Real handles carry fixed 8-byte payloads (geometry records 0 for
     // them), so their entry is 0 and sizing branches on `handle_real` in
-    // the value-change decoder instead.
+    // the value-change decoder instead. Skipped string handles keep their
+    // geometry length as the dummy bits-array length (0 for the committed
+    // fixture) and are exempt from the zero-length refusal below.
     let mut lengths: Vec<u64> = Vec::with_capacity(distinct);
     for handle in 0..distinct {
         if hier.handle_real[handle] {
@@ -888,6 +905,10 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
             }
             None => hier.handle_lengths[handle].unwrap_or(0),
         };
+        if hier.handle_skipped[handle] {
+            lengths.push(length);
+            continue;
+        }
         if length == 0 {
             let name = &hier.handle_names[handle];
             return Err(fst_err(
@@ -913,6 +934,7 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
                 &FstVcParams {
                     lengths: &lengths,
                     handle_real: &hier.handle_real,
+                    handle_skipped: &hier.handle_skipped,
                     real_big_endian,
                     handle_names: &hier.handle_names,
                 },
@@ -951,7 +973,14 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
             values,
         });
     }
-    ResultSet::new(fst_manifest(bytes), signals)
+    // Skipped string variables attach in hierarchy encounter order. An
+    // all-string file therefore yields an empty signal map with a
+    // non-empty skipped list; `ResultSet` validation accepts empty signal
+    // maps, so that shape is the documented read result (the writers still
+    // refuse to emit an empty signal set).
+    let mut set = ResultSet::new(fst_manifest(bytes), signals)?;
+    set.set_skipped(hier.skipped)?;
+    Ok(set)
 }
 
 /// How [`write_fst`] classifies one signal for emission: a 1-bit scalar
@@ -1174,7 +1203,10 @@ fn fst_write_hierarchy_gzip(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 /// finite, non-negative, and integer-valued (axis values are timescale
 /// units, so fractional times have no FST representation here). An empty
 /// signal set and an empty axis are also rejected with named errors, rather
-/// than emitting a stream the reader would sample over no times.
+/// than emitting a stream the reader would sample over no times. Skipped
+/// entries ([`ResultSet::skipped`]) are not emitted: export proceeds over
+/// the kept signals only, so a set whose signals are all skipped hits the
+/// empty-set refusal above.
 ///
 /// Classification is deterministic per signal, in this order (no sample
 /// value is ever rejected):
@@ -2092,11 +2124,17 @@ struct FstDecl {
 
 struct FstHierarchy {
     decls: Vec<FstDecl>,
+    /// Skipped `GEN_STRING` variables, in hierarchy encounter order.
+    skipped: Vec<SkippedSignal>,
     handle_count: usize,
     handle_lengths: Vec<Option<u64>>,
     handle_names: Vec<String>,
     /// Per distinct handle: declared with a double-valued (real) type.
     handle_real: Vec<bool>,
+    /// Per distinct handle: declared `GEN_STRING` (21) and skipped. Such a
+    /// handle allocates a placeholder slot (so geometry, bits-array, and
+    /// wave-table positions still line up) but declares no `FstDecl`.
+    handle_skipped: Vec<bool>,
     offset: usize,
 }
 
@@ -2158,10 +2196,12 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
     let mut cursor = FstCursor::new(&raw, block.data_start + 8);
     let mut scopes: Vec<String> = Vec::new();
     let mut decls: Vec<FstDecl> = Vec::new();
+    let mut skipped: Vec<SkippedSignal> = Vec::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut handle_lengths: Vec<Option<u64>> = Vec::new();
     let mut handle_names: Vec<String> = Vec::new();
     let mut handle_real: Vec<bool> = Vec::new();
+    let mut handle_skipped: Vec<bool> = Vec::new();
     while cursor.remaining() > 0 {
         let tag_offset = cursor.offset();
         let tag = cursor.byte("hierarchy")?;
@@ -2232,27 +2272,24 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                     flat.push('.');
                 }
                 flat.push_str(&name);
-                // Double-valued types (3/4/20/29) decode as reals below;
-                // string and sparse-array variables stay whole-read errors:
-                // their encodings are not pinned down by the public spec
-                // sections relied on (see `read_fst`), and Waveform signals
-                // carry only f64 values, so neither can be held without loss.
+                // Double-valued types (3/4/20/29) decode as reals below.
+                // Sparse-array (19) variables fall through to the generic
+                // wider-vector decode (see `read_fst` for the bounded
+                // claim). String (21) variables allocate a placeholder
+                // handle and are recorded as skipped, with no declaration.
                 let is_real = matches!(tag, 3 | 4 | 20 | 29);
-                if matches!(tag, 19 | 21) {
-                    let reason = if tag == 21 {
-                        "GEN_STRING values are arbitrary-length strings, which a Waveform signal (f64 values only) cannot hold without loss, and the public spec does not pin down their geometry or value-change length encoding"
-                    } else {
-                        "VCD_SPARRAY values are sparse multi-element arrays, which a Waveform signal (f64 values only) cannot hold without inventing element/index packing, and the public spec does not pin down their element width, indices, or value-change encoding"
-                    };
+                let is_string = tag == 21;
+                if is_string && alias != 0 {
                     return Err(fst_err(
                         tag_offset,
                         format!(
-                            "unsupported FST variable type {tag} ({}) for signal '{flat}' at offset {tag_offset}: string and sparse-array variables are not in the supported subset: {reason}",
-                            fst_var_type_name(tag)
+                            "malformed FST hierarchy string variable '{flat}' at offset {tag_offset}: {} (type {}) variable carries alias {alias}; a skipped string variable cannot be an alias of another handle",
+                            fst_var_type_name(tag),
+                            tag
                         ),
                     ));
                 }
-                if decls.len() >= VCD_MAX_SIGNALS {
+                if decls.len() + skipped.len() >= VCD_MAX_SIGNALS {
                     return Err(invalid(format!(
                         "FST declares more than {VCD_MAX_SIGNALS} signals"
                     )));
@@ -2270,6 +2307,7 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                     handle_lengths.push(Some(bit_length));
                     handle_names.push(flat.clone());
                     handle_real.push(is_real);
+                    handle_skipped.push(is_string);
                     handle
                 } else {
                     let target = usize::try_from(alias - 1).map_err(|_| {
@@ -2286,6 +2324,15 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                             ),
                         ));
                     }
+                    if handle_skipped[target] {
+                        return Err(fst_err(
+                            tag_offset,
+                            format!(
+                                "malformed FST hierarchy variable '{flat}' at offset {tag_offset}: alias to skipped GEN_STRING (type 21) handle {target} ('{}'); a kept signal cannot alias a skipped string variable",
+                                handle_names[target]
+                            ),
+                        ));
+                    }
                     target
                 };
                 if !names.insert(flat.clone()) {
@@ -2294,7 +2341,14 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                         format!("duplicate FST signal name '{flat}' at offset {tag_offset}"),
                     ));
                 }
-                decls.push(FstDecl { name: flat, handle });
+                if is_string {
+                    skipped.push(SkippedSignal {
+                        name: flat,
+                        var_type: tag,
+                    });
+                } else {
+                    decls.push(FstDecl { name: flat, handle });
+                }
             }
             other => {
                 return Err(fst_err(
@@ -2313,9 +2367,11 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
     Ok(FstHierarchy {
         handle_count: handle_lengths.len(),
         decls,
+        skipped,
         handle_lengths,
         handle_names,
         handle_real,
+        handle_skipped,
         offset: block.offset,
     })
 }
@@ -2653,6 +2709,8 @@ fn fst_resolve_chain(
     mut index: usize,
     signal: &str,
     offset: usize,
+    handle_skipped: &[bool],
+    handle_names: &[String],
 ) -> Result<(u64, u64), ResultError> {
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     loop {
@@ -2675,6 +2733,18 @@ fn fst_resolve_chain(
                         ),
                     ));
                 }
+                if handle_skipped.get(target).copied().unwrap_or(false) {
+                    let target_name = handle_names
+                        .get(target)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    return Err(fst_err(
+                        offset,
+                        format!(
+                            "malformed FST dynamic alias for signal '{signal}' at offset {offset}: target handle {target} ('{target_name}') is a skipped GEN_STRING (type 21) variable; a kept signal cannot dynamically alias a skipped string variable"
+                        ),
+                    ));
+                }
                 index = target;
             }
             FstChainRef::None => {
@@ -2693,6 +2763,8 @@ fn fst_resolve_chain(
 struct FstVcParams<'a> {
     lengths: &'a [u64],
     handle_real: &'a [bool],
+    /// Per distinct handle: skipped `GEN_STRING` (21) placeholder.
+    handle_skipped: &'a [bool],
     real_big_endian: bool,
     handle_names: &'a [String],
 }
@@ -2708,6 +2780,7 @@ fn fst_vc_block(
     let FstVcParams {
         lengths,
         handle_real,
+        handle_skipped,
         real_big_endian,
         handle_names,
     } = *params;
@@ -2900,6 +2973,22 @@ fn fst_vc_block(
     let mut bits_cursor = FstCursor::new(&bits_raw, bits_offset);
     let frame_count = usize::try_from(frame_maxhandle).expect("checked against handle_count");
     for handle in 0..frame_count {
+        if handle_skipped[handle] {
+            // Skipped string placeholder: discard its dummy bits-array
+            // bytes (the geometry length, 0 in the committed fixture) and
+            // record no change, so following handles stay aligned.
+            let dummy_len = usize::try_from(lengths[handle]).map_err(|_| {
+                fst_err(
+                    block.offset,
+                    format!(
+                        "malformed FST bits array for skipped signal '{}' at offset {}: dummy bit length overflows",
+                        handle_names[handle], block.offset
+                    ),
+                )
+            })?;
+            bits_cursor.take(dummy_len, "value-change bits")?;
+            continue;
+        }
         // Real snapshot payloads are 8 native-endian f64 bytes, not ASCII
         // bits; every other handle is one ASCII byte per bit.
         let value = if handle_real[handle] {
@@ -2930,12 +3019,24 @@ fn fst_vc_block(
     }
     // Wave chains, in handle order.
     for handle in 0..entries.len() {
+        if handle_skipped[handle] {
+            // Skipped string placeholder: its chain (if any) is ignored
+            // wholesale; a kept handle dynamically aliasing it is refused
+            // in `fst_resolve_chain` instead.
+            continue;
+        }
         let signal = &handle_names[handle];
         let (chain_offset, chain_len) = match entries[handle] {
             FstChainRef::None => continue,
-            FstChainRef::Alias(_) => {
-                fst_resolve_chain(&entries, &chain_lengths, handle, signal, indx_pos)?
-            }
+            FstChainRef::Alias(_) => fst_resolve_chain(
+                &entries,
+                &chain_lengths,
+                handle,
+                signal,
+                indx_pos,
+                handle_skipped,
+                handle_names,
+            )?,
             FstChainRef::Pos(off) => (off, chain_lengths[handle]),
         };
         let chain_offset = usize::try_from(chain_offset).map_err(|_| {
@@ -4500,7 +4601,7 @@ b1x10 !
     }
 
     #[test]
-    fn fst_unsupported_block_and_var_types_error_by_name() {
+    fn fst_unsupported_block_types_error_by_name() {
         // Unknown block type after a valid header.
         let mut bytes = fst_header_block(0, 0, 0, 0, 0, 0, -9);
         bytes.extend_from_slice(&fst_block(99, &[1, 2, 3]));
@@ -4511,88 +4612,333 @@ b1x10 !
         bytes.extend_from_slice(&fst_block(6, &[1, 2, 3]));
         let error = read_fst(&bytes).unwrap_err();
         assert!(error.0.contains("unsupported FST block type 6"), "{error}");
-        // String (21) and sparse-array (19) variable types still fail the
-        // whole read, naming the signal; real types are supported now
-        // (see the real reader tests).
-        for (typ, name, typename) in [(21u8, "label", "GEN_STRING"), (19, "sparse", "VCD_SPARRAY")]
-        {
-            let hier = vec![
-                FstTestHier::Scope(0, "top".to_string(), String::new()),
-                FstTestHier::Var {
-                    typ,
-                    dir: 0,
-                    name: name.to_string(),
-                    len: 0,
-                    alias: 0,
-                },
-                FstTestHier::Upscope,
-            ];
-            let bytes = fst_assemble(
-                fst_header_block(0, 0, 1, 1, 1, 0, -9),
-                &[],
-                None,
-                Some(fst_hier_block(&hier)),
-            );
-            let error = read_fst(&bytes).unwrap_err();
-            assert!(
-                error
-                    .0
-                    .contains(&format!("unsupported FST variable type {typ} ({typename})")),
-                "{error}"
-            );
-            assert!(error.0.contains(&format!("top.{name}")), "{error}");
-            assert!(error.0.contains("string and sparse-array"), "{error}");
-        }
+        // String (21) and sparse-array (19) variable types no longer fail
+        // here: 21 is skipped with metadata and 19 decodes as a vector
+        // (see the dedicated tests below and the GTKWave fixtures).
     }
 
     #[test]
-    fn fst_string_and_sparse_array_errors_name_the_f64_representability_reason() {
-        // Types 21 and 19 stay whole-read errors even with a nonzero
-        // hierarchy length: beyond the unpinned encodings, Waveform signals
-        // carry only f64 values, so arbitrary strings and sparse arrays
-        // cannot be represented without silent loss (see `read_fst`).
-        for (typ, name, typename, reason) in [
-            (
-                21u8,
-                "label",
-                "GEN_STRING",
-                "arbitrary-length strings, which a Waveform signal (f64 values only) cannot hold",
-            ),
-            (
-                19,
-                "sparse",
-                "VCD_SPARRAY",
-                "sparse multi-element arrays, which a Waveform signal (f64 values only) cannot hold",
-            ),
-        ] {
-            let hier = vec![
-                FstTestHier::Scope(0, "top".to_string(), String::new()),
-                FstTestHier::Var {
-                    typ,
-                    dir: 0,
-                    name: name.to_string(),
-                    len: 16,
-                    alias: 0,
+    fn fst_sparray_vars_decode_as_wider_vectors() {
+        // Type 19 (`VCD_SPARRAY`) decodes with vector wire semantics: the
+        // geometry length (8) sizes the bits/wave decode exactly like a
+        // wider vector, the unit is `logic`, and the type tag is not
+        // preserved. NOT sparse-array semantics (see `read_fst`).
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 19,
+                dir: 0,
+                name: "sparse".to_string(),
+                len: 8,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "flag".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![8, 1],
+            handles: vec![
+                fst_handle(
+                    "00000001",
+                    vec![(1, FstTestWave::Ascii("00000010".to_string()))],
+                ),
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))]),
+            ],
+            times: vec![0, 10],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 2, 2, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[8, 1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.sparse", &[0.0, 10.0], &[1.0, 2.0]);
+        assert_fst_signal(&set, "top.flag", &[0.0, 10.0], &[0.0, 1.0]);
+        assert_eq!(set.signals()["top.sparse"].unit, "logic");
+        assert!(set.skipped().is_empty(), "{:?}", set.skipped());
+    }
+
+    #[test]
+    fn fst_string_vars_are_skipped_with_metadata_in_hierarchy_order() {
+        // Type 21 (`GEN_STRING`) allocates a placeholder handle: geometry
+        // 0 is its dummy bits-array length, its (here scalar-encoded)
+        // wave chain is ignored, and no signal is declared. Skipped
+        // entries attach in hierarchy encounter order (`zeta` before
+        // `alpha`, deliberately not name order), and the kept `flag`
+        // between them decodes at the right offsets and times.
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 21,
+                dir: 0,
+                name: "zeta".to_string(),
+                len: 0,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "flag".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 21,
+                dir: 0,
+                name: "alpha".to_string(),
+                len: 0,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![0, 1, 0],
+            handles: vec![
+                fst_handle("", vec![(1, FstTestWave::Scalar(b'1'))]),
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))]),
+                fst_handle("", vec![(1, FstTestWave::Scalar(b'0'))]),
+            ],
+            times: vec![0, 10],
+            compress_bits: false,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: false,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 3, 3, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[0, 1, 0], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_eq!(set.signals().len(), 1, "{:?}", set.signals());
+        assert_fst_signal(&set, "top.flag", &[0.0, 10.0], &[0.0, 1.0]);
+        assert_eq!(
+            set.skipped(),
+            [
+                SkippedSignal {
+                    name: "top.zeta".to_string(),
+                    var_type: 21,
                 },
-                FstTestHier::Upscope,
-            ];
-            let bytes = fst_assemble(
-                fst_header_block(0, 0, 1, 1, 1, 0, -9),
-                &[],
-                None,
-                Some(fst_hier_block(&hier)),
-            );
-            let error = read_fst(&bytes).unwrap_err();
-            assert!(
-                error
-                    .0
-                    .contains(&format!("unsupported FST variable type {typ} ({typename})")),
-                "{error}"
-            );
-            assert!(error.0.contains(&format!("top.{name}")), "{error}");
-            assert!(error.0.contains(reason), "{error}");
-            assert!(error.0.contains("offset"), "{error}");
-        }
+                SkippedSignal {
+                    name: "top.alpha".to_string(),
+                    var_type: 21,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn fst_string_alias_declarations_error_by_name() {
+        // Alias-to-skipped: a kept variable structurally aliasing a
+        // skipped string handle is a malformed hierarchy.
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 21,
+                dir: 0,
+                name: "label".to_string(),
+                len: 0,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "kept".to_string(),
+                len: 1,
+                alias: 1,
+            },
+            FstTestHier::Upscope,
+        ];
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 1, 2, 1, 0, -9),
+            &[],
+            None,
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("alias to skipped GEN_STRING (type 21) handle 0 ('top.label')"),
+            "{error}"
+        );
+        assert!(error.0.contains("top.kept"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+
+        // Skipped-with-alias: a string variable carrying an alias target
+        // is contradictory and refused the same way.
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 21,
+                dir: 0,
+                name: "label".to_string(),
+                len: 0,
+                alias: 1,
+            },
+            FstTestHier::Upscope,
+        ];
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 1, 2, 1, 0, -9),
+            &[],
+            None,
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("GEN_STRING (type 21) variable carries alias 1"),
+            "{error}"
+        );
+        assert!(error.0.contains("top.label"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+    }
+
+    #[test]
+    fn fst_dynamic_alias_to_skipped_string_errors_by_name() {
+        // A kept signal whose wave chain dynamically aliases the skipped
+        // string handle is refused at chain resolution, naming both.
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 21,
+                dir: 0,
+                name: "label".to_string(),
+                len: 0,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "flag".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![0, 1],
+            handles: vec![
+                fst_handle("", vec![(1, FstTestWave::Scalar(b'1'))]),
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'0'))]),
+            ],
+            times: vec![0, 10],
+            compress_bits: false,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![(1, 0)],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 2, 2, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[0, 1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("target handle 0 ('top.label') is a skipped GEN_STRING (type 21)"),
+            "{error}"
+        );
+        assert!(error.0.contains("top.flag"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+    }
+
+    #[test]
+    fn fst_all_string_file_reads_empty_signals_with_skipped() {
+        // `ResultSet` validation accepts an empty signal map, so an
+        // all-string file reads to empty signals plus non-empty skipped
+        // metadata. The writers still refuse to emit an empty signal set.
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 21,
+                dir: 0,
+                name: "label".to_string(),
+                len: 0,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 1, 1, 1, 0, -9),
+            &[],
+            Some(fst_geom_block(&[0], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert!(set.signals().is_empty(), "{:?}", set.signals());
+        assert_eq!(
+            set.skipped(),
+            [SkippedSignal {
+                name: "top.label".to_string(),
+                var_type: 21,
+            }]
+        );
+        let error = write_fst(&set).unwrap_err();
+        assert!(error.0.contains("no signals"), "{error}");
+    }
+
+    #[test]
+    fn fst_write_with_skipped_proceeds_over_kept_signals() {
+        // Both writers (and the digitize bridge to `write_vcd`) proceed
+        // over the kept signals of a set carrying skipped entries; the
+        // skipped variable is not emitted in any form.
+        let mut set = fst_write_set(vec![fst_write_signal("top.clk", &[0.0, 10.0], &[0.0, 1.0])]);
+        set.set_skipped(vec![SkippedSignal {
+            name: "top.label".to_string(),
+            var_type: 21,
+        }])
+        .unwrap();
+        let bytes = write_fst(&set).unwrap();
+        let decoded = read_fst(&bytes).unwrap();
+        assert_fst_signal(&decoded, "top.clk", &[0.0, 10.0], &[0.0, 1.0]);
+        assert!(decoded.skipped().is_empty(), "{:?}", decoded.skipped());
+        let trace = float_signals_to_vcd_trace(&set, None);
+        assert_eq!(trace.signals.len(), 1);
+        assert_eq!(trace.signals[0].name, "top.clk");
+        let text = write_vcd(&trace);
+        assert!(text.contains("clk"), "{text}");
+        assert!(!text.contains("label"), "{text}");
     }
 
     #[test]
@@ -5527,9 +5873,10 @@ b1x10 !
     // the hierarchy stream with `gzwrite` (gzip) in non-fourpack mode; the
     // reader accepts that gzip form (magic `1f 8b`) and the legacy zlib
     // form used by the synthetic fixtures above, so the real files decode
-    // past the hierarchy block to the exact values (supported) or to the
-    // by-name type refusals (string/sparray) recorded in PROVENANCE.md and
-    // confirmed through GTKWave's own `fst2vcd` on the committed bytes.
+    // past the hierarchy block to the exact values (supported, sparray as
+    // a wider vector) or, for string, to the kept signal plus the skipped
+    // metadata recorded in PROVENANCE.md and confirmed through GTKWave's
+    // own `fst2vcd` on the committed bytes.
 
     fn gtkwave_fixture(name: &str) -> Vec<u8> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5548,39 +5895,41 @@ b1x10 !
         assert_fst_signal(&set, "top.clk", &axis, &[0.0, 1.0, 0.0, f64::NAN, f64::NAN]);
         assert_fst_signal(&set, "top.bus", &axis, &[0.0, 10.0, 15.0, 1.0, f64::NAN]);
         assert_fst_signal(&set, "top.voltage", &axis, &[0.0, 1.5, -2.25, 3.0, 0.5]);
+        assert!(set.skipped().is_empty(), "{:?}", set.skipped());
     }
 
     #[test]
-    fn fst_gtkwave_string_fixture_refused_by_name_at_gen_string_21() {
-        // The gzip hierarchy now decodes, so the whole-read type-21 refusal
-        // is reached on this real file and names the type id, the type name,
-        // and the signal.
+    fn fst_gtkwave_string_fixture_skips_label_and_reads_flag_exact() {
+        // Real `vcd2fst` output: `top.label` is type 21 (`GEN_STRING`)
+        // with geometry length 0, `top.flag` is a 1-bit wire. The label is
+        // skipped with persisted metadata and the flag reads exactly.
         let bytes = gtkwave_fixture("string.fst");
-        let error = read_fst(&bytes).unwrap_err();
-        assert!(
-            error
-                .0
-                .contains("unsupported FST variable type 21 (GEN_STRING)"),
-            "{error}"
+        let set = read_fst(&bytes).unwrap();
+        assert_eq!(set.signals().len(), 1, "{:?}", set.signals());
+        assert!(!set.signals().contains_key("top.label"));
+        assert_fst_signal(&set, "top.flag", &[0.0, 10.0], &[0.0, 1.0]);
+        assert_eq!(
+            set.skipped(),
+            [SkippedSignal {
+                name: "top.label".to_string(),
+                var_type: 21,
+            }]
         );
-        assert!(error.0.contains("top.label"), "{error}");
     }
 
     #[test]
-    fn fst_gtkwave_sparray_fixture_refused_by_name_at_vcd_sparray_19() {
-        // Real `vcd2fst` output for `$var sparray 8 A sparse`: history census
-        // in PROVENANCE.md is hierarchy type 19 (`0x13`), length 8, geometry
-        // [8, 1]. The gzip hierarchy decodes and the type-19 refusal names
-        // the type id, the type name, and the signal.
+    fn fst_gtkwave_sparray_fixture_reads_exact_values() {
+        // Real `vcd2fst` output for `$var sparray 8 A sparse`: hierarchy
+        // type 19 (`0x13`), length 8, geometry [8, 1], plain vector-style
+        // changes `b00000001`/`b00000010`. Decodes with vector wire
+        // semantics matching GTKWave `fst2vcd`; type tag not preserved
+        // (unit is `logic`) -- NOT sparse-array semantics.
         let bytes = gtkwave_fixture("sparray.fst");
-        let error = read_fst(&bytes).unwrap_err();
-        assert!(
-            error
-                .0
-                .contains("unsupported FST variable type 19 (VCD_SPARRAY)"),
-            "{error}"
-        );
-        assert!(error.0.contains("top.sparse"), "{error}");
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.sparse", &[0.0, 10.0], &[1.0, 2.0]);
+        assert_fst_signal(&set, "top.flag", &[0.0, 10.0], &[0.0, 1.0]);
+        assert_eq!(set.signals()["top.sparse"].unit, "logic");
+        assert!(set.skipped().is_empty(), "{:?}", set.skipped());
     }
 
     fn fst2vcd_binary() -> Option<std::path::PathBuf> {
