@@ -54,9 +54,9 @@ Commands:\n\
 \x20   pss: --period S --time-step S\n\
 \x20   pss-auto: --period S --time-step S\n\
 \x20   hb: --period S --harmonics N\n\
-\x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]\n\
-\x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]\n\
-\x20   pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K]\n\
+\x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N] [--autonomous]\n\
+\x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N] [--autonomous]\n\
+\x20   pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K] [--autonomous]\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1131,15 +1131,16 @@ fn commit_manager_mutation(
 /// pss-auto; for pss-auto `--period` is the initial period guess),
 /// `--period/--harmonics` (hb),
 /// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
-/// (pac; `--input-source` optional and `--pac-steps` optional, see
-/// the PAC paragraph below),
+/// (pac; `--input-source`, `--pac-steps`, and `--autonomous`
+/// optional, see the PAC paragraph below),
 /// `--period/--harmonics` plus the repeatable `--input-source` and
 /// `--start-frequency/--stop-frequency/--points` (pxf; `--pxf-steps`
-/// optional, see the PXF paragraph below),
+/// and `--autonomous` optional, see the PXF paragraph below),
 /// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
-/// (pnoise; `--output-node`/`--pnoise-steps` optional and the
-/// referral pair `--input-source`/`--conversion-sideband` optional,
-/// see the PNOISE paragraph below),
+/// (pnoise; `--output-node`/`--pnoise-steps` optional, the
+/// referral pair `--input-source`/`--conversion-sideband`
+/// optional, and `--autonomous` optional, see the PNOISE
+/// paragraph below),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1364,6 +1365,34 @@ fn commit_manager_mutation(
 /// `4*H + 1..=20000` floor/cap mirrored from the store
 /// validator at parse time and re-validated by the core at
 /// run time through each arm's usual failure routing.
+/// Autonomous PAC: `--autonomous` (parsed last in the pac arm,
+/// after `--pac-steps` and `--input-source`) selects instead
+/// the autonomous-PSS shooting trajectory at `--pac-steps`
+/// steps per period, for a free-running oscillator with no
+/// periodic source: `--period` is then only the initial-period
+/// GUESS, the core solves for the period, and the solved
+/// period -- never the guess -- echoes in the `pac` summary
+/// block's `period` field (`"trajectory":"pss-autonomous"`).
+/// Steps are effectively required `> 0` with `--autonomous`:
+/// absent/`0` steps are forwarded like `--pac-steps 1` today
+/// (no new CLI pre-check, the pac-steps precedent above), so
+/// the core steps floor (`4*H + 1..=20000`) refuses them by
+/// name at run time (the `PAC autonomous PSS trajectory`
+/// label). The core rho guard then applies at the SOLVED
+/// harmonics: every input frequency needs
+/// `rho = min_m |f/f0_solved - m| >= 3e-2` (`0 <= m <= 2H`),
+/// else a named `PAC autonomous` runtime refusal naming `f`,
+/// `f0_solved`, `rho`, and `H` (close-in behaviour on the
+/// truncation-regularized pole plateau is deferred, not
+/// reported); and the n-aware trajectory work cap
+/// `(n + 2) * steps <= 200_000` refuses by name before any
+/// shooting. Periodic/Verilog-A/PWL sources are refused by
+/// name inside autonomous trajectory acquisition (one-shot
+/// kick pulses finished before the shooting window remain
+/// admissible as seed perturbations, exactly as in `pss-auto`).
+/// Experiments gain NO autonomous flags (deferred): the
+/// experiment PAC measure stays on the HB/driven-PSS
+/// trajectory above.
 ///
 /// PXF (`--analysis pxf`) is bounded periodic transfer function:
 /// the single-probe PAC computation above generalized to several
@@ -1454,6 +1483,22 @@ fn commit_manager_mutation(
 /// the first input frequency, about the HB trajectory absent
 /// steps and about one shared PSS trajectory when
 /// `--pxf-steps N > 0` (a pulse LO is admissible only there).
+/// Autonomous PXF: `--autonomous` (parsed last in the pxf
+/// arm, after `--pxf-steps` and the `--input-source` probe
+/// list) selects the autonomous-PSS shooting trajectory at
+/// `--pxf-steps` steps, ONE trajectory shared by every probe
+/// column, with `--period` as the initial-period GUESS: the
+/// solved period echoes in the `pxf` summary block's `period`
+/// field (`"trajectory":"pss-autonomous"`), never the guess.
+/// Absent/`0` steps with `--autonomous` forwards to the core
+/// steps floor like the pac arm (no CLI pre-check; named
+/// runtime refusal), the rho guard applies per input
+/// frequency at the solved harmonics under the
+/// `PXF autonomous` label, and the `(n + 2) * steps` work cap
+/// and autonomous source rules are the pac paragraph's.
+/// Experiments gain NO autonomous flags (deferred): the
+/// experiment PXF measure stays on its HB/driven-PSS
+/// trajectory above.
 ///
 /// PNOISE (`--analysis pnoise`) is bounded periodic noise: the
 /// one-sided output noise power density (V^2/Hz) at the named
@@ -1621,6 +1666,25 @@ fn commit_manager_mutation(
 /// `inputReferred` sample), otherwise the legacy output density
 /// above, with the referral-off experiment measure
 /// byte-identical to a legacy `simulate --analysis pnoise` run.
+/// Autonomous PNoise: `--autonomous` (parsed last in the
+/// pnoise arm, after `--pnoise-steps`, `--output-node`, and
+/// the referral pair) selects the autonomous-PSS shooting
+/// trajectory at `--pnoise-steps` steps with `--period` as
+/// the initial-period GUESS: the solved period echoes in the
+/// `pnoise` summary block's `period` field
+/// (`"trajectory":"pss-autonomous"`), never the guess.
+/// Autonomous composes with input referral: the derived
+/// input axis then sits at the SOLVED `f0` and is guarded
+/// first, under the `PNoise conversion autonomous` label,
+/// before the output axis under `PNoise autonomous` (rho
+/// `>= 3e-2` at the solved harmonics on both). Absent/`0`
+/// steps with `--autonomous` forwards to the core steps
+/// floor like the pac arm (no CLI pre-check; named runtime
+/// refusal), and the `(n + 2) * steps` work cap, the flicker
+/// defaults, and the autonomous source rules are the pac
+/// paragraph's. Experiments gain NO autonomous flags
+/// (deferred): the experiment PNoise measures (referral
+/// included) stay on their HB/driven-PSS trajectories above.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1664,9 +1728,14 @@ fn commit_manager_mutation(
 /// example an unsupported parameter such as `RS=`, named verbatim by
 /// the card parser) and a duplicate or package-colliding model name
 /// are named invalid-netlist failures before any simulation, so
-/// nothing is persisted. Non-`D` `.model` lines are left for the
-/// structural parser to reject exactly as before, and a deck with no
-/// diode cards keeps the legacy behaviour byte-for-byte. The extracted
+/// nothing is persisted. Level-1 `NMOS`/`PMOS` `.model` lines are
+/// extracted the same way (`parse_level1_model_card`, folded as
+/// `DeviceModel::Level1` entries via `with_level1_models`; cards
+/// without `KF`/`AF` still fold through the bound-model identity);
+/// every other `.model` line (for example a BSIM-typed card, which
+/// has no text parser yet) is left for the structural parser to
+/// reject exactly as before, and a deck with no extracted cards
+/// keeps the legacy behaviour byte-for-byte. The extracted
 /// cards are also supplied to the execution entry's run-identity fold
 /// (presence-keyed, in addition to the package augmentation above):
 /// canonical netlist text excludes `.model` lines and the package line
@@ -1837,6 +1906,15 @@ fn simulate_command(
             let input_source = take_option(args, "--input-source")?;
             pac_pending = input_source.clone();
             let input_source = input_source.unwrap_or_default();
+            // Autonomous selection, parsed LAST in this arm (after
+            // `--pac-steps` and `--input-source`): selects the
+            // autonomous-PSS trajectory at `trajectory_steps` steps
+            // with `--period` as the initial-period guess (solved
+            // period echoed in the summary; see the command docs).
+            // Absent/0 steps with `--autonomous` is NOT pre-checked
+            // here: the core steps floor refuses it by name at run
+            // time (the `--pac-steps` precedent above).
+            let autonomous = take_flag(args, "--autonomous");
             icstudio_spice::Analysis::Pac {
                 period,
                 harmonics,
@@ -1845,6 +1923,7 @@ fn simulate_command(
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             }
         }
         "pxf" => {
@@ -1888,6 +1967,17 @@ fn simulate_command(
             // are patched with the bound names then.
             pxf_pending = Some(requested_sources.clone());
             let input_sources = requested_sources;
+            // Autonomous selection, parsed LAST in this arm (after
+            // `--pxf-steps` and the `--input-source` probe list):
+            // selects the autonomous-PSS trajectory at
+            // `trajectory_steps` steps, one shared trajectory for
+            // every probe column, with `--period` as the
+            // initial-period guess (solved period echoed in the
+            // summary; see the command docs). Absent/0 steps with
+            // `--autonomous` is NOT pre-checked here: the core
+            // steps floor refuses it by name at run time (the
+            // `--pxf-steps` precedent above).
+            let autonomous = take_flag(args, "--autonomous");
             icstudio_spice::Analysis::Pxf {
                 period,
                 harmonics,
@@ -1896,6 +1986,7 @@ fn simulate_command(
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             }
         }
         "pnoise" => {
@@ -1962,6 +2053,18 @@ fn simulate_command(
                 Some(requested) => (Some(requested), conversion_sideband.unwrap_or(0)),
                 None => (None, 0),
             };
+            // Autonomous selection, parsed LAST in this arm (after
+            // `--pnoise-steps`, `--output-node`, and the referral
+            // pair): selects the autonomous-PSS trajectory at
+            // `trajectory_steps` steps with `--period` as the
+            // initial-period guess (solved period echoed in the
+            // summary; see the command docs). Autonomous composes
+            // with input referral (the derived axis is guarded at
+            // the solved `f0` in the core). Absent/0 steps with
+            // `--autonomous` is NOT pre-checked here: the core
+            // steps floor refuses it by name at run time (the
+            // `--pnoise-steps` precedent above).
+            let autonomous = take_flag(args, "--autonomous");
             icstudio_spice::Analysis::Pnoise {
                 period,
                 harmonics,
@@ -1972,6 +2075,7 @@ fn simulate_command(
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             }
         }
         "ac" => icstudio_spice::Analysis::Ac {
@@ -2004,6 +2108,21 @@ fn simulate_command(
     };
     if adaptive && analysis_name != "tran" {
         return Err(usage("adaptive is only supported for tran analysis"));
+    }
+    // Autonomous guard, with the adaptive guard (F1 ordering:
+    // flag-shape parse -> adaptive/autonomous guards ->
+    // `require_empty` -> load/resolve): each pac/pxf/pnoise arm
+    // consumes `--autonomous` last (see above), so any occurrence
+    // still present here names an analysis that cannot consume
+    // it. Mirrors the adaptive guard's wording; it wins over
+    // `require_empty`'s unexpected-argument refusal and over any
+    // load/source-resolution failure.
+    if args.iter().any(|arg| arg == "--autonomous")
+        && !matches!(analysis_name.as_str(), "pac" | "pxf" | "pnoise")
+    {
+        return Err(usage(
+            "--autonomous is only supported for pac, pxf, and pnoise analysis",
+        ));
     }
     require_empty(args)?;
     // F1 load/resolution phase: only now -- every flag shape parsed,
@@ -2201,6 +2320,7 @@ fn simulate_command(
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    autonomous,
                 } => icstudio_spice::SimulationRequest::pac(
                     name.clone(),
                     period,
@@ -2210,6 +2330,7 @@ fn simulate_command(
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    autonomous,
                 )
                 .with_device_package(device_package_binding.clone())
                 .with_model_package(package)
@@ -2225,6 +2346,7 @@ fn simulate_command(
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    autonomous,
                 } => icstudio_spice::SimulationRequest::pxf(
                     name.clone(),
                     period,
@@ -2234,6 +2356,7 @@ fn simulate_command(
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    autonomous,
                 )
                 .with_device_package(device_package_binding.clone())
                 .with_model_package(package)
@@ -2251,6 +2374,7 @@ fn simulate_command(
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 } => icstudio_spice::SimulationRequest::pnoise(
                     name.clone(),
                     period,
@@ -2262,6 +2386,7 @@ fn simulate_command(
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 )
                 .with_device_package(device_package_binding.clone())
                 .with_model_package(package)
@@ -2290,13 +2415,16 @@ fn simulate_command(
             icstudio_spice::run_simulation_with_device_package(&path, &request, Some(&devices))
         }
         (None, Some(netlist_file), Some(display)) => {
-            let (netlist, diode_models) = load_netlist_file(netlist_file, display)?;
+            let (netlist, diode_models, mosfet_models) = load_netlist_file(netlist_file, display)?;
             let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
             let models = with_diode_models(models, &diode_models).map_err(|error| {
+                CliError::Failure(format!("invalid netlist '{display}': {error}"))
+            })?;
+            let models = with_level1_models(models, &mosfet_models).map_err(|error| {
                 CliError::Failure(format!("invalid netlist '{display}': {error}"))
             })?;
             let top = netlist.top().to_string();
@@ -5739,6 +5867,10 @@ fn experiment_measure_analysis(
             // floor/cap range was mirrored at parse time in
             // [`optional_pss`]; the core re-validates at run time.
             trajectory_steps,
+            // Experiments gain NO autonomous flags (deferred):
+            // the mechanical `false` keeps every experiment
+            // measure on its legacy HB/PSS trajectory.
+            autonomous: false,
         },
         Some(ExperimentPssMeasure::Pxf {
             period,
@@ -5759,6 +5891,9 @@ fn experiment_measure_analysis(
             // arm's rule): one PSS trajectory shared by every
             // probe column when `> 0`.
             trajectory_steps,
+            // Experiments gain NO autonomous flags (deferred):
+            // the mechanical `false` (the PAC arm's rule).
+            autonomous: false,
         },
         Some(ExperimentPssMeasure::Pnoise {
             period,
@@ -5791,6 +5926,10 @@ fn experiment_measure_analysis(
                 0
             },
             input_source,
+            // Experiments gain NO autonomous flags (deferred):
+            // the mechanical `false` (the PAC arm's rule);
+            // referral composes with either legacy trajectory.
+            autonomous: false,
         },
         None => icstudio_spice::Analysis::Op,
     }
@@ -14452,12 +14591,19 @@ fn resolve_netlist_path(root: &Path, project: &Path, value: &str) -> PathBuf {
     in_project
 }
 
+/// Deck-extracted level-1 cards keyed by model name (see
+/// [`extract_level1_model_cards`]).
+type Level1ModelMap = std::collections::BTreeMap<String, icstudio_spice::MosfetModel>;
+
 /// Reads and parses a SPICE netlist file for `--netlist` runs.
 ///
 /// Inline `;` comments are stripped before parsing: the canonical text the
 /// PEX surface writes (`SpiceWriter::canonical_text`, used for
 /// `backannotated.spice`) annotates every instance with `; kind=...`, which
 /// the structural parser would otherwise reject as a malformed parameter.
+/// `D` and level-1 `NMOS`/`PMOS` `.model` cards are extracted before
+/// structural parsing (see [`extract_level1_model_cards`]); every other
+/// `.model` line is left for the structural parser to reject.
 /// Error messages name the path as the user gave it, matching the MCP
 /// `simulate` tool's messages for the same relative path.
 fn load_netlist_file(
@@ -14467,6 +14613,7 @@ fn load_netlist_file(
     (
         icstudio_netlist::Netlist,
         std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
+        Level1ModelMap,
     ),
     CliError,
 > {
@@ -14474,9 +14621,11 @@ fn load_netlist_file(
         .map_err(|error| CliError::Failure(format!("cannot read netlist '{display}': {error}")))?;
     let (cleaned, diode_models) = extract_diode_model_cards(&text)
         .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
+    let (cleaned, mosfet_models) = extract_level1_model_cards(&cleaned)
+        .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
     let netlist = parse_netlist_text(&cleaned)
         .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
-    Ok((netlist, diode_models))
+    Ok((netlist, diode_models, mosfet_models))
 }
 
 /// Extracts diode `.model` cards from raw netlist text, returning the deck
@@ -14580,6 +14729,101 @@ fn is_diode_model_line(trimmed: &str) -> bool {
         && tokens
             .next()
             .is_some_and(|model_type| model_type.eq_ignore_ascii_case("D"))
+}
+
+/// Extracts level-1 `.model` cards from raw netlist text, returning the
+/// deck with those lines blanked (line count preserved) and the parsed
+/// cards keyed by model name: the level-1 sibling of
+/// [`extract_diode_model_cards`], mirroring it exactly (same
+/// case-/parenthesis-insensitive detection, same single-line bound,
+/// same comment stripping, same duplicate refusal shape).
+///
+/// Only `NMOS`/`PMOS`-typed cards are claimed, and *all* of them: every
+/// parameter the card parser accepts (`LEVEL=1` included, `KF`/`AF`
+/// included) rides the returned card, not only flicker-carrying ones,
+/// exactly as diode extraction claims every `D` card. A card whose
+/// `LEVEL` is not 1 is claimed here and refused by the parser's own
+/// named error, which surfaces verbatim. Every other `.model` line --
+/// in particular BSIM-typed cards (`BSIM4`/`BSIM3`/...), which have no
+/// text parser yet -- is left in the deck for the structural parser to
+/// reject exactly as before, so a deck carrying both level-1 and BSIM
+/// cards extracts the level-1 cards and still fails on the BSIM line.
+/// A card for a model no instance references is still parsed, so a
+/// strict unsupported-parameter error fires whether or not the model
+/// is instantiated. Extracted cards fold into the run identity through
+/// the bound circuit's own card copies (the bound-model fold in spice),
+/// so no caller-supplied identity map is needed here -- unlike the
+/// diode map, which additionally supplies its presence-keyed fold.
+fn extract_level1_model_cards(text: &str) -> Result<(String, Level1ModelMap), String> {
+    let mut models = std::collections::BTreeMap::new();
+    let mut cleaned = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split(';').next().unwrap_or_default();
+        let trimmed = line.trim();
+        if trimmed.starts_with('*') || !is_level1_model_line(trimmed) {
+            cleaned.push(raw.to_string());
+            continue;
+        }
+        let (name, card) =
+            icstudio_spice::parse_level1_model_card(line).map_err(|error| error.0)?;
+        if models.insert(name.clone(), card).is_some() {
+            return Err(format!("duplicate level-1 model '{name}'"));
+        }
+        cleaned.push(String::new());
+    }
+    Ok((cleaned.join("\n"), models))
+}
+
+/// Folds extracted level-1 cards into a clone of the selected model
+/// package as `DeviceModel::Level1` entries, for the same
+/// package-threading binder entries as [`with_diode_models`] (which
+/// derive their MOSFET map from the package). An extracted name that
+/// already exists in the package (any family -- including a diode card
+/// folded in just before, or a built-in demo `nmos`/`pmos`) is a named
+/// collision error rather than a silent overwrite, mirroring
+/// `with_diode_models`' wording. An empty level-1 map returns the
+/// package unchanged, so decks without level-1 cards keep
+/// byte-identical behaviour.
+fn with_level1_models(
+    mut models: icstudio_models::DeviceModelPackage,
+    mosfet_models: &Level1ModelMap,
+) -> Result<icstudio_models::DeviceModelPackage, String> {
+    for (name, card) in mosfet_models {
+        if models.models.contains_key(name) {
+            return Err(format!(
+                "level-1 model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            ));
+        }
+        models
+            .models
+            .insert(name.clone(), icstudio_models::DeviceModel::Level1(*card));
+    }
+    Ok(models)
+}
+
+/// Whether a trimmed line is a level-1 `.model` card:
+/// `.model <name> NMOS|PMOS` with the card parser's
+/// separator-insensitive tokenisation.
+fn is_level1_model_line(trimmed: &str) -> bool {
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut tokens = normalized.split_whitespace();
+    tokens
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
+        && tokens.next().is_some()
+        && tokens.next().is_some_and(|model_type| {
+            model_type.eq_ignore_ascii_case("NMOS") || model_type.eq_ignore_ascii_case("PMOS")
+        })
 }
 
 /// Loads every `--verilog-a PATH` companion file into the X-spelling
@@ -14706,7 +14950,7 @@ fn source_circuit(
             let display = netlist_display
                 .map(str::to_string)
                 .unwrap_or_else(|| file.display().to_string());
-            let (netlist, diode_models) = load_netlist_file(file, &display)?;
+            let (netlist, diode_models, mosfet_models) = load_netlist_file(file, &display)?;
             validate_netlist_against_device_package(&netlist, devices)?;
             let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
                 CliError::Failure(format!(
@@ -14714,6 +14958,9 @@ fn source_circuit(
                 ))
             })?;
             let models = with_diode_models(models, &diode_models).map_err(|error| {
+                CliError::Failure(format!("invalid netlist '{display}': {error}"))
+            })?;
+            let models = with_level1_models(models, &mosfet_models).map_err(|error| {
                 CliError::Failure(format!("invalid netlist '{display}': {error}"))
             })?;
             if verilog_a_modules.is_empty() {
@@ -15098,10 +15345,12 @@ fn bound_experiment_dc_analysis(
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         } => Ok(icstudio_spice::Analysis::Pac {
             period: *period,
             harmonics: *harmonics,
             trajectory_steps: *trajectory_steps,
+            autonomous: *autonomous,
             // The DC precedent, siblinged onto PAC: a typed
             // instance name or a flattened bound name resolves to
             // the flattened bound name; an unmatched name passes
@@ -15125,6 +15374,7 @@ fn bound_experiment_dc_analysis(
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         } => {
             // The DC/PAC precedent, siblinged onto PXF: each typed
             // instance name or flattened bound name resolves to the
@@ -15150,6 +15400,7 @@ fn bound_experiment_dc_analysis(
                 stop_frequency: *stop_frequency,
                 points: *points,
                 trajectory_steps: *trajectory_steps,
+                autonomous: *autonomous,
             })
         }
         icstudio_spice::Analysis::Pnoise {
@@ -15162,6 +15413,7 @@ fn bound_experiment_dc_analysis(
             trajectory_steps,
             input_source,
             conversion_sideband,
+            autonomous,
         } => {
             // The DC/PAC precedent, siblinged onto PNoise
             // referral: a typed probe instance name or a
@@ -15188,6 +15440,7 @@ fn bound_experiment_dc_analysis(
                 trajectory_steps: *trajectory_steps,
                 input_source: resolved,
                 conversion_sideband: *conversion_sideband,
+                autonomous: *autonomous,
             })
         }
         other => Ok(other.clone()),
@@ -23395,9 +23648,9 @@ mod tests {
             "pss: --period S --time-step S",
             "pss-auto: --period S --time-step S",
             "hb: --period S --harmonics N",
-            "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]",
-            "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]",
-            "pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K]",
+            "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N] [--autonomous]",
+            "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N] [--autonomous]",
+            "pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K] [--autonomous]",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -25256,7 +25509,17 @@ mod tests {
     /// kick is a single-shot pulse finished before the shooting window,
     /// which the core autonomous entry allows.
     fn pss_auto_ring_project() -> PathBuf {
-        pss_auto_ring_project_with_load_parameter(false)
+        pss_auto_ring_project_with_load_parameter(false, false)
+    }
+
+    /// Like [`pss_auto_ring_project`], plus a zero-DC `IPROBE`
+    /// current source at `n1` as the PAC/PXF/PNoise probe (the
+    /// `icstudio-spice` autonomous-PAC fixture shape: a current
+    /// probe, not a voltage probe pinning a ring node, at a
+    /// stored value of zero so the autonomous trajectory is the
+    /// plain ring's). The autonomous simulate tests use it.
+    fn pss_auto_ring_probe_project() -> PathBuf {
+        pss_auto_ring_project_with_load_parameter(false, true)
     }
 
     /// Like [`pss_auto_ring_project`], but the three 10 pF loads are the
@@ -25265,10 +25528,13 @@ mod tests {
     /// and every run identity derived from its flattened netlist -- is
     /// the plain ring's.
     fn pss_auto_ring_experiment_project() -> PathBuf {
-        pss_auto_ring_project_with_load_parameter(true)
+        pss_auto_ring_project_with_load_parameter(true, false)
     }
 
-    fn pss_auto_ring_project_with_load_parameter(with_load_parameter: bool) -> PathBuf {
+    fn pss_auto_ring_project_with_load_parameter(
+        with_load_parameter: bool,
+        with_probe: bool,
+    ) -> PathBuf {
         use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
         static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -25347,6 +25613,19 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+        if with_probe {
+            schematic = schematic
+                .with_instance(
+                    Instance::primitive(
+                        "IPROBE",
+                        DeviceKind::CurrentSource,
+                        nets(&["n1", "0"]),
+                        "0",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
         SchematicStore::save(&directory, 0, &schematic).expect("save schematic");
         directory
     }
@@ -25386,6 +25665,35 @@ mod tests {
         assert!(crossings.len() >= 3, "schematic ring does not oscillate");
         let tail = &crossings[crossings.len() - 4..];
         (tail.last().unwrap() - tail.first().unwrap()) / (tail.len() - 1) as f64
+    }
+
+    /// The standalone autonomous-PSS solved period of the stored
+    /// ring at (`guess`, `steps`), computed in-test directly
+    /// through the spice entry the PAC/PXF/PNoise autonomous
+    /// trajectory acquisition itself uses (default budgets,
+    /// `Moderate` -- the CLI runners' hardcoded accuracy), so
+    /// the summary period echo can be asserted against the
+    /// solved period exactly as the spice gate does (the
+    /// summary JSON prints six significant digits, hence the
+    /// callers' 1e-6 relative band). Mirrors
+    /// `standalone_period` in the spice autonomous-PAC tests.
+    fn pss_auto_ring_solved_period(root: &Path, guess: f64, steps: usize) -> f64 {
+        let circuit = icstudio_spice::load_circuit(
+            root,
+            "ring",
+            icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+            icstudio_spice::DEFAULT_MODEL_PACKAGE,
+        )
+        .expect("load ring circuit");
+        let options = icstudio_spice::AutonomousPssOptions {
+            initial_period: guess,
+            steps_per_period: steps,
+            ..icstudio_spice::AutonomousPssOptions::default()
+        };
+        circuit
+            .periodic_steady_state_autonomous(&options, icstudio_spice::AccuracyMode::Moderate)
+            .expect("standalone autonomous PSS")
+            .period
     }
 
     /// The `last` value of one named sweep signal in a summary.
@@ -28995,6 +29303,542 @@ mod tests {
         assert!(
             worst_rel <= 1.0e-9,
             "pxf PSS first-probe values must equal pac PSS values (worst rel {worst_rel:e})"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_autonomous_pac_pxf_pnoise_ring_solved_period_and_referral() {
+        // Autonomous-trajectory e2e on the ring + zero-DC current
+        // probe fixture (`pss_auto_ring_probe_project`, the spice
+        // autonomous-PAC shape): `--autonomous` with
+        // `--pac-steps`/`--pxf-steps`/`--pnoise-steps 200` solves
+        // the free-running period in the core, and each summary
+        // block's `period` must echo that SOLVED period (the
+        // standalone autonomous-PSS reference at the same
+        // guess/steps/Moderate/default budgets, computed
+        // in-test -- the spice gate-1 identity), never the
+        // `--period` guess (deliberately 20% above the crossing
+        // estimate, >5% clear of the solved period). Summary
+        // JSON prints six significant digits, hence the 1e-6
+        // relative band on the period echo. Frequencies sit at
+        // rho = 0.15/0.35 from the solved `f0` (clear of the
+        // rho >= 3e-2 guard at every harmonic for H = 2).
+        // The pnoise referral spot composes at the carrier
+        // (kappa = 0): the referred density must equal
+        // `outputDensity / |G|^2` in-test, with `G` the
+        // autonomous PXF k=0 gain at the output node from the
+        // same-steps/same-guess pxf run persisted just above --
+        // the forward solve the core referral performs
+        // internally -- at the referral tests' 1e-6 persisted
+        // quotient band.
+        let root = pss_auto_ring_probe_project();
+        let path = root.to_string_lossy().to_string();
+        let estimated = pss_auto_ring_crossing_estimate(&root);
+        let steps = 200usize;
+        let guess = estimated * 1.2;
+        let solved = pss_auto_ring_solved_period(&root, guess, steps);
+        let f0 = 1.0 / solved;
+        let f_a = f0 * 1.15;
+        let f_b = f0 * 1.35;
+        let guess_text = format!("{guess:e}");
+        let f_a_text = format!("{f_a:e}");
+        let f_b_text = format!("{f_b:e}");
+        println!("autonomous ring: estimated={estimated:e} guess={guess:e} solved={solved:e}");
+        assert!(
+            solved.is_finite() && solved > 0.0,
+            "solved period must be finite and positive"
+        );
+        assert!(
+            ((guess - solved) / solved).abs() > 0.05,
+            "guess {guess:e} must sit clear of solved {solved:e} so echo!=guess is testable"
+        );
+        let assert_solved_echo = |block: &icstudio_platform::json::JsonValue, name: &str| {
+            let period = block
+                .get("period")
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{name} period"));
+            let relative = (period - solved).abs() / solved;
+            println!("autonomous {name} period echo: rel vs solved = {relative:e}");
+            assert!(
+                period.is_finite() && relative <= 1.0e-6,
+                "{name} period {period:e} must echo solved {solved:e} (rel {relative:e})"
+            );
+            assert_eq!(
+                block.get("trajectory").and_then(|value| value.as_str()),
+                Some("pss-autonomous"),
+                "{name} trajectory"
+            );
+            assert_eq!(
+                block
+                    .get("trajectorySteps")
+                    .and_then(|value| value.as_i64()),
+                Some(steps as i64),
+                "{name} trajectorySteps"
+            );
+            assert_eq!(
+                block
+                    .get("samplesPerPeriod")
+                    .and_then(|value| value.as_i64()),
+                Some(steps as i64),
+                "{name} samplesPerPeriod"
+            );
+        };
+        let run_id_of = |out: &str| {
+            summary(out)
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string()
+        };
+        // PAC autonomous, typed probe spelling, persisted.
+        let mut pac_args: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pac",
+            "--period",
+            &guess_text,
+            "--harmonics",
+            "2",
+            "--start-frequency",
+            &f_a_text,
+            "--stop-frequency",
+            &f_b_text,
+            "--points",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--pac-steps",
+            "200",
+            "--autonomous",
+            "--persist",
+        ];
+        let (status, pac_out, err) = run_capture(&pac_args);
+        assert_eq!(status, 0, "{err}");
+        let pac_parsed = summary(&pac_out);
+        assert_eq!(
+            pac_parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pac")
+        );
+        assert_eq!(
+            pac_parsed
+                .get("pac")
+                .and_then(|block| block.get("inputSource"))
+                .and_then(|value| value.as_str()),
+            Some("I_IPROBE")
+        );
+        assert_solved_echo(pac_parsed.get("pac").expect("pac block"), "pac");
+        let pac_run_id = run_id_of(&pac_out);
+        let pac_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pac_run_id))
+                .expect("persisted autonomous pac manifest");
+        assert_eq!(pac_stored.manifest().analysis, "pac");
+        for (name, signal) in pac_stored.signals().iter() {
+            assert!(
+                signal.values.iter().all(|value| value.is_finite()),
+                "persisted pac signal '{name}' must be finite"
+            );
+        }
+        let pac_k0 = pac_stored
+            .signals()
+            .get("n1|sb+0|mag|")
+            .expect("persisted pac k=0 n1 signal");
+        assert!(
+            pac_k0
+                .values
+                .iter()
+                .all(|value| value.is_finite() && *value > 0.0),
+            "autonomous pac k=0 n1 magnitudes must be finite and positive: {:?}",
+            pac_k0.values
+        );
+        // Flattened probe spelling resolves to the same bound
+        // name: identical run id and byte-identical output.
+        let probe_index = pac_args.iter().position(|arg| *arg == "IPROBE").unwrap();
+        pac_args[probe_index] = "I_IPROBE";
+        let (status, flat_out, err) = run_capture(&pac_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(run_id_of(&flat_out), pac_run_id, "typed==flattened run id");
+        assert_eq!(flat_out, pac_out, "typed==flattened output byte-identical");
+        // PXF autonomous k=0 spot: period echo, trajectory keys,
+        // and the persisted first-probe k=0 magnitudes the
+        // referral quotient below is derived from.
+        let (status, pxf_out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pxf",
+            "--period",
+            &guess_text,
+            "--harmonics",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--start-frequency",
+            &f_a_text,
+            "--stop-frequency",
+            &f_b_text,
+            "--points",
+            "2",
+            "--pxf-steps",
+            "200",
+            "--autonomous",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let pxf_parsed = summary(&pxf_out);
+        assert_eq!(
+            pxf_parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pxf")
+        );
+        assert_solved_echo(pxf_parsed.get("pxf").expect("pxf block"), "pxf");
+        let pxf_stored = icstudio_results::ResultStore::open(
+            &root.join(".icstudio/results").join(run_id_of(&pxf_out)),
+        )
+        .expect("persisted autonomous pxf manifest");
+        let pxf_gain_signal = pxf_stored
+            .signals()
+            .get("I_IPROBE|n1|sb+0|mag|")
+            .expect("persisted pxf k=0 gain signal");
+        assert_eq!(pxf_gain_signal.values.len(), 2);
+        let pxf_gains = pxf_gain_signal.values.clone();
+        for gain in &pxf_gains {
+            assert!(
+                gain.is_finite() && *gain > 0.0,
+                "autonomous pxf k=0 gain must be finite and positive: {pxf_gains:?}"
+            );
+        }
+        // PNoise autonomous, finite densities, with the carrier
+        // referral composed: referred == output / |G|^2.
+        let (status, pnoise_out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pnoise",
+            "--period",
+            &guess_text,
+            "--harmonics",
+            "2",
+            "--output-node",
+            "n1",
+            "--start-frequency",
+            &f_a_text,
+            "--stop-frequency",
+            &f_b_text,
+            "--points",
+            "2",
+            "--pnoise-steps",
+            "200",
+            "--input-source",
+            "IPROBE",
+            "--autonomous",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let pnoise_parsed = summary(&pnoise_out);
+        assert_eq!(
+            pnoise_parsed
+                .get("analysis")
+                .and_then(|value| value.as_str()),
+            Some("pnoise")
+        );
+        let pnoise_block = pnoise_parsed.get("pnoise").expect("pnoise block");
+        assert_solved_echo(pnoise_block, "pnoise");
+        assert_eq!(
+            pnoise_block
+                .get("inputSource")
+                .and_then(|value| value.as_str()),
+            Some("I_IPROBE"),
+            "pnoise referral probe resolves to its bound name"
+        );
+        assert_eq!(
+            pnoise_block
+                .get("conversionSideband")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let integrated_input = pnoise_block
+            .get("integratedInputVariance")
+            .and_then(|value| value.as_f64())
+            .expect("integratedInputVariance");
+        assert!(
+            integrated_input.is_finite() && integrated_input > 0.0,
+            "autonomous referral integrated variance must be finite and positive"
+        );
+        let pnoise_stored = icstudio_results::ResultStore::open(
+            &root.join(".icstudio/results").join(run_id_of(&pnoise_out)),
+        )
+        .expect("persisted autonomous pnoise manifest");
+        let output_density = pnoise_stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted autonomous outputDensity signal");
+        let referred = pnoise_stored
+            .signals()
+            .get("inputReferred")
+            .expect("persisted autonomous inputReferred signal");
+        assert_eq!(referred.unit, "A^2/Hz", "current-source probe unit");
+        assert_eq!(output_density.values.len(), 2);
+        assert_eq!(referred.values.len(), 2);
+        for (index, frequency) in [f_a, f_b].into_iter().enumerate() {
+            let output = output_density.values[index];
+            let gain = pxf_gains[index];
+            let value = referred.values[index];
+            let expected = output / (gain * gain);
+            let relative = (value - expected).abs() / expected;
+            println!(
+                "autonomous pnoise referral f={frequency:e}: S_in={value:e} \
+                 output/|G|^2={expected:e} rel={relative:e}"
+            );
+            assert!(
+                output.is_finite() && output > 0.0,
+                "autonomous pnoise output density must be finite and positive"
+            );
+            assert!(
+                value.is_finite() && value > 0.0 && relative <= 1.0e-6,
+                "autonomous referred density at f={frequency:e}: {value:e} vs \
+                 derived {expected:e} (rel {relative:e})"
+            );
+            let axis_relative = (referred.axis[index] - frequency).abs() / frequency;
+            assert!(
+                axis_relative <= 1.0e-9,
+                "kappa=0 derived axis must track the output axis (rel {axis_relative:e})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_autonomous_rejected_for_other_analyses_and_core_refusals_named() {
+        // `--autonomous` on any analysis outside pac/pxf/pnoise is
+        // the named usage guard (mirroring adaptive), placed
+        // with it BEFORE `require_empty` and any load/source
+        // resolution (F1): a missing schematic and an extra
+        // bogus argument both lose to the guard.
+        let guard = "--autonomous is only supported for pac, pxf, and pnoise analysis";
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        for (analysis, extra) in [
+            ("tran", vec!["--stop-time", "1e-6", "--time-step", "1e-9"]),
+            ("hb", vec!["--period", "1e-3", "--harmonics", "2"]),
+            ("op", Vec::new()),
+        ] {
+            let mut arguments: Vec<&str> = vec![
+                "simulate",
+                "--path",
+                path.as_str(),
+                "--schematic",
+                "missing",
+                "--analysis",
+                analysis,
+            ];
+            arguments.extend(extra.iter().copied());
+            arguments.push("--autonomous");
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{analysis}: {out}");
+            assert!(out.is_empty(), "{analysis}");
+            assert!(err.contains(guard), "{analysis}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{analysis}: {err}");
+            assert!(
+                !err.contains("cannot read schematic"),
+                "{analysis} guard must win over load: {err}"
+            );
+        }
+        // The guard also wins over `require_empty`.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "missing",
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "1e-6",
+            "--time-step",
+            "1e-9",
+            "--autonomous",
+            "--bogus-extra",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains(guard), "{err}");
+        assert!(!err.contains("unexpected arguments"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+
+        // Steps floor: `--autonomous` with absent (pac) or
+        // explicit 0 (pxf) steps forwards to the core like
+        // `--pac-steps 1` does today (no CLI pre-check): a named
+        // RUNTIME refusal (no usage text), H = 2 minimum 9.
+        let root = pss_auto_ring_probe_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--autonomous",
+        ]);
+        assert_eq!(status, 1, "{out}");
+        assert!(out.is_empty());
+        assert!(
+            err.contains("PAC autonomous PSS trajectory steps_per_period 0 is below the minimum 9"),
+            "{err}"
+        );
+        assert!(!err.contains("Usage: icstudio"), "{err}");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pxf",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--pxf-steps",
+            "0",
+            "--autonomous",
+        ]);
+        assert_eq!(status, 1, "{out}");
+        assert!(out.is_empty());
+        assert!(
+            err.contains("steps_per_period 0 is below the minimum 9"),
+            "{err}"
+        );
+        assert!(!err.contains("Usage: icstudio"), "{err}");
+
+        // Rho guard: a frequency 1% above the solved f0 (rho =
+        // 0.01 < RHO_MIN 3e-2 at m = 1) is a named runtime
+        // refusal after trajectory acquisition.
+        let estimated = pss_auto_ring_crossing_estimate(&root);
+        let guess = estimated * 1.2;
+        let solved = pss_auto_ring_solved_period(&root, guess, 200);
+        let f_rho = (1.0 / solved) * 1.01;
+        let guess_text = format!("{guess:e}");
+        let f_rho_text = format!("{f_rho:e}");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "ring",
+            "--analysis",
+            "pac",
+            "--period",
+            &guess_text,
+            "--harmonics",
+            "2",
+            "--start-frequency",
+            &f_rho_text,
+            "--stop-frequency",
+            &f_rho_text,
+            "--points",
+            "1",
+            "--input-source",
+            "IPROBE",
+            "--pac-steps",
+            "200",
+            "--autonomous",
+        ]);
+        assert_eq!(status, 1, "{out}");
+        assert!(out.is_empty());
+        assert!(err.contains("PAC autonomous"), "{err}");
+        assert!(err.contains("f0_solved"), "{err}");
+        assert!(err.contains("RHO_MIN"), "{err}");
+        assert!(!err.contains("Usage: icstudio"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+
+        // Trajectory work cap: a resistor ladder netlist with
+        // 14 unknowns at 20000 steps ((14 + 2) * 20000 =
+        // 320000 > 200000) refuses by name BEFORE any shooting,
+        // so the fixture stays cheap (no oscillator needed).
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let mut deck = String::from("autonomous pac work cap ladder\n.subckt top in");
+        for index in 1..=12 {
+            deck.push_str(&format!(" x{index}"));
+        }
+        deck.push_str(" 0\nV1 in 0 1\nR0 in x1 1k\n");
+        for index in 1..12 {
+            deck.push_str(&format!("R{index} x{index} x{} 1k\n", index + 1));
+        }
+        for index in 1..=12 {
+            deck.push_str(&format!("RG{index} x{index} 0 1k\n"));
+        }
+        deck.push_str(".ends top\n");
+        let file = root.join("autonomous_work_cap.spice");
+        std::fs::write(&file, deck).expect("write work-cap ladder deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "1",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "1",
+            "--input-source",
+            "V1",
+            "--pac-steps",
+            "20000",
+            "--autonomous",
+            "--persist",
+        ]);
+        assert_eq!(status, 1, "{out}");
+        assert!(out.is_empty());
+        assert!(
+            err.contains("PAC autonomous PSS trajectory work estimate"),
+            "{err}"
+        );
+        assert!(err.contains("exceeds the cap 200000"), "{err}");
+        assert!(!err.contains("Usage: icstudio"), "{err}");
+        assert!(
+            !root.join(".icstudio/results").exists(),
+            "work-cap refusal must persist nothing"
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -54652,6 +55496,274 @@ mod tests {
                     file
                 },
                 "invalid SPICE value 'SIN(1.4,0.2,1k)'",
+            ),
+        ];
+        for (file, expected) in &cases {
+            let deck = file.to_string_lossy().to_string();
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--netlist",
+                &deck,
+                "--analysis",
+                "op",
+                "--persist",
+            ]);
+            assert_eq!(status, 1, "{deck}: {out} {err}");
+            assert!(out.is_empty(), "{deck}");
+            assert!(err.contains(expected), "{deck}: {err}");
+            assert!(
+                !root.join(".icstudio/results").exists(),
+                "{deck}: failed run persisted a result set"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Saturated common-source deck on a deck-declared level-1 card:
+    /// `M1` (`nch`, `w=100u l=1u`) biased by `VG` at 1 V against
+    /// `VTO=0.4 KP=2e-3` (`beta = 0.2`, `Vov = 0.6`, so
+    /// `Id = 0.5 * beta * Vov^2 = 36 mA`, saturated across the 10-ohm
+    /// `RD`), output at `out`. The model line is the only difference
+    /// between the KF and no-KF decks.
+    fn level1_flicker_deck(root: &Path, name: &str, model_line: &str) -> PathBuf {
+        let file = root.join(name);
+        std::fs::write(
+            &file,
+            format!(
+                "level-1 flicker deck\n\
+                 {model_line}\n\
+                 .subckt top out 0\n\
+                 VDD vdd 0 3.3\n\
+                 VG in 0 1\n\
+                 RD vdd out 10\n\
+                 M1 out in 0 0 nch w=100u l=1u\n\
+                 .ends top\n"
+            ),
+        )
+        .expect("write level-1 deck");
+        file
+    }
+
+    #[test]
+    fn simulate_netlist_level1_model_flicker_density_and_run_id_differ_from_no_kf_deck() {
+        // The deck-declared `KF=4e-25 AF=2` card must reach the bound
+        // MOSFET: at 1 Hz the flicker term dominates the white terms
+        // by orders of magnitude, and the flicker numerator
+        // `KF * |Id|^AF` is `4e-25 * 0.036^2` on the KF deck versus
+        // the global-default `1e-25 * 0.036` on the no-KF deck (card
+        // fields absent stay `None` and fall back to the globals), a
+        // ratio of `4 * 0.036 = 0.144` -- so the KF deck's density
+        // must land well below the no-KF deck's. The bound-model fold
+        // (folded from the bound circuit's card copies) and the
+        // flicker-card fold must also separate the run ids, since the
+        // canonical netlist text excludes the `.model` line. Passing
+        // `--input-source VG` additionally exercises the source-circuit
+        // bind, which loads the same deck through the same extraction.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let kf_deck = level1_flicker_deck(
+            &root,
+            "level1_kf.spice",
+            ".model nch NMOS (VTO=0.4 KP=2e-3 KF=4e-25 AF=2)",
+        );
+        let plain_deck = level1_flicker_deck(
+            &root,
+            "level1_plain.spice",
+            ".model nch NMOS (VTO=0.4 KP=2e-3)",
+        );
+
+        let run_noise = |deck: &Path| {
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--netlist",
+                &deck.to_string_lossy(),
+                "--analysis",
+                "noise",
+                "--start-frequency",
+                "1",
+                "--stop-frequency",
+                "10",
+                "--points",
+                "2",
+                "--output-node",
+                "out",
+                "--input-source",
+                "VG",
+                "--persist",
+            ]);
+            assert_eq!(status, 0, "{err}");
+            let parsed = summary(&out);
+            let run_id = parsed
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string();
+            let stored =
+                icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                    .expect("persisted noise manifest");
+            let density = stored
+                .signals()
+                .get("outputDensity")
+                .expect("persisted outputDensity signal");
+            assert_eq!(density.axis, [1.0, 10.0]);
+            (run_id, density.values[0])
+        };
+
+        let (kf_run, kf_density) = run_noise(&kf_deck);
+        let (plain_run, plain_density) = run_noise(&plain_deck);
+        println!(
+            "level-1 flicker density at 1 Hz: KF deck={kf_density:e} run={kf_run}; \
+             no-KF deck={plain_density:e} run={plain_run}; ratio={:e}",
+            kf_density / plain_density
+        );
+        assert!(
+            kf_density.is_finite() && plain_density.is_finite() && plain_density > 0.0,
+            "densities must be finite positives: KF {kf_density:e}, plain {plain_density:e}"
+        );
+        assert!(
+            kf_density < 0.5 * plain_density,
+            "KF deck density {kf_density:e} must sit well below the no-KF deck \
+             {plain_density:e} (predicted flicker ratio ~0.144 at Id = 36 mA)"
+        );
+        assert!(
+            kf_density > 0.01 * plain_density,
+            "KF deck density {kf_density:e} must stay in the predicted band \
+             above 1% of the no-KF deck {plain_density:e}"
+        );
+        assert_ne!(
+            kf_run, plain_run,
+            "the KF/AF-only card difference must fold into the run identity"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_netlist_level1_pmos_model_card_binds_and_runs_op() {
+        // The PMOS twin: a deck-declared `PMOS` card (conventional
+        // negative `VTO` spelling, stored as the positive magnitude)
+        // binds by name and runs. `VSG = 1.5`, `|VTH| = 0.4`, so the
+        // device is on with `Id ~ 60 mA` into the 10-ohm load and the
+        // drain sits near 0.6 V.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = root.join("level1_pmos.spice");
+        std::fs::write(
+            &file,
+            "level-1 pmos deck\n\
+             .model pch PMOS (VTO=-0.4 KP=1e-3 KF=4e-25 AF=2)\n\
+             .subckt top out 0\n\
+             VDD vdd 0 3.3\n\
+             VG in 0 1.8\n\
+             RD out 0 10\n\
+             M1 out in vdd vdd pch w=100u l=1u\n\
+             .ends top\n",
+        )
+        .expect("write pmos deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let vout = node_voltage(&parsed, "out");
+        println!("level-1 pmos OP out={vout:e}");
+        assert!(
+            (0.1..1.5).contains(&vout),
+            "pmos drain {vout} must sit in the loose saturated band (0.1, 1.5)"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_netlist_level1_model_card_errors_are_named_and_persist_nothing() {
+        // A level-1 card colliding with a built-in package model, a
+        // duplicate card name, and malformed cards (an unsupported
+        // parameter and a non-1 LEVEL, both verbatim from the card
+        // parser) are named invalid-netlist failures before any
+        // simulation, mirroring the diode card error shapes. Every
+        // case runs with `--persist` and stores nothing.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let cases: Vec<(PathBuf, &str)> = vec![
+            (
+                level1_flicker_deck(
+                    &root,
+                    "level1_collision.spice",
+                    ".model nmos NMOS (VTO=0.4 KP=2e-3)",
+                ),
+                "level-1 model 'nmos' collides with an existing model in model package \
+                 'open_demo_level1'",
+            ),
+            (
+                {
+                    let file = root.join("level1_duplicate.spice");
+                    std::fs::write(
+                        &file,
+                        "duplicate card\n\
+                         .model nch NMOS (VTO=0.4 KP=2e-3)\n\
+                         .model nch NMOS (VTO=0.5 KP=2e-3)\n\
+                         .subckt top out 0\n\
+                         VDD vdd 0 3.3\n\
+                         VG in 0 1\n\
+                         RD vdd out 10\n\
+                         M1 out in 0 0 nch w=100u l=1u\n\
+                         .ends top\n",
+                    )
+                    .expect("write duplicate-card deck");
+                    file
+                },
+                "duplicate level-1 model 'nch'",
+            ),
+            (
+                level1_flicker_deck(
+                    &root,
+                    "level1_bad_param.spice",
+                    ".model nch NMOS (VTO=0.4 KP=2e-3 FOO=2)",
+                ),
+                "unsupported level-1 model parameter 'FOO' in model 'nch'",
+            ),
+            (
+                level1_flicker_deck(
+                    &root,
+                    "level1_level2.spice",
+                    ".model nch NMOS (LEVEL=2 VTO=0.4 KP=2e-3)",
+                ),
+                "unsupported LEVEL=2 in level-1 model 'nch'; only LEVEL=1 is supported",
+            ),
+            (
+                // A BSIM-typed card has no text parser yet: it is left
+                // in the deck untouched, so a deck carrying both a
+                // level-1 and a BSIM card extracts the level-1 card
+                // and still fails on the BSIM line with the structural
+                // parser's generic directive refusal, exactly as
+                // before this extraction existed.
+                {
+                    let file = root.join("level1_plus_bsim.spice");
+                    std::fs::write(
+                        &file,
+                        "level-1 plus bsim\n\
+                         .model nch NMOS (VTO=0.4 KP=2e-3 KF=4e-25 AF=2)\n\
+                         .model bdev BSIM4 (VTH0=0.45)\n\
+                         .subckt top out 0\n\
+                         VDD vdd 0 3.3\n\
+                         VG in 0 1\n\
+                         RD vdd out 10\n\
+                         M1 out in 0 0 nch w=100u l=1u\n\
+                         .ends top\n",
+                    )
+                    .expect("write level-1 plus bsim deck");
+                    file
+                },
+                "unsupported SPICE directive '.model'",
             ),
         ];
         for (file, expected) in &cases {
