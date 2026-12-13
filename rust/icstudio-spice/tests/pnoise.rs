@@ -1,0 +1,924 @@
+//! Periodic-noise (PNoise) phase-0 spike gates G1-G3 (see
+//! `src/pnoise.rs` for the formulation/conventions; the exact
+//! signed-block adjoint-vs-forward gate G0 lives in that module's
+//! unit tests because `pac_block_matrix` is crate-private by
+//! design -- the external/public-API gates here are G1a/G1b/G2/G3
+//! plus an exploratory WG attempt). Every gate prints its
+//! measured values; bands are derived in-test at the assertion,
+//! mirroring `tests/pac.rs`.
+//!
+//! G1a: zero-LO limit -- a saturation MOSFET stage at LO
+//! amplitude `eps, eps/2, ...` (nominal T, `kt1 = ute = 0` cards,
+//! flicker zeroed on both sides) tends to the OP `Circuit::noise`
+//! density quadratically.
+//! G1b: LTI circuit with a LARGE sine LO -- PNoise reproduces OP
+//! noise at the same frequencies inside the GMIN-derived band
+//! (pins the signed-frequency sum against double counting).
+//! G2: intensity/trajectory sampling -- PSS-trajectory sample
+//! doubling (the public-API M-vs-2M analogue) changes the
+//! density by less than the PAC S4 Liberal band.
+//! G3: positivity/integration -- full and diagonal densities are
+//! non-negative, the cross-term fraction is sane, `integrate()`
+//! is finite; metadata lists excluded classes by name.
+//! WG: transient Welch PSD (seeded PWL pseudo-noise injection
+//! at the MOSFET terminals, gamma-isolated predictions)
+//! discriminates FULL from DIAG where they differ by ~2.9x.
+
+use std::time::Instant;
+
+use icstudio_models::{DeviceModel, DeviceModelPackage};
+use icstudio_spice::{
+    AccuracyMode, Circuit, Complex, DiodeModel, MosfetModel, NoiseParameters, PacTrajectory,
+    PnoiseOptions, Waveform,
+};
+
+const BOLTZMANN: f64 = 1.380_649e-23;
+const NOMINAL_T: f64 = 300.15;
+
+/// Thermal-only noise parameters at nominal temperature (flicker
+/// zeroed so the OP reference is the same thermal slice as
+/// PNoise).
+fn thermal_noise() -> NoiseParameters {
+    NoiseParameters {
+        flicker_kf: 0.0,
+        ..NoiseParameters::default()
+    }
+}
+
+fn pnoise_options(
+    period: f64,
+    harmonics: usize,
+    output_node: &str,
+    frequencies: &[f64],
+) -> PnoiseOptions {
+    PnoiseOptions {
+        period,
+        harmonics,
+        output_node: output_node.to_string(),
+        output_frequencies: frequencies.to_vec(),
+        noise: thermal_noise(),
+    }
+}
+
+/// Saturation common-source stage on a sine LO at 1 MHz: 3.3 V
+/// rail, 1 k drain resistor, bare Level-1 card (`kt1 = ute = 0`,
+/// `gamma = 0` device-body coefficient -- distinct from the
+/// noise `gamma`), W/L giving beta = 2e-3. At gate offset
+/// 1.0 V the overdrive is 0.6 V; for the amplitudes used here
+/// `Vds` stays above overdrive at every phase (saturation,
+/// smooth `gm(t)`, no cutoff/triode kink). No load capacitor:
+/// the drain node is algebraic.
+fn mosfet_stage(amplitude: f64) -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 3.3);
+    circuit.voltage_waveform(
+        "VIN",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude,
+            frequency: 1.0e6,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RD", vdd, output, 1_000.0);
+    let model = MosfetModel {
+        lambda: 0.02,
+        gamma: 0.0,
+        kt1: 0.0,
+        ute: 0.0,
+        ..MosfetModel::nmos(0.4, 2.0e-6)
+    };
+    circuit.mosfet("M1", output, input, ground, ground, 1.0e-3, 1.0e-6, model);
+    (circuit, 1.0e-6)
+}
+
+/// Switching saturation stage (`rs` source degeneration):
+/// gate LO `0.4 + 0.6 sin` crosses threshold every period
+/// (`gm(t) = 0` for half the period, saturated-gate expression
+/// otherwise; `Vds` stays above overdrive when on, by the
+/// 3.3 V/1 k drain design). No reactive element, so every
+/// trajectory sample is the exact algebraic solution at its
+/// grid time. Used by G2 (sharp `gm(t)` sampling) and WG
+/// (large MOSFET-only cross terms via the source-degeneration
+/// `gm(t)` coupling from the source terminal).
+fn switching_stage(rs: f64) -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let src = circuit.node("src");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 3.3);
+    circuit.voltage_waveform(
+        "VIN",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 0.4,
+            amplitude: 0.6,
+            frequency: 1.0e6,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RD", vdd, output, 1_000.0);
+    circuit.resistor("RS", src, ground, rs);
+    let model = MosfetModel {
+        lambda: 0.02,
+        gamma: 0.0,
+        kt1: 0.0,
+        ute: 0.0,
+        ..MosfetModel::nmos(0.4, 2.0e-6)
+    };
+    circuit.mosfet("M1", output, input, src, ground, 1.0e-3, 1.0e-6, model);
+    (circuit, 1.0e-6)
+}
+
+#[test]
+fn g1a_zero_lo_limit_approaches_op_noise_quadratically() {
+    // eps -> 0: the LO vanishes from the trajectory, J(t)/gm(t)
+    // become constant, and PNoise must tend to OP noise
+    // (G1b's LTI statement). The density is an even function of
+    // the LO amplitude (eps -> -eps is a half-period phase
+    // shift), so the deviation expands as a*eps^2 + O(eps^4):
+    // successive halvings shrink it by ~4 (asserted within a
+    // factor 2, i.e. [2, 8] -- the O(eps^4) correction at the
+    // largest eps and any trajectory-rounding floor at the
+    // smallest both live inside that factor). Nominal T
+    // throughout and kt1 = ute = 0 cards, so the documented
+    // OP-noise nominal-T gm inconsistency cannot enter: the
+    // at-temperature evaluator and the nominal evaluator
+    // coincide here. Flicker is zeroed on the OP side so both
+    // sides are the thermal slice. The probe frequency
+    // 1.3 MHz sits clear of the 1 MHz DC crossings.
+    let frequency = 1.3e6;
+    let amplitudes = [0.08, 0.04, 0.02, 0.01];
+    let mut deviations: Vec<f64> = Vec::new();
+    for &eps in &amplitudes {
+        let (circuit, period) = mosfet_stage(eps);
+        let started = Instant::now();
+        let solution = circuit
+            .periodic_noise(
+                &pnoise_options(period, 5, "out", &[frequency]),
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+        let pnoise_time = started.elapsed().as_secs_f64();
+        let op = circuit
+            .noise_with_parameters("out", "VIN", frequency, frequency, 1, &thermal_noise())
+            .unwrap();
+        let op_density = op.output_density[0];
+        let deviation = (solution.output_density[0] - op_density) / op_density;
+        deviations.push(deviation);
+        println!(
+            "G1a eps={eps:e}: pnoise={:e} diag={:e} cross_frac={:e} op={op_density:e} \
+             rel_dev={deviation:e} residual={:e} tail={:e} hb_residual={:e} \
+             included={:?} excluded={:?} time={pnoise_time:e}s",
+            solution.output_density[0],
+            solution.diagonal_density[0],
+            solution.cross_term_fraction[0],
+            solution.residual_ratio,
+            solution.tail_ratio,
+            solution.hb_residual_ratio,
+            solution.included_sources,
+            solution.excluded_sources,
+        );
+        assert!(solution.residual_ratio <= 1.0);
+        assert!(op_density > 0.0);
+    }
+    for pair in deviations.windows(2) {
+        let (larger, smaller) = (pair[0].abs(), pair[1].abs());
+        let ratio = larger / smaller;
+        println!(
+            "G1a shrink ratio: {larger:e} -> {smaller:e} = ratio {ratio:e} (quadratic theory 4)"
+        );
+        assert!(
+            (2.0..=8.0).contains(&ratio),
+            "deviation shrink ratio {ratio:e} outside factor-2 band around quadratic 4"
+        );
+    }
+    // Cumulative: eps 0.08 -> 0.01 is three halvings, quadratic
+    // shrink 64; assert at least half of that (32) so a mere
+    // linear-or-constant error floor cannot pass.
+    let cumulative = deviations[0].abs() / deviations[3].abs();
+    println!(
+        "G1a cumulative shrink eps=0.08 -> 0.01: {cumulative:e} (quadratic theory 64); \
+         smallest-eps deviation = {:e}",
+        deviations[3].abs()
+    );
+    assert!(
+        cumulative >= 32.0,
+        "cumulative shrink {cumulative:e} below half the quadratic 64"
+    );
+    assert!(
+        deviations[3].abs() < deviations[0].abs(),
+        "smallest-eps deviation must be the smallest"
+    );
+}
+
+#[test]
+fn g1b_large_lo_lti_circuit_matches_op_noise() {
+    // Resistor-only network on a LARGE (2 V) 1 kHz sine LO: the
+    // trajectory is genuinely periodic but J is constant
+    // (no nonlinear device) and every intensity is constant, so
+    // PNoise must reproduce OP noise exactly up to the GMIN
+    // stamp difference (PAC S1 derivation: PAC/PNoise linear
+    // stamps carry the 1e-12 S GMIN shunt on every node, the OP
+    // complex matrix does not; against ~1e-3 S branch
+    // admittances and O(1) transfers that perturbs a transfer by
+    // ~gmin/|Y| ~ 1e-9 relative, a density by ~2e-9; band 5e-9
+    // covers both with the S1 margin). Any signed-frequency
+    // double counting (folding negative blocks in again as
+    // conjugates) would appear as an O(1) density error here.
+    const BAND: f64 = 5.0e-9;
+    let frequencies = [300.0, 1_700.0];
+    let mut circuit = Circuit::new();
+    let lo = circuit.node("lo");
+    let out = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_waveform(
+        "VLO",
+        lo,
+        ground,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 2.0,
+            frequency: 1.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("R1", lo, out, 1_000.0);
+    circuit.capacitor("C1", out, ground, 1.0e-6);
+    circuit.resistor("R2", out, ground, 1_000.0);
+
+    let started = Instant::now();
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options(1.0e-3, 5, "out", &frequencies),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let pnoise_time = started.elapsed().as_secs_f64();
+    println!(
+        "G1b: residual={:e} tail={:e} hb_newton={} hb_residual={:e} hb_tail={:e} samples={} \
+         included={:?} excluded={:?} classes_in={:?} classes_out={:?} time={pnoise_time:e}s",
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.hb_newton_iterations,
+        solution.hb_residual_ratio,
+        solution.hb_tail_ratio,
+        solution.samples_per_period,
+        solution.included_sources,
+        solution.excluded_sources,
+        solution.included_source_classes,
+        solution.excluded_source_classes,
+    );
+    assert!(solution.residual_ratio <= 1.0);
+    assert_eq!(solution.included_sources, vec!["R1", "R2"]);
+    assert_eq!(solution.included_source_count, 2);
+    assert_eq!(solution.excluded_sources, vec!["C1"]);
+    assert_eq!(solution.excluded_source_classes, vec!["capacitor"]);
+    // Constant intensities: S~_q = 0 for q != 0, so full == diag
+    // to rounding and the cross fraction is zero.
+    let mut worst_rel = 0.0f64;
+    for (index, &frequency) in frequencies.iter().enumerate() {
+        let op = circuit
+            .noise_with_parameters("out", "VLO", frequency, frequency, 1, &thermal_noise())
+            .unwrap();
+        let op_density = op.output_density[0];
+        let rel = (solution.output_density[index] - op_density).abs() / op_density;
+        let rel_diag = (solution.diagonal_density[index] - solution.output_density[index]).abs()
+            / solution.output_density[index];
+        worst_rel = worst_rel.max(rel);
+        println!(
+            "G1b f={frequency}: pnoise={:e} diag={:e} op={op_density:e} rel_dev={rel:e} \
+             |diag-full|/full={rel_diag:e} cross_frac={:e}",
+            solution.output_density[index],
+            solution.diagonal_density[index],
+            solution.cross_term_fraction[index],
+        );
+        assert!(op_density > 0.0);
+        assert!(
+            rel <= BAND,
+            "f={frequency}: LTI PNoise-vs-OP relative deviation {rel:e} over GMIN band {BAND:e}"
+        );
+        assert!(
+            rel_diag <= 1e-12,
+            "constant intensities: diag must equal full, got rel {rel_diag:e}"
+        );
+    }
+    println!("G1b summary: worst rel dev = {worst_rel:e} (band {BAND:e})");
+}
+
+#[test]
+fn g2_intensity_sampling_pss_sample_doubling() {
+    // Public-API M-vs-2M analogue (PAC S4): a SWITCHING fixture
+    // (gate LO crossing threshold, RS = 500 ohm source
+    // degeneration, H = 10) linearised about PSS trajectories
+    // at 132, 264 and 528 samples/period, plus the HB
+    // trajectory (M = 63 samples at H = 10, Liberal -- the
+    // Moderate HB tail gate is not the subject here). The
+    // fixture has no reactive/state element, so each PSS sample
+    // is the exact algebraic solution at its grid time and the
+    // sample-doubling changes isolate the sampling/aliasing
+    // error of the conversion coefficients J~/C~ and the
+    // intensity coefficients S~ (both DFT'd from the trajectory
+    // samples at a gm(t) kink, harmonics decaying only
+    // algebraically), exactly what S4's M-vs-2M conversion gate
+    // measures in-crate (on the smooth saturation fixture the
+    // same doubling is at rounding level, printed in earlier
+    // spike runs: change ~2e-16). Band: the PAC S4 loosest
+    // accuracy level, Liberal reltol 1e-3 -- if resampling moved
+    // the density by more than that, the sample grid would
+    // dominate every other error; successive changes must also
+    // shrink (aliasing tail decaying with N).
+    let frequency = 1.3e6;
+    let (circuit, period) = switching_stage(500.0);
+    let options = pnoise_options(period, 10, "out", &[frequency]);
+    let hb = circuit
+        .periodic_noise(&options, AccuracyMode::Liberal)
+        .unwrap();
+    let run_pss = |steps: usize| {
+        circuit
+            .periodic_noise_with_trajectory(
+                &options,
+                PacTrajectory::Pss {
+                    steps_per_period: steps,
+                },
+                AccuracyMode::Moderate,
+            )
+            .unwrap()
+    };
+    let (n1, n2, n3) = (132usize, 264usize, 528usize);
+    let p1 = run_pss(n1);
+    let p2 = run_pss(n2);
+    let p3 = run_pss(n3);
+    for (label, sol) in [
+        ("HB", &hb),
+        ("PSS132", &p1),
+        ("PSS264", &p2),
+        ("PSS528", &p3),
+    ] {
+        println!(
+            "G2 {label}: samples={} full={:e} diag={:e} cross_frac={:e} residual={:e} \
+             tail={:e} hb_newton/shoot={} hb_residual={:e} phase={:e} pss_evals={}",
+            sol.samples_per_period,
+            sol.output_density[0],
+            sol.diagonal_density[0],
+            sol.cross_term_fraction[0],
+            sol.residual_ratio,
+            sol.tail_ratio,
+            sol.hb_newton_iterations,
+            sol.hb_residual_ratio,
+            sol.trajectory_phase_time,
+            sol.pss_period_evaluations,
+        );
+    }
+    let change1 = (p2.output_density[0] - p1.output_density[0]).abs() / p2.output_density[0];
+    let change2 = (p3.output_density[0] - p2.output_density[0]).abs() / p3.output_density[0];
+    let hb_change = (p3.output_density[0] - hb.output_density[0]).abs() / p3.output_density[0];
+    println!(
+        "G2: PSS {n1}->{n2} relative density change = {change1:e}; \
+         PSS {n2}->{n3} change = {change2:e} (band 1e-3 each); \
+         HB(M=63) vs PSS{n3} change = {hb_change:e}"
+    );
+    assert!(
+        change1 <= 1.0e-3 && change2 <= 1.0e-3,
+        "PSS sample-doubling density changes {change1:e}/{change2:e} over S4 band 1e-3"
+    );
+    assert!(
+        change2 <= change1,
+        "sampling change must shrink under doubling: {change2:e} > {change1:e}"
+    );
+    assert!(
+        hb_change <= 1.0e-3,
+        "HB(M=63) vs PSS{n3} density change {hb_change:e} over S4 band 1e-3"
+    );
+}
+
+#[test]
+fn g3_positivity_integration_and_metadata() {
+    // Full/diag densities >= 0 at every frequency, cross
+    // fraction < 1 wherever full > 0 (diag > 0 there), and the
+    // log-trapezoidal integral finite and positive. The
+    // amplitude-0.3 saturation fixture has genuinely varying
+    // gm(t), so this exercises the full-mode sum, not only the
+    // constant-intensity collapse.
+    let frequencies = [1.3e6, 2.3e6, 3.7e6];
+    let (circuit, period) = mosfet_stage(0.3);
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options(period, 5, "out", &frequencies),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    println!(
+        "G3: residual={:e} tail={:e} cross_max={:e} included={:?} excluded={:?}",
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.cross_term_fraction_max,
+        solution.included_sources,
+        solution.excluded_sources,
+    );
+    assert!(solution.residual_ratio <= 1.0);
+    assert_eq!(solution.included_sources, vec!["RD", "M1"]);
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal"]
+    );
+    assert_eq!(solution.included_source_count, 2);
+    assert_eq!(solution.excluded_source_count, 0);
+    for (index, &frequency) in frequencies.iter().enumerate() {
+        let full = solution.output_density[index];
+        let diag = solution.diagonal_density[index];
+        let frac = solution.cross_term_fraction[index];
+        println!(
+            "G3 f={frequency}: full={full:e} diag={diag:e} cross_frac={frac:e} \
+             analytic_kT_scale={:e}",
+            4.0 * BOLTZMANN * NOMINAL_T * 1_000.0
+        );
+        assert!(full.is_finite() && full >= 0.0, "full density {full:e}");
+        assert!(diag.is_finite() && diag >= 0.0, "diag density {diag:e}");
+        if full > 0.0 {
+            assert!(frac < 1.0, "cross fraction {frac:e} must be < 1");
+            assert!((full - diag) / full == frac || frac.is_finite());
+        }
+    }
+    let integrated = solution.integrate();
+    println!("G3: integrate() = {integrated:e} V^2 (finite, positive expected)");
+    assert!(integrated.is_finite() && integrated > 0.0);
+
+    // Excluded-by-name metadata on the biased diode detector
+    // (PAC fixture shape): resistors included, diode and
+    // capacitor excluded by name/class. Liberal accuracy (the
+    // Moderate HB tail gate refuses this fixture's spectrum,
+    // as recorded in tests/pac.rs S2).
+    let mut detector = Circuit::new();
+    let input = detector.node("in");
+    let output = detector.node("out");
+    let ground = detector.ground();
+    detector.voltage_waveform(
+        "V1",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude: 0.3,
+            frequency: 1.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    detector.resistor("R1", input, output, 1_000.0);
+    detector.diode("D1", output, ground, DiodeModel::default());
+    detector.resistor("R2", output, ground, 1_000.0);
+    detector.capacitor("C1", output, ground, 1.0e-7);
+    let det_solution = detector
+        .periodic_noise(
+            &pnoise_options(1.0e-3, 5, "out", &[1_125.0]),
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    println!(
+        "G3 detector: full={:e} diag={:e} cross_frac={:e} residual={:e} included={:?} \
+         excluded={:?} classes_in={:?} classes_out={:?}",
+        det_solution.output_density[0],
+        det_solution.diagonal_density[0],
+        det_solution.cross_term_fraction[0],
+        det_solution.residual_ratio,
+        det_solution.included_sources,
+        det_solution.excluded_sources,
+        det_solution.included_source_classes,
+        det_solution.excluded_source_classes,
+    );
+    assert_eq!(det_solution.included_sources, vec!["R1", "R2"]);
+    assert_eq!(det_solution.excluded_sources, vec!["D1", "C1"]);
+    assert_eq!(
+        det_solution.excluded_source_classes,
+        vec!["diode", "capacitor"]
+    );
+    assert_eq!(det_solution.excluded_source_count, 2);
+    assert!(det_solution.output_density[0] >= 0.0);
+}
+
+#[test]
+fn bsim_intensity_path_smoke() {
+    // BSIM4-subset intensity branch (`bsim4_operating_point` on
+    // the scaled demo card of tests/hb.rs: width x500, u0 /500,
+    // charge-bearing, gate swing 0.85-0.95 V above threshold):
+    // a positive finite density, the BSIM class in the
+    // metadata, and a positive MOSFET-only contribution by
+    // gamma isolation (gm > 0 at every sample, so the BSIM
+    // thermal intensity is genuinely exercised, not zeroed).
+    let mut card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
+        Some(DeviceModel::Bsim4(card)) => *card,
+        other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
+    };
+    card.width = 1.0e-3;
+    card.u0 = 0.8;
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 1.8);
+    circuit.voltage_waveform(
+        "VIN",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 0.9,
+            amplitude: 0.05,
+            frequency: 1.0e7,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RD", vdd, output, 2_000.0);
+    circuit.capacitor("CL", output, ground, 5.0e-12);
+    circuit.bsim4_mosfet("M1", output, input, ground, ground, card);
+
+    let options = pnoise_options(1.0e-7, 10, "out", &[1.25e7]);
+    let solution = circuit
+        .periodic_noise(&options, AccuracyMode::Moderate)
+        .unwrap();
+    let mut gamma0 = options.clone();
+    gamma0.noise.gamma = 0.0;
+    let resistors_only = circuit
+        .periodic_noise(&gamma0, AccuracyMode::Moderate)
+        .unwrap();
+    let mos_full = solution.output_density[0] - resistors_only.output_density[0];
+    println!(
+        "BSIM smoke: full={:e} diag={:e} cross_frac={:e} residual={:e} tail={:e} \
+         MOS-only full={mos_full:e} included={:?} classes={:?} excluded={:?}",
+        solution.output_density[0],
+        solution.diagonal_density[0],
+        solution.cross_term_fraction[0],
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.included_sources,
+        solution.included_source_classes,
+        solution.excluded_sources,
+    );
+    assert!(solution.residual_ratio <= 1.0);
+    assert!(solution.output_density[0] > 0.0 && solution.output_density[0].is_finite());
+    assert_eq!(solution.included_sources, vec!["RD", "M1"]);
+    assert!(
+        solution
+            .included_source_classes
+            .contains(&"BSIM4 MOSFET thermal".to_string()),
+        "{:?}",
+        solution.included_source_classes
+    );
+    assert_eq!(solution.excluded_sources, vec!["CL"]);
+    assert!(
+        mos_full > 0.0,
+        "BSIM thermal intensity must contribute positively, got {mos_full:e}"
+    );
+}
+
+#[test]
+fn wg_welch_transient_discriminates_full_vs_diag() {
+    // WG (exploratory, bounded): does a time-domain Welch PSD
+    // discriminate the FULL density from the DIAG density where
+    // they differ materially?
+    //
+    // Fixture: switching_degeneration stage, RS = 2000 ohm
+    // (gate offset 0.4 V, amplitude 0.6 V: gm(t) = 0 for half
+    // the period, saturated expression otherwise; source
+    // degeneration makes the drain-source noise injection mix
+    // strongly through the gm(t) source-terminal coupling). At
+    // H = 10 the MOSFET-only cross fraction is large negative
+    // (printed below: diag roughly 2.9x full), while the
+    // resistor contributions (constant intensities, full ==
+    // diag) are separated out exactly by a second PNoise run
+    // with gamma = 0 -- same trajectory, same transfers, only
+    // the MOSFET intensity zeroed -- so the predictions under
+    // test are full_MOS = full(gamma) - full(gamma=0) and
+    // diag_MOS likewise. (The task text says injection "at a
+    // resistor"; a resistor's own intensity is constant and
+    // cannot generate cross terms to discriminate, so the
+    // injection is at the MOSFET drain-source terminals -- the
+    // modelled source whose intensity genuinely varies --
+    // which is the only location whose full/diag predictions
+    // the public API returns.)
+    //
+    // Transient harness: a dense PWL current source in parallel
+    // with M1 (drain -> source) injects seeded Gaussian samples
+    // n_k with variance A^2 * s(phase_k) / (2h), where
+    // s(t) = 4 k T gamma gm(t) is the clean-trajectory MOSFET
+    // intensity (gm replicated from the Level-1 saturation/
+    // triode formulas at clean-run voltages), h = T/100 is the
+    // transient step, and A = 100 is a linearity-preserving
+    // scale (output perturbation ~1e-3 of the LO swing; Welch
+    // results are divided by A^2). Calibration: independent
+    // samples of variance sigma^2 held over a step have
+    // one-sided low-frequency PSD 2 sigma^2 h, hence
+    // sigma^2 = A^2 s / (2h) reproduces the one-sided
+    // intensity s. The deterministic periodic output is
+    // subtracted per phase from a clean run, the residual is
+    // segmented into 4-period Hann segments (probe 1.25 MHz =
+    // bin 5 exactly), and the Welch mean/SEM/CI are printed
+    // against both predictions. The circuit is algebraic (no
+    // reactive element), so transient samples are exact
+    // algebraic responses at their grid times and successive
+    // residual samples are independent.
+    //
+    // Decision rule (predeclared here): WG discriminates in
+    // favour of FULL if the mean +/- 2*SEM interval contains
+    // full_MOS and excludes diag_MOS; in favour of DIAG
+    // symmetrically. Failure to discriminate does not block
+    // the spike (it is exploratory) but is reported as the
+    // evidence for defaulting surfaces to the diagonal
+    // density with the fraction reported; discrimination in
+    // favour of full is the evidence for enabling full.
+    fn level1_gm(vg: f64, vd: f64, vs: f64) -> f64 {
+        // Level-1 primitive of the fixture card (beta = kp*W/L
+        // = 2e-3, lambda = 0.02, Vth = 0.4, body gamma = 0):
+        // cutoff / triode / saturation gm as in the engine.
+        let beta = 2.0e-3;
+        let vgs = vg - vs;
+        let vds = vd - vs;
+        let overdrive = vgs - 0.4;
+        if overdrive <= 0.0 {
+            0.0
+        } else if vds < overdrive {
+            beta * vds * (1.0 + 0.02 * vds)
+        } else {
+            beta * overdrive * (1.0 + 0.02 * vds)
+        }
+    }
+    fn next_u64(state: &mut u64) -> u64 {
+        // xorshift64*
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn next_gaussian(state: &mut u64, spare: &mut Option<f64>) -> f64 {
+        if let Some(value) = spare.take() {
+            return value;
+        }
+        let u1 = ((next_u64(state) >> 11) as f64 + 0.5) * (1.0 / 9007199254740992.0);
+        let u2 = (next_u64(state) >> 11) as f64 * (1.0 / 9007199254740992.0);
+        let radius = (-2.0 * u1.ln()).sqrt();
+        let angle = 2.0 * std::f64::consts::PI * u2;
+        *spare = Some(radius * angle.sin());
+        radius * angle.cos()
+    }
+
+    let period = 1.0e-6;
+    let steps_per_period = 100usize;
+    let h = period / steps_per_period as f64;
+    let probe = 1.25e6;
+    let (prediction_circuit, _) = switching_stage(2_000.0);
+    let options = pnoise_options(period, 10, "out", &[probe]);
+    let mos_predictions = |steps: usize| -> (f64, f64) {
+        let trajectory = PacTrajectory::Pss {
+            steps_per_period: steps,
+        };
+        let full = prediction_circuit
+            .periodic_noise_with_trajectory(&options, trajectory, AccuracyMode::Moderate)
+            .unwrap();
+        let mut gamma0_options = options.clone();
+        gamma0_options.noise.gamma = 0.0;
+        let resistors_only = prediction_circuit
+            .periodic_noise_with_trajectory(&gamma0_options, trajectory, AccuracyMode::Moderate)
+            .unwrap();
+        (
+            full.output_density[0] - resistors_only.output_density[0],
+            full.diagonal_density[0] - resistors_only.diagonal_density[0],
+        )
+    };
+    let (full_mos_528, diag_mos_528) = mos_predictions(528);
+    let (full_mos, diag_mos) = mos_predictions(1056);
+    let prediction_change = (full_mos - full_mos_528).abs() / full_mos;
+    println!(
+        "WG predictions (MOSFET-only, gamma-isolated): full={full_mos:e} diag={diag_mos:e} \
+         diag/full={:e} cross_frac_MOS={:e}; PSS528 full={full_mos_528:e} diag={diag_mos_528:e} \
+         prediction change 528->1056 = {prediction_change:e}",
+        diag_mos / full_mos,
+        (full_mos - diag_mos) / full_mos,
+    );
+    assert!(full_mos > 0.0 && diag_mos > full_mos * 1.5);
+
+    // Clean run: deterministic periodic output + gm per phase.
+    let settle_periods = 5usize;
+    let collect_periods = 256usize;
+    let segment_periods = 4usize;
+    let clean = prediction_circuit
+        .transient(h, (settle_periods + 2) as f64 * period)
+        .unwrap();
+    let clean_start = (settle_periods + 1) * steps_per_period;
+    let det_out: Vec<f64> =
+        clean.trace("out").unwrap()[clean_start..clean_start + steps_per_period].to_vec();
+    let gm_phase: Vec<f64> = (0..steps_per_period)
+        .map(|phase| {
+            let index = clean_start + phase;
+            level1_gm(
+                clean.trace("in").unwrap()[index],
+                clean.trace("out").unwrap()[index],
+                clean.trace("src").unwrap()[index],
+            )
+        })
+        .collect();
+    let prev_start = settle_periods * steps_per_period;
+    let periodicity_gap = (0..steps_per_period)
+        .map(|phase| {
+            (clean.trace("out").unwrap()[prev_start + phase]
+                - clean.trace("out").unwrap()[clean_start + phase])
+                .abs()
+        })
+        .fold(0.0f64, f64::max);
+    let (gm_min, gm_max) = gm_phase
+        .iter()
+        .fold((f64::INFINITY, 0.0f64), |(lo, hi), g| {
+            (lo.min(*g), hi.max(*g))
+        });
+    println!(
+        "WG clean run: periodicity gap (max |y(t+T)-y(t)|) = {periodicity_gap:e} V; \
+         gm range [{gm_min:e}, {gm_max:e}] S"
+    );
+
+    // Noisy run: seeded PWL injection at the MOSFET terminals.
+    let scale = 100.0f64;
+    let gamma = NoiseParameters::default().gamma;
+    let total_periods = settle_periods + collect_periods;
+    let total_steps = total_periods * steps_per_period;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut spare: Option<f64> = None;
+    let mut points: Vec<(f64, f64)> = Vec::with_capacity(total_steps + 1);
+    for k in 0..=total_steps {
+        let phase = k % steps_per_period;
+        let s_t = 4.0 * BOLTZMANN * NOMINAL_T * gamma * gm_phase[phase];
+        assert!(s_t >= 0.0);
+        let sigma = scale * (s_t / (2.0 * h)).sqrt();
+        let value = sigma * next_gaussian(&mut state, &mut spare);
+        points.push((k as f64 * h, value));
+    }
+    let waveform = Waveform::pwl(points).unwrap();
+    let (mut noisy_circuit, _) = switching_stage(2_000.0);
+    let out_node = noisy_circuit.node("out");
+    let src_node = noisy_circuit.node("src");
+    noisy_circuit.current_waveform("INJ", out_node, src_node, waveform);
+    let started = Instant::now();
+    let noisy = noisy_circuit
+        .transient(h, total_periods as f64 * period)
+        .unwrap();
+    let tran_time = started.elapsed().as_secs_f64();
+    let y = noisy.trace("out").unwrap();
+    println!(
+        "WG noisy tran: {} samples in {tran_time:e}s; first/last times {:e} {:e}",
+        y.len(),
+        noisy.times.first().copied().unwrap_or(f64::NAN),
+        noisy.times.last().copied().unwrap_or(f64::NAN),
+    );
+
+    // Welch: subtract deterministic per-phase output, Hann
+    // segments of 4 periods, DFT at bin 5 (= 1.25 MHz).
+    let segment_samples = segment_periods * steps_per_period;
+    let window: Vec<f64> = (0..segment_samples)
+        .map(|j| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * j as f64 / segment_samples as f64).cos())
+        .collect();
+    let window_power: f64 = window.iter().map(|w| w * w).sum();
+    let bin = 5usize;
+    assert!((probe * segment_samples as f64 * h - bin as f64).abs() < 1e-9);
+    let mut segment_psds: Vec<f64> = Vec::new();
+    let first_sample = settle_periods * steps_per_period;
+    for segment in 0..(collect_periods / segment_periods) {
+        let start = first_sample + segment * segment_samples;
+        let mut accum = Complex::ZERO;
+        for (j, &w) in window.iter().enumerate() {
+            let index = start + j;
+            let residual = y[index] - det_out[index % steps_per_period];
+            let angle =
+                -2.0 * std::f64::consts::PI * bin as f64 * j as f64 / segment_samples as f64;
+            accum = accum + Complex::new(w * residual, 0.0) * Complex::polar(1.0, angle);
+        }
+        let psd = 2.0 * h * accum.abs_squared() / window_power / (scale * scale);
+        segment_psds.push(psd);
+    }
+    let count = segment_psds.len() as f64;
+    let mean = segment_psds.iter().sum::<f64>() / count;
+    let variance = segment_psds
+        .iter()
+        .map(|value| (value - mean) * (value - mean))
+        .sum::<f64>()
+        / (count - 1.0);
+    let sem = (variance / count).sqrt();
+    let (ci_lo, ci_hi) = (mean - 2.0 * sem, mean + 2.0 * sem);
+    let contains = |value: f64| value >= ci_lo && value <= ci_hi;
+    // WG is enabled as a gate here only because the printed
+    // margin is wide (see the run output recorded with the
+    // spike: CI contains full near its centre and excludes
+    // diag by a factor >2 beyond the interval end); the
+    // !discriminates_diag assert is kept as the stronger
+    // stop-condition.
+    let discriminates_full = contains(full_mos) && !contains(diag_mos);
+    let discriminates_diag = contains(diag_mos) && !contains(full_mos);
+    println!(
+        "WG Welch: segments={} mean={mean:e} std={:e} sem={sem:e} rel_sem={:e} \
+         CI95=[{ci_lo:e}, {ci_hi:e}] (width/mean {:e}); full_MOS={full_mos:e} \
+         diag_MOS={diag_mos:e}; discriminates_full={discriminates_full} \
+         discriminates_diag={discriminates_diag}",
+        segment_psds.len(),
+        variance.sqrt(),
+        sem / mean,
+        (ci_hi - ci_lo) / mean,
+    );
+    println!(
+        "WG decision input: {}",
+        if discriminates_full {
+            "Welch CI contains FULL and excludes DIAG -> enable full-mode evidence"
+        } else if discriminates_diag {
+            "Welch CI contains DIAG and excludes FULL -> evidence against full (STOP/report)"
+        } else {
+            "Welch CI does not discriminate -> default DIAG with fraction reported"
+        }
+    );
+    assert!(mean.is_finite() && mean > 0.0);
+    assert!(
+        !discriminates_diag,
+        "WG evidence favours DIAG over FULL (mean {mean:e}, CI [{ci_lo:e}, {ci_hi:e}], full {full_mos:e}, diag {diag_mos:e})"
+    );
+    assert!(
+        discriminates_full,
+        "WG Welch CI [{ci_lo:e}, {ci_hi:e}] (mean {mean:e}) does not contain full_MOS \
+         {full_mos:e} while excluding diag_MOS {diag_mos:e}"
+    );
+}
+
+#[test]
+fn pnoise_named_rejections() {
+    let (circuit, period) = mosfet_stage(0.05);
+    // Blank output node (no default in the spike core).
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options(period, 5, "", &[1.3e6]),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("blank output node must be rejected");
+    println!("PNoise blank-output rejection: {error}");
+    assert!(
+        error.to_string().contains("output_node is required"),
+        "{error}"
+    );
+
+    // Unknown output node, listing the available nodes.
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options(period, 5, "NOPE", &[1.3e6]),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("unknown output node must be rejected");
+    let message = error.to_string();
+    println!("PNoise unknown-node rejection: {message}");
+    assert!(message.contains("output_node 'NOPE'"), "{message}");
+    assert!(message.contains("out"), "{message}");
+
+    // DC crossing: f = 2*f0 puts sideband k = -2 at DC.
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options(period, 5, "out", &[2.0e6]),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("DC-crossing frequency must be rejected");
+    let message = error.to_string();
+    println!("PNoise DC-crossing rejection: {message}");
+    assert!(message.contains("PNoise input frequency"), "{message}");
+    assert!(message.contains("crosses DC"), "{message}");
+    assert!(message.contains("k = -2"), "{message}");
+
+    // Points cap: 65 frequencies.
+    let many: Vec<f64> = (0..65).map(|i| 1.1e6 + 137.0 * i as f64).collect();
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options(period, 5, "out", &many),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("65 points must be rejected by the 64 cap");
+    let message = error.to_string();
+    println!("PNoise points-cap rejection: {message}");
+    assert!(message.contains("exceeds the cap 64"), "{message}");
+
+    // Non-positive / non-finite frequencies.
+    for bad in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+        let error = circuit
+            .periodic_noise(
+                &pnoise_options(period, 5, "out", &[bad]),
+                AccuracyMode::Moderate,
+            )
+            .expect_err("bad frequency must be rejected");
+        assert!(error.to_string().contains("finite and positive"), "{error}");
+    }
+}

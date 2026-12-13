@@ -110,8 +110,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    AccuracyMode, AccuracySettings, Bsim4Subset, Circuit, Complex, Element, GMIN, SimError,
-    Waveform, bsim4_operating_point, diode_current_at_temperature, forward_frame, invalid,
+    AccuracyMode, AccuracySettings, Bsim4Subset, Circuit, Complex, Element, GMIN, NoiseParameters,
+    SimError, Waveform, bsim4_operating_point, diode_current_at_temperature, forward_frame,
+    invalid,
     linalg::{Matrix, solve_real},
     mosfet_operating_point_at_temperature, physical_charges,
 };
@@ -800,6 +801,140 @@ pub(crate) fn sample_device_terms(
         }
     }
     (current, jm, cm, charge_samples, charge_minus_cx)
+}
+
+/// One independent white-noise current source in parallel with a
+/// device at one time sample (the periodic-noise intensity seam):
+/// a current injected from node `from` to node `to` (ground is
+/// `0`; the [`crate::noise`] stamp convention -- `from` receives
+/// `+1`, `to` receives `-1` on the right-hand side), with
+/// instantaneous one-sided white intensity `white_t` in A^2/Hz at
+/// that sample. There is deliberately no flicker field: the
+/// periodic-noise spike is thermal-only (see
+/// [`sample_noise_intensities`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NoiseIntensity {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) white_t: f64,
+}
+
+/// Per-sample white-noise intensities at one time sample `xm`
+/// (a full unknown vector; only its node-voltage prefix is read,
+/// exactly as [`sample_device_terms`] reads it). This is the
+/// parallel intensity seam next to [`sample_device_terms`]: it
+/// returns one [`NoiseIntensity`] per included element, in circuit
+/// element order (resistors, Level-1 MOSFETs, BSIM4-subset
+/// MOSFETs), so position `i` of the returned vector names the same
+/// element at every sample of a trajectory.
+///
+/// Intensities (thermal only, one-sided A^2/Hz):
+///
+/// - resistor: `4 k T / R`, constant along the trajectory;
+/// - Level-1 MOSFET: `4 k T gamma gm(t)`, from drain to source,
+///   with `gm(t)` from [`mosfet_operating_point_at_temperature`]
+///   at the sample terminal voltages and at the context
+///   temperature -- the same at-temperature evaluator (and
+///   temperature) as the conduction Jacobian in
+///   [`sample_device_terms`]. (The OP [`crate::noise`] path
+///   instead evaluates `gm` at nominal temperature; that
+///   nominal-T inconsistency is documented in the periodic-noise
+///   spike report and avoided here by using the at-temperature
+///   path. At the nominal temperature the two agree.)
+/// - BSIM4-subset MOSFET: `4 k T gamma gm(t)`, from drain to
+///   source, with `gm(t)` from [`bsim4_operating_point`] on the
+///   temperature-adjusted card
+///   ([`Circuit::bsim4_card_at_temperature`]), exactly as
+///   [`sample_device_terms`] evaluates it; the card oxide
+///   capacitance is not needed for thermal noise (`gamma` is the
+///   global [`NoiseParameters::gamma`]).
+///
+/// `T` is the HB context temperature
+/// ([`HbContext::temperature_k`], the circuit effective
+/// temperature) for every `4 k T` prefactor, and `gamma` is
+/// [`NoiseParameters::gamma`]. `NoiseParameters::temperature_k`
+/// is not consulted by this seam in the spike (it is validated
+/// by the caller), and the flicker fields (`flicker_kf`,
+/// `flicker_af`, `oxide_capacitance`) are ignored entirely:
+/// flicker is excluded from the spike's thermal-only slice.
+/// Diodes, capacitors, inductors, independent sources, and
+/// Verilog-A instances contribute no intensity here (they are
+/// noiseless in the [`crate::noise`] model as well). The signed
+/// `gm` is used exactly as [`crate::noise`] uses it (no absolute
+/// value), so the inherited reverse-mode sign behaviour of the
+/// device evaluators is preserved.
+pub(crate) fn sample_noise_intensities(
+    circuit: &Circuit,
+    context: &HbContext,
+    xm: &[f64],
+    noise: &NoiseParameters,
+) -> Vec<NoiseIntensity> {
+    let node_count = context.node_count;
+    let four_kt = 4.0 * icstudio_models::BOLTZMANN_CONSTANT * context.temperature_k;
+    let mut intensities = Vec::new();
+    for element in circuit.elements() {
+        match element {
+            Element::Resistor {
+                a, b, resistance, ..
+            } => intensities.push(NoiseIntensity {
+                from: *a,
+                to: *b,
+                white_t: four_kt / resistance,
+            }),
+            Element::Mosfet {
+                drain,
+                gate,
+                source,
+                bulk,
+                width,
+                length,
+                model,
+                ..
+            } => {
+                let vd = sample_node_voltage(xm, node_count, *drain);
+                let vg = sample_node_voltage(xm, node_count, *gate);
+                let vs = sample_node_voltage(xm, node_count, *source);
+                let vb = sample_node_voltage(xm, node_count, *bulk);
+                let point = mosfet_operating_point_at_temperature(
+                    vd,
+                    vg,
+                    vs,
+                    vb,
+                    *width,
+                    *length,
+                    model,
+                    context.temperature_k,
+                );
+                intensities.push(NoiseIntensity {
+                    from: *drain,
+                    to: *source,
+                    white_t: four_kt * noise.gamma * point.gm,
+                });
+            }
+            Element::Bsim4Mosfet {
+                drain,
+                gate,
+                source,
+                bulk,
+                card,
+                ..
+            } => {
+                let vd = sample_node_voltage(xm, node_count, *drain);
+                let vg = sample_node_voltage(xm, node_count, *gate);
+                let vs = sample_node_voltage(xm, node_count, *source);
+                let vb = sample_node_voltage(xm, node_count, *bulk);
+                let card = circuit.bsim4_card_at_temperature(card);
+                let point = bsim4_operating_point(vd, vg, vs, vb, &card);
+                intensities.push(NoiseIntensity {
+                    from: *drain,
+                    to: *source,
+                    white_t: four_kt * noise.gamma * point.gm,
+                });
+            }
+            _ => {}
+        }
+    }
+    intensities
 }
 
 /// Evaluates the HB residual and Jacobian at harmonic coefficients

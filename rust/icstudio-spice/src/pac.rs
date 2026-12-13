@@ -360,10 +360,11 @@ impl PacOptions {
     }
 }
 
-/// Shared finite/positive and DC-crossing checks for PAC/PXF input
-/// frequencies (`label` is `"PAC"` or `"PXF"` and prefixes every
-/// message, so PAC's named errors are unchanged).
-fn validate_input_frequency_values(
+/// Shared finite/positive and DC-crossing checks for PAC/PXF
+/// input frequencies and PNoise output frequencies (`label` is
+/// `"PAC"`, `"PXF"`, or `"PNoise"` and prefixes every message,
+/// so PAC's named errors are unchanged).
+pub(crate) fn validate_input_frequency_values(
     label: &str,
     period: f64,
     harmonics: usize,
@@ -703,7 +704,11 @@ fn independent_source_names(circuit: &Circuit) -> Vec<String> {
 /// flattened per-sample vectors from real DFT coefficients
 /// `[DC, 1cos, 1sin, ...]`: `F~_0 = a0`, `F~_q = (a_q - j b_q)/2`
 /// for `q > 0`, `F~_-q = conj(F~_q)`. Indexed by `q + max_q`.
-fn complex_coefficients(real_coefficients: &[f64], max_q: usize, count: usize) -> Vec<Complex> {
+pub(crate) fn complex_coefficients(
+    real_coefficients: &[f64],
+    max_q: usize,
+    count: usize,
+) -> Vec<Complex> {
     let mut complex = vec![Complex::ZERO; (2 * max_q + 1) * count];
     for entry in 0..count {
         complex[max_q * count + entry] = Complex::real(real_coefficients[entry]);
@@ -775,18 +780,20 @@ pub(crate) fn pac_conversion_coefficients(
     )
 }
 
-/// Assembles the PAC block system for one input frequency:
+/// Assembles the PAC block matrix for one input frequency:
 /// sideband-major blocks `k = -H..=H`, unknowns in circuit order
-/// within each block. `rhs_block` (length `n`) is placed in the
-/// `k = 0` block only.
-pub(crate) fn pac_block_system(
+/// within each block (see the module docs for `A[k,p]`). Extracted
+/// matrix-only from [`pac_block_system`] so the periodic-noise
+/// adjoint can assemble `A(f)` once per output frequency and solve
+/// against `A(f)^H` without duplicating the assembly; the entry
+/// arithmetic below is byte-for-byte the former inline assembly.
+pub(crate) fn pac_block_matrix(
     context: &HbContext,
     j_tilde: &[Matrix<Complex>],
     c_tilde: &[Matrix<Complex>],
     harmonics: usize,
     input_frequency: f64,
-    rhs_block: &[Complex],
-) -> (Matrix<Complex>, Vec<Complex>) {
+) -> Matrix<Complex> {
     let n = context.unknowns;
     let blocks = 2 * harmonics + 1;
     let size = blocks * n;
@@ -811,6 +818,24 @@ pub(crate) fn pac_block_system(
             }
         }
     }
+    matrix
+}
+
+/// Assembles the PAC block system for one input frequency:
+/// [`pac_block_matrix`] plus `rhs_block` (length `n`) placed in the
+/// `k = 0` block only.
+pub(crate) fn pac_block_system(
+    context: &HbContext,
+    j_tilde: &[Matrix<Complex>],
+    c_tilde: &[Matrix<Complex>],
+    harmonics: usize,
+    input_frequency: f64,
+    rhs_block: &[Complex],
+) -> (Matrix<Complex>, Vec<Complex>) {
+    let n = context.unknowns;
+    let blocks = 2 * harmonics + 1;
+    let size = blocks * n;
+    let matrix = pac_block_matrix(context, j_tilde, c_tilde, harmonics, input_frequency);
     let mut rhs = vec![Complex::ZERO; size];
     rhs[harmonics * n..(harmonics + 1) * n].copy_from_slice(rhs_block);
     (matrix, rhs)
@@ -820,7 +845,7 @@ pub(crate) fn pac_block_system(
 /// reltol * scale_i)` with `scale_i = sum_j |A_ij X_j| + |B_i|` and
 /// `tol` = `abstol` for a node row, `vntol` for a branch row (the
 /// [`crate::hb`] weighted-ratio pattern, complex magnitudes).
-fn pac_weighted_ratio(
+pub(crate) fn pac_weighted_ratio(
     matrix: &Matrix<Complex>,
     x: &[Complex],
     rhs: &[Complex],
@@ -864,7 +889,7 @@ fn pac_weighted_ratio(
 /// `tol + reltol * max_k |X_k|`, `tol` by unknown kind (`vntol` for
 /// node voltages, `abstol` for branch currents). Reported only —
 /// see the module docs.
-fn pac_tail_ratio(
+pub(crate) fn pac_tail_ratio(
     x: &[Complex],
     harmonics: usize,
     context: &HbContext,
@@ -987,13 +1012,13 @@ fn pss_trajectory_samples(
 /// One computed PAC/PXF trajectory: per-sample unknown vectors plus
 /// the trajectory solver's counters, mapped onto the solution
 /// `hb_*` fields (see [`PacSolution`]).
-struct PacTrajectoryData {
-    samples: Vec<Vec<f64>>,
-    newton_iterations: usize,
-    residual_ratio: f64,
-    tail_ratio: f64,
-    phase_time: f64,
-    pss_period_evaluations: usize,
+pub(crate) struct PacTrajectoryData {
+    pub(crate) samples: Vec<Vec<f64>>,
+    pub(crate) newton_iterations: usize,
+    pub(crate) residual_ratio: f64,
+    pub(crate) tail_ratio: f64,
+    pub(crate) phase_time: f64,
+    pub(crate) pss_period_evaluations: usize,
 }
 
 impl Circuit {
@@ -1002,7 +1027,7 @@ impl Circuit {
     /// solver counters. Shared by PAC and PXF so both accept exactly
     /// the same trajectory options. Failures of the underlying
     /// HB/PSS run propagate by name.
-    fn pac_trajectory_data(
+    pub(crate) fn pac_trajectory_data(
         &self,
         context: &HbContext,
         period: f64,
@@ -1060,7 +1085,7 @@ impl Circuit {
     /// context (with its sine-only source rules) on the HB path, the
     /// PSS-trajectory context (linear stamps only; PSS applies the
     /// source rules) on the PSS path.
-    fn pac_context(
+    pub(crate) fn pac_context(
         &self,
         period: f64,
         harmonics: usize,

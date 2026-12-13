@@ -50,6 +50,7 @@ pub mod netlist;
 pub mod noise;
 pub mod oracle;
 pub mod pac;
+pub mod pnoise;
 pub mod pss;
 pub mod rf;
 pub mod simulate;
@@ -77,6 +78,7 @@ pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
 pub use pac::{PacOptions, PacSolution, PacTrajectory, PxfOptions, PxfSolution};
+pub use pnoise::{PnoiseOptions, PnoiseSolution};
 pub use pss::{AutonomousPssOptions, PssOptions, PssSolution};
 pub use rf::Sparams;
 pub use simulate::{
