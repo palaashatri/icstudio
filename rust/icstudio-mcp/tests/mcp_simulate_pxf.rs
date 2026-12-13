@@ -871,7 +871,7 @@ fn simulate_tools_list_advertises_pxf_additively() {
     assert_eq!(
         analyses,
         [
-            "op", "dc", "tran", "pss", "pss-auto", "hb", "pac", "pxf", "ac", "noise"
+            "op", "dc", "tran", "pss", "pss-auto", "hb", "pac", "pxf", "pnoise", "ac", "noise"
         ]
     );
     for (field, ty) in [

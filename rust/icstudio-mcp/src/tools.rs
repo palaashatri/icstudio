@@ -866,6 +866,64 @@ impl McpServer {
     /// gain no `pxf` trajectory argument (HB-only, documented
     /// deferred, as for `pac`).
     ///
+    /// The `pnoise` analysis is bounded periodic noise: the
+    /// one-sided output noise density (V^2/Hz, full cross-term
+    /// mode — one adjoint solve per output frequency, with no
+    /// noise-source multiplier) about the single-tone HB
+    /// trajectory at the LO period (or about a PSS trajectory
+    /// when `pnoiseSteps > 0`; see the `icstudio-spice` `pnoise`
+    /// module): `period`, `harmonics`, `startFrequency`/
+    /// `stopFrequency`, and `points` validate exactly as for
+    /// `pac` (through the same helpers, every refusal `-32602`
+    /// naming the field — `period` before `harmonics` before
+    /// `outputNode` before `startFrequency` before
+    /// `stopFrequency` before `points`, and `pnoiseSteps` after
+    /// `points` — checked before the active-project `-32003`).
+    /// `pnoiseSteps` mirrors `pacSteps`/`pxfSteps`: absent or `0`
+    /// keeps the HB trajectory (legacy identity byte-identical),
+    /// a positive value selects the PSS trajectory with that many
+    /// steps per period (core runtime range
+    /// `[4*harmonics+1, 20000]` a named `-32001`; pulse LO only in
+    /// PSS mode; shooting cost added). `outputNode` is optional,
+    /// mirroring the landed core `resolve` contract in its
+    /// `String` form (the `pac` `inputSource` precedent): an
+    /// absent, empty, or whitespace-only value passes through to
+    /// the core default (the first non-ground node), while a
+    /// wrong-typed value is `-32602` naming `outputNode`. An
+    /// unknown node name is deliberately NOT pre-checked here: it
+    /// surfaces as the core's named runtime `unknown output node
+    /// '<name>'` refusal (`-32001`). Thermal noise only:
+    /// resistors and MOSFETs are included; flicker noise is
+    /// excluded, and diode (and capacitor/inductor/Verilog-A)
+    /// noise is excluded by name. Stray-argument discipline
+    /// mirrors `pac`/`pxf`, with the family lists extended to
+    /// `pnoise`: a `period` present with a legacy analysis is
+    /// `-32602` naming `period` (now listing `pnoise` among the
+    /// analyses that take it), a `harmonics` present with any
+    /// known analysis other than `hb`/`pac`/`pxf`/`pnoise` is
+    /// `-32602` naming `harmonics`, and a `pnoiseSteps` present
+    /// with any known analysis other than `pnoise` (including
+    /// `pac`/`pxf`/`hb`) is `-32602` naming `pnoiseSteps`;
+    /// `outputNode` is shared with `noise` (a pre-existing
+    /// argument), so it gains no stray change. The existing
+    /// adaptive guard rejects `pnoise` with `adaptive` as
+    /// `-32602` ("adaptive is only supported for tran analysis"),
+    /// before the `-32003`, exactly as for `pac`. Accuracy,
+    /// solver, temperature, `verilogA`, and package arguments
+    /// compose exactly as for `pac` on every branch (schematic,
+    /// `parameters`-override flattened, and `netlist`), because
+    /// all branches share the one analysis value; a `pnoise`
+    /// summary carries the `pnoise` counters block plus the
+    /// single `outputDensity` (V^2/Hz) sweep preview, and a
+    /// persisted run carries the same single `outputDensity`
+    /// signal over the output-frequency axis, and a
+    /// PSS-trajectory summary alone carries the core trajectory
+    /// keys (PSS mode only). Cost is one adjoint LU per output
+    /// point about one shared trajectory — HB by default, PSS
+    /// shooting when `pnoiseSteps` is positive. The
+    /// `experiment.*` tools gain no `pnoise` arguments
+    /// (experiments deferred, as for `pac`/`pxf`).
+    ///
     /// Schematic-branch `pac`/`pxf` input-source resolution: on the
     /// plain stored-schematic branch only (below), a non-empty
     /// `inputSource` (after trim) and each `inputSources` entry are
@@ -1166,9 +1224,10 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // `period` belongs to `pss`, `pss-auto`, `hb`, `pac`, and
-        // `pxf` alone, and `harmonics` to `hb`, `pac`, and `pxf`
-        // alone: present with a known analysis that does not take
+        // `period` belongs to `pss`, `pss-auto`, `hb`, `pac`,
+        // `pxf`, and `pnoise` alone, and `harmonics` to `hb`,
+        // `pac`, `pxf`, and `pnoise` alone: present with a known
+        // analysis that does not take
         // them, either is refused by name here (before the
         // `-32003`), mirroring the CLI's refusal of a leftover
         // `--period` (stray arguments are rejected, never silently
@@ -1180,7 +1239,7 @@ impl McpServer {
             return error_response(
                 id,
                 -32602,
-                "invalid 'period': 'period' is only supported for pss, pss-auto, hb, pac, and pxf analysis",
+                "invalid 'period': 'period' is only supported for pss, pss-auto, hb, pac, and pxf analysis, plus pnoise",
             );
         }
         if matches!(
@@ -1191,19 +1250,27 @@ impl McpServer {
             return error_response(
                 id,
                 -32602,
-                "invalid 'harmonics': 'harmonics' is only supported for hb, pac, and pxf analysis",
+                "invalid 'harmonics': 'harmonics' is only supported for hb, pac, and pxf analysis, plus pnoise",
             );
         }
-        // `pacSteps`/`pxfSteps` are analysis-specific like
-        // `period`/`harmonics` above: present with any other known
-        // analysis (including each other and `hb`), either is
-        // refused by name here (before the `-32003`), never
+        // `pacSteps`/`pxfSteps`/`pnoiseSteps` are analysis-specific
+        // like `period`/`harmonics` above: present with any other
+        // known analysis (including each other and `hb`), any of
+        // them is refused by name here (before the `-32003`), never
         // silently ignored. An unknown analysis name falls
         // through to the unsupported-analysis refusal below.
         if analysis.as_str() != "pac"
             && matches!(
                 analysis.as_str(),
-                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pxf" | "ac" | "noise"
+                "op" | "dc"
+                    | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pxf"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
             )
             && arguments.get("pacSteps").is_some()
         {
@@ -1216,7 +1283,15 @@ impl McpServer {
         if analysis.as_str() != "pxf"
             && matches!(
                 analysis.as_str(),
-                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pac" | "ac" | "noise"
+                "op" | "dc"
+                    | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pac"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
             )
             && arguments.get("pxfSteps").is_some()
         {
@@ -1224,6 +1299,19 @@ impl McpServer {
                 id,
                 -32602,
                 "invalid 'pxfSteps': 'pxfSteps' is only supported for pxf analysis",
+            );
+        }
+        if analysis.as_str() != "pnoise"
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pac" | "pxf" | "ac" | "noise"
+            )
+            && arguments.get("pnoiseSteps").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'pnoiseSteps': 'pnoiseSteps' is only supported for pnoise analysis",
             );
         }
         let package_name = match optional_string(arguments, "package") {
@@ -1504,6 +1592,64 @@ impl McpServer {
                     trajectory_steps,
                 }
             }
+            "pnoise" => {
+                let period = match required_positive_finite_number(arguments, "period") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let harmonics = match required_hb_harmonics(arguments) {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                // Optional, mirroring the landed core `resolve`
+                // contract in its `String` form (the `pac`
+                // `inputSource` precedent): an absent, empty, or
+                // blank `output_node` selects the first
+                // non-ground node, so the empty string passes
+                // through to the core; a wrong-typed value is
+                // refused naming the field.
+                let output_node = match optional_string(arguments, "outputNode") {
+                    Ok(node) => node.unwrap_or_default(),
+                    Err(message) => {
+                        return error_response(
+                            id,
+                            -32602,
+                            &format!("invalid 'outputNode': {message}; expected a string"),
+                        );
+                    }
+                };
+                let start_frequency =
+                    match required_positive_finite_number(arguments, "startFrequency") {
+                        Ok(value) => value,
+                        Err(message) => return error_response(id, -32602, &message),
+                    };
+                let stop_frequency =
+                    match required_positive_finite_number(arguments, "stopFrequency") {
+                        Ok(value) => value,
+                        Err(message) => return error_response(id, -32602, &message),
+                    };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                // After `points`, exactly as for `pac`/`pxf` (see
+                // above): absent/`0` is the HB legacy trajectory,
+                // positive is the PSS trajectory step count (core
+                // range enforced at run time).
+                let trajectory_steps = match optional_trajectory_steps(arguments, "pnoiseSteps") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Pnoise {
+                    period,
+                    harmonics,
+                    output_node,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                    trajectory_steps,
+                }
+            }
             "ac" => {
                 let start_frequency = match required_number(arguments, "startFrequency") {
                     Ok(value) => value,
@@ -1557,7 +1703,7 @@ impl McpServer {
                     id,
                     -32602,
                     &format!(
-                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', 'pac', or 'pxf'"
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', 'pac', 'pxf', or 'pnoise'"
                     ),
                 );
             }
@@ -1813,8 +1959,9 @@ impl McpServer {
         // Schematic branch: `pss-auto` builds through the
         // `SimulationRequest::pss_autonomous` builder, `hb` through
         // `SimulationRequest::hb`, `pac` through
-        // `SimulationRequest::pac`, and `pxf` through
-        // `SimulationRequest::pxf` (then the same
+        // `SimulationRequest::pac`, `pxf` through
+        // `SimulationRequest::pxf`, and `pnoise` through
+        // `SimulationRequest::pnoise` (then the same
         // package/model/persist/solver/adaptive/temperature plumbing
         // as every other analysis); the netlist and parameters
         // branches above already consumed the same `analysis` value
@@ -1931,6 +2078,30 @@ impl McpServer {
                 period,
                 harmonics,
                 input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            )
+            .with_device_package(binding_package_name)
+            .with_model_package(model_package_name)
+            .with_persist(persist)
+            .with_solver(solver)
+            .with_adaptive(adaptive)
+            .with_temperature_k(temperature_k),
+            Analysis::Pnoise {
+                period,
+                harmonics,
+                output_node,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            } => SimulationRequest::pnoise(
+                name,
+                period,
+                harmonics,
+                output_node,
                 start_frequency,
                 stop_frequency,
                 points,
@@ -9427,8 +9598,9 @@ pub(crate) fn optional_number(object: &JsonValue, key: &str, default: f64) -> Re
     }
 }
 
-/// Reads an optional trajectory-step count (`pacSteps`/`pxfSteps`
-/// for the `simulate` `pac`/`pxf` arms): absent is `0` (the HB
+/// Reads an optional trajectory-step count (`pacSteps`/`pxfSteps`/
+/// `pnoiseSteps` for the `simulate` `pac`/`pxf`/`pnoise` arms):
+/// absent is `0` (the HB
 /// legacy trajectory), and a present value (including `null`)
 /// must be a non-negative integer through [`optional_usize`] (the
 /// `points` parser precedent), with every refusal `-32602` naming
