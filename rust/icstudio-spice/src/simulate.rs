@@ -1058,6 +1058,13 @@ fn pac_trajectory_json(
              \"trajectoryPhaseTime\":{},\"pssPeriodEvaluations\":{period_evaluations}",
             format_voltage(phase_time)
         ),
+        PacTrajectory::PssAutonomous {
+            steps_per_period: steps,
+        } => format!(
+            ",\"trajectory\":\"pss-autonomous\",\"trajectorySteps\":{steps},\
+             \"trajectoryPhaseTime\":{},\"pssPeriodEvaluations\":{period_evaluations}",
+            format_voltage(phase_time)
+        ),
     }
 }
 

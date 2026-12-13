@@ -291,6 +291,32 @@
 //! `input_source: None` mechanically, so its identity is
 //! unchanged); surfaces naming units and the pair are phase 2.
 //!
+//! ### Autonomous trajectory (`PssAutonomous`, bounded subset)
+//!
+//! [`PacTrajectory::PssAutonomous { steps_per_period }`] linearizes
+//! about an autonomous-PSS trajectory (see [`crate::pac`]): the
+//! options period is only the initial-period guess, the trajectory
+//! is acquired first, and the context, the referral derivation
+//! (`f_in = f_out - κ*f0_solved`, recomputed from the solved
+//! period), and [`PnoiseSolution::period`] all use the solved
+//! period. Option validation on this variant keeps the
+//! finite/positive/caps checks and defers the period-based checks
+//! to the post-trajectory rho guard, which refuses (by the labels
+//! `PNoise autonomous` for the output axis and
+//! `PNoise conversion autonomous` for the derived axis, naming
+//! `f`, `f0_solved`, nearest `m`, `rho`, `RHO_MIN`, `H`) any
+//! output or derived frequency with
+//! `rho(f) = min_{0<=m<=2H} |f/f0_solved - m| < 3e-2`. The derived
+//! axis is guarded before the output axis so a derived refusal
+//! names the conversion axis. The POST flicker denominators
+//! `|f + r*f0_solved|`, `r = -H..=H`, are bounded by the same
+//! guard (their normalized distances are the `m = -r` offsets in
+//! `0..=H`, a subset of the guarded range), so close-in flicker
+//! amplification by a near-zero denominator is refused by offset
+//! together with the white pole plateau (see [`crate::pac`] for
+//! the truncation-artifact derivation; close-in `rho < 0.03`
+//! behaviour is deferred explicitly).
+//!
 //! ### Positivity
 //!
 //! The full density is a true power density and must not be
@@ -399,6 +425,7 @@ use crate::{
     pac::{
         PAC_MAX_INPUT_POINTS, PAC_MAX_WORK_UNITS, complex_coefficients, pac_block_matrix,
         pac_block_system, pac_conversion_coefficients, pac_tail_ratio, pac_weighted_ratio,
+        validate_autonomous_rho, validate_finite_positive_frequencies,
         validate_input_frequency_values,
     },
 };
@@ -411,7 +438,10 @@ pub struct PnoiseOptions {
     /// sine source must have frequency `1/period` (the inherited HB
     /// rule); on the PSS trajectory the period must instead be an
     /// integer multiple of every periodic source fundamental (the
-    /// PSS rule).
+    /// PSS rule). On the autonomous trajectory (`PssAutonomous`)
+    /// this is only the initial-period guess: the solved period is
+    /// returned in [`PnoiseSolution::period`] and used for the
+    /// referral derivation.
     pub period: f64,
     /// Number of retained sidebands each way, `H` in `1..=10` (the
     /// shared HB cap `(2H + 1) * n <= 900` applies).
@@ -466,8 +496,25 @@ impl PnoiseOptions {
     /// once per frequency, doubled only by the presence-keyed
     /// `(1 + referral)` factor when referral is on), and finally
     /// the referral pair rules and the derived-`f_in` checks
-    /// (module docs).
+    /// (module docs). This is the HB-trajectory validation (the
+    /// legacy signature); the trajectory-aware entry point uses
+    /// [`PnoiseOptions::validate_with_trajectory`].
+    #[allow(dead_code)] // legacy HB entry point, used by the unit tests
     pub(crate) fn validate(&self, unknowns: usize) -> Result<(), SimError> {
+        self.validate_with_trajectory(unknowns, PacTrajectory::Hb)
+    }
+
+    /// Validates the options for `trajectory`: as
+    /// [`PnoiseOptions::validate`], except on the autonomous
+    /// trajectory, where the period-based output DC-crossing check
+    /// and every derived-`f_in` period check are deferred to the
+    /// post-trajectory rho guard at the solved period
+    /// (finite/positive output frequencies and caps are kept).
+    pub(crate) fn validate_with_trajectory(
+        &self,
+        unknowns: usize,
+        trajectory: PacTrajectory,
+    ) -> Result<(), SimError> {
         if self.output_node.trim().is_empty() {
             return Err(invalid(
                 "PNoise output_node is required (there is no default output node \
@@ -582,6 +629,14 @@ impl PnoiseOptions {
                 self.output_frequencies.len()
             )));
         }
+        if trajectory.is_autonomous() {
+            validate_finite_positive_frequencies("PNoise", &self.output_frequencies)?;
+            // Derived-axis period checks are deferred to the
+            // post-trajectory rho guard at the solved period
+            // (module docs): at the guess period they would be
+            // wrong. Pair/caps rules above still apply.
+            return Ok(());
+        }
         validate_input_frequency_values(
             "PNoise",
             self.period,
@@ -685,6 +740,8 @@ impl PnoiseOptions {
 /// `trajectory_phase_time` (0 for HB, the PSS `t_phase`
 /// otherwise), and `pss_period_evaluations` (0 for HB) record
 /// the trajectory choice explicitly, mirroring [`crate::PacSolution`].
+/// `period` is the options period on the HB/driven-PSS paths and
+/// the SOLVED period on the autonomous path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PnoiseSolution {
     pub frequencies: Vec<f64>,
@@ -1070,7 +1127,10 @@ impl Circuit {
     /// Periodic noise about the trajectory selected by
     /// `trajectory` ([`PacTrajectory::Hb`] reproduces
     /// [`Circuit::periodic_noise`] exactly; [`PacTrajectory::Pss`]
-    /// linearizes about a driven-PSS shooting trajectory — see the
+    /// linearizes about a driven-PSS shooting trajectory;
+    /// [`PacTrajectory::PssAutonomous`] linearizes about an
+    /// autonomous-PSS trajectory at the solved period, with the
+    /// rho guard and solved-period referral derivation — see the
     /// module docs and [`crate::pac`]).
     ///
     /// One adjoint solve per output frequency (no source
@@ -1087,7 +1147,7 @@ impl Circuit {
         trajectory: PacTrajectory,
         accuracy: AccuracyMode,
     ) -> Result<PnoiseSolution, SimError> {
-        options.validate(self.unknowns())?;
+        options.validate_with_trajectory(self.unknowns(), trajectory)?;
         trajectory.validate(options.harmonics)?;
         // Per-device effective flicker guard (see
         // `validate_pnoise_flicker_effective`): runs after the
@@ -1120,10 +1180,19 @@ impl Circuit {
             Some(source) => Some(self.driven_rhs(source, Complex::real(1.0))?),
             None => None,
         };
-        // Derived input axis (validated finite/positive and
-        // DC-clear in `validate`); recomputed with the same
-        // arithmetic `f_out - κ*f0` used there and in the loop.
-        let f0 = 1.0 / options.period;
+        let harmonics = options.harmonics;
+        // Trajectory first (reorder only on the HB/driven paths,
+        // whose period is unchanged): on the autonomous path the
+        // derived-axis derivation, the rho guard, and the context
+        // all need the solved period. The derived input axis is
+        // recomputed with the same arithmetic `f_out - κ*f0` at
+        // `f0 = 1/period_solved` (identical to the options period
+        // on the HB/driven paths, where `validate` already checked
+        // it finite/positive and DC-clear).
+        let trajectory_data =
+            self.pac_trajectory_data(options.period, harmonics, trajectory, accuracy)?;
+        let period_solved = trajectory_data.period;
+        let f0 = 1.0 / period_solved;
         let kappa = options.conversion_sideband;
         let input_frequencies: Option<Vec<f64>> = referral_rhs_block.as_ref().map(|_| {
             options
@@ -1132,10 +1201,41 @@ impl Circuit {
                 .map(|f_out| f_out - kappa as f64 * f0)
                 .collect()
         });
-        let harmonics = options.harmonics;
-        let context = self.pac_context(options.period, harmonics, trajectory)?;
-        let trajectory_data =
-            self.pac_trajectory_data(&context, options.period, harmonics, trajectory, accuracy)?;
+        if trajectory.is_autonomous() {
+            // Deferred derived-axis checks at the solved period
+            // (module docs), guarded before the output axis so a
+            // derived refusal names the conversion axis.
+            if let Some(derived) = &input_frequencies {
+                for (index, (&f_out, &f_in)) in
+                    options.output_frequencies.iter().zip(derived).enumerate()
+                {
+                    if !f_in.is_finite() || f_in <= 0.0 {
+                        return Err(invalid(format!(
+                            "PNoise conversion autonomous derived input frequency \
+                             at index {index} from output frequency f_out = \
+                             {f_out:e} Hz with conversion_sideband κ = {kappa} \
+                             and f0_solved = {f0:e} Hz is f_in = {f_in:e} Hz: \
+                             f_in = f_out - κ*f0_solved must be finite and \
+                             positive (Hz); choose a conversion_sideband/output \
+                             frequency pair whose derived f_in is positive"
+                        )));
+                    }
+                }
+                validate_autonomous_rho(
+                    "PNoise conversion autonomous",
+                    period_solved,
+                    harmonics,
+                    derived,
+                )?;
+            }
+            validate_autonomous_rho(
+                "PNoise autonomous",
+                period_solved,
+                harmonics,
+                &options.output_frequencies,
+            )?;
+        }
+        let context = self.pac_context(period_solved, harmonics, trajectory)?;
         let n = context.unknowns;
         let blocks = 2 * harmonics + 1;
         let sample_count = trajectory_data.samples.len();
@@ -1259,14 +1359,14 @@ impl Circuit {
                     &flicker_tilde[i],
                     harmonics,
                     *frequency,
-                    1.0 / options.period,
+                    f0,
                 );
                 let flicker_diag_i = flicker_diag_density(
                     source_transfers,
                     &flicker_tilde[i],
                     harmonics,
                     *frequency,
-                    1.0 / options.period,
+                    f0,
                 );
                 diag_total += flicker_diag_i;
                 diag_scale += flicker_diag_i;
@@ -1415,7 +1515,7 @@ impl Circuit {
             cross_term_fraction,
             cross_term_fraction_max,
             output_node: options.output_node.clone(),
-            period: options.period,
+            period: period_solved,
             harmonics,
             samples_per_period: sample_count,
             residual_ratio,
@@ -1516,13 +1616,7 @@ mod tests {
         };
         let context = circuit.hb_context(&hb_options).unwrap();
         let trajectory_data = circuit
-            .pac_trajectory_data(
-                &context,
-                period,
-                harmonics,
-                PacTrajectory::Hb,
-                AccuracyMode::Moderate,
-            )
+            .pac_trajectory_data(period, harmonics, PacTrajectory::Hb, AccuracyMode::Moderate)
             .unwrap();
         let samples = trajectory_data.samples;
         let n = context.unknowns;

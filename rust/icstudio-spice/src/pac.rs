@@ -132,6 +132,44 @@
 //! `*_with_trajectory` entry points, with the original methods
 //! delegating at [`PacTrajectory::Hb`].
 //!
+//! ## Autonomous PSS trajectory (`PssAutonomous`, bounded subset)
+//!
+//! [`PacTrajectory::PssAutonomous { steps_per_period }`] runs
+//! [`Circuit::periodic_steady_state_autonomous`] with
+//! [`AutonomousPssOptions::default`] budgets (only `initial_period`
+//! and `steps_per_period` are set from the call): on this variant
+//! `PacOptions.period` / `PxfOptions.period` / `PnoiseOptions.period`
+//! are the autonomous INITIAL-PERIOD GUESS, not a known period, and
+//! the solved period is an output — every solution echoes the solved
+//! period in its `period` field. The trajectory is acquired FIRST,
+//! the rho guard below is checked against the solved period, and
+//! only then is the context built (at the solved period, through
+//! the PSS-trajectory context, so the sine-only HB source rules are
+//! skipped exactly as on the driven-PSS path; periodic/Verilog-A
+//! sources are still refused by name inside autonomous trajectory
+//! acquisition). Samples reuse the driven-PSS uniform-grid sampler
+//! verbatim at the solved period.
+//!
+//! Rho guard: with `f0 = 1/T_solved` and `H` harmonics, every
+//! probe/output/derived frequency `f` must satisfy
+//! `rho(f) = min_{0<=m<=2H} |f/f0 - m| >= RHO_MIN = 3e-2`. A refusal
+//! names the surface (`PAC autonomous` / `PXF autonomous` /
+//! `PNoise autonomous` / `PNoise conversion autonomous`), `f`,
+//! `f0_solved`, the nearest `m`, `rho`, `RHO_MIN`, and `H`. On this
+//! variant option validation keeps the finite/positive/caps checks
+//! and DEFERS the period-based frequency checks (a DC-crossing
+//! check at the guess period would be wrong), so the rho guard is
+//! the period-based check, applied post-trajectory. Derivation
+//! note: the linearized autonomous block system has a neutral pole
+//! at each harmonic `m*f0`; the `H`-truncated block system
+//! regularizes that pole into a finite plateau whose height is a
+//! truncation artifact, not a physical response, so close-in
+//! frequencies are refused by offset (`rho < RHO_MIN`) rather than
+//! reported. The unit-phasor linear definition excludes injection
+//! pulling/locking (a probe physically driving the oscillator into
+//! a nonlinear regime is out of scope here), and close-in
+//! (`rho < 0.03`) behaviour is deferred explicitly.
+//!
 //! Cost/caps: DC-crossing and graded work caps are unchanged and count
 //! block solves only. The PSS trajectory cost is NOT in the work cap:
 //! it is one shooting run at `N` steps (period evaluations each
@@ -180,7 +218,8 @@
 //! budget as one PAC call.
 
 use crate::{
-    AccuracyMode, AccuracySettings, Circuit, Complex, Element, HbOptions, PssOptions, SimError,
+    AccuracyMode, AccuracySettings, AutonomousPssOptions, Circuit, Complex, Element, HbOptions,
+    PssOptions, SimError,
     hb::{DftTables, HbContext, dft_from_samples, sample_device_terms},
     invalid,
     linalg::{Matrix, solve_complex},
@@ -220,6 +259,13 @@ pub(crate) const PXF_MAX_PROBES: usize = 8;
 /// build on the fixture machine.
 pub(crate) const PAC_PSS_MAX_STEPS_PER_PERIOD: usize = 20_000;
 
+/// Minimum permitted normalized offset `rho` from every harmonic
+/// `m*f0_solved` (`0 <= m <= 2H`) on the autonomous trajectory
+/// (module docs, "Autonomous PSS trajectory"): frequencies closer
+/// than this to a harmonic sit on the truncation-regularized pole
+/// plateau and are refused by name after the solved period is known.
+pub(crate) const PAC_AUTONOMOUS_RHO_MIN: f64 = 3.0e-2;
+
 /// Trajectory a PAC/PXF run linearizes about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PacTrajectory {
@@ -240,6 +286,15 @@ pub enum PacTrajectory {
         /// `tests/pac_pss_trajectory.rs`).
         steps_per_period: usize,
     },
+    /// Autonomous-PSS shooting trajectory at a fixed step count:
+    /// the period is solved (the caller's period is only the
+    /// initial-period guess; see the module docs). Step caps are
+    /// the driven-PSS caps (`4*H + 1 ..= 20_000`).
+    PssAutonomous {
+        /// Integration steps per solved period `N` (the autonomous
+        /// PSS step is `T/N` at the current period iterate).
+        steps_per_period: usize,
+    },
 }
 
 impl PacTrajectory {
@@ -250,31 +305,41 @@ impl PacTrajectory {
             PacTrajectory::Hb => Ok(()),
             PacTrajectory::Pss {
                 steps_per_period: steps,
-            } => {
-                let minimum = 4 * harmonics + 1;
-                if *steps < minimum {
-                    return Err(invalid(format!(
-                        "PAC PSS trajectory steps_per_period {steps} is below the \
-                         minimum {minimum} (= 4*harmonics + 1): the conversion \
-                         coefficients are DFT'd to 2*harmonics harmonics over the \
-                         samples, which aliases at or below the Nyquist count \
-                         4*harmonics; increase steps_per_period"
-                    )));
-                }
-                if *steps > PAC_PSS_MAX_STEPS_PER_PERIOD {
-                    return Err(invalid(format!(
-                        "PAC PSS trajectory steps_per_period {steps} exceeds the cap \
-                         {PAC_PSS_MAX_STEPS_PER_PERIOD}: the PSS trajectory cost is \
-                         not counted in the PAC block-work cap, so the step count \
-                         is capped separately (one shooting run at this step count \
-                         already costs seconds-to-minutes in a debug build; see \
-                         the S6 measurements in tests/pac_pss_trajectory.rs); \
-                         reduce steps_per_period"
-                    )));
-                }
-                Ok(())
-            }
+            } => Self::validate_steps("PAC PSS trajectory", *steps, harmonics),
+            PacTrajectory::PssAutonomous {
+                steps_per_period: steps,
+            } => Self::validate_steps("PAC autonomous PSS trajectory", *steps, harmonics),
         }
+    }
+
+    fn validate_steps(label: &str, steps: usize, harmonics: usize) -> Result<(), SimError> {
+        let minimum = 4 * harmonics + 1;
+        if steps < minimum {
+            return Err(invalid(format!(
+                "{label} steps_per_period {steps} is below the \
+                 minimum {minimum} (= 4*harmonics + 1): the conversion \
+                 coefficients are DFT'd to 2*harmonics harmonics over the \
+                 samples, which aliases at or below the Nyquist count \
+                 4*harmonics; increase steps_per_period"
+            )));
+        }
+        if steps > PAC_PSS_MAX_STEPS_PER_PERIOD {
+            return Err(invalid(format!(
+                "{label} steps_per_period {steps} exceeds the cap \
+                 {PAC_PSS_MAX_STEPS_PER_PERIOD}: the PSS trajectory cost is \
+                 not counted in the PAC block-work cap, so the step count \
+                 is capped separately (one shooting run at this step count \
+                 already costs seconds-to-minutes in a debug build; see \
+                 the S6 measurements in tests/pac_pss_trajectory.rs); \
+                 reduce steps_per_period"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether this trajectory solves for its period (autonomous).
+    pub(crate) fn is_autonomous(&self) -> bool {
+        matches!(self, PacTrajectory::PssAutonomous { .. })
     }
 }
 
@@ -291,7 +356,10 @@ pub struct PacOptions {
     /// sine source must have frequency `1/period` (the inherited HB
     /// rule); on the PSS trajectory the period must instead be an
     /// integer multiple of every periodic source fundamental (the
-    /// PSS rule, which also admits periodic pulses).
+    /// PSS rule, which also admits periodic pulses). On the
+    /// autonomous trajectory (`PssAutonomous`) this is only the
+    /// initial-period guess: the solved period is returned in
+    /// [`PacSolution::period`].
     pub period: f64,
     /// Number of retained sidebands each way, `H` in `1..=10` (the
     /// shared HB cap `(2H + 1) * n <= 900` applies).
@@ -309,8 +377,25 @@ pub struct PacOptions {
 impl PacOptions {
     /// Validates the options against the circuit unknown count `n`:
     /// the shared HB caps (period, harmonics, block size) via
-    /// [`HbOptions::validate`], then the PAC-specific rules.
+    /// [`HbOptions::validate`], then the PAC-specific rules. This
+    /// is the HB-trajectory validation (the legacy signature);
+    /// trajectory-aware entry points use
+    /// [`PacOptions::validate_with_trajectory`].
+    #[allow(dead_code)] // legacy HB entry point, used by the unit tests
     pub(crate) fn validate(&self, unknowns: usize) -> Result<(), SimError> {
+        self.validate_with_trajectory(unknowns, PacTrajectory::Hb)
+    }
+
+    /// Validates the options for `trajectory`: as [`PacOptions::validate`],
+    /// except on the autonomous trajectory, where the period-based
+    /// DC-crossing check at the guess period would be wrong and is
+    /// deferred to the post-trajectory rho guard (finite/positive
+    /// and caps checks are kept).
+    pub(crate) fn validate_with_trajectory(
+        &self,
+        unknowns: usize,
+        trajectory: PacTrajectory,
+    ) -> Result<(), SimError> {
         if self.input_source.trim().is_empty() {
             return Err(invalid(
                 "PAC input_source is required (there is no default probe in this \
@@ -350,14 +435,77 @@ impl PacOptions {
                 self.input_frequencies.len()
             )));
         }
-        validate_input_frequency_values(
-            "PAC",
-            self.period,
-            self.harmonics,
-            &self.input_frequencies,
-        )?;
+        if trajectory.is_autonomous() {
+            validate_finite_positive_frequencies("PAC", &self.input_frequencies)?;
+        } else {
+            validate_input_frequency_values(
+                "PAC",
+                self.period,
+                self.harmonics,
+                &self.input_frequencies,
+            )?;
+        }
         Ok(())
     }
+}
+
+/// Finite/positive check alone (the autonomous-deferred half of
+/// [`validate_input_frequency_values`]; message wording is the
+/// legacy helper's, under `label`).
+pub(crate) fn validate_finite_positive_frequencies(
+    label: &str,
+    frequencies: &[f64],
+) -> Result<(), SimError> {
+    for (index, frequency) in frequencies.iter().enumerate() {
+        if !frequency.is_finite() || *frequency <= 0.0 {
+            return Err(invalid(format!(
+                "{label} input_frequencies[{index}] must be finite and positive \
+                 (Hz), got {frequency:e}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Autonomous rho guard (module docs): for every frequency `f`,
+/// `rho(f) = min_{0<=m<=2H} |f/f0_solved - m|` must be at least
+/// [`PAC_AUTONOMOUS_RHO_MIN`]. `label` names the surface
+/// (`"PAC autonomous"`, `"PXF autonomous"`, `"PNoise autonomous"`,
+/// or `"PNoise conversion autonomous"`) and prefixes the refusal,
+/// which also names `f`, `f0_solved`, the nearest `m`, `rho`,
+/// `RHO_MIN`, and `H`. Frequencies are assumed finite/positive
+/// (checked in option validation / the derived-axis check).
+pub(crate) fn validate_autonomous_rho(
+    label: &str,
+    period_solved: f64,
+    harmonics: usize,
+    frequencies: &[f64],
+) -> Result<(), SimError> {
+    let f0_solved = 1.0 / period_solved;
+    for &frequency in frequencies {
+        let ratio = frequency / f0_solved;
+        let mut nearest_m = 0usize;
+        let mut rho = ratio.abs();
+        for m in 1..=(2 * harmonics) {
+            let distance = (ratio - m as f64).abs();
+            if distance < rho {
+                rho = distance;
+                nearest_m = m;
+            }
+        }
+        if rho < PAC_AUTONOMOUS_RHO_MIN {
+            return Err(invalid(format!(
+                "{label} frequency {frequency:e} Hz is too close to a harmonic \
+                 of the solved autonomous period: f0_solved = {f0_solved:e} Hz, \
+                 nearest m = {nearest_m} (0..=2H), rho = {rho:e}, \
+                 RHO_MIN = {PAC_AUTONOMOUS_RHO_MIN:e}, harmonics H = {harmonics}: \
+                 rho = min_{{0<=m<=2H}} |f/f0_solved - m| must be >= RHO_MIN; \
+                 move the frequency clear of every m*f0_solved by at least \
+                 RHO_MIN*f0_solved"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Shared finite/positive and DC-crossing checks for PAC/PXF
@@ -404,7 +552,10 @@ pub struct PxfOptions {
     /// sine source must have frequency `1/period` (the inherited HB
     /// rule); on the PSS trajectory the period must instead be an
     /// integer multiple of every periodic source fundamental (the
-    /// PSS rule, which also admits periodic pulses).
+    /// PSS rule, which also admits periodic pulses). On the
+    /// autonomous trajectory (`PssAutonomous`) this is only the
+    /// initial-period guess: the solved period is returned in
+    /// [`PxfSolution::period`].
     pub period: f64,
     /// Number of retained sidebands each way, `H` in `1..=10` (the
     /// shared HB cap `(2H + 1) * n <= 900` applies).
@@ -428,8 +579,24 @@ impl PxfOptions {
     /// [`HbOptions::validate`], then the PAC frequency rules with
     /// the work budget multiplied by the probe count (the budget
     /// is total work, because each probe re-solves by LU — there
-    /// is no multi-RHS reuse; see the module docs).
+    /// is no multi-RHS reuse; see the module docs). This is the
+    /// HB-trajectory validation (the legacy signature);
+    /// trajectory-aware entry points use
+    /// [`PxfOptions::validate_with_trajectory`].
+    #[allow(dead_code)] // legacy HB entry point, used by the unit tests
     pub(crate) fn validate(&self, unknowns: usize) -> Result<(), SimError> {
+        self.validate_with_trajectory(unknowns, PacTrajectory::Hb)
+    }
+
+    /// Validates the options for `trajectory`: as [`PxfOptions::validate`],
+    /// except on the autonomous trajectory, where the period-based
+    /// DC-crossing check at the guess period is deferred to the
+    /// post-trajectory rho guard (finite/positive and caps kept).
+    pub(crate) fn validate_with_trajectory(
+        &self,
+        unknowns: usize,
+        trajectory: PacTrajectory,
+    ) -> Result<(), SimError> {
         if self.input_sources.is_empty() {
             return Err(invalid(
                 "PXF input_sources must contain at least one probe source \
@@ -507,12 +674,16 @@ impl PxfOptions {
                 self.input_frequencies.len()
             )));
         }
-        validate_input_frequency_values(
-            "PXF",
-            self.period,
-            self.harmonics,
-            &self.input_frequencies,
-        )?;
+        if trajectory.is_autonomous() {
+            validate_finite_positive_frequencies("PXF", &self.input_frequencies)?;
+        } else {
+            validate_input_frequency_values(
+                "PXF",
+                self.period,
+                self.harmonics,
+                &self.input_frequencies,
+            )?;
+        }
         Ok(())
     }
 }
@@ -533,7 +704,9 @@ impl PxfOptions {
 /// trajectory has no harmonic tail). `trajectory`,
 /// `trajectory_phase_time` (0 for HB, the PSS `t_phase` otherwise),
 /// and `pss_period_evaluations` (0 for HB) record the trajectory
-/// choice explicitly.
+/// choice explicitly. `period` is the options period on the HB and
+/// driven-PSS paths and the SOLVED period on the autonomous path
+/// (where the options period was only the initial guess).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacSolution {
     pub period: f64,
@@ -1014,6 +1187,9 @@ fn pss_trajectory_samples(
 /// `hb_*` fields (see [`PacSolution`]).
 pub(crate) struct PacTrajectoryData {
     pub(crate) samples: Vec<Vec<f64>>,
+    /// Trajectory period: the options period on the HB/driven-PSS
+    /// paths, the solved period on the autonomous path.
+    pub(crate) period: f64,
     pub(crate) newton_iterations: usize,
     pub(crate) residual_ratio: f64,
     pub(crate) tail_ratio: f64,
@@ -1029,14 +1205,13 @@ impl Circuit {
     /// HB/PSS run propagate by name.
     pub(crate) fn pac_trajectory_data(
         &self,
-        context: &HbContext,
         period: f64,
         harmonics: usize,
         trajectory: PacTrajectory,
         accuracy: AccuracyMode,
     ) -> Result<PacTrajectoryData, SimError> {
         let node_names = self.node_names().to_vec();
-        let n = context.unknowns;
+        let n = self.unknowns();
         match trajectory {
             PacTrajectory::Hb => {
                 let hb_options = HbOptions {
@@ -1048,6 +1223,7 @@ impl Circuit {
                 let samples = trajectory_samples(&node_names, &hb_solution, n);
                 Ok(PacTrajectoryData {
                     samples,
+                    period,
                     newton_iterations: hb_solution.newton_iterations,
                     residual_ratio: hb_solution.residual_ratio,
                     tail_ratio: hb_solution.tail_ratio,
@@ -1071,6 +1247,32 @@ impl Circuit {
                 )?;
                 Ok(PacTrajectoryData {
                     samples,
+                    period,
+                    newton_iterations: pss_solution.shooting_iterations,
+                    residual_ratio: pss_solution.residual_ratio,
+                    tail_ratio: 0.0,
+                    phase_time: pss_solution.phase_time,
+                    pss_period_evaluations: pss_solution.period_evaluations,
+                })
+            }
+            PacTrajectory::PssAutonomous { steps_per_period } => {
+                let autonomous_options = AutonomousPssOptions {
+                    initial_period: period,
+                    steps_per_period,
+                    ..AutonomousPssOptions::default()
+                };
+                let pss_solution =
+                    self.periodic_steady_state_autonomous(&autonomous_options, accuracy)?;
+                let samples = pss_trajectory_samples(
+                    &node_names,
+                    &pss_solution,
+                    steps_per_period,
+                    pss_solution.period,
+                    n,
+                )?;
+                Ok(PacTrajectoryData {
+                    samples,
+                    period: pss_solution.period,
                     newton_iterations: pss_solution.shooting_iterations,
                     residual_ratio: pss_solution.residual_ratio,
                     tail_ratio: 0.0,
@@ -1084,7 +1286,9 @@ impl Circuit {
     /// The HB-shaped context for `trajectory`: the ordinary HB
     /// context (with its sine-only source rules) on the HB path, the
     /// PSS-trajectory context (linear stamps only; PSS applies the
-    /// source rules) on the PSS path.
+    /// source rules) on the PSS path, and the same PSS-trajectory
+    /// context on the autonomous path (callers pass the solved
+    /// period there).
     pub(crate) fn pac_context(
         &self,
         period: f64,
@@ -1098,7 +1302,9 @@ impl Circuit {
         };
         match trajectory {
             PacTrajectory::Hb => self.hb_context(&hb_options),
-            PacTrajectory::Pss { .. } => self.hb_context_for_pss_trajectory(&hb_options),
+            PacTrajectory::Pss { .. } | PacTrajectory::PssAutonomous { .. } => {
+                self.hb_context_for_pss_trajectory(&hb_options)
+            }
         }
     }
 }
@@ -1126,9 +1332,11 @@ impl Circuit {
     /// Periodic AC (PAC) analysis about the trajectory selected by
     /// `trajectory` ([`PacTrajectory::Hb`] reproduces
     /// [`Circuit::periodic_ac`] exactly; [`PacTrajectory::Pss`]
-    /// linearizes about a driven-PSS shooting trajectory — see the
-    /// module docs for the formulation, phase-origin convention,
-    /// acceptance, and named rejections).
+    /// linearizes about a driven-PSS shooting trajectory;
+    /// [`PacTrajectory::PssAutonomous`] linearizes about an
+    /// autonomous-PSS trajectory at the solved period, with the
+    /// rho guard — see the module docs for the formulation,
+    /// phase-origin convention, acceptance, and named rejections).
     ///
     /// The trajectory solver's failures propagate by name; the HB
     /// context is rebuilt for the linear stamps and the per-sample
@@ -1143,7 +1351,7 @@ impl Circuit {
         trajectory: PacTrajectory,
         accuracy: AccuracyMode,
     ) -> Result<PacSolution, SimError> {
-        options.validate(self.unknowns())?;
+        options.validate_with_trajectory(self.unknowns(), trajectory)?;
         trajectory.validate(options.harmonics)?;
         let rhs_block = self
             .driven_rhs(&options.input_source, Complex::real(1.0))
@@ -1156,9 +1364,21 @@ impl Circuit {
                 ))
             })?;
         let harmonics = options.harmonics;
-        let context = self.pac_context(options.period, harmonics, trajectory)?;
+        // Trajectory first (reorder only on the HB/driven paths,
+        // whose period is unchanged): on the autonomous path the
+        // rho guard and the context both need the solved period.
         let trajectory_data =
-            self.pac_trajectory_data(&context, options.period, harmonics, trajectory, accuracy)?;
+            self.pac_trajectory_data(options.period, harmonics, trajectory, accuracy)?;
+        if trajectory.is_autonomous() {
+            validate_autonomous_rho(
+                "PAC autonomous",
+                trajectory_data.period,
+                harmonics,
+                &options.input_frequencies,
+            )?;
+        }
+        let period_solved = trajectory_data.period;
+        let context = self.pac_context(period_solved, harmonics, trajectory)?;
         let n = context.unknowns;
         let node_names = self.node_names().to_vec();
         let sample_count = trajectory_data.samples.len();
@@ -1209,7 +1429,7 @@ impl Circuit {
         }
 
         Ok(PacSolution {
-            period: options.period,
+            period: period_solved,
             harmonics,
             input_frequencies: options.input_frequencies.clone(),
             sideband_offsets: offsets,
@@ -1256,7 +1476,9 @@ impl Circuit {
     /// `trajectory` ([`PacTrajectory::Hb`] reproduces
     /// [`Circuit::periodic_pxf`] exactly; [`PacTrajectory::Pss`]
     /// shares the PSS trajectory across all probes exactly as the HB
-    /// path shares its trajectory — see the module docs and
+    /// path shares its trajectory; [`PacTrajectory::PssAutonomous`]
+    /// shares the autonomous trajectory at the solved period, with
+    /// the rho guard — see the module docs and
     /// [`Circuit::periodic_ac_with_trajectory`]).
     pub fn periodic_pxf_with_trajectory(
         &self,
@@ -1264,7 +1486,7 @@ impl Circuit {
         trajectory: PacTrajectory,
         accuracy: AccuracyMode,
     ) -> Result<PxfSolution, SimError> {
-        options.validate(self.unknowns())?;
+        options.validate_with_trajectory(self.unknowns(), trajectory)?;
         trajectory.validate(options.harmonics)?;
         // Resolve every probe RHS before the trajectory, so an
         // unknown probe fails by name without paying for HB/PSS.
@@ -1283,10 +1505,21 @@ impl Circuit {
             rhs_blocks.push(rhs_block);
         }
         let harmonics = options.harmonics;
-        let context = self.pac_context(options.period, harmonics, trajectory)?;
-        // The trajectory is computed ONCE for all probes.
+        // The trajectory is computed ONCE for all probes; acquired
+        // first so the autonomous rho guard/context use the solved
+        // period (reorder only on the HB/driven paths).
         let trajectory_data =
-            self.pac_trajectory_data(&context, options.period, harmonics, trajectory, accuracy)?;
+            self.pac_trajectory_data(options.period, harmonics, trajectory, accuracy)?;
+        if trajectory.is_autonomous() {
+            validate_autonomous_rho(
+                "PXF autonomous",
+                trajectory_data.period,
+                harmonics,
+                &options.input_frequencies,
+            )?;
+        }
+        let period_solved = trajectory_data.period;
+        let context = self.pac_context(period_solved, harmonics, trajectory)?;
         let n = context.unknowns;
         let node_names = self.node_names().to_vec();
         let sample_count = trajectory_data.samples.len();
@@ -1346,7 +1579,7 @@ impl Circuit {
         }
 
         Ok(PxfSolution {
-            period: options.period,
+            period: period_solved,
             harmonics,
             input_sources: options.input_sources.clone(),
             input_frequencies: options.input_frequencies.clone(),
