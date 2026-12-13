@@ -2030,9 +2030,11 @@ fn tran_step_default_text() -> String {
 /// integrated variance -- see the readout in `simulation_section`).
 /// Like Op/PSS/HB/DC/AC/Noise/Pac/Pxf, `Pnoise` clears adaptive step
 /// control (see [`SimulationControls::set_analysis`]) and reuses the
-/// same `--param` override path. Experiments gain NO PNoise toggle
-/// in this slice (deferred, documented): no experiment arm parses a
-/// PNoise field, and the measure toggles are unchanged.
+/// same `--param` override path. Experiments gain a PNoise
+/// measure toggle (HB-trajectory only, deferred PSS-trajectory
+/// experiments documented on the core): experiment arms parse the
+/// shared period/harmonics fields plus the experiment-only
+/// `pnoiseFreq` field, never this chip's sweep/output fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -3702,6 +3704,11 @@ type PacMeasureGroup = (f64, usize, String, f64, f64, usize);
 /// [`ExperimentPssMeasure::Pxf`] fields in descriptor order.
 type PxfMeasureGroup = (f64, usize, Vec<String>, f64, f64, usize);
 
+/// The PNoise measure group as the descriptor append carries it:
+/// `(period, harmonics, freq)` -- the
+/// [`ExperimentPssMeasure::Pnoise`] fields in descriptor order.
+type PnoiseMeasureGroup = (f64, usize, f64);
+
 #[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
     /// Driven PSS: the typed pair is the given period and fixed step.
@@ -3916,6 +3923,48 @@ enum ExperimentPssMeasure {
         /// the core cap 64 applies at run time; `pxfPoints`).
         points: usize,
     },
+    /// Periodic noise (PNoise): the output-referred periodic noise
+    /// density at the measure node at the typed frequency, in
+    /// `V/sqrt(Hz)`; the measure value is that density through
+    /// [`icstudio_spice::pnoise_node_density`] (see
+    /// [`measure_op_with_overrides_persisted`]). The helper's landed
+    /// definition (read from `icstudio-spice` `simulate.rs`): the core
+    /// periodic-noise analysis stores the full-mode one-sided output
+    /// PSD `outputDensity` in `V^2/Hz` at the run's single output
+    /// node, and the helper returns `sqrt(psd)` in `V/sqrt(Hz)` --
+    /// not the stored `V^2/Hz` value itself -- succeeding only on a
+    /// single-point density trace, the only node being the run's
+    /// output node. The run is therefore the single-point periodic
+    /// noise sweep `start == stop == freq` with one point about the
+    /// HB steady state at `period` (the `Analysis::Pnoise` arm of
+    /// [`Self::analysis`]; the measure stage overrides `output_node`
+    /// to the measure node per evaluation, the noise-arm precedent --
+    /// the Simulate PNoise chip's own sweep/output fields are never
+    /// parsed by any experiment arm, so there is no chip output-node
+    /// or sweep text on this path). The core constraints (the output-
+    /// frequency cap, the graded work cap, and the DC-crossing
+    /// rejection -- `PnoiseOptions::validate`, needing the circuit
+    /// unknown count and the sideband frequencies) are core-only:
+    /// they are NOT pre-checked by the PNoise measure parser (the GUI
+    /// parses the field shapes only, the PXF measure precedent) and
+    /// surface at run time as named errors through each arm's usual
+    /// failure routing (see [`parse_experiment_pnoise_measure`]); on
+    /// the save path the store validator mirrors the pure-value rules
+    /// (DC-crossing included) and refuses the save by name before
+    /// anything is stored. Experiments remain HB-trajectory only,
+    /// exactly like the PAC/PXF modes above: no trajectory-steps
+    /// field or toggle on any experiment arm (the deferred
+    /// PSS-trajectory experiments are documented on the core
+    /// analysis), so this mode always runs `trajectory_steps: 0`.
+    Pnoise {
+        /// LO period in seconds (finite positive; `pnoisePeriod`).
+        period: f64,
+        /// Retained sidebands each way (1..=10; `pnoiseHarmonics`).
+        harmonics: usize,
+        /// Output frequency in hertz (finite positive; `pnoiseFreq`
+        /// -- the single frequency the density is read at).
+        freq: f64,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -3931,7 +3980,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -3949,7 +3999,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -3965,7 +4016,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -3986,7 +4038,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -4002,7 +4055,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -4018,7 +4072,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Noise { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -4035,7 +4090,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Pac { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -4069,7 +4125,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pxf { .. } => None,
+            | ExperimentPssMeasure::Pxf { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
         }
     }
 
@@ -4105,7 +4162,30 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pnoise { .. } => None,
+        }
+    }
+
+    /// The PNoise `(period, harmonics, freq)` group, or `None` under
+    /// any PSS/HB/DC/tran/AC/noise/PAC/PXF mode (whose
+    /// descriptor/store keys are its pair/quad/frequency/group).
+    fn pnoise_group(&self) -> Option<PnoiseMeasureGroup> {
+        match self {
+            ExperimentPssMeasure::Pnoise {
+                period,
+                harmonics,
+                freq,
+            } => Some((*period, *harmonics, *freq)),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -4205,6 +4285,27 @@ impl ExperimentPssMeasure {
                 stop_frequency: *stop,
                 points: *points,
                 // HB-trajectory only, exactly like the PAC arm above.
+                trajectory_steps: 0,
+            },
+            // The empty output node (`""`): the core `resolve` step
+            // fills it (first non-ground node). The measure stage
+            // overrides `output_node` with the measure node, the only
+            // node with a defined density (see the `Pnoise` variant
+            // docs and the `Noise` arm of
+            // `measure_op_with_overrides_persisted`).
+            ExperimentPssMeasure::Pnoise {
+                period,
+                harmonics,
+                freq,
+            } => icstudio_spice::Analysis::Pnoise {
+                period: *period,
+                harmonics: *harmonics,
+                output_node: String::new(),
+                start_frequency: *freq,
+                stop_frequency: *freq,
+                points: 1,
+                // HB-trajectory only, exactly like the PAC/PXF arms
+                // above (deferred PSS-trajectory experiments).
                 trajectory_steps: 0,
             },
         }
@@ -4680,6 +4781,50 @@ fn parse_simulate_noise_freq(text: &str) -> Result<f64, String> {
     Ok(hertz)
 }
 
+/// Parses the experiment PNoise freq field
+/// (`inspector-simulate-pnoise-freq-input`, hertz): a finite,
+/// positive number.
+///
+/// There is no absent value: a single-frequency PNoise measure has
+/// no sane default frequency in this panel (the Simulate PNoise
+/// chip's own sweep fields belong to the single-run surface and are
+/// never parsed by experiment arms -- experiments measure at the
+/// one typed `pnoiseFreq` with the measure node as the output node,
+/// the noise-experiment precedent), so the field is prefilled blank
+/// by the PSS-field precedent and a blank field is the named
+/// blank-field error under the PNoise toggle, never a silent
+/// default. A blank field, non-numeric text, a non-finite value
+/// such as `inf`/`NaN`, or a value at or below zero is a named
+/// error echoing the found text, mirroring
+/// [`parse_simulate_noise_freq`] in GUI wording (hertz for seconds).
+/// Those are the only numeric bounds -- no frequency cap is
+/// imposed, mirroring the store validator's `pnoiseFreq` bound
+/// (finite and positive; the DC-crossing rule mirrors at save/load
+/// and in the core, see [`parse_experiment_pnoise_measure`]).
+fn parse_simulate_pnoise_freq(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate pnoise freq is required (blank field): enter a finite \
+             positive number of hertz, found ''"
+                .to_string(),
+        );
+    }
+    let hertz: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate pnoise freq must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        )
+    })?;
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return Err(format!(
+            "simulate pnoise freq must be a finite positive number of \
+             hertz, found '{trimmed}'"
+        ));
+    }
+    Ok(hertz)
+}
+
 /// Parses the shared experiment noise field for one experiment-arm
 /// run, when the noise measure toggle
 /// (`inspector-experiment-noise-toggle`, session-only form state) is
@@ -4831,6 +4976,58 @@ fn parse_experiment_pxf_measure(
         stop,
         points,
     )))
+}
+
+/// Parses the shared fields for one experiment-arm run when the
+/// PNoise measure toggle (`inspector-experiment-pnoise-toggle`,
+/// session-only form state) is on: the period through
+/// [`parse_simulate_pss_period`] (the shared PSS period parser,
+/// reused verbatim -- period parsed first, so a blank period under
+/// PNoise names the period error, exactly as under the Simulate
+/// PNoise chip), the harmonics through
+/// [`parse_simulate_hb_harmonics`] (integer 1..=10), and the
+/// experiment-only `pnoiseFreq` field through
+/// [`parse_simulate_pnoise_freq`] (finite positive hertz) -- in
+/// that field order. Only the field shapes above are pre-checked
+/// here (the PXF measure precedent: shape/progression only, and a
+/// single frequency carries no progression): the DC-crossing
+/// rejection and the graded work cap are core constraints
+/// (`PnoiseOptions::validate`, needing the circuit unknown count
+/// and the sideband frequencies beyond the typed values) and
+/// surface at run time as named errors from the core through each
+/// arm's usual failure routing (per-corner/sample slots, yield
+/// failed measures, optimize's stopped minimization, sensitivity's
+/// whole-action error), with nothing persisted for a failed
+/// evaluation. On the save path the same DC-crossing rule is a
+/// pure function of the stored values and the store validator
+/// mirrors it, refusing the save by name before anything is
+/// stored. The Simulate PNoise chip's sweep/output fields are
+/// never parsed here: the run is the single-point sweep
+/// `start == stop == freq` with the measure node as the output
+/// node per evaluation (see [`measure_op_with_overrides_persisted`]).
+///
+/// Toggle off is absent (`None`) and no PNoise field text --
+/// period, harmonics, or the experiment freq field -- is parsed
+/// at all, so every arm takes its legacy (PSS/HB/DC/tran/AC/noise/
+/// PAC/PXF or operating-point) path byte-identically. Toggle on
+/// with a blank or invalid field is the named shared-parser
+/// error: the caller reports it in the inspector error slot (after
+/// temperature/supply/structural, at the PSS-choice parse site
+/// below), simulates and stores nothing, records no history line,
+/// and keeps the previous readout of that arm.
+fn parse_experiment_pnoise_measure(
+    pnoise_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    freq_text: &str,
+) -> Result<Option<PnoiseMeasureGroup>, String> {
+    if !pnoise_on {
+        return Ok(None);
+    }
+    let period = parse_simulate_pss_period(period_text)?;
+    let harmonics = parse_simulate_hb_harmonics(harmonics_text)?;
+    let freq = parse_simulate_pnoise_freq(freq_text)?;
+    Ok(Some((period, harmonics, freq)))
 }
 
 /// Parses one AC sweep bound field of the Simulate AC chip
@@ -5754,6 +5951,89 @@ fn parse_experiment_pss_choice_with_pxf(
     pac_input_source_text: &str,
     pxf_input_sources_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_pnoise(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        ac_on,
+        noise_on,
+        pac_on,
+        pxf_on,
+        false,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        ac_freq_text,
+        noise_freq_text,
+        pac_start_text,
+        pac_stop_text,
+        pac_points_text,
+        pac_input_source_text,
+        pxf_input_sources_text,
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run
+/// under ANY of the ten mutually exclusive measure toggles (the
+/// one parse site every runner and every kind's save builder
+/// shares; see [`parse_experiment_pss_choice_with_pxf`]'s docs for
+/// the nine-mode body this extends): any of the
+/// driven/autonomous/HB/DC/tran/AC/noise/PAC/PXF toggles on resolves
+/// exactly as the nine-mode wrapper does; otherwise the PNoise
+/// toggle on reuses [`parse_experiment_pnoise_measure`] verbatim
+/// (the shared period/harmonics fields plus the experiment-only
+/// `pnoiseFreq` field); all ten toggles off parses nothing at all
+/// (absent -- the legacy operating-point path byte-identically, and
+/// no PNoise field is ever parsed, the freq field included). A
+/// programmatically multi-on state resolves in the documented
+/// order autonomous > HB > driven > DC > tran > AC > noise > PAC >
+/// PXF > PNoise: PNoise is placed LAST so the legacy nine-mode
+/// precedence is untouched, matching the ten toggles'
+/// mutual-exclusion construction (the panel itself can never
+/// produce a multi-on state, and PNoise is unreachable beside any
+/// prior toggle from the UI).
+/// [`parse_experiment_pss_choice_with_pxf`] is kept delegating to
+/// this wrapper with the PNoise toggle off, so its landed callers
+/// and tests keep their exact behaviour.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_pnoise(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    noise_on: bool,
+    pac_on: bool,
+    pxf_on: bool,
+    pnoise_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
+    noise_freq_text: &str,
+    pac_start_text: &str,
+    pac_stop_text: &str,
+    pac_points_text: &str,
+    pac_input_source_text: &str,
+    pxf_input_sources_text: &str,
+    pnoise_freq_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_ac(
         driven_on,
         auto_on,
@@ -5796,7 +6076,7 @@ fn parse_experiment_pss_choice_with_pxf(
             points,
         }));
     }
-    Ok(parse_experiment_pxf_measure(
+    if let Some(pxf) = parse_experiment_pxf_measure(
         pxf_on,
         period_text,
         hb_harmonics_text,
@@ -5804,16 +6084,27 @@ fn parse_experiment_pss_choice_with_pxf(
         pac_stop_text,
         pac_points_text,
         pxf_input_sources_text,
-    )?
-    .map(|(period, harmonics, input_sources, start, stop, points)| {
-        ExperimentPssMeasure::Pxf {
+    )? {
+        let (period, harmonics, input_sources, start, stop, points) = pxf;
+        return Ok(Some(ExperimentPssMeasure::Pxf {
             period,
             harmonics,
             input_sources,
             start,
             stop,
             points,
-        }
+        }));
+    }
+    Ok(parse_experiment_pnoise_measure(
+        pnoise_on,
+        period_text,
+        hb_harmonics_text,
+        pnoise_freq_text,
+    )?
+    .map(|(period, harmonics, freq)| ExperimentPssMeasure::Pnoise {
+        period,
+        harmonics,
+        freq,
     }))
 }
 
@@ -6173,6 +6464,46 @@ fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> Str
                 experiment_history_number(period),
                 experiment_history_number(start),
                 experiment_history_number(stop)
+            )
+        }
+    }
+}
+
+/// Appends the presence-keyed PNoise members (`pnoisePeriod`,
+/// `pnoiseHarmonics`, `pnoiseFreq`) to any experiment arm's history
+/// descriptor, LAST -- after the PXF members when
+/// [`append_pxf_to_descriptor`] added them, otherwise after the PAC
+/// members, the noise `noiseFreq` member, the AC frequency, the
+/// tran pair, the DC quad, the HB pair, the autonomous/driven PSS
+/// pair, the supply members, or the legacy final member -- and only
+/// when the PNoise measure toggle was on (the group is present). A
+/// toggle-off run (`None`) returns `legacy` byte-identically, so
+/// every pre-PNoise descriptor and `inputHash` on every arm is
+/// unchanged. A sibling of [`append_pxf_to_descriptor`], applied
+/// after it at every experiment runner's history site; the ten
+/// measure toggles are mutually exclusive, so at most one of the
+/// ten appends extends a descriptor. The numbers are spelled by
+/// [`experiment_history_number`] and the count as a bare integer,
+/// matching the CLI/MCP descriptor for the same group on every arm.
+/// Replay note: experiment history entries gain NO argv tokens for
+/// PNoise -- a recorded setup replays through the saved spec, whose
+/// saved-spec synthesis (CLI/MCP) carries the PNoise keys (the
+/// `simulate pnoise` argv surface is the single-run Simulate
+/// surface's, unchanged).
+fn append_pnoise_to_descriptor(legacy: String, pnoise: Option<PnoiseMeasureGroup>) -> String {
+    match pnoise {
+        None => legacy,
+        Some((period, harmonics, freq)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the PNoise members after
+            // the last member (the pxf group when present), before
+            // that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!(
+                "{body},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
+                 \"pnoiseFreq\":{}}}",
+                experiment_history_number(period),
+                experiment_history_number(freq)
             )
         }
     }
@@ -9846,13 +10177,25 @@ fn measure_op_with_overrides(
 /// the PXF summary's `k = 0` preview, defined at every point
 /// count -- whose named errors surface verbatim and route exactly
 /// as the PSS branch's do, as do the core PXF duplicate/count/
-/// work-cap/DC-crossing rejections from the run itself. `None`
-/// (all nine toggles off, the default) keeps the historical
+/// work-cap/DC-crossing rejections from the run itself. `Some(Pnoise)`
+/// runs probe and persisted re-run alike as the single-point
+/// [`icstudio_spice::Analysis::Pnoise`] sweep `start == stop == freq`
+/// (one point, HB trajectory; the measure stage sets `output_node`
+/// to the measure node, the only node with a defined density) and
+/// reads the output-referred periodic noise density at that one
+/// frequency through [`icstudio_spice::pnoise_node_density`] -- the
+/// helper's landed definition: `sqrt(psd)` of the stored one-point
+/// `outputDensity` PSD in `V^2/Hz`, returned in `V/sqrt(Hz)` --
+/// whose named errors surface verbatim and route exactly as the
+/// other modes' do, as do the core PNoise work-cap/DC-crossing
+/// rejections from the run itself. `None`
+/// (all ten toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
 /// `pss` (driven) or `pss-auto` (autonomous), an HB run's is `hb`,
 /// a tran run's is `tran`, an AC run's is `ac`, a noise run's is
-/// `noise`, a PAC run's is `pac`, and a PXF run's is `pxf`;
+/// `noise`, a PAC run's is `pac`, a PXF run's is `pxf`, and a
+/// PNoise run's is `pnoise`;
 /// each run id folds the analysis line, through the same entry point
 /// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
@@ -10041,6 +10384,30 @@ fn measure_op_with_overrides_persisted(
                 trajectory_steps: 0,
             }
         }
+        Some(ExperimentPssMeasure::Pnoise {
+            period,
+            harmonics,
+            freq,
+        }) => {
+            // The measure node becomes the run's output node (the
+            // only node with a defined density -- the core computes
+            // densities at that one output node only), exactly like
+            // the `Noise` arm above; the stamped experiment freq is
+            // the single output frequency (`start == stop == freq`,
+            // one point), and the Simulate PNoise chip's sweep/output
+            // fields play no part here.
+            icstudio_spice::Analysis::Pnoise {
+                period: *period,
+                harmonics: *harmonics,
+                output_node: measure.to_string(),
+                start_frequency: *freq,
+                stop_frequency: *freq,
+                points: 1,
+                // HB-trajectory only, exactly like the PAC/PXF arms
+                // above (deferred PSS-trajectory experiments).
+                trajectory_steps: 0,
+            }
+        }
         Some(mode) => mode.analysis(),
         None => icstudio_spice::Analysis::Op,
     };
@@ -10133,6 +10500,18 @@ fn measure_op_with_overrides_persisted(
             // surface verbatim and route exactly as the other
             // modes' do.
             return icstudio_spice::pxf_first_k0_node_magnitude(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        if matches!(pss, Some(ExperimentPssMeasure::Pnoise { .. })) {
+            // The output-referred periodic noise density at the
+            // single typed frequency (`pnoiseFreq`) through the
+            // landed spice helper (see the `Pnoise` variant docs):
+            // `sqrt(psd)` of the stored one-point `outputDensity`
+            // PSD, its named errors -- and the core PNoise
+            // work-cap/DC-crossing rejections from the run itself,
+            // which arrive through `run_op` above -- surfacing
+            // verbatim and routing exactly as the other modes' do.
+            return icstudio_spice::pnoise_node_density(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         if pss.is_some() {
@@ -13665,13 +14044,32 @@ struct SchematicForm {
     /// micro-row under the chip's period/harmonics row, the PAC
     /// input-source placement precedent), parsed by the Simulate
     /// button only under that chip, never applied to the schematic
-    /// and never read by any experiment arm -- experiments gain NO
-    /// PNoise toggle in this slice (deferred, documented), so this
-    /// field is Simulate-chip-only form state like the trajectory
-    /// steps above. Prefilled blank: a blank field's semantics are
+    /// and never read by any experiment arm -- the experiment
+    /// PNoise measure ([`Self::experiment_pnoise_measure`]) does
+    /// not read it either (its output node is the measure node per
+    /// evaluation), so this field is Simulate-chip-only form state
+    /// like the trajectory steps above. Prefilled blank: a blank field's semantics are
     /// the landed core `resolve` contract for `Analysis::Pnoise`
     /// (see [`parse_simulate_pnoise_output_node`]).
     simulate_pnoise_output_node: Entity<InputState>,
+    /// Run-only experiment PNoise freq in hertz
+    /// (`inspector-simulate-pnoise-freq-input`, label
+    /// "pnoise freq (Hz)"): rendered only while the PNoise measure
+    /// toggle ([`Self::experiment_pnoise_measure`]) is on (on its own
+    /// micro-row below the noise freq row, the noise-freq precedent),
+    /// and parsed by every experiment-arm run only under that toggle
+    /// (when the toggle is off no experiment runner parses this field
+    /// at all), never applied to the schematic. This single-frequency
+    /// experiment field is separate from the Simulate PNoise chip's
+    /// own sweep/output fields ([`Self::simulate_pnoise_output_node`]
+    /// and the shared AC sweep fields, whose multi-point-sweep and
+    /// output-node semantics do not share this home -- experiments
+    /// never parse them; the measure node is the output node per
+    /// evaluation). Prefilled blank: a PNoise measure frequency has
+    /// no sane experiment default in this panel, so a blank field
+    /// under the toggle is the named blank-field error, never a
+    /// silent default (see [`parse_simulate_pnoise_freq`]).
+    simulate_pnoise_freq: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -13904,6 +14302,39 @@ struct SchematicForm {
     /// [`LoadedExperimentProvenance`]); an absent group leaves it
     /// untouched. Never persisted in the schematic or workspace file.
     experiment_pxf_measure: bool,
+    /// Experiment PNoise measure toggle
+    /// (`inspector-experiment-pnoise-toggle`, label "PNoise
+    /// measure"): session-only form state, off by default, and
+    /// MUTUALLY EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`],
+    /// [`Self::experiment_hb_measure`], [`Self::experiment_dc_measure`],
+    /// [`Self::experiment_tran_measure`],
+    /// [`Self::experiment_ac_measure`],
+    /// [`Self::experiment_noise_measure`],
+    /// [`Self::experiment_pac_measure`], and
+    /// [`Self::experiment_pxf_measure`] (enabling any of the ten
+    /// toggles clears the other nine -- see
+    /// [`Workbench::toggle_experiment_pnoise_measure`]). When on,
+    /// every experiment-arm run (probe and persisted re-runs alike)
+    /// parses the shared period/harmonics fields
+    /// ([`Self::simulate_pss_period`] /
+    /// [`Self::simulate_hb_harmonics`]) and this panel's
+    /// [`Self::simulate_pnoise_freq`] field, and measures the
+    /// output-referred periodic noise density at the measure node
+    /// at that one frequency (through
+    /// [`icstudio_spice::pnoise_node_density`]) instead of the
+    /// operating point (see [`parse_experiment_pnoise_measure`]);
+    /// when off none of those fields is parsed by any experiment
+    /// runner at all and -- with all other measure toggles also off
+    /// -- every arm is byte-identical to its legacy operating-point
+    /// behaviour. A saved-experiment save of any kind stores the
+    /// PNoise group (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`)
+    /// iff this toggle is on at save time (see
+    /// [`experiment_save_spec`]), and showing a spec that carries
+    /// the group turns it on (see [`LoadedExperimentProvenance`]);
+    /// an absent group leaves it untouched. Never persisted in the
+    /// schematic or workspace file.
+    experiment_pnoise_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -22048,6 +22479,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22089,6 +22521,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22131,6 +22564,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22175,6 +22609,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22220,6 +22655,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22266,6 +22702,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22314,6 +22751,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22367,6 +22805,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -22413,7 +22852,7 @@ impl Workbench {
             .and_then(|session| session.form.as_mut())
         {
             form.experiment_pxf_measure = !form.experiment_pxf_measure;
-            // Mutually exclusive with all eight other measure
+            // Mutually exclusive with all nine other measure
             // toggles (see `toggle_experiment_pss_measure`).
             if form.experiment_pxf_measure {
                 form.experiment_pss_measure = false;
@@ -22424,6 +22863,57 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pnoise_measure = false;
+            }
+        }
+    }
+
+    /// Toggles PNoise measure mode for the experiment arms
+    /// (the "PNoise measure" chip, `inspector-experiment-pnoise-toggle`,
+    /// joining the PXF measure chip's dedicated micro-row -- see
+    /// [`experiment_pxf_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_pnoise_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared period/harmonics fields and the
+    /// experiment-only `pnoiseFreq` field and measures the
+    /// output-referred periodic noise density at the measure node at
+    /// that one frequency instead of the operating point (see
+    /// [`parse_experiment_pnoise_measure`]); when off none of those
+    /// fields is parsed for PNoise mode at all. MUTUALLY EXCLUSIVE
+    /// with all nine PSS/auto/HB/DC/tran/AC/noise/PAC/PXF toggles:
+    /// turning PNoise on clears driven, autonomous, HB, DC, tran,
+    /// AC, noise, PAC, and PXF (and turning any of those on clears
+    /// PNoise -- see [`Self::toggle_experiment_pss_measure`] and
+    /// kin), so any multi-on state is unreachable from the panel.
+    /// Independent of every Persist toggle and of the Simulate
+    /// analysis chips (the experiment arms ignore the analysis
+    /// selection either way; the toggles govern them directly). The
+    /// core-only PNoise work-cap/DC-crossing rejections are not
+    /// pre-checked by the fields: they surface at run time through
+    /// each arm's failure routing (see
+    /// [`parse_experiment_pnoise_measure`]), while the store
+    /// validator refuses the DC-crossing by name on the save path.
+    fn toggle_experiment_pnoise_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pnoise_measure = !form.experiment_pnoise_measure;
+            // Mutually exclusive with all nine other measure
+            // toggles (see `toggle_experiment_pss_measure`).
+            if form.experiment_pnoise_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -24621,6 +25111,8 @@ impl Workbench {
             pac_points_text,
             pac_input_source_text,
             pxf_input_sources_text,
+            pnoise_freq_text,
+            pnoise_measure,
             persist,
             model_package,
             controls,
@@ -24666,6 +25158,8 @@ impl Workbench {
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
+                form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.experiment_pnoise_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -24782,7 +25276,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pxf(
+        let pss = match parse_experiment_pss_choice_with_pnoise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -24792,6 +25286,7 @@ impl Workbench {
             noise_measure,
             pac_measure,
             pxf_measure,
+            pnoise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -24808,6 +25303,7 @@ impl Workbench {
             &pac_points_text,
             &pac_input_source_text,
             &pxf_input_sources_text,
+            &pnoise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -24827,6 +25323,7 @@ impl Workbench {
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
+        let pss_pnoise = pss.as_ref().and_then(ExperimentPssMeasure::pnoise_group);
         match run_simulate_corners(
             &root,
             &name,
@@ -24871,49 +25368,52 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_pxf_to_descriptor(
-                        append_pac_to_descriptor(
-                            append_noise_to_descriptor(
-                                append_ac_to_descriptor(
-                                    append_tran_to_descriptor(
-                                        append_dc_to_descriptor(
-                                            append_hb_to_descriptor(
-                                                append_pss_auto_to_descriptor(
-                                                    append_pss_to_descriptor(
-                                                        append_supply_to_descriptor(
-                                                            append_model_package_to_descriptor(
-                                                                simulate_corners_descriptor(
-                                                                    &name,
-                                                                    parameter,
-                                                                    &values,
-                                                                    measure,
-                                                                    temperature.map(
-                                                                        |(celsius, _kelvin)| {
-                                                                            celsius
-                                                                        },
+                    &append_pnoise_to_descriptor(
+                        append_pxf_to_descriptor(
+                            append_pac_to_descriptor(
+                                append_noise_to_descriptor(
+                                    append_ac_to_descriptor(
+                                        append_tran_to_descriptor(
+                                            append_dc_to_descriptor(
+                                                append_hb_to_descriptor(
+                                                    append_pss_auto_to_descriptor(
+                                                        append_pss_to_descriptor(
+                                                            append_supply_to_descriptor(
+                                                                append_model_package_to_descriptor(
+                                                                    simulate_corners_descriptor(
+                                                                        &name,
+                                                                        parameter,
+                                                                        &values,
+                                                                        measure,
+                                                                        temperature.map(
+                                                                            |(celsius, _kelvin)| {
+                                                                                celsius
+                                                                            },
+                                                                        ),
                                                                     ),
+                                                                    model_package,
                                                                 ),
-                                                                model_package,
+                                                                supply.as_ref(),
                                                             ),
-                                                            supply.as_ref(),
+                                                            pss_driven,
                                                         ),
-                                                        pss_driven,
+                                                        pss_auto,
                                                     ),
-                                                    pss_auto,
+                                                    pss_hb,
                                                 ),
-                                                pss_hb,
+                                                pss_dc,
                                             ),
-                                            pss_dc,
+                                            pss_tran,
                                         ),
-                                        pss_tran,
+                                        pss_ac,
                                     ),
-                                    pss_ac,
+                                    pss_noise,
                                 ),
-                                pss_noise,
+                                pss_pac,
                             ),
-                            pss_pac,
+                            pss_pxf,
                         ),
-                        pss_pxf,
+                        pss_pnoise,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -25129,6 +25629,8 @@ impl Workbench {
             pac_points_text,
             pac_input_source_text,
             pxf_input_sources_text,
+            pnoise_freq_text,
+            pnoise_measure,
             persist,
             model_package,
             controls,
@@ -25177,6 +25679,8 @@ impl Workbench {
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
+                form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.experiment_pnoise_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -25328,7 +25832,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pxf(
+        let pss = match parse_experiment_pss_choice_with_pnoise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -25338,6 +25842,7 @@ impl Workbench {
             noise_measure,
             pac_measure,
             pxf_measure,
+            pnoise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -25354,6 +25859,7 @@ impl Workbench {
             &pac_points_text,
             &pac_input_source_text,
             &pxf_input_sources_text,
+            &pnoise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -25376,6 +25882,7 @@ impl Workbench {
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
+        let pss_pnoise = pss.as_ref().and_then(ExperimentPssMeasure::pnoise_group);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -25417,7 +25924,7 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_pxf_to_descriptor(append_pac_to_descriptor(
+                    &append_pnoise_to_descriptor(append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                         append_tran_to_descriptor(
@@ -25462,7 +25969,7 @@ impl Workbench {
 
                     ),
                     pss_pxf,
-                ),
+                ), pss_pnoise),
                 );
                 // Auto-collect the successful persisted samples, in
                 // draw order (see the corners arm): passive, and
@@ -25686,6 +26193,8 @@ impl Workbench {
             pac_points_text,
             pac_input_source_text,
             pxf_input_sources_text,
+            pnoise_freq_text,
+            pnoise_measure,
             persist,
             model_package,
             controls,
@@ -25736,6 +26245,8 @@ impl Workbench {
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
+                form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.experiment_pnoise_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -25866,7 +26377,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pxf(
+        let pss = match parse_experiment_pss_choice_with_pnoise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -25876,6 +26387,7 @@ impl Workbench {
             noise_measure,
             pac_measure,
             pxf_measure,
+            pnoise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -25892,6 +26404,7 @@ impl Workbench {
             &pac_points_text,
             &pac_input_source_text,
             &pxf_input_sources_text,
+            &pnoise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -25909,6 +26422,7 @@ impl Workbench {
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
+        let pss_pnoise = pss.as_ref().and_then(ExperimentPssMeasure::pnoise_group);
         match run_simulate_yield(
             &root,
             &name,
@@ -25954,7 +26468,7 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_pxf_to_descriptor(append_pac_to_descriptor(
+                    &append_pnoise_to_descriptor(append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                             append_tran_to_descriptor(
@@ -26001,7 +26515,7 @@ impl Workbench {
 
                     ),
                     pss_pxf,
-                ),
+                ), pss_pnoise),
                 );
                 // Auto-collect the successful persisted samples, in
                 // draw order (see the corners arm): passive, and
@@ -26228,6 +26742,8 @@ impl Workbench {
             pac_points_text,
             pac_input_source_text,
             pxf_input_sources_text,
+            pnoise_freq_text,
+            pnoise_measure,
             persist,
             model_package,
             controls,
@@ -26277,6 +26793,8 @@ impl Workbench {
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
+                form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.experiment_pnoise_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -26416,7 +26934,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pxf(
+        let pss = match parse_experiment_pss_choice_with_pnoise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -26426,6 +26944,7 @@ impl Workbench {
             noise_measure,
             pac_measure,
             pxf_measure,
+            pnoise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -26442,6 +26961,7 @@ impl Workbench {
             &pac_points_text,
             &pac_input_source_text,
             &pxf_input_sources_text,
+            &pnoise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -26459,6 +26979,7 @@ impl Workbench {
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
+        let pss_pnoise = pss.as_ref().and_then(ExperimentPssMeasure::pnoise_group);
         match run_simulate_optimize(
             &root,
             &name,
@@ -26505,7 +27026,7 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_pxf_to_descriptor(append_pac_to_descriptor(
+                    &append_pnoise_to_descriptor(append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                             append_tran_to_descriptor(
@@ -26549,7 +27070,7 @@ impl Workbench {
 
                     ),
                     pss_pxf,
-                ),
+                ), pss_pnoise),
                 );
                 // Auto-collect the persisted best point when the
                 // re-run succeeded (`persisted_run` non-null; see
@@ -26771,6 +27292,8 @@ impl Workbench {
             pac_points_text,
             pac_input_source_text,
             pxf_input_sources_text,
+            pnoise_freq_text,
+            pnoise_measure,
             persist,
             model_package,
             controls,
@@ -26818,6 +27341,8 @@ impl Workbench {
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
+                form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.experiment_pnoise_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -26963,7 +27488,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pxf(
+        let pss = match parse_experiment_pss_choice_with_pnoise(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -26973,6 +27498,7 @@ impl Workbench {
             noise_measure,
             pac_measure,
             pxf_measure,
+            pnoise_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -26989,6 +27515,7 @@ impl Workbench {
             &pac_points_text,
             &pac_input_source_text,
             &pxf_input_sources_text,
+            &pnoise_freq_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -27011,6 +27538,7 @@ impl Workbench {
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
         let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
+        let pss_pnoise = pss.as_ref().and_then(ExperimentPssMeasure::pnoise_group);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -27051,7 +27579,7 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_pxf_to_descriptor(append_pac_to_descriptor(
+                    &append_pnoise_to_descriptor(append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                         append_tran_to_descriptor(
@@ -27093,7 +27621,7 @@ impl Workbench {
 
                     ),
                     pss_pxf,
-                ),
+                ), pss_pnoise),
                 );
                 // Auto-collect the persisted nominal point when the
                 // re-run succeeded (`persisted_run` non-null; see
@@ -27880,6 +28408,8 @@ impl Workbench {
             pending_fields,
             SimulationPanelField::SimulatePxfInputSources,
         );
+        let simulate_pnoise_freq =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulatePnoiseFreq);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -28017,6 +28547,26 @@ impl Workbench {
             && !experiment_ac_measure
             && !experiment_noise_measure
             && !experiment_pac_measure;
+        // The queued load's PNoise measure restoration, the mirror
+        // of the toggles above: `Some(true)` when the spec carried
+        // the PNoise group, `None` (the off default on a new form)
+        // when it did not. PNoise is seeded last (the documented
+        // programmatic precedence autonomous > HB > driven > DC >
+        // tran > AC > noise > PAC > PXF > PNoise), so it turns on
+        // only when no other queued measure toggle did.
+        let experiment_pnoise_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.pnoise_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure
+            && !experiment_dc_measure
+            && !experiment_tran_measure
+            && !experiment_ac_measure
+            && !experiment_noise_measure
+            && !experiment_pac_measure
+            && !experiment_pxf_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -28212,10 +28762,23 @@ impl Workbench {
             // The PNoise output-node field likewise starts blank:
             // its blank semantics are the landed core `resolve`
             // contract (see the form-field docs). No queued
-            // saved-experiment load ever seeds it -- experiments gain
-            // NO PNoise toggle, so the field is Simulate-chip form
+            // saved-experiment load ever seeds it -- the experiment
+            // PNoise measure does not read it (output = measure
+            // node), so the field is Simulate-chip form
             // state alone.
             simulate_pnoise_output_node: cx.new(|cx| InputState::new(window, cx)),
+            // The experiment PNoise freq field likewise starts
+            // blank (no sane experiment default; see the form-field
+            // docs). A queued saved-experiment load naming
+            // `pnoiseFreq` replaces the blank with its exact stored
+            // text (and turns the PNoise measure toggle on, below),
+            // exactly as the immediate
+            // `apply_experiment_panel_load` path fills it with
+            // `set_value` on an existing form.
+            simulate_pnoise_freq: cx.new(|cx| match simulate_pnoise_freq {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -28268,6 +28831,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_pxf_measure,
+            // The PNoise measure toggle likewise starts off; a queued
+            // load carrying the PNoise group turns it on at creation
+            // (see above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_pnoise_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -35722,6 +36291,7 @@ impl Workbench {
         let noise_measure = experiment_noise_measure(&stored)?;
         let pac_measure = experiment_pac_measure(&stored)?;
         let pxf_measure = experiment_pxf_measure(&stored)?;
+        let pnoise_measure = experiment_pnoise_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -35748,6 +36318,7 @@ impl Workbench {
             noise_measure,
             pac_measure,
             pxf_measure,
+            pnoise_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -35797,6 +36368,7 @@ impl Workbench {
         let noise_measure = load.noise_measure;
         let pac_measure = load.pac_measure;
         let pxf_measure = load.pxf_measure;
+        let pnoise_measure = load.pnoise_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -35810,6 +36382,7 @@ impl Workbench {
         self.apply_loaded_noise_measure(noise_measure);
         self.apply_loaded_pac_measure(pac_measure);
         self.apply_loaded_pxf_measure(pxf_measure);
+        self.apply_loaded_pnoise_measure(pnoise_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -35910,6 +36483,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -35946,6 +36520,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -35982,6 +36557,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -36018,6 +36594,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -36054,6 +36631,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -36090,6 +36668,7 @@ impl Workbench {
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -36127,6 +36706,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_pac_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -36163,6 +36743,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pxf_measure = false;
+                form.experiment_pnoise_measure = false;
             }
         }
     }
@@ -36199,6 +36780,44 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pnoise_measure = false;
+            }
+        }
+    }
+
+    /// Sets the PNoise measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::pnoise_measure`] and
+    /// [`experiment_pnoise_measure`]) on the open form: a present
+    /// PNoise group (`Some(true)`) turns the PNoise toggle on AND
+    /// all nine PSS/HB/DC/tran/AC/noise/PAC/PXF toggles off (the ten
+    /// modes are mutually exclusive; a multi-mode spec never reaches
+    /// application -- it is refused at extraction). `None` (the spec
+    /// carried no PNoise key) leaves the toggle untouched, exactly
+    /// as absent optionals leave their fields untouched (a prior-mode
+    /// load applied just before this one has already set its
+    /// toggle). A no-op with no form open (the queued path seeds the
+    /// toggle at form creation instead; see `ensure_form`).
+    fn apply_loaded_pnoise_measure(&mut self, pnoise_measure: Option<bool>) {
+        let Some(value) = pnoise_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pnoise_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -36329,6 +36948,15 @@ impl Workbench {
         let pxf_intact = provenance
             .pxf_measure
             .is_none_or(|value| form.experiment_pxf_measure == value);
+        // A carried PNoise group joins the bound exactly like the PXF
+        // group above (its texts already ride `fields` in the
+        // shared period/harmonics fields and the experiment PNoise
+        // freq field): turning PNoise measure off after the load
+        // invalidates provenance, restoring it revalidates it. An
+        // absent PNoise group (`None`) binds no toggle.
+        let pnoise_intact = provenance
+            .pnoise_measure
+            .is_none_or(|value| form.experiment_pnoise_measure == value);
         (intact
             && package_intact
             && structural_intact
@@ -36340,7 +36968,8 @@ impl Workbench {
             && ac_intact
             && noise_intact
             && pac_intact
-            && pxf_intact)
+            && pxf_intact
+            && pnoise_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -36618,6 +37247,8 @@ impl Workbench {
                 .value()
                 .to_string(),
             experiment_pxf_measure: form.experiment_pxf_measure,
+            simulate_pnoise_freq: form.simulate_pnoise_freq.read(cx).value().to_string(),
+            experiment_pnoise_measure: form.experiment_pnoise_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -40951,6 +41582,22 @@ struct LoadedExperimentProvenance {
     /// multi-mode spec is refused at load); an absent PXF group
     /// binds no toggle, exactly as for any absent optional.
     pxf_measure: Option<bool>,
+    /// PNoise-measure restoration for application: `Some(true)` when
+    /// a spec of any kind carried the PNoise group (see
+    /// [`experiment_pnoise_measure`]), `None` when it carried no
+    /// PNoise key. Beside `fields` exactly like `pxf_measure` above
+    /// and part of the same record bound: the group's texts (when
+    /// present) are ordinary `fields` entries (in the shared
+    /// period/harmonics panel fields and the experiment PNoise freq
+    /// field), and this toggle is compared against the form's PNoise
+    /// toggle -- turning it off after application invalidates
+    /// provenance, restoring it revalidates it -- because the
+    /// history descriptor hashes the PNoise group for a
+    /// PNoise-toggle-on run. At most one of the ten measure toggles
+    /// is `Some` (a multi-mode spec is refused at load); an absent
+    /// PNoise group binds no toggle, exactly as for any absent
+    /// optional.
+    pnoise_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -41045,6 +41692,10 @@ enum SimulationPanelField {
     /// field comma-joined, `", "`-separated, round-tripping through
     /// the strict list parser).
     SimulatePxfInputSources,
+    /// Shared experiment PNoise freq (loaded only when the spec
+    /// sets the PNoise group; every kind -- the period/harmonics
+    /// halves ride `SimulatePssPeriod`/`SimulateHbHarmonics`).
+    SimulatePnoiseFreq,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -41102,6 +41753,7 @@ impl SimulationPanelField {
             SimulationPanelField::SimulatePxfInputSources => {
                 form.simulate_pxf_input_sources.clone()
             }
+            SimulationPanelField::SimulatePnoiseFreq => form.simulate_pnoise_freq.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -42404,6 +43056,194 @@ fn experiment_push_pss_load(
             points_value.to_string(),
         ));
     }
+    // The PNoise group, checked after the PXF group exactly as the
+    // store validator calls `experiment_validate_optional_pnoise_keys`
+    // after `experiment_validate_optional_pxf_keys` on every kind:
+    // any PNoise key beside a driven key is the driven/PNoise
+    // mutual-exclusion error, beside only an autonomous key the
+    // autonomous/PNoise one, beside only an HB key the HB/PNoise one,
+    // beside only a DC key the DC/PNoise one, beside only a tran key
+    // the tran/PNoise one, beside only an `acFreq` the AC/PNoise one,
+    // beside only a `noiseFreq` the noise/PNoise one, beside only a
+    // PAC key the PAC/PNoise one, beside only a PXF key the
+    // PXF/PNoise one -- all before the PNoise grouping or any PNoise
+    // value is examined. The three keys (`pnoisePeriod`,
+    // `pnoiseHarmonics`, `pnoiseFreq`) are all-or-none: any incomplete
+    // grouping is the named requires-together error naming the first
+    // present key and the first missing key in that order. When all
+    // three are present the validator's value order is mirrored
+    // exactly: `pnoisePeriod` finite and positive; `pnoiseHarmonics`
+    // an unsigned integer in 1..=10; `pnoiseFreq` finite and positive;
+    // and the DC-crossing rejection (a pure function of the stored
+    // values, mirrored exactly as landed, relative tolerance 1e-9 --
+    // see the validator's docs; there is no progression bound for a
+    // single frequency) -- every one the validator's wording,
+    // wrapped in [`experiment_load_error`]. The texts ride their
+    // panel fields (period/harmonics in the shared Simulate PSS
+    // period / HB harmonics fields; the freq in the experiment-only
+    // PNoise freq field -- the exact-stored-text rule, harmonics a
+    // canonical integer like the HB pair's; the run-time PNoise
+    // parsers trim and re-validate).
+    let pnoise_keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
+    let pnoise_present = pnoise_keys.iter().any(|key| stored.spec.get(key).is_some());
+    if pnoise_present {
+        if driven_present {
+            return Err(experiment_pnoise_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_pnoise_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_pnoise_both_pairs_error(stored, "hb"));
+        }
+        if dc_present {
+            return Err(experiment_pnoise_both_pairs_error(stored, "dc"));
+        }
+        if tran_present {
+            return Err(experiment_pnoise_both_pairs_error(stored, "tran"));
+        }
+        if stored.spec.get("acFreq").is_some() {
+            return Err(experiment_pnoise_both_pairs_error(stored, "ac"));
+        }
+        if stored.spec.get("noiseFreq").is_some() {
+            return Err(experiment_pnoise_both_pairs_error(stored, "noise"));
+        }
+        if [
+            "pacPeriod",
+            "pacHarmonics",
+            "pacStartFrequency",
+            "pacStopFrequency",
+            "pacPoints",
+            "pacInputSource",
+        ]
+        .iter()
+        .any(|key| stored.spec.get(key).is_some())
+        {
+            return Err(experiment_pnoise_both_pairs_error(stored, "pac"));
+        }
+        if [
+            "pxfPeriod",
+            "pxfHarmonics",
+            "pxfInputSources",
+            "pxfStartFrequency",
+            "pxfStopFrequency",
+            "pxfPoints",
+        ]
+        .iter()
+        .any(|key| stored.spec.get(key).is_some())
+        {
+            return Err(experiment_pnoise_both_pairs_error(stored, "pxf"));
+        }
+        if pnoise_keys.iter().any(|key| stored.spec.get(key).is_none()) {
+            let first_present = pnoise_keys
+                .iter()
+                .copied()
+                .find(|key| stored.spec.get(key).is_some())
+                .expect("some PNoise key present");
+            let first_missing = pnoise_keys
+                .iter()
+                .copied()
+                .find(|key| stored.spec.get(key).is_none())
+                .expect("some PNoise key missing");
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'{first_present}' requires '{first_missing}'; pnoisePeriod, \
+                     pnoiseHarmonics and pnoiseFreq must be given together"
+                ),
+            ));
+        }
+        // pnoisePeriod: finite (proved by experiment_number_value),
+        // then positive.
+        let period_text = experiment_number_value(
+            stored
+                .spec
+                .get("pnoisePeriod")
+                .expect("checked present above"),
+            "pnoisePeriod",
+        )
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+        let period_value = period_text.parse::<f64>().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'pnoisePeriod' must be positive, found '{period_text}'"),
+            ));
+        }
+        // pnoiseHarmonics: unsigned integer in 1..=10 (the PXF/HB
+        // range wording).
+        let harmonics_raw = stored
+            .spec
+            .get("pnoiseHarmonics")
+            .expect("checked present above");
+        let harmonics_value = experiment_integer_value(harmonics_raw, "pnoiseHarmonics")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        if !(1..=10).contains(&harmonics_value) {
+            let found = match harmonics_raw {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => "'pnoiseHarmonics' must be an unsigned 64-bit integer",
+            };
+            if matches!(harmonics_raw, JsonValue::Number(_)) {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'pnoiseHarmonics' must be between 1 and 10, found '{found}'"),
+                ));
+            }
+            return Err(experiment_load_error(stored, found.to_string()));
+        }
+        // pnoiseFreq: finite, then positive (the noise frequency
+        // bound).
+        let freq_text = experiment_number_value(
+            stored
+                .spec
+                .get("pnoiseFreq")
+                .expect("checked present above"),
+            "pnoiseFreq",
+        )
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+        let freq_value = freq_text.parse::<f64>().unwrap_or(f64::NAN);
+        if !freq_value.is_finite() || freq_value <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'pnoiseFreq' must be positive, found '{freq_text}'"),
+            ));
+        }
+        // The DC-crossing rejection for the single output frequency,
+        // mirrored exactly (see the validator's docs): refuse when
+        // the frequency lands on `f + k*f0 = 0` for some `|k| <= H`
+        // within relative tolerance 1e-9.
+        let f0 = 1.0 / period_value;
+        let rel_tol = 1.0e-9_f64;
+        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = rel_tol * freq_value.abs().max(crossing.abs());
+            if (freq_value - crossing).abs() <= tolerance {
+                return Err(experiment_load_error(
+                    stored,
+                    format!(
+                        "'pnoiseFreq' must not cross DC at a sideband, found \
+                         pnoisePeriod '{period_text}' and pnoiseFreq '{freq_text}': \
+                         output frequency {freq_value:e} Hz crosses DC at \
+                         sideband k = {k} (f_in + k*f0 = 0 within relative \
+                         tolerance {rel_tol:e}, f0 = {f0:e} Hz, harmonics = \
+                         {harmonics_value})"
+                    ),
+                ));
+            }
+        }
+        load.push((
+            SimulationPanelField::SimulatePssPeriod,
+            period_text.to_string(),
+        ));
+        load.push((
+            SimulationPanelField::SimulateHbHarmonics,
+            harmonics_value.to_string(),
+        ));
+        load.push((
+            SimulationPanelField::SimulatePnoiseFreq,
+            freq_text.to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -42704,6 +43544,74 @@ fn experiment_pxf_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Str
     )
 }
 
+/// The named load error for a spec carrying a PNoise key beside a
+/// PSS/HB/DC/tran/AC/noise/PAC/PXF mode (any PNoise key beside driven
+/// `pssPeriod`/`pssTimeStep` when `mode` is `"driven"`, beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when
+/// `"autonomous"`, beside `hbPeriod`/`hbHarmonics` when `"hb"`,
+/// beside `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`,
+/// beside `tranStop`/`tranStep` when `"tran"`, beside `acFreq`
+/// when `"ac"`, beside `noiseFreq` when `"noise"`, beside any PAC
+/// key when `"pac"`, or beside any PXF key when `"pxf"`): the ten
+/// measure modes are mutually exclusive, mirroring the project
+/// store validator's wording and full PNoise key list exactly
+/// (`experiment_validate_optional_pnoise_keys`, called after the PXF
+/// keys validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_pnoise_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_pnoise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+    let (lead, pairs) = match mode {
+        "autonomous" => (
+            "'pssAutoPeriod'/'pnoisePeriod'",
+            format!("pssAutoPeriod/pssAutoTimeStep and {PNOISE_KEYS}"),
+        ),
+        "hb" => (
+            "'hbPeriod'/'pnoisePeriod'",
+            format!("hbPeriod/hbHarmonics and {PNOISE_KEYS}"),
+        ),
+        "dc" => (
+            "'dcSource'/'pnoisePeriod'",
+            format!("dcSource/dcStart/dcStop/dcStep and {PNOISE_KEYS}"),
+        ),
+        "tran" => (
+            "'tranStop'/'pnoisePeriod'",
+            format!("tranStop/tranStep and {PNOISE_KEYS}"),
+        ),
+        "ac" => (
+            "'acFreq'/'pnoisePeriod'",
+            format!("acFreq and {PNOISE_KEYS}"),
+        ),
+        "noise" => (
+            "'noiseFreq'/'pnoisePeriod'",
+            format!("noiseFreq and {PNOISE_KEYS}"),
+        ),
+        "pac" => (
+            "'pacPeriod'/'pnoisePeriod'",
+            format!(
+                "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                 pacPoints/pacInputSource and {PNOISE_KEYS}"
+            ),
+        ),
+        "pxf" => (
+            "'pxfPeriod'/'pnoisePeriod'",
+            format!(
+                "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+                 pxfStopFrequency/pxfPoints and {PNOISE_KEYS}"
+            ),
+        ),
+        _ => (
+            "'pssPeriod'/'pnoisePeriod'",
+            format!("pssPeriod/pssTimeStep and {PNOISE_KEYS}"),
+        ),
+    };
+    experiment_load_error(
+        stored,
+        format!("{lead} are mutually exclusive; {pairs} must not be given together"),
+    )
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -42877,6 +43785,21 @@ struct ExperimentSaveTexts {
     /// measure mode is stored). Shared by every arm, like the
     /// fields it parses.
     experiment_pxf_measure: bool,
+    /// Shared experiment PNoise freq field text (hertz): stored as
+    /// `"pnoiseFreq":<num>` only under the PNoise toggle on any
+    /// kind's save (the experiment-only panel field; the Simulate
+    /// PNoise chip's sweep/output fields are never read here);
+    /// toggle off never parses it.
+    simulate_pnoise_freq: String,
+    /// PNoise measure toggle state at save time (the form's
+    /// `experiment_pnoise_measure`, set by the "PNoise measure"
+    /// chip): a save of any kind stores the PNoise group
+    /// (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`) iff this is
+    /// on (mutually exclusive with all nine
+    /// PSS/HB/DC/tran/AC/noise/PAC/PXF toggles above, so at most one
+    /// measure mode is stored). Shared by every arm, like the
+    /// fields it parses.
+    experiment_pnoise_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -43217,7 +44140,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_pxf(
+        parse_experiment_pss_choice_with_pnoise(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
@@ -43227,6 +44150,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             texts.experiment_noise_measure,
             texts.experiment_pac_measure,
             texts.experiment_pxf_measure,
+            texts.experiment_pnoise_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
@@ -43243,6 +44167,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_ac_points,
             &texts.simulate_pac_input_source,
             &texts.simulate_pxf_input_sources,
+            &texts.simulate_pnoise_freq,
         )
     };
     let text = match kind {
@@ -43409,6 +44334,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pnoise {
+                    period,
+                    harmonics,
+                    freq,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
+                         \"pnoiseFreq\":{}",
+                        experiment_json_number(period),
+                        experiment_json_number(freq)
                     ));
                 }
                 None => {}
@@ -43579,6 +44516,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pnoise {
+                    period,
+                    harmonics,
+                    freq,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
+                         \"pnoiseFreq\":{}",
+                        experiment_json_number(period),
+                        experiment_json_number(freq)
                     ));
                 }
                 None => {}
@@ -43753,6 +44702,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pnoise {
+                    period,
+                    harmonics,
+                    freq,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
+                         \"pnoiseFreq\":{}",
+                        experiment_json_number(period),
+                        experiment_json_number(freq)
                     ));
                 }
                 None => {}
@@ -43963,6 +44924,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop)
                     ));
                 }
+                Some(ExperimentPssMeasure::Pnoise {
+                    period,
+                    harmonics,
+                    freq,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
+                         \"pnoiseFreq\":{}",
+                        experiment_json_number(period),
+                        experiment_json_number(freq)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -44145,6 +45118,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pnoise {
+                    period,
+                    harmonics,
+                    freq,
+                }) => {
+                    text.push_str(&format!(
+                        ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
+                         \"pnoiseFreq\":{}",
+                        experiment_json_number(period),
+                        experiment_json_number(freq)
                     ));
                 }
                 None => {}
@@ -45500,6 +46485,123 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
                 "'{first_present}' requires '{first_missing}'; pxfPeriod, \
                  pxfHarmonics, pxfInputSources, pxfStartFrequency, \
                  pxfStopFrequency and pxfPoints must be given together"
+            ),
+        ));
+    }
+    Ok(Some(true))
+}
+
+/// The PNoise-measure toggle restoration one stored experiment's
+/// spec carries: `Some(true)` for a spec of any kind carrying the
+/// PNoise group (all three required keys), `None` when it carries
+/// no PNoise key -- the mirror of [`experiment_pxf_measure`] for
+/// the PNoise group (a present group turns the PNoise toggle on
+/// when the load applies, see
+/// [`Workbench::apply_loaded_pnoise_measure`], and clears all nine
+/// PSS/HB/DC/tran/AC/noise/PAC/PXF toggles by the mutual-exclusion
+/// construction; an absent group leaves the toggle untouched). The
+/// group's texts ride the ordinary `fields` through
+/// [`experiment_push_pss_load`] (in the shared period/harmonics
+/// panel fields and the experiment-only PNoise freq field); this
+/// helper is the sole reader of the toggle half on the load path.
+/// Its errors mirror the store validator's ordering
+/// (`experiment_validate_optional_pnoise_keys`, called after
+/// `experiment_validate_optional_pxf_keys`, which is called after
+/// every earlier mode's validation on every kind): every prior
+/// mode is validated first -- by delegating to
+/// [`experiment_pxf_measure`], whose checks are exactly those
+/// validators in that order (pairing and mutual exclusions and the
+/// PXF grouping; values are the push helper's half) -- then any
+/// PNoise key beside a driven key is the driven/PNoise
+/// mutual-exclusion error, beside only an autonomous key the
+/// autonomous/PNoise one, beside only an HB key the HB/PNoise one,
+/// beside only a DC key the DC/PNoise one, beside only a tran key
+/// the tran/PNoise one, beside only an `acFreq` the AC/PNoise one,
+/// beside only a `noiseFreq` the noise/PNoise one, beside only a
+/// PAC key the PAC/PNoise one, beside only a PXF key the PXF/PNoise
+/// one, and only then the PNoise grouping error (first present key
+/// requiring the first missing key in pnoisePeriod/pnoiseHarmonics/
+/// pnoiseFreq order). Through the store a spec carrying any of
+/// those shapes is already refused at `open` by the project
+/// validator before a spec can be shown; this is the defensive
+/// half for direct callers.
+fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Every prior mode first (the validator's ordering): pairing,
+    // mutual-exclusion, and PXF grouping errors among the
+    // PSS/HB/DC/tran/AC/noise/PAC/PXF modes win over the PNoise
+    // mutual exclusion, exactly as in the store.
+    let _ = experiment_pxf_measure(stored)?;
+    let pnoise_keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
+    if !pnoise_keys.iter().any(|key| stored.spec.get(key).is_some()) {
+        return Ok(None);
+    }
+    if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
+        return Err(experiment_pnoise_both_pairs_error(stored, "driven"));
+    }
+    if stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some() {
+        return Err(experiment_pnoise_both_pairs_error(stored, "autonomous"));
+    }
+    if stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some() {
+        return Err(experiment_pnoise_both_pairs_error(stored, "hb"));
+    }
+    if stored.spec.get("dcSource").is_some()
+        || stored.spec.get("dcStart").is_some()
+        || stored.spec.get("dcStop").is_some()
+        || stored.spec.get("dcStep").is_some()
+    {
+        return Err(experiment_pnoise_both_pairs_error(stored, "dc"));
+    }
+    if stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some() {
+        return Err(experiment_pnoise_both_pairs_error(stored, "tran"));
+    }
+    if stored.spec.get("acFreq").is_some() {
+        return Err(experiment_pnoise_both_pairs_error(stored, "ac"));
+    }
+    if stored.spec.get("noiseFreq").is_some() {
+        return Err(experiment_pnoise_both_pairs_error(stored, "noise"));
+    }
+    if [
+        "pacPeriod",
+        "pacHarmonics",
+        "pacStartFrequency",
+        "pacStopFrequency",
+        "pacPoints",
+        "pacInputSource",
+    ]
+    .iter()
+    .any(|key| stored.spec.get(key).is_some())
+    {
+        return Err(experiment_pnoise_both_pairs_error(stored, "pac"));
+    }
+    if [
+        "pxfPeriod",
+        "pxfHarmonics",
+        "pxfInputSources",
+        "pxfStartFrequency",
+        "pxfStopFrequency",
+        "pxfPoints",
+    ]
+    .iter()
+    .any(|key| stored.spec.get(key).is_some())
+    {
+        return Err(experiment_pnoise_both_pairs_error(stored, "pxf"));
+    }
+    if pnoise_keys.iter().any(|key| stored.spec.get(key).is_none()) {
+        let first_present = pnoise_keys
+            .iter()
+            .copied()
+            .find(|key| stored.spec.get(key).is_some())
+            .expect("some PNoise key present");
+        let first_missing = pnoise_keys
+            .iter()
+            .copied()
+            .find(|key| stored.spec.get(key).is_none())
+            .expect("some PNoise key missing");
+        return Err(experiment_load_error(
+            stored,
+            format!(
+                "'{first_present}' requires '{first_missing}'; pnoisePeriod, \
+                 pnoiseHarmonics and pnoiseFreq must be given together"
             ),
         ));
     }
@@ -55096,6 +56198,47 @@ fn pnoise_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -
         )]))
 }
 
+/// The experiment PNoise measure's shared period/harmonics fields,
+/// shown only while the PNoise measure toggle is on: the shared
+/// period field (id `inspector-simulate-pss-period-input`, label
+/// `pnoise period (s)`) beside the shared HB harmonics field
+/// (`inspector-simulate-hb-harmonics-input`, label `pnoise
+/// harmonics`) -- the Simulate PNoise chip's `pnoise_fields_row`
+/// minus its output-node sub-row (the chip row is suppressed while
+/// the toggle is on, so one period field renders; the chip's
+/// output-node field is chip-only -- experiments never parse it,
+/// the measure node is the output node per evaluation). The single
+/// output frequency is the experiment-only freq field's own row
+/// (`pnoise_freq_fields_row`, below the measure toggles with the
+/// AC/noise freq rows); the chip's AC sweep fields are likewise
+/// never parsed by experiment arms. Blank period / harmonics stay
+/// named errors under the toggle (see
+/// [`parse_simulate_pss_period`] / [`parse_simulate_hb_harmonics`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline:
+/// this row's construction must not grow either caller's stack
+/// frame (the chop test at the default stack is the regressor
+/// that pins it).
+#[inline(never)]
+fn pnoise_measure_fields_row(
+    form: &SchematicForm,
+    analysis: SimulationAnalysisChoice,
+) -> impl IntoElement {
+    field_row([
+        text_field(
+            "inspector-simulate-pss-period-input",
+            analysis.pss_period_label(),
+            &form.simulate_pss_period,
+        ),
+        text_field(
+            "inspector-simulate-hb-harmonics-input",
+            "pnoise harmonics",
+            &form.simulate_hb_harmonics,
+        ),
+    ])
+}
+
 /// The shared PAC/PXF/PNoise trajectory-steps field
 /// (`inspector-simulate-trajectory-steps-input`, label
 /// "trajectory steps"), shown only under the Simulate `Pac`/`Pxf`/
@@ -55317,6 +56460,27 @@ fn noise_fields_row(form: &SchematicForm) -> impl IntoElement {
         "inspector-simulate-noise-freq-input",
         "noise freq (Hz)",
         &form.simulate_noise_freq,
+    )])
+}
+
+/// The experiment PNoise freq field, shown only while the PNoise
+/// measure toggle is on: the single freq field on one micro-row
+/// (the measured-in-view field-row shape -- see `pss_fields_row`'s
+/// placement note; the noise freq row's precedent). Blank stays a
+/// named error under the toggle on every experiment arm (see
+/// [`parse_simulate_pnoise_freq`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline:
+/// this row's construction must not grow either caller's stack
+/// frame (the chop test at the default stack is the regressor
+/// that pins it).
+#[inline(never)]
+fn pnoise_freq_fields_row(form: &SchematicForm) -> impl IntoElement {
+    field_row([text_field(
+        "inspector-simulate-pnoise-freq-input",
+        "pnoise freq (Hz)",
+        &form.simulate_pnoise_freq,
     )])
 }
 
@@ -55580,8 +56744,13 @@ fn experiment_ac_measure_row(
 /// The toggle is shared by every experiment arm (like the other
 /// measure toggles beside it, the temperature-field precedent);
 /// its handler (`toggle_experiment_pxf_measure`) names every arm,
-/// and the nine measure toggles are mutually exclusive (enabling
-/// any one clears the other eight).
+/// and the ten measure toggles are mutually exclusive (enabling
+/// any one clears the other nine). The tenth chip, "PNoise
+/// measure" (`inspector-experiment-pnoise-toggle`), was measured
+/// joining this row second and DOES fit: the click-probe
+/// `experiment_pnoise_toggles_are_mutually_exclusive` finds it
+/// visible at 288 px and its centre clicks turn it on (its field
+/// rows render), so no dedicated micro-row below was needed.
 ///
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the frame-size discipline:
@@ -55589,7 +56758,11 @@ fn experiment_ac_measure_row(
 /// frame (the chop test at the default stack is the regressor
 /// that pins it).
 #[inline(never)]
-fn experiment_pxf_measure_row(pxf_measure: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+fn experiment_pxf_measure_row(
+    pxf_measure: bool,
+    pnoise_measure: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -55602,6 +56775,15 @@ fn experiment_pxf_measure_row(pxf_measure: bool, cx: &mut Context<Workbench>) ->
             true,
             cx,
             |workbench| workbench.toggle_experiment_pxf_measure(),
+        ))
+        .child(simulation_chip(
+            "inspector-experiment-pnoise-toggle",
+            "PNoise measure",
+            pnoise_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_pnoise_measure(),
         ))
 }
 
@@ -56159,6 +57341,7 @@ fn simulation_section(
             if controls.analysis.is_pss()
                 && !form.experiment_pac_measure
                 && !form.experiment_pxf_measure
+                && !form.experiment_pnoise_measure
             {
                 simulation = simulation.child(pss_fields_row(form, controls.analysis));
             }
@@ -56172,6 +57355,7 @@ fn simulation_section(
             if controls.analysis.is_hb()
                 && !form.experiment_pac_measure
                 && !form.experiment_pxf_measure
+                && !form.experiment_pnoise_measure
             {
                 simulation = simulation.child(hb_fields_row(form, controls.analysis));
             }
@@ -56191,6 +57375,7 @@ fn simulation_section(
             // in both cases, so the row is built at the Pac choice.
             if (controls.analysis.is_pac() || form.experiment_pac_measure)
                 && !form.experiment_pxf_measure
+                && !form.experiment_pnoise_measure
             {
                 simulation = simulation.child(pac_fields_row(form, SimulationAnalysisChoice::Pac));
             }
@@ -56214,6 +57399,7 @@ fn simulation_section(
             // at the Pxf choice.
             if (controls.analysis.is_pxf() || form.experiment_pxf_measure)
                 && !form.experiment_pac_measure
+                && !form.experiment_pnoise_measure
             {
                 let pxf_choice = if form.experiment_pxf_measure {
                     SimulationAnalysisChoice::Pxf
@@ -56223,9 +57409,10 @@ fn simulation_section(
                 simulation = simulation.child(pxf_fields_row(form, pxf_choice));
             }
             // PNoise period/harmonics/output fields (only under the
-            // Simulate Pnoise chip -- no experiment toggle exists for
-            // PNoise in this slice, so unlike the PAC/PXF rows above
-            // this row is chip-only; see `pnoise_fields_row`): the
+            // Simulate Pnoise chip -- chip-only: the experiment
+            // PNoise measure has its own period/harmonics row below
+            // and never parses this row's output field; see
+            // `pnoise_fields_row`): the
             // same micro-row position the PSS/HB/PAC/PXF fields
             // occupy, so the Op/Tran panel height is byte-identical
             // and the PNoise tests use the taller window helper like
@@ -56239,8 +57426,31 @@ fn simulation_section(
             if controls.analysis.is_pnoise()
                 && !form.experiment_pac_measure
                 && !form.experiment_pxf_measure
+                && !form.experiment_pnoise_measure
             {
                 simulation = simulation.child(pnoise_fields_row(form, controls.analysis));
+            }
+            // Experiment PNoise period/harmonics fields (only while
+            // the PNoise measure toggle is on -- the shared period
+            // and harmonics fields, no time-step, sweep, or
+            // output-node field; see `pnoise_measure_fields_row`):
+            // the same micro-row position the PSS/HB/PAC/PXF fields
+            // occupy, built at the Pnoise choice so the period label
+            // reads `pnoise period (s)`. While an experiment PAC/PXF
+            // toggle is on, that toggle's fields row owns the shared
+            // period field, so this row is suppressed then (the PXF
+            // row's precedent); the chip row above is likewise
+            // suppressed while the toggle is on. Construction lives
+            // in `pnoise_measure_fields_row` (`#[inline(never)]`,
+            // outside `inspector`).
+            if form.experiment_pnoise_measure
+                && !form.experiment_pac_measure
+                && !form.experiment_pxf_measure
+            {
+                simulation = simulation.child(pnoise_measure_fields_row(
+                    form,
+                    SimulationAnalysisChoice::Pnoise,
+                ));
             }
             // Shared PAC/PXF trajectory-steps field (only under the
             // Simulate Pac/Pxf chips -- one field shared by both,
@@ -56410,8 +57620,11 @@ fn simulation_section(
             // inspector, so this row is the minimum that stays
             // clickable; the experiment tests use the taller window
             // helper for the added height -- see `pxf_rc_workbench`).
-            simulation =
-                simulation.child(experiment_pxf_measure_row(form.experiment_pxf_measure, cx));
+            simulation = simulation.child(experiment_pxf_measure_row(
+                form.experiment_pxf_measure,
+                form.experiment_pnoise_measure,
+                cx,
+            ));
             // DC sweep fields (while the DC measure toggle is on OR
             // the Simulate Dc chip is selected -- one shared field
             // set, two surfaces, rendered once either way): two
@@ -56461,6 +57674,19 @@ fn simulation_section(
             // byte-identical and no runner parses the field.
             if form.experiment_noise_measure {
                 simulation = simulation.child(noise_fields_row(form));
+            }
+            // PNoise freq field (only while the PNoise measure toggle
+            // is on -- a different field from the PNoise chip's sweep
+            // fields above, which render on their own rows under the
+            // chip and are never parsed by experiment arms; see
+            // `pnoise_freq_fields_row`): one single-field micro-row
+            // directly below the noise field's position, the
+            // measured-in-view field-row shape. Construction lives
+            // in `pnoise_freq_fields_row` (`#[inline(never)]`,
+            // outside `inspector`). Toggle off keeps the panel
+            // height byte-identical and no runner parses the field.
+            if form.experiment_pnoise_measure {
+                simulation = simulation.child(pnoise_freq_fields_row(form));
             }
             simulation = simulation.child(
                 div()
@@ -79295,6 +80521,53 @@ mod tests {
         type_into(window, cx, "inspector-simulate-ac-points-input", "3");
     }
 
+    /// Analytic PNoise density of the PAC RC fixture
+    /// ([`pac_rc_fixture`]) at `freq` (the experiment tests type
+    /// 200 Hz): the circuit is LTI, so PNoise collapses to OP noise
+    /// at `out` (the Simulate PNoise GUI test's derivation). The
+    /// only included noise source is R1 (`rval`); its thermal
+    /// current (4kT/R) sees R1 || C1 (1 uF, the far end AC-grounded
+    /// through the ideal probe/LO sources), so
+    /// `S(f) = 4kT*R / (1 + (2*pi*f*R*C)^2)` at the nominal
+    /// 300.15 K, and the density is `sqrt(S)` in V/sqrt(Hz) (the
+    /// `pnoise_node_density` definition).
+    fn pnoise_rc_density_exact(r_ohms: f64, freq: f64) -> f64 {
+        let omega_tau = 2.0 * std::f64::consts::PI * freq * (r_ohms * 1.0e-6);
+        let psd = 4.0 * 1.380_649e-23 * 300.15 * r_ohms / (1.0 + omega_tau * omega_tau);
+        psd.sqrt()
+    }
+
+    /// `dD/dR` of [`pnoise_rc_density_exact`] at `freq`: with
+    /// `D = sqrt(4kT) * R^(1/2) * (1+(wRC)^2)^(-1/2)` (`w = 2*pi*f`),
+    /// `dD/dR = D * (1/(2R) - (w^2 C^2 R) / (1+(wRC)^2))` -- at the
+    /// sensitivity fixture point (R = 1k, f = 200 Hz) the second
+    /// term wins, so the density falls as `rval` grows (negative
+    /// gradient).
+    fn pnoise_rc_density_gradient_exact(r_ohms: f64, freq: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * freq;
+        let wr = w * 1.0e-6 * r_ohms;
+        let density = pnoise_rc_density_exact(r_ohms, freq);
+        density * (1.0 / (2.0 * r_ohms) - (w * w * 1.0e-12 * r_ohms) / (1.0 + wr * wr))
+    }
+
+    /// Relative band for PNoise densities of [`pac_rc_fixture`] at
+    /// the arms' Moderate accuracy: the Simulate PNoise GUI test's
+    /// 1e-3 PSD band (the sqrt halves the relative error), far
+    /// tighter than any Op-shaped confusion (an operating-point
+    /// readout carries no density at all).
+    const PNOISE_DENSITY_REL_BAND: f64 = 1.0e-3;
+
+    /// Types the shared experiment PNoise fields for a PNoise
+    /// experiment run: 1 ms LO period (the fixture's 1 kHz sine),
+    /// H = 1, and the single output frequency 200 Hz (clear of the
+    /// k = -1 DC crossing at the 1 kHz LO frequency; the density
+    /// reads at the typed freq, [`pnoise_rc_density_exact`]'s).
+    fn fill_pnoise_experiment_fields(window: &mut Window, cx: &mut gpui_kit::App) {
+        type_into(window, cx, "inspector-simulate-pss-period-input", "0.001");
+        type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+        type_into(window, cx, "inspector-simulate-pnoise-freq-input", "200");
+    }
+
     /// AC choice parse: AC off parses nothing (garbage tolerated);
     /// AC on parses the shared freq field (trimmed, finite positive;
     /// the validator's only numeric bounds -- no frequency cap);
@@ -82890,6 +84163,348 @@ mod tests {
         );
     }
 
+    /// PNoise choice parse: PNoise off parses nothing (the freq
+    /// field included, garbage tolerated); PNoise on parses the
+    /// shared period/harmonics fields and the experiment-only freq
+    /// field; a programmatically multi-on state resolves with
+    /// PNoise LAST (autonomous > HB > driven > DC > tran > AC >
+    /// noise > PAC > PXF > PNoise, the legacy nine-mode precedence
+    /// untouched). The legacy nine-mode wrapper kept delegating
+    /// resolves PXF exactly as before. Named errors in field order
+    /// (blank period, harmonics 0/11/abc, freq blank/0/abc).
+    /// Accessors, the analysis mapping (empty output node here --
+    /// the measure stage overrides it per evaluation), and the
+    /// descriptor append (absent byte-identical, present LAST after
+    /// the PXF group, hash-distinct) ride along.
+    #[test]
+    fn experiment_pnoise_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_pnoise(
+                false, false, false, false, false, false, false, false, false, false, "abc", "def",
+                "abc", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def", "abc",
+                "", "V1", "abc"
+            ),
+            Ok(None),
+            "all toggles off never parses any field (freq included)"
+        );
+        assert_eq!(
+            parse_experiment_pnoise_measure(false, "abc", "abc", "abc"),
+            Ok(None),
+            "pnoise toggle off never parses any pnoise field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pnoise(
+                false, false, false, false, false, false, false, false, false, true, "0.001",
+                "def", "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def",
+                "abc", "V1", "abc", " 200 "
+            ),
+            Ok(Some(ExperimentPssMeasure::Pnoise {
+                period: 0.001,
+                harmonics: 1,
+                freq: 200.0,
+            })),
+            "pnoise on parses the shared fields + freq (others ignored)"
+        );
+        // Multi-on precedence: pnoise last (after pxf).
+        assert_eq!(
+            parse_experiment_pss_choice_with_pnoise(
+                false, false, false, false, false, false, false, false, true, true, "0.001", "def",
+                "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3",
+                "", "VPROBE", "200"
+            ),
+            Ok(Some(ExperimentPssMeasure::Pxf {
+                period: 0.001,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string()],
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+            })),
+            "pxf+pnoise resolves to pxf (pnoise last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pnoise(
+                true, true, true, true, true, true, true, true, true, true, "8e-9", "4e-11", "3",
+                "V1", "0", "2", "0.5", "2e-3", "1e-6", "440", "1000", "200", "20000", "3", "",
+                "V1", "1000"
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Legacy nine-mode wrapper kept intact through delegation.
+        assert_eq!(
+            parse_experiment_pss_choice_with_pxf(
+                false, false, false, false, false, false, false, false, true, "0.001", "def", "1",
+                "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3", "",
+                "VPROBE"
+            ),
+            Ok(Some(ExperimentPssMeasure::Pxf {
+                period: 0.001,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string()],
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+            })),
+            "legacy with_pxf still resolves pxf (delegating, pnoise off)"
+        );
+        // Named errors, in field order.
+        let error = parse_experiment_pnoise_measure(true, "  ", "1", "200")
+            .expect_err("blank period under pnoise");
+        assert!(
+            error.contains("simulate PSS period is required") && error.contains("blank"),
+            "{error}"
+        );
+        for bad in ["0", "11", "abc"] {
+            let error = parse_experiment_pnoise_measure(true, "0.001", bad, "200")
+                .expect_err("bad harmonics under pnoise");
+            assert!(
+                error.contains("simulate HB harmonics") && error.contains("between 1 and 10"),
+                "{bad}: {error}"
+            );
+        }
+        let error = parse_experiment_pnoise_measure(true, "0.001", "1", "")
+            .expect_err("blank freq under pnoise");
+        assert!(
+            error.contains("simulate pnoise freq is required (blank field)"),
+            "{error}"
+        );
+        for bad in ["0", "abc"] {
+            let error = parse_experiment_pnoise_measure(true, "0.001", "1", bad)
+                .expect_err("bad freq under pnoise");
+            assert!(
+                error.contains("simulate pnoise freq must be a finite positive number of hertz")
+                    && error.contains(&format!("found '{bad}'")),
+                "{bad:?}: {error}"
+            );
+        }
+        // DC-crossing passes the GUI shape parse verbatim (the
+        // core-at-run split, the PXF precedent): freq == f0 at
+        // H = 1 parses here and refuses in the core at run time.
+        assert_eq!(
+            parse_experiment_pnoise_measure(true, "0.001", "1", "1000"),
+            Ok(Some((0.001, 1, 1000.0))),
+            "dc-crossing freq passes the GUI shape parse (core-at-run)"
+        );
+        // Accessors + analysis mapping (empty output node here; the
+        // measure stage sets it to the measure node per evaluation).
+        let pnoise = ExperimentPssMeasure::Pnoise {
+            period: 0.001,
+            harmonics: 1,
+            freq: 200.0,
+        };
+        assert_eq!(pnoise.pnoise_group(), Some((0.001, 1, 200.0)));
+        assert_eq!(pnoise.driven_pair(), None);
+        assert_eq!(pnoise.auto_pair(), None);
+        assert_eq!(pnoise.hb_pair(), None);
+        assert_eq!(pnoise.dc_quad(), None);
+        assert_eq!(pnoise.tran_pair(), None);
+        assert_eq!(pnoise.ac_freq(), None);
+        assert_eq!(pnoise.noise_freq(), None);
+        assert_eq!(pnoise.pac_group(), None);
+        assert_eq!(pnoise.pxf_group(), None);
+        assert_eq!(
+            pnoise.analysis(),
+            icstudio_spice::Analysis::Pnoise {
+                period: 0.001,
+                harmonics: 1,
+                output_node: String::new(),
+                start_frequency: 200.0,
+                stop_frequency: 200.0,
+                points: 1,
+                // HB-trajectory only, exactly like the PXF mapping
+                // above (deferred PSS-trajectory experiments).
+                trajectory_steps: 0,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // the PNoise group LAST (after the PXF group when chained
+        // in runner order).
+        let legacy = r#"{"schematic":"divider"}"#;
+        assert_eq!(
+            append_pnoise_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "pnoise toggle off leaves the descriptor byte-identical"
+        );
+        let extended = append_pnoise_to_descriptor(
+            append_pxf_to_descriptor(
+                legacy.to_string(),
+                Some((0.001, 1, vec!["VPROBE".to_string()], 200.0, 20000.0, 3)),
+            ),
+            Some((0.001, 1, 200.0)),
+        );
+        assert!(
+            extended.ends_with(
+                r#","pxfPoints":3,"pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200}"#
+            ),
+            "pnoise group appends last, after the pxf group: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "pnoise group hashes distinctly"
+        );
+    }
+
+    /// Save-builder PNoise emission (every kind): toggle on stores
+    /// the PNoise group (after the PXF group's position, before
+    /// `persist`); toggle off stores no keys and never parses the
+    /// fields (the freq field included); toggle on with a blank
+    /// freq is the named refusal (nothing stored).
+    #[test]
+    fn experiment_save_spec_emits_pnoise_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        texts.simulate_pnoise_freq = "abc".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("pnoisePeriod").is_none(),
+                "toggle-off {kind} save stores no pnoisePeriod: {spec:?}"
+            );
+        }
+        texts.experiment_pnoise_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_pnoise_freq = "200".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} pnoise spec: {error}"));
+            assert_eq!(
+                spec.get("pnoisePeriod").and_then(JsonValue::as_f64),
+                Some(0.001),
+                "{kind} pnoisePeriod: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pnoiseHarmonics").and_then(JsonValue::as_f64),
+                Some(1.0),
+                "{kind} pnoiseHarmonics: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pnoiseFreq").and_then(JsonValue::as_f64),
+                Some(200.0),
+                "{kind} pnoiseFreq: {spec:?}"
+            );
+            assert!(
+                spec.get("pxfPeriod").is_none()
+                    && spec.get("pacPeriod").is_none()
+                    && spec.get("noiseFreq").is_none()
+                    && spec.get("acFreq").is_none(),
+                "{kind} pnoise save stores no prior-mode keys: {spec:?}"
+            );
+        }
+        texts.simulate_pnoise_freq = "".to_string();
+        let error = experiment_save_spec("corners", &texts).expect_err("blank pnoise freq");
+        assert!(
+            error.contains("simulate pnoise freq is required"),
+            "{error}"
+        );
+    }
+
+    /// PNoise load mirror (bypassing the store): a valid group
+    /// loads its texts into the shared period/harmonics fields and
+    /// the experiment freq field; grouping, value, and DC-crossing
+    /// failures name the landed validator wordings; the toggle
+    /// reader resolves valid/absent and the PXF mutual exclusion.
+    #[test]
+    fn experiment_pnoise_load_mirrors_validator_grouping_values_and_dc_crossing() {
+        let stored = stored_experiment_for_load(
+            "pnoise-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("valid pnoise load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).as_deref(),
+            Some("0.001")
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateHbHarmonics).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulatePnoiseFreq).as_deref(),
+            Some("200"),
+            "stored freq rides the experiment pnoise freq field"
+        );
+        assert_eq!(
+            experiment_pnoise_measure(&stored).expect("pnoise toggle"),
+            Some(true)
+        );
+
+        let plain = stored_experiment_for_load(
+            "plain-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        assert_eq!(
+            experiment_pnoise_measure(&plain).expect("absent pnoise"),
+            None
+        );
+
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1}"#,
+                "'pnoisePeriod' requires 'pnoiseFreq'; pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0,"pnoiseHarmonics":1,"pnoiseFreq":200}"#,
+                "'pnoisePeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":11,"pnoiseFreq":200}"#,
+                "'pnoiseHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":0}"#,
+                "'pnoiseFreq' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":1000}"#,
+                "'pnoiseFreq' must not cross DC at a sideband",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-pnoise", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid pnoise member refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+        // DC-crossing needle detail: sideband k = -1 at f0 = 1000 Hz.
+        let crossing = stored_experiment_for_load(
+            "pnoise-crossing",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":1000}"#,
+        );
+        let error = experiment_panel_load(&crossing).expect_err("dc crossing refused");
+        assert!(
+            error.contains("crosses DC at sideband k = -1") && error.contains("harmonics = 1"),
+            "{error}"
+        );
+        // PNoise beside PXF: the toggle reader names the mutual
+        // exclusion (the PXF group itself is valid).
+        let both = stored_experiment_for_load(
+            "pnoise-pxf",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3,"pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200}"#,
+        );
+        let error = experiment_pnoise_measure(&both).expect_err("pnoise beside pxf refused");
+        assert!(
+            error.contains(
+                "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together"
+            ),
+            "{error}"
+        );
+        let error = experiment_panel_load(&both).expect_err("pnoise beside pxf load refused");
+        assert!(
+            error.contains("'pxfPeriod'/'pnoisePeriod' are mutually exclusive"),
+            "{error}"
+        );
+    }
+
     /// Save-builder PAC emission (every kind): toggle on stores the
     /// PAC group (after the noiseFreq's position, before `persist`;
     /// `pacInputSource` only when typed non-empty); toggle off
@@ -85464,6 +87079,1122 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// Ten-way measure-toggle mutual exclusion on the tall
+    /// workbench: enabling any one chip clears the other nine, and
+    /// turning the enabled chip off leaves all off. This test is
+    /// also the 288 px row-fit measurement for the tenth chip: the
+    /// "PNoise measure" chip joins the PXF chip's dedicated
+    /// micro-row second (`experiment_pxf_measure_row`); this probe
+    /// asserts it visible and clickable there (clicks at its centre
+    /// turn it on, so its field rows render). A miss here would
+    /// earn it a dedicated micro-row below (the HB precedent).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pnoise_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let ids = [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+                "inspector-experiment-pxf-toggle",
+                "inspector-experiment-pnoise-toggle",
+            ];
+            let toggles = |window: &Window| {
+                ids.iter()
+                    .map(|id| window.find(*id).selected())
+                    .collect::<Vec<_>>()
+            };
+            let all_off = vec![Some(false); 10];
+            assert_eq!(toggles(window), all_off, "all ten chips off");
+            assert!(
+                window.find("inspector-experiment-pnoise-toggle").visible(),
+                "pnoise chip joining the pxf micro-row fits at 288px (visible and clickable)"
+            );
+            let only = |index: usize| {
+                let mut state = vec![Some(false); 10];
+                state[index] = Some(true);
+                state
+            };
+            // Enable PNoise, then each other chip in turn (enabling
+            // it clears PNoise), re-enabling PNoise between probes.
+            window.click(ids[9], cx);
+            assert_eq!(toggles(window), only(9), "pnoise on, others off");
+            assert!(
+                window
+                    .find("inspector-simulate-pnoise-freq-input")
+                    .visible(),
+                "pnoise freq field renders under the toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pnoise-freq-input-label")
+                    .value(),
+                Some("pnoise freq (Hz)")
+            );
+            for (index, id) in ids.iter().enumerate().take(9) {
+                window.click(*id, cx);
+                assert_eq!(
+                    toggles(window),
+                    only(index),
+                    "enabling chip {index} clears pnoise"
+                );
+                window.click(ids[9], cx);
+                assert_eq!(
+                    toggles(window),
+                    only(9),
+                    "enabling pnoise clears chip {index}"
+                );
+            }
+            window.click(ids[9], cx);
+            assert_eq!(toggles(window), all_off, "all off again");
+            window.click(ids[9], cx);
+            let states = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                [
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                    form.experiment_tran_measure,
+                    form.experiment_ac_measure,
+                    form.experiment_noise_measure,
+                    form.experiment_pac_measure,
+                    form.experiment_pxf_measure,
+                    form.experiment_pnoise_measure,
+                ]
+            };
+            assert_eq!(
+                states,
+                [
+                    false, false, false, false, false, false, false, false, false, true
+                ],
+                "form bools mirror the chips, ten-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with PNoise measure on (sine-LO RC fixture, single
+    /// output frequency 200 Hz): the output-referred periodic noise
+    /// density at `out` matches the analytic resistor density
+    /// `sqrt(4kT*R/(1+(2*pi*f*R*C)^2))` at each corner resistance,
+    /// differs from the operating-point readout (0 V -- the probe's
+    /// DC value), and the history descriptor hashes with the
+    /// trailing PNoise group. Toggle off first proves the legacy OP
+    /// readout.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s (plus the PNoise
+    /// field rows that render while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_pnoise_measure_density_matches_rc_closed_form_and_hashes_pnoise(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point.
+            assert_eq!(
+                window.find("inspector-experiment-pnoise-toggle").selected(),
+                Some(false),
+                "pnoise measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for ((name, result), _ohms) in baseline.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-9,
+                    "baseline OP {name} is the probe DC value 0, got {value}"
+                );
+            }
+
+            // PNoise measure on: 1 ms LO period, H = 1, single
+            // output frequency 200 Hz (clear of the k = -1 DC
+            // crossing at the 1 kHz LO frequency).
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pnoise-toggle").selected(),
+                Some(true),
+                "pnoise measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(false),
+                "enabling pnoise keeps pxf off"
+            );
+            fill_pnoise_experiment_fields(window, cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pnoise corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("pnoise corner ok");
+                let exact = pnoise_rc_density_exact(ohms, 200.0);
+                let rel = (value - exact).abs() / exact;
+                assert!(
+                    rel <= PNOISE_DENSITY_REL_BAND,
+                    "pnoise {name} density {value:e} vs analytic {exact:e} (rel {rel:e})"
+                );
+                assert!(
+                    value.abs() > 1e-9,
+                    "pnoise {name} density {value:e} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the PNoise-extended
+            // hash (group last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcpac",
+                "rval",
+                &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let pnoise_hash = experiment_history_input_hash(&append_pnoise_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcpac",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((0.001, 1, 200.0)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(pnoise_hash.as_str()),
+                "pnoise run hashes with the trailing pnoise group"
+            );
+        })
+        .unwrap();
+    }
+
+    /// PNoise toggle on with blank/invalid fields (blank period,
+    /// harmonics 0/11, freq blank/0/abc): the named shared-parser
+    /// error in the inspector slot, the previous corners readout
+    /// kept verbatim, and no history line recorded.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pnoise_toggle_on_invalid_fields_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (
+                param_state,
+                values_state,
+                measure_state,
+                period_state,
+                harmonics_state,
+                freq_state,
+            ) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_hb_harmonics.clone(),
+                    form.simulate_pnoise_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // PNoise on with valid fields; then each invalid text
+            // in turn (the mutated field restored valid after its
+            // run).
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            for (field, bad, valid, needle) in [
+                (
+                    "period",
+                    "",
+                    "0.001",
+                    "simulate PSS period is required (blank field)",
+                ),
+                (
+                    "harmonics",
+                    "0",
+                    "1",
+                    "simulate HB harmonics must be an integer between 1 and 10",
+                ),
+                (
+                    "harmonics",
+                    "11",
+                    "1",
+                    "simulate HB harmonics must be an integer between 1 and 10",
+                ),
+                (
+                    "freq",
+                    "",
+                    "200",
+                    "simulate pnoise freq is required (blank field)",
+                ),
+                (
+                    "freq",
+                    "0",
+                    "200",
+                    "simulate pnoise freq must be a finite positive number of hertz",
+                ),
+                (
+                    "freq",
+                    "abc",
+                    "200",
+                    "simulate pnoise freq must be a finite positive number of hertz",
+                ),
+            ] {
+                let state = match field {
+                    "period" => &period_state,
+                    "harmonics" => &harmonics_state,
+                    _ => &freq_state,
+                };
+                set_input_value(window, cx, state, bad);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid pnoise field error")
+                    .to_string();
+                assert!(error.contains(needle), "{field}={bad:?}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid pnoise {field}={bad:?} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid pnoise field")
+                        .len(),
+                    history_len,
+                    "invalid pnoise {field}={bad:?} records no history"
+                );
+                set_input_value(window, cx, state, valid);
+            }
+
+            // Closing valid run: finite corners replace the readout.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("valid pnoise readout");
+            for ((name, result), _ohms) in readout.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("valid pnoise {name} ok: {error}"));
+                assert!(value.is_finite(), "valid pnoise {name} finite: {value}");
+            }
+            assert!(readout.summary.is_some());
+        })
+        .unwrap();
+    }
+
+    /// DC-crossing freq (200 Hz shape-valid, but typed 1000 Hz ==
+    /// the 1 kHz LO frequency at H = 1): the GUI shape parse passes
+    /// it verbatim (the PXF precedent -- shape only), so the core
+    /// DC-crossing refusal surfaces at run time named in each
+    /// corner's own slot through the structured-partial contract
+    /// (the completed sweep still records exactly one history
+    /// line, unlike a parser refusal).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pnoise_dc_crossing_surfaces_core_named_error_at_run(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-crossing-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, freq_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pnoise_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            set_input_value(window, cx, &freq_state, "1000");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("dc-crossing pnoise readout");
+            assert!(
+                readout.summary.is_none(),
+                "every corner failed: {readout:?}"
+            );
+            for (name, result) in &readout.corners {
+                let error = result.as_ref().expect_err("dc-crossing corner fails");
+                assert!(
+                    error.contains("PNoise input frequency") && error.contains("crosses DC"),
+                    "pnoise {name} core DC-crossing refusal named at run: {error}"
+                );
+            }
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after crossing run")
+                    .len(),
+                1,
+                "the completed (all-failed) sweep records its one history line"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with PNoise measure on (spot-check): every
+    /// sample measures the analytic density at its drawn
+    /// resistance.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_pnoise_measure_matches_density(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("pnoise monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "pnoise samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("pnoise sample ok");
+                let exact = pnoise_rc_density_exact(draw["rval"], 200.0);
+                let rel = (value - exact).abs() / exact;
+                assert!(
+                    rel <= PNOISE_DENSITY_REL_BAND,
+                    "draw rval={} density {value:e} vs analytic {exact:e} (rel {rel:e})",
+                    draw["rval"]
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with PNoise measure on: every objective evaluation
+    /// runs the single-point PNoise sweep, reaching a finite
+    /// objective at a finite in-bounds best point for the target
+    /// (the analytic density at rval=2000).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_pnoise_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10e}", pnoise_rc_density_exact(2000.0, 200.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("pnoise optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "pnoise objective is finite (not the objective-none failure): {readout:?}"
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (500.0..=3000.0).contains(&best),
+                "pnoise best rval {best} is finite and in bounds: {readout:?}"
+            );
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with PNoise measure on: the nominal output is
+    /// the analytic density at the declared rval, and the
+    /// central-difference gradient/sensitivity match the analytic
+    /// derivative (sign and magnitude -- negative at the fixture
+    /// point: the density falls as rval grows past its peak).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_pnoise_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("pnoise sensitivity readout");
+            let exact_nominal = pnoise_rc_density_exact(1000.0, 200.0);
+            let rel_nominal = (readout.nominal_output - exact_nominal).abs() / exact_nominal;
+            assert!(
+                rel_nominal <= PNOISE_DENSITY_REL_BAND,
+                "pnoise nominal {} vs analytic {exact_nominal:e} (rel {rel_nominal:e})",
+                readout.nominal_output
+            );
+            let gradient = readout.gradient["rval"];
+            let analytic_grad = pnoise_rc_density_gradient_exact(1000.0, 200.0);
+            assert!(
+                gradient < 0.0,
+                "density falls with rval at the fixture point: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "pnoise gradient {gradient:e} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (negative gradient over positive density): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "pnoise sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted PNoise corners: each successful corner stores a
+    /// run whose manifest analysis is `pnoise`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_persisted_pnoise_corners_manifest_is_pnoise_and_auto_collects(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pnoise corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(
+                run_ids.len(),
+                2,
+                "two pnoise corners persisted: {run_ids:?}"
+            );
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("rcpac-pnoise-"),
+                    "persisted pnoise run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted pnoise corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "pnoise",
+                "persisted run {run_id} manifest analysis is pnoise"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, RC fixture): with the PNoise
+    /// toggle on, Save stores the PNoise group (builder-emitted
+    /// last among the measure keys, before `persist`); scrambling
+    /// the fields + toggle off and Showing the setup restores the
+    /// toggle and the stored texts (immediate path; the freq rides
+    /// the experiment-only freq field).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pnoise_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, freq_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_pnoise_freq.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            fill_pnoise_experiment_fields(window, cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "pnoise-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "pnoise corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored texts restore both.
+            set_input_value(window, cx, &period_state, "9");
+            set_input_value(window, cx, &freq_state, "9");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pnoise-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-pnoise-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pnoise-toggle").selected(),
+                Some(true),
+                "shown pnoise setup restores the toggle on"
+            );
+            for chip in [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+                "inspector-experiment-pxf-toggle",
+            ] {
+                assert_eq!(
+                    window.find(chip).selected(),
+                    Some(false),
+                    "shown pnoise setup keeps {chip} off"
+                );
+            }
+            assert_eq!(
+                window.find("inspector-simulate-pss-period-input").value(),
+                Some("0.001"),
+                "shown pnoisePeriod restores the period field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-hb-harmonics-input").value(),
+                Some("1"),
+                "shown pnoiseHarmonics restores the harmonics field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-pnoise-freq-input").value(),
+                Some("200"),
+                "shown pnoiseFreq restores the freq field"
+            );
+        })
+        .unwrap();
+
+        let stored =
+            ExperimentStore::open(root.path(), "pnoise-corners").expect("open saved pnoise");
+        assert_eq!(
+            stored.spec.get("pnoisePeriod").and_then(JsonValue::as_f64),
+            Some(0.001),
+            "saved pnoisePeriod: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored
+                .spec
+                .get("pnoiseHarmonics")
+                .and_then(JsonValue::as_f64),
+            Some(1.0),
+            "saved pnoiseHarmonics: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("pnoiseFreq").and_then(JsonValue::as_f64),
+            Some(200.0),
+            "saved pnoiseFreq: {:?}",
+            stored.spec
+        );
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none()
+                && stored.spec.get("dcSource").is_none()
+                && stored.spec.get("tranStop").is_none()
+                && stored.spec.get("acFreq").is_none()
+                && stored.spec.get("noiseFreq").is_none()
+                && stored.spec.get("pacPeriod").is_none()
+                && stored.spec.get("pxfPeriod").is_none(),
+            "pnoise save stores no prior-mode keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "pnoise-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""pnoisePeriod":0.001"#)
+                && text.contains(r#""pnoiseHarmonics":1"#)
+                && text.contains(r#""pnoiseFreq":200"#),
+            "stored file carries the pnoise group: {text}"
+        );
+    }
+
+    /// Queued-path PNoise load: a show clicked with no schematic
+    /// open queues the PNoise group + toggle, and creating the next
+    /// form seeds the period/harmonics/freq fields with the exact
+    /// stored texts and the PNoise toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_pnoise_group(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-pnoise",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pnoise",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pnoise", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pnoise-toggle").selected(),
+                Some(true),
+                "queued pnoise group turns the pnoise toggle on at form creation"
+            );
+            for chip in [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+                "inspector-experiment-pxf-toggle",
+            ] {
+                assert_eq!(
+                    window.find(chip).selected(),
+                    Some(false),
+                    "queued pnoise group keeps {chip} off"
+                );
+            }
+        })
+        .unwrap();
+
+        let (period_text, harmonics_text, freq_text, pnoise) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_pss_period.read(app).value().to_string(),
+                form.simulate_hb_harmonics.read(app).value().to_string(),
+                form.simulate_pnoise_freq.read(app).value().to_string(),
+                form.experiment_pnoise_measure,
+            )
+        });
+        assert_eq!(period_text, "0.001", "queued pnoisePeriod seeds its field");
+        assert_eq!(
+            harmonics_text, "1",
+            "queued pnoiseHarmonics seeds its field"
+        );
+        assert_eq!(freq_text, "200", "queued pnoiseFreq seeds its field");
+        assert!(pnoise, "queued pnoise group seeds the pnoise toggle on");
+    }
+
+    /// PNoise-beside-PXF hand-written spec, via a direct file
+    /// fixture bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten with a spec
+    /// carrying both the PXF group and the PNoise group): the show
+    /// fails naming the PXF/PNoise mutual exclusion (the store
+    /// validator's wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above
+    /// covers the latter directly) and leaves every field and
+    /// toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_pnoise_beside_pxf_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-pnoise-beside-pxf",
+            &[(
+                "corner-both-pnoise",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, period_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+                form.simulate_pss_period.clone(),
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &period_state, "old-period");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-pnoise")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3,"pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-pnoise", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
+                     pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            assert_eq!(
+                window.find("inspector-experiment-pnoise-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
                 Some(false)
             );
         })
@@ -107272,6 +110003,8 @@ END LIBRARY
             experiment_pac_measure: false,
             simulate_pxf_input_sources: "".to_string(),
             experiment_pxf_measure: false,
+            simulate_pnoise_freq: "".to_string(),
+            experiment_pnoise_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
