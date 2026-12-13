@@ -977,6 +977,44 @@ impl McpServer {
     /// when positive; HB-only experiments run at the same defaults
     /// (MOSFET flicker included).
     ///
+    /// Autonomous trajectory selection (`autonomous`, shared by
+    /// `pac`/`pxf`/`pnoise` only): a boolean parsed like
+    /// `adaptive` (through [`optional_bool`] beside it, before the
+    /// active-project `-32003`); a wrong-typed value (including
+    /// `null`) is `-32602` naming `autonomous`. `true` selects the
+    /// autonomous PSS shooting trajectory
+    /// (`PacTrajectory::PssAutonomous`) at the mode's steps
+    /// (`pacSteps`/`pxfSteps`/`pnoiseSteps`): `period` is then only
+    /// the initial-period guess, the solved period echoes in the
+    /// `pac`/`pxf`/`pnoise` block's `period` field, and the
+    /// trajectory keys read `"trajectory":"pss-autonomous"`.
+    /// Steps are required in effect: `true` with the mode's steps
+    /// absent/`0` is deliberately NOT pre-checked here -- the core
+    /// steps floor (`4*harmonics+1 <= steps <= 20000`), the rho
+    /// guard (`rho >= 3e-2` at the solved harmonics), and the
+    /// trajectory work cap surface as named runtime `-32001`
+    /// refusals (the `points`-cap philosophy: MCP checks shape
+    /// only). An explicit `false` (or absent) is the legacy
+    /// HB/driven-PSS behaviour byte-identically on every branch
+    /// and is admitted for any analysis; `true` on any other known
+    /// analysis is the stray-argument `-32602` naming `autonomous`
+    /// in the guard region above (never silently ignored).
+    /// Threading: the schematic branch builds through the
+    /// trailing `autonomous` parameter of
+    /// `SimulationRequest::pac`/`pxf`/`pnoise`, while the
+    /// `netlist` and `parameters`-override branches consume the
+    /// same `Analysis` value carrying the field, and typed
+    /// source-name resolution (below) is unchanged. PNoise
+    /// referral composes with autonomous: a probe plus
+    /// `conversionSideband` is admitted alongside `true`, with
+    /// the derived-axis rho guard applied at the solved `f0` in
+    /// the core. The `experiment.*` tools gain NO `autonomous`
+    /// argument (autonomous experiments deferred): their schemas
+    /// are unchanged, so a stray `autonomous` there is the
+    /// top-level unknown-field `-32602`, and their
+    /// `Analysis::Pac`/`Pxf`/`Pnoise` constructions pass `false`
+    /// mechanically (legacy descriptors and run ids unchanged).
+    ///
     /// Typed source-name resolution (shared with the
     /// `experiment.*` arms' [`resolve_bound_supply_source`]): on
     /// the plain stored-schematic branch and on the
@@ -1070,9 +1108,14 @@ impl McpServer {
     /// parameter such as `RS=`, named verbatim by the card parser) and a
     /// duplicate or package-colliding model name are `-32001` invalid-
     /// netlist errors before any simulation, so nothing is persisted.
-    /// Non-`D` `.model` lines are left for the structural parser to
-    /// reject exactly as before, and a deck with no diode cards keeps
-    /// the legacy call byte-identically. The extracted cards are also
+    /// Level-1 `NMOS`/`PMOS` `.model` lines are extracted the same
+    /// way (`parse_level1_model_card`, folded as `DeviceModel::Level1`
+    /// entries via `with_level1_models`; cards without `KF`/`AF` still
+    /// fold through the bound-model identity); every other `.model`
+    /// line (for example a BSIM-typed card, which has no text parser
+    /// yet) is left for the structural parser to reject exactly as
+    /// before, and a deck with no extracted cards keeps the legacy
+    /// call byte-identically. The extracted cards are also
     /// supplied to the netlist branch's run-identity fold
     /// (presence-keyed, in addition to the package augmentation above):
     /// canonical netlist text excludes `.model` lines and the package
@@ -1392,6 +1435,30 @@ impl McpServer {
                  for pnoise analysis",
             );
         }
+        // `autonomous` is pac/pxf/pnoise-only when true (the
+        // autonomous-PSS trajectory selection, see the tool docs):
+        // `true` present with any other known analysis is refused
+        // by name here (before the `-32003`), never silently
+        // ignored. Unlike the presence-keyed guards above, an
+        // explicit `false` is admitted for every analysis as the
+        // legacy no-op (and a wrong-typed value is not this guard's
+        // concern: the boolean parse beside `adaptive` below
+        // refuses it naming `autonomous`). An unknown analysis
+        // name falls through to the unsupported-analysis refusal.
+        if !matches!(analysis.as_str(), "pac" | "pxf" | "pnoise")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "ac" | "noise"
+            )
+            && arguments.get("autonomous") == Some(&JsonValue::Bool(true))
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'autonomous': 'autonomous' is only supported for pac, pxf, \
+                 and pnoise analysis",
+            );
+        }
         // Every other analysis-specific field is stray-guarded the
         // same way: the fields each analysis arm below reads are
         // `dc`'s `source`/`start`/`stop`/`step`, `tran`'s `stopTime`
@@ -1685,6 +1752,25 @@ impl McpServer {
             Ok(adaptive) => adaptive,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // `autonomous`, parsed exactly like `adaptive` above (the
+        // boolean precedent) but naming the field on a wrong type:
+        // absent/`false` is the legacy trajectory selection for
+        // every analysis, and the stray-`true` guard in the guard
+        // region has already refused `true` on a non-pac/pxf/pnoise
+        // analysis. The pac/pxf/pnoise arms below consume this one
+        // value into their `Analysis` fields; the steps floor, rho
+        // guard, and trajectory work cap are deliberately NOT
+        // checked here (core runtime `-32001`, see the tool docs).
+        let autonomous = match optional_bool(arguments, "autonomous") {
+            Ok(autonomous) => autonomous,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("invalid 'autonomous': {message}; expected a boolean"),
+                );
+            }
+        };
         let analysis = match analysis.as_str() {
             "op" => Analysis::Op,
             "dc" => {
@@ -1828,6 +1914,11 @@ impl McpServer {
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    // Parsed beside `adaptive` above; `false` is
+                    // the legacy trajectory byte-identically, and
+                    // `true` with steps absent/`0` reaches the core
+                    // steps floor as a named runtime refusal.
+                    autonomous,
                 }
             }
             "pxf" => {
@@ -1875,6 +1966,9 @@ impl McpServer {
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    // As for `pac` (see above): parsed beside
+                    // `adaptive`; core floors/guards at run time.
+                    autonomous,
                 }
             }
             "pnoise" => {
@@ -1993,6 +2087,11 @@ impl McpServer {
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    // As for `pac` (see above), trailing after the
+                    // referral pair: referral composes with
+                    // `autonomous` (the derived-axis rho guard is
+                    // applied at the solved `f0` in the core).
+                    autonomous,
                 }
             }
             "ac" => {
@@ -2132,6 +2231,16 @@ impl McpServer {
                     );
                 }
             };
+            let (cleaned, mosfet_models) = match extract_level1_model_cards(&cleaned) {
+                Ok(extracted) => extracted,
+                Err(message) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("invalid netlist '{path}': {message}"),
+                    );
+                }
+            };
             let netlist = match parse_netlist_text(&cleaned) {
                 Ok(netlist) => netlist,
                 Err(message) => {
@@ -2152,6 +2261,16 @@ impl McpServer {
                 );
             };
             let models = match with_diode_models(models, &diode_models) {
+                Ok(models) => models,
+                Err(message) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("invalid netlist '{path}': {message}"),
+                    );
+                }
+            };
+            let models = match with_level1_models(models, &mosfet_models) {
                 Ok(models) => models,
                 Err(message) => {
                     return error_response(
@@ -2398,6 +2517,7 @@ impl McpServer {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } => SimulationRequest::pac(
                 name,
                 period,
@@ -2407,6 +2527,7 @@ impl McpServer {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             )
             .with_device_package(binding_package_name)
             .with_model_package(model_package_name)
@@ -2422,6 +2543,7 @@ impl McpServer {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } => SimulationRequest::pxf(
                 name,
                 period,
@@ -2431,6 +2553,7 @@ impl McpServer {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             )
             .with_device_package(binding_package_name)
             .with_model_package(model_package_name)
@@ -2448,6 +2571,7 @@ impl McpServer {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             } => SimulationRequest::pnoise(
                 name,
                 period,
@@ -2459,6 +2583,7 @@ impl McpServer {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             )
             .with_device_package(binding_package_name)
             .with_model_package(model_package_name)
@@ -10034,6 +10159,9 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // 0 (absent or explicit 0) is the HB trajectory legacy;
             // > 0 selects the PSS shooting trajectory.
             trajectory_steps: steps,
+            // Experiments gain NO `autonomous` argument (deferred):
+            // mechanical `false` keeps the legacy trajectory.
+            autonomous: false,
         },
         Some(ExperimentPss::Pxf {
             period,
@@ -10053,6 +10181,8 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // 0 (absent or explicit 0) is the HB trajectory legacy;
             // > 0 selects the PSS shooting trajectory.
             trajectory_steps: steps,
+            // Experiments gain NO `autonomous` argument (deferred).
+            autonomous: false,
         },
         Some(ExperimentPss::Pnoise {
             period,
@@ -10080,6 +10210,8 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // core-at-run.
             input_source,
             conversion_sideband,
+            // Experiments gain NO `autonomous` argument (deferred).
+            autonomous: false,
         },
         None => Analysis::Op,
     }
@@ -10142,6 +10274,7 @@ fn bound_experiment_analysis<'a>(
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         } => Ok(Analysis::Pac {
             period: *period,
             harmonics: *harmonics,
@@ -10154,6 +10287,7 @@ fn bound_experiment_analysis<'a>(
             stop_frequency: *stop_frequency,
             points: *points,
             trajectory_steps: *trajectory_steps,
+            autonomous: *autonomous,
         }),
         Analysis::Pxf {
             period,
@@ -10163,6 +10297,7 @@ fn bound_experiment_analysis<'a>(
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         } => Ok(Analysis::Pxf {
             period: *period,
             harmonics: *harmonics,
@@ -10174,6 +10309,7 @@ fn bound_experiment_analysis<'a>(
             stop_frequency: *stop_frequency,
             points: *points,
             trajectory_steps: *trajectory_steps,
+            autonomous: *autonomous,
         }),
         Analysis::Pnoise {
             period,
@@ -10185,6 +10321,7 @@ fn bound_experiment_analysis<'a>(
             trajectory_steps,
             input_source,
             conversion_sideband,
+            autonomous,
         } => Ok(Analysis::Pnoise {
             period: *period,
             harmonics: *harmonics,
@@ -10198,6 +10335,7 @@ fn bound_experiment_analysis<'a>(
                 .map(|source| resolve_bound_supply_source(instance_names.iter().copied(), source))
                 .transpose()?,
             conversion_sideband: *conversion_sideband,
+            autonomous: *autonomous,
         }),
         other => Ok(other.clone()),
     }
@@ -10707,6 +10845,106 @@ fn with_diode_models(
             .insert(name.clone(), DeviceModel::Diode(*card));
     }
     Ok(models)
+}
+
+/// Extracts level-1 `.model` cards from raw netlist text, returning
+/// the deck with those lines blanked (line count preserved) and the
+/// parsed cards keyed by model name: the level-1 sibling of
+/// `extract_diode_model_cards`, mirroring it exactly (same
+/// case-/parenthesis-insensitive detection, same single-line bound,
+/// same comment stripping, same duplicate refusal shape) and the CLI
+/// `simulate --netlist` extraction.
+///
+/// Only `NMOS`/`PMOS`-typed cards are claimed, and *all* of them:
+/// every parameter the card parser accepts (`LEVEL=1` included,
+/// `KF`/`AF` included) rides the returned card, not only
+/// flicker-carrying ones, exactly as diode extraction claims every
+/// `D` card. A card whose `LEVEL` is not 1 is claimed here and
+/// refused by the parser's own named error, which surfaces verbatim.
+/// Every other `.model` line -- in particular BSIM-typed cards
+/// (`BSIM4`/`BSIM3`/...), which have no text parser yet -- is left in
+/// the deck for the structural parser to reject exactly as before, so
+/// a deck carrying both level-1 and BSIM cards extracts the level-1
+/// cards and still fails on the BSIM line. A card for a model no
+/// instance references is still parsed, so a strict
+/// unsupported-parameter error fires whether or not the model is
+/// instantiated. Extracted cards fold into the run identity through
+/// the bound circuit's own card copies (the bound-model fold in
+/// spice), so no caller-supplied identity map is needed here --
+/// unlike the diode map, which additionally supplies its
+/// presence-keyed fold.
+fn extract_level1_model_cards(
+    text: &str,
+) -> Result<(String, BTreeMap<String, icstudio_models::MosfetModel>), String> {
+    let mut models = BTreeMap::new();
+    let mut cleaned = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split(';').next().unwrap_or_default();
+        let trimmed = line.trim();
+        if trimmed.starts_with('*') || !is_level1_model_line(trimmed) {
+            cleaned.push(raw.to_string());
+            continue;
+        }
+        let (name, card) =
+            icstudio_spice::parse_level1_model_card(line).map_err(|error| error.0)?;
+        if models.insert(name.clone(), card).is_some() {
+            return Err(format!("duplicate level-1 model '{name}'"));
+        }
+        cleaned.push(String::new());
+    }
+    Ok((cleaned.join("\n"), models))
+}
+
+/// Folds extracted level-1 cards into a clone of the selected model
+/// package as `DeviceModel::Level1` entries, for the same
+/// package-threading binder entry as `with_diode_models` (which
+/// derives its MOSFET map from the package). An extracted name that
+/// already exists in the package (any family -- including a diode
+/// card folded in just before, or a built-in demo `nmos`/`pmos`) is a
+/// named collision error rather than a silent overwrite, mirroring
+/// `with_diode_models`' wording. An empty level-1 map returns the
+/// package unchanged, so decks without level-1 cards keep
+/// byte-identical behaviour.
+fn with_level1_models(
+    mut models: DeviceModelPackage,
+    mosfet_models: &BTreeMap<String, icstudio_models::MosfetModel>,
+) -> Result<DeviceModelPackage, String> {
+    for (name, card) in mosfet_models {
+        if models.models.contains_key(name) {
+            return Err(format!(
+                "level-1 model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            ));
+        }
+        models
+            .models
+            .insert(name.clone(), DeviceModel::Level1(*card));
+    }
+    Ok(models)
+}
+
+/// Whether a trimmed line is a level-1 `.model` card:
+/// `.model <name> NMOS|PMOS` with the card parser's
+/// separator-insensitive tokenisation.
+fn is_level1_model_line(trimmed: &str) -> bool {
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut tokens = normalized.split_whitespace();
+    tokens
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
+        && tokens.next().is_some()
+        && tokens.next().is_some_and(|model_type| {
+            model_type.eq_ignore_ascii_case("NMOS") || model_type.eq_ignore_ascii_case("PMOS")
+        })
 }
 
 pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String> {
