@@ -518,14 +518,29 @@
 //! and whitespace-only text -- is kept verbatim, and an absent,
 //! empty, or whitespace-only source is the core `resolve()` default
 //! (the first independent source) at run time, so no non-empty rule
-//! is imposed here (contrast `dcSource`). This validator mirrors
-//! pure-value constraints only: the DC-crossing rejection (a swept
-//! input frequency landing on a `f_in + k*f0 = 0` sideband) and the
-//! graded work cap (`pacPoints * ((2*pacHarmonics + 1) * n)^3 <=
-//! 2e9`, needing the circuit unknown count `n` -- as does the shared
-//! HB block cap `(2H + 1) * n <= 900`) are NOT mirrored here; the
-//! core's `PacOptions::validate` enforces them at run time, named
-//! through the simulate arm channels. All six PAC keys absent stays
+//! is imposed here (contrast `dcSource`). The DC-crossing rejection
+//! IS mirrored here, because it is a pure function of the stored
+//! values: the swept input frequencies are the core
+//! `ac_frequencies` log-spaced vector over
+//! `pacStartFrequency..=pacStopFrequency` at `pacPoints` points
+//! (endpoints exact; a single point is the start), reconstructed
+//! exactly as the core builds it, and each frequency is refused
+//! when it lands on a DC crossing `f_in + k*f0 = 0` for some
+//! `|k| <= pacHarmonics` within the core's relative tolerance
+//! `1e-9` of the larger of the two compared frequencies
+//! (`f0 = 1/pacPeriod`) -- refused with
+//! `'pacStartFrequency'/'pacStopFrequency' must not cross DC at a
+//! sideband, found pacPeriod '<text>', pacStartFrequency '<text>'
+//! and pacStopFrequency '<text>': input frequency <freq:e> Hz
+//! crosses DC at sideband k = <k> (f_in + k*f0 = 0 within relative
+//! tolerance 1e-9, f0 = <f0:e> Hz, harmonics = <H>)`, after the
+//! progression bound. NOT mirrored (core-at-run, needing the
+//! circuit): the graded work cap
+//! (`pacPoints * ((2*pacHarmonics + 1) * n)^3 <= 2e9`, needing the
+//! circuit unknown count `n` -- as does the shared HB block cap
+//! `(2H + 1) * n <= 900`); the core's `PacOptions::validate`
+//! enforces that bound at run time, named through the simulate arm
+//! channels. All six PAC keys absent stays
 //! valid everywhere (byte-identical legacy specs). The check applies
 //! on every kind (corners, montecarlo, optimize, sensitivity, and
 //! yield), at the same point in each branch's ordering after the
@@ -627,8 +642,8 @@
 //! `'pxfStopFrequency' must be greater than or equal to
 //! 'pxfStartFrequency', found pxfStartFrequency '<start text>'
 //! and pxfStopFrequency '<stop text>'`, in the PAC progression
-//! voice. The DC-crossing rejection IS mirrored here (unlike PAC
-//! above), because it is a pure function of the stored values:
+//! voice. The DC-crossing rejection IS mirrored here, because it
+//! is a pure function of the stored values:
 //! the swept input frequencies are the core `ac_frequencies`
 //! log-spaced vector (endpoints exact; a single point is the
 //! start), reconstructed exactly as the core builds it, and each
@@ -879,9 +894,10 @@
 //! saves are create-only and refuse a clobber with
 //! `experiment '<name>' already exists` (the stored file left unchanged), a
 //! missing setup is the named error `unknown experiment '<name>'`, and
-//! publishing writes and syncs a temporary sibling file and renames it onto
-//! the destination (re-checking for an existing destination immediately
-//! before the rename). The CLI and MCP surfaces share this store, so a
+//! publishing writes and syncs a temporary sibling file and hard-links it
+//! onto the destination (create-only, so a concurrent same-name save is
+//! refused rather than clobbering the winner; the sibling is then
+//! unlinked). The CLI and MCP surfaces share this store, so a
 //! setup saved through one is listed, shown, run, and deleted through the
 //! other identically.
 //!
@@ -920,10 +936,13 @@
 //! `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/
 //! `pacPoints` set (finite positive period and frequencies, integer
 //! harmonics in `1..=10`, integer points in `1..=64`, stop not less
-//! than start) with an optional string `pacInputSource` on every
-//! kind, mutually exclusive with every prior measure selection --
-//! the PAC DC-crossing and graded-work-cap bounds stay runtime-only,
-//! in the core's `PacOptions::validate` -- and a required-together
+//! than start, and no DC-crossing input frequency -- the
+//! DC-crossing rule is mirrored here as a pure function of the
+//! stored values, at the core's `1e-9` relative tolerance) with an
+//! optional string `pacInputSource` on every kind, mutually
+//! exclusive with every prior measure selection -- the PAC
+//! graded-work-cap bound stays runtime-only, in the core's
+//! `PacOptions::validate` -- and a required-together
 //! `pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/
 //! `pxfStopFrequency`/`pxfPoints` set (finite positive period and
 //! frequencies, integer harmonics in `1..=10`, an array of 1..=8
@@ -955,9 +974,15 @@
 //! trajectory-steps key (`pacSteps`/`pxfSteps`/`pnoiseSteps` within
 //! its mode, after that mode's existing keys: an unsigned integer
 //! in `0..=20000`, with a positive count at least
-//! `4*<mode harmonics> + 1`) on every kind. Full
-//! semantic validation (declared parameters, bounds
-//! ordering, sample ranges, duplicates, finite targets) happens at run
+//! `4*<mode harmonics> + 1`) on every kind, a yield `spec` whose
+//! bounds satisfy `low <= high`, and an optimize spec whose
+//! `parameters` are non-empty, duplicate-free, and ordered
+//! `low < high` per parameter, with a positive `maxIterations` and a
+//! positive finite `tolerance` when present. Full
+//! semantic validation (declared parameters, sample ranges, finite
+//! targets, and the bounds ordering / duplicates of the distribution
+//! and variation shapes, which stay runtime-only like every other
+//! bound needing the bound circuit) happens at run
 //! time through the per-kind execution paths, exactly as a direct
 //! invocation would. One encoding constraint is checked at save (and again
 //! at CLI argv conversion): a corners `values` entry must not contain `,`,
@@ -1293,8 +1318,10 @@ impl ExperimentStore {
     /// If a setup with this name already exists, the save is refused with
     /// `experiment '<name>' already exists` and the stored file is left
     /// unchanged. Publishing writes and syncs a temporary sibling file and
-    /// renames it onto the destination, re-checking for an existing
-    /// destination immediately before the rename.
+    /// hard-links it onto the destination (create-only: the link fails
+    /// atomically when the destination already exists, so a concurrent
+    /// same-name save is refused by name rather than renamed over the
+    /// winner), then unlinks the sibling name.
     pub fn save_new(
         project: &Path,
         name: &str,
@@ -1335,22 +1362,40 @@ impl ExperimentStore {
         let temporary = temporary_sibling(&destination);
         let staged = (|| -> Result<(), ExperimentStoreError> {
             write_synced(&temporary, document_text.as_bytes(), &checked)?;
-            // Re-check at publish time so a clobber is refused rather than
-            // silently renamed over.
-            if destination.exists() {
-                return Err(ExperimentStoreError::AlreadyExists(checked.clone()));
-            }
-            std::fs::rename(&temporary, &destination).map_err(|error| {
-                ExperimentStoreError::Store {
+            // Publish create-only: hard-linking the synced sibling onto
+            // the destination fails atomically when the destination
+            // already exists, so a concurrent same-name save loses by
+            // name instead of being silently renamed over (a plain
+            // rename would replace the winner unconditionally). The
+            // sibling shares the destination directory, hence its
+            // filesystem, so the link cannot cross devices.
+            match std::fs::hard_link(&temporary, &destination) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(ExperimentStoreError::AlreadyExists(checked.clone()))
+                }
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                    // A filesystem without hard links: fall back to the
+                    // existence re-check plus rename.
+                    if destination.exists() {
+                        return Err(ExperimentStoreError::AlreadyExists(checked.clone()));
+                    }
+                    std::fs::rename(&temporary, &destination).map_err(|error| {
+                        ExperimentStoreError::Store {
+                            name: checked.clone(),
+                            source: error,
+                        }
+                    })
+                }
+                Err(error) => Err(ExperimentStoreError::Store {
                     name: checked.clone(),
                     source: error,
-                }
-            })?;
-            Ok(())
+                }),
+            }
         })();
-        if staged.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
+        // The sibling is either published (as a second link name, on the
+        // hard-link path) or never published; remove its name either way.
+        let _ = std::fs::remove_file(&temporary);
         staged?;
         Ok(StoredExperiment {
             name: checked,
@@ -2772,6 +2817,12 @@ fn experiment_validate_trajectory_steps(
     Ok(())
 }
 
+/// Relative tolerance of the mirrored PAC DC-crossing rejection:
+/// the core's `PAC_DC_CROSSING_REL_TOL` in `icstudio-spice`'s `pac`
+/// module, copied exactly (the validator cannot depend on spice,
+/// which already depends on this crate; the PXF precedent).
+const PAC_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
+
 /// Required-together PAC keys (plus the optional input-source key) on
 /// every kind, mutually exclusive with every prior measure selection:
 /// all PAC keys (including `pacSteps`) absent is valid (the legacy
@@ -2833,13 +2884,28 @@ fn experiment_validate_trajectory_steps(
 /// than `pacStartFrequency`, refused with `'pacStopFrequency' must
 /// be greater than or equal to 'pacStartFrequency', found
 /// pacStartFrequency '<start text>' and pacStopFrequency '<stop
-/// text>'` in the DC progression voice. That is the whole of this
-/// validator's PAC scope -- pure-value constraints only. The
-/// DC-crossing rejection and the graded work cap
+/// text>'` in the DC progression voice. The DC-crossing rejection
+/// IS mirrored here, because it is a pure function of the stored
+/// values: the swept input frequencies are the core
+/// `ac_frequencies` log-spaced vector over
+/// `pacStartFrequency..=pacStopFrequency` at `pacPoints` points
+/// (endpoints exact; a single point is the start), reconstructed
+/// exactly as the core builds it, and each frequency is refused
+/// when it lands on a DC crossing `f_in + k*f0 = 0` for some
+/// `|k| <= pacHarmonics` within the core's relative tolerance
+/// [`PAC_DC_CROSSING_REL_TOL`] (`1e-9` of the larger of the two
+/// compared frequencies, `f0 = 1/pacPeriod`) -- refused with
+/// `'pacStartFrequency'/'pacStopFrequency' must not cross DC at a
+/// sideband, found pacPeriod '<text>', pacStartFrequency '<text>'
+/// and pacStopFrequency '<text>': input frequency <freq:e> Hz
+/// crosses DC at sideband k = <k> (f_in + k*f0 = 0 within relative
+/// tolerance 1e-9, f0 = <f0:e> Hz, harmonics = <H>)`, after the
+/// progression bound. NOT mirrored (core-at-run, needing the
+/// circuit): the graded work cap
 /// (`points * ((2H + 1) * n)^3 <= 2e9`, which needs the circuit
-/// unknown count `n`, as does the shared HB block cap) are NOT
-/// mirrored here: they are enforced at run time by the core's
-/// `PacOptions::validate`, named through the simulate arm channels.
+/// unknown count `n`, as does the shared HB block cap); the core's
+/// `PacOptions::validate` enforces that bound at run time, named
+/// through the simulate arm channels.
 /// The measure value is the documented invented-but-precise PAC
 /// definition: the `k = 0` sideband magnitude at the measure node at
 /// the first input frequency -- `start_frequency` by the
@@ -3013,6 +3079,46 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
              'pacStartFrequency', found pacStartFrequency '{start_text}' \
              and pacStopFrequency '{stop_text}'"
         ));
+    }
+    // The DC-crossing rejection, mirrored exactly (see the doc
+    // comment): reconstruct the core's log-spaced input-frequency
+    // vector (endpoints exact; a single point is the start), then
+    // refuse any frequency landing on `f_in + k*f0 = 0` within the
+    // core's relative tolerance.
+    let points_count = points_value as usize;
+    let frequencies: Vec<f64> = if points_count == 1 {
+        vec![start_value]
+    } else {
+        let ratio = stop_value / start_value;
+        (0..points_count)
+            .map(|index| {
+                if index == 0 {
+                    start_value
+                } else if index == points_count - 1 {
+                    stop_value
+                } else {
+                    start_value * ratio.powf(index as f64 / (points_count - 1) as f64)
+                }
+            })
+            .collect()
+    };
+    let f0 = 1.0 / period_value;
+    for frequency in &frequencies {
+        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PAC_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+            if (frequency - crossing).abs() <= tolerance {
+                return Err(format!(
+                    "'pacStartFrequency'/'pacStopFrequency' must not cross DC at a \
+                     sideband, found pacPeriod '{period_text}', pacStartFrequency \
+                     '{start_text}' and pacStopFrequency '{stop_text}': input \
+                     frequency {frequency:e} Hz crosses DC at sideband k = {k} \
+                     (f_in + k*f0 = 0 within relative tolerance \
+                     {PAC_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
+                     {harmonics_value})"
+                ));
+            }
+        }
     }
     // The optional trajectory-steps key, last within the PAC group.
     if let Some(steps) = keys[6].1 {
@@ -3935,10 +4041,13 @@ pub fn experiment_integer_value(value: &JsonValue, label: &str) -> Result<u64, S
         return Ok(integer);
     }
     match raw.parse::<f64>() {
+        // The upper bound is exclusive: `u64::MAX as f64` rounds up to
+        // exactly 2^64, so an inclusive check would admit that value
+        // and the saturating cast would silently store `u64::MAX`.
         Ok(number)
             if number.is_finite()
                 && number.fract() == 0.0
-                && (0.0..=u64::MAX as f64).contains(&number) =>
+                && (0.0..u64::MAX as f64).contains(&number) =>
         {
             Ok(number as u64)
         }
@@ -3962,10 +4071,15 @@ pub fn experiment_signed_integer_value(value: &JsonValue, label: &str) -> Result
         return Ok(integer);
     }
     match raw.parse::<f64>() {
+        // The upper bound is exclusive: `i64::MAX as f64` rounds up to
+        // exactly 2^63, so an inclusive check would admit that value
+        // and the saturating cast would silently store `i64::MAX`.
+        // (`i64::MIN as f64` is exactly -2^63, so the inclusive lower
+        // bound admits precisely the representable minimum.)
         Ok(number)
             if number.is_finite()
                 && number.fract() == 0.0
-                && (i64::MIN as f64..=i64::MAX as f64).contains(&number) =>
+                && (i64::MIN as f64..i64::MAX as f64).contains(&number) =>
         {
             Ok(number as i64)
         }
@@ -4108,14 +4222,26 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
                 if !matches!(yield_spec, JsonValue::Object(_)) {
                     return Err("'spec' must be an object".to_string());
                 }
-                experiment_number_value(
+                let low_text = experiment_number_value(
                     experiment_required(yield_spec, "low", "spec.low")?,
                     "spec.low",
                 )?;
-                experiment_number_value(
+                let high_text = experiment_number_value(
                     experiment_required(yield_spec, "high", "spec.high")?,
                     "spec.high",
                 )?;
+                // The bounds ordering the CLI/MCP yield parsers refuse
+                // (`low > high`; `low == high` stays valid): each bound
+                // is already proved finite above, so only the ordering
+                // is examined here, naming the stored number texts.
+                let low_value = low_text.parse::<f64>().unwrap_or(f64::NAN);
+                let high_value = high_text.parse::<f64>().unwrap_or(f64::NAN);
+                if low_value > high_value {
+                    return Err(format!(
+                        "'spec' bounds must satisfy low <= high (low > high), \
+                         found spec.low '{low_text}' and spec.high '{high_text}'"
+                    ));
+                }
             }
             Ok(())
         }
@@ -4124,33 +4250,92 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_spec_string(spec, "measure")?;
             experiment_spec_number(spec, "target")?;
             let parameters = experiment_spec_array(spec, "parameters")?;
+            if parameters.is_empty() {
+                return Err("'parameters' requires at least one parameter".to_string());
+            }
+            // The parameter names seen so far, with their indices, for
+            // the duplicate refusal below (verbatim string equality,
+            // the CLI/MCP rule: a parameter may be optimized only once).
+            let mut seen_parameters: Vec<(&str, usize)> = Vec::new();
             for (index, entry) in parameters.iter().enumerate() {
                 let label = format!("parameters[{index}]");
                 if !matches!(entry, JsonValue::Object(_)) {
                     return Err(format!("'{label}' must be an object"));
                 }
                 let field_label = format!("{label}.name");
-                experiment_string_value(
+                let parameter_name = experiment_string_value(
                     experiment_required(entry, "name", &field_label)?,
                     &field_label,
                 )?;
-                for field in ["low", "high"] {
-                    let field_label = format!("{label}.{field}");
-                    experiment_number_value(
-                        experiment_required(entry, field, &field_label)?,
-                        &field_label,
-                    )?;
+                let low_label = format!("{label}.low");
+                let low_text = experiment_number_value(
+                    experiment_required(entry, "low", &low_label)?,
+                    &low_label,
+                )?;
+                let high_label = format!("{label}.high");
+                let high_text = experiment_number_value(
+                    experiment_required(entry, "high", &high_label)?,
+                    &high_label,
+                )?;
+                // The bounds ordering the CLI/MCP parsers refuse
+                // (`low >= high`; equality is refused here, unlike the
+                // yield `spec` bounds): each bound is already proved
+                // finite above, so only the ordering is examined,
+                // naming the parameter and the stored number texts.
+                // Checked before `start`, mirroring the MCP order.
+                let low_value = low_text.parse::<f64>().unwrap_or(f64::NAN);
+                let high_value = high_text.parse::<f64>().unwrap_or(f64::NAN);
+                if low_value >= high_value {
+                    return Err(format!(
+                        "bounds for '{parameter_name}' must satisfy low < high, \
+                         found parameters[{index}].low '{low_text}' and \
+                         parameters[{index}].high '{high_text}'"
+                    ));
                 }
                 if let Some(start) = entry.get("start") {
                     let field_label = format!("{label}.start");
                     experiment_number_value(start, &field_label)?;
                 }
+                if let Some((_, earlier)) = seen_parameters
+                    .iter()
+                    .find(|(seen, _)| *seen == parameter_name)
+                {
+                    return Err(format!(
+                        "duplicate parameter '{parameter_name}' at \
+                         parameters[{earlier}] and parameters[{index}]; \
+                         each parameter may be optimized only once"
+                    ));
+                }
+                seen_parameters.push((parameter_name, index));
             }
             if let Some(max_iterations) = spec.get("maxIterations") {
-                experiment_integer_value(max_iterations, "maxIterations")?;
+                let max_iterations_value =
+                    experiment_integer_value(max_iterations, "maxIterations")?;
+                if max_iterations_value == 0 {
+                    let found = match max_iterations {
+                        JsonValue::Number(raw) => raw.as_str(),
+                        _ => {
+                            return Err(
+                                "'maxIterations' must be an unsigned 64-bit integer".to_string()
+                            );
+                        }
+                    };
+                    return Err(format!(
+                        "'maxIterations' must be a positive integer, found '{found}'"
+                    ));
+                }
             }
             if let Some(tolerance) = spec.get("tolerance") {
-                experiment_number_value(tolerance, "tolerance")?;
+                let tolerance_text = experiment_number_value(tolerance, "tolerance")?;
+                // The positivity the CLI/MCP parsers refuse at zero as
+                // well as below (the text is already proved finite).
+                let tolerance_value = tolerance_text.parse::<f64>().unwrap_or(f64::NAN);
+                if tolerance_value <= 0.0 {
+                    return Err(format!(
+                        "'tolerance' must be a positive finite number, \
+                         found '{tolerance_text}'"
+                    ));
+                }
             }
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
@@ -4333,6 +4518,255 @@ mod tests {
         assert_eq!(error.to_string(), "experiment 'setup1' already exists");
         assert_eq!(std::fs::read(&destination).unwrap(), before);
         assert_eq!(ExperimentStore::list(&root).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_new_concurrent_same_name_exactly_one_wins() {
+        // Publishing is create-only (a hard link onto the destination),
+        // so concurrent same-name saves released together produce
+        // exactly one winner per round and every loser is refused by
+        // name; the stored bytes are the winner's document, never a
+        // loser's rename over it.
+        let root = temporary("save-new-race");
+        const THREADS: usize = 8;
+        for round in 0..10 {
+            let name = format!("race{round}");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let mut handles = Vec::new();
+            for thread_index in 0..THREADS {
+                let root = root.clone();
+                let name = name.clone();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    let spec = parse(&format!(
+                        r#"{{"schematic":"divider","param":"rval","values":["winner{thread_index}"],"measure":"out"}}"#
+                    ))
+                    .unwrap();
+                    barrier.wait();
+                    let result = ExperimentStore::save_new(&root, &name, "corners", &spec);
+                    (thread_index, result)
+                }));
+            }
+            let mut winner = None;
+            for handle in handles {
+                let (thread_index, result) = handle.join().unwrap();
+                match result {
+                    Ok(_) => {
+                        assert!(winner.is_none(), "round {round}: a second winner appeared");
+                        winner = Some(thread_index);
+                    }
+                    Err(error) => assert_eq!(
+                        error.to_string(),
+                        format!("experiment '{name}' already exists"),
+                        "round {round} thread {thread_index}"
+                    ),
+                }
+            }
+            let winner = winner.expect("round {round}: exactly one save must win");
+            let text =
+                std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+            assert!(
+                text.contains(&format!(r#""winner{winner}""#)),
+                "round {round}: stored bytes are not the winner's: {text}"
+            );
+            for thread_index in 0..THREADS {
+                if thread_index != winner {
+                    assert!(
+                        !text.contains(&format!(r#""winner{thread_index}""#)),
+                        "round {round}: a loser's bytes clobbered the winner's: {text}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn integer_helpers_refuse_f64_values_at_or_beyond_the_representable_range() {
+        // `u64::MAX as f64` rounds up to exactly 2^64, so the f64
+        // fallback must exclude that value (the saturating cast would
+        // otherwise silently store `u64::MAX`); the largest f64 below
+        // 2^64 (2^64 - 2048, the spacing there) is accepted as-is, and
+        // the exact integer text still takes the `u64` fast path.
+        let value = |text: &str| parse(text).unwrap();
+        assert_eq!(
+            experiment_integer_value(&value("18446744073709551615"), "seed").unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            experiment_integer_value(&value("18446744073709549568.0"), "seed").unwrap(),
+            18446744073709549568
+        );
+        for text in [
+            "18446744073709551616",
+            "18446744073709551616.0",
+            "1.8446744073709552e19",
+        ] {
+            assert_eq!(
+                experiment_integer_value(&value(text), "seed").unwrap_err(),
+                "'seed' must be an unsigned 64-bit integer",
+                "{text}"
+            );
+        }
+        // The signed analogue: `i64::MAX as f64` rounds up to exactly
+        // 2^63 (excluded), while -2^63 is exact and accepted.
+        assert_eq!(
+            experiment_signed_integer_value(&value("9223372036854775807"), "sideband").unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            experiment_signed_integer_value(&value("-9223372036854775808.0"), "sideband").unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            experiment_signed_integer_value(&value("9223372036854774784.0"), "sideband").unwrap(),
+            9223372036854774784
+        );
+        for text in [
+            "9223372036854775808",
+            "9223372036854775808.0",
+            "-9223372036854777856.0",
+        ] {
+            assert_eq!(
+                experiment_signed_integer_value(&value(text), "sideband").unwrap_err(),
+                "'sideband' must be a signed 64-bit integer",
+                "{text}"
+            );
+        }
+        // At spec level the audit spelling `18446744073709551616`
+        // (2^64) is refused by name rather than stored as `u64::MAX`.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","measure":"out","seed":18446744073709551616,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "'seed' must be an unsigned 64-bit integer",
+            ),
+            (
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":18446744073709551616,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "'samples' must be an unsigned 64-bit integer",
+            ),
+        ] {
+            let spec = parse(spec_text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("montecarlo", &spec).unwrap_err(),
+                needle,
+                "{spec_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn yield_spec_bounds_ordering_is_validated() {
+        // The CLI/MCP yield parsers refuse `low > high` (`low == high`
+        // is an exact-value pass and stays valid); the stored spec
+        // names the stored number texts.
+        let yield_spec = |low: &str, high: &str| {
+            parse(&format!(
+                r#"{{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],"spec":{{"low":{low},"high":{high}}}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            experiment_validate_spec("yield", &yield_spec("0.5", "0.25")).unwrap_err(),
+            "'spec' bounds must satisfy low <= high (low > high), \
+             found spec.low '0.5' and spec.high '0.25'"
+        );
+        assert!(experiment_validate_spec("yield", &yield_spec("0.5", "0.5")).is_ok());
+        assert!(experiment_validate_spec("yield", &yield_spec("0.25", "0.5")).is_ok());
+        // A refused save stores nothing.
+        let root = temporary("yield-bounds");
+        let error = ExperimentStore::save_new(&root, "bad", "yield", &yield_spec("0.5", "0.25"))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "'spec' bounds must satisfy low <= high (low > high), \
+             found spec.low '0.5' and spec.high '0.25'"
+        );
+        assert!(!ExperimentStore::root(&root).exists());
+        // The equal-bounds spec round-trips save/open.
+        ExperimentStore::save_new(&root, "equal", "yield", &yield_spec("0.5", "0.5")).unwrap();
+        assert!(ExperimentStore::open(&root, "equal").is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn optimize_parameters_and_scalars_are_validated() {
+        // The CLI/MCP optimize parsers refuse an empty parameter
+        // list, `low >= high` bounds, duplicate parameters,
+        // `maxIterations: 0`, and a non-positive tolerance; the
+        // stored spec names the stored texts (and parameter indices).
+        let optimize = |extra: &str| {
+            // `extra` replaces the whole parameters/scalars tail.
+            parse(&format!(
+                r#"{{"schematic":"divider","measure":"out","target":0.5{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let valid_parameters = r#","parameters":[{"name":"rval","low":500,"high":3000}]"#;
+        let cases: Vec<(String, String)> = vec![
+            (
+                ",\"parameters\":[]".to_string(),
+                "'parameters' requires at least one parameter".to_string(),
+            ),
+            (
+                ",\"parameters\":[{\"name\":\"rval\",\"low\":3000,\"high\":3000}]".to_string(),
+                "bounds for 'rval' must satisfy low < high, \
+                 found parameters[0].low '3000' and parameters[0].high '3000'"
+                    .to_string(),
+            ),
+            (
+                ",\"parameters\":[{\"name\":\"rval\",\"low\":3000,\"high\":500}]".to_string(),
+                "bounds for 'rval' must satisfy low < high, \
+                 found parameters[0].low '3000' and parameters[0].high '500'"
+                    .to_string(),
+            ),
+            (
+                ",\"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000},\
+                 {\"name\":\"r2val\",\"low\":500,\"high\":3000},\
+                 {\"name\":\"rval\",\"low\":600,\"high\":3000}]"
+                    .to_string(),
+                "duplicate parameter 'rval' at parameters[0] and parameters[2]; \
+                 each parameter may be optimized only once"
+                    .to_string(),
+            ),
+            (
+                format!("{valid_parameters},\"maxIterations\":0"),
+                "'maxIterations' must be a positive integer, found '0'".to_string(),
+            ),
+            (
+                format!("{valid_parameters},\"maxIterations\":0.0"),
+                "'maxIterations' must be a positive integer, found '0.0'".to_string(),
+            ),
+            (
+                format!("{valid_parameters},\"tolerance\":-0.5"),
+                "'tolerance' must be a positive finite number, found '-0.5'".to_string(),
+            ),
+            (
+                format!("{valid_parameters},\"tolerance\":0"),
+                "'tolerance' must be a positive finite number, found '0'".to_string(),
+            ),
+        ];
+        for (extra, needle) in &cases {
+            assert_eq!(
+                experiment_validate_spec("optimize", &optimize(extra)).unwrap_err(),
+                *needle,
+                "{extra}"
+            );
+        }
+        // A refused save stores nothing.
+        let root = temporary("optimize-bounds");
+        let error = ExperimentStore::save_new(&root, "bad", "optimize", &optimize(&cases[1].0))
+            .unwrap_err();
+        assert_eq!(error.to_string(), cases[1].1);
+        assert!(!ExperimentStore::root(&root).exists());
+        // Valid forms (including `maxIterations: 1` and a positive
+        // tolerance spelling) are accepted and round-trip.
+        assert!(experiment_validate_spec("optimize", &optimize(valid_parameters)).is_ok());
+        let valid = optimize(&format!(
+            "{valid_parameters},\"maxIterations\":1,\"tolerance\":1e-8"
+        ));
+        ExperimentStore::save_new(&root, "good", "optimize", &valid).unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -9211,6 +9645,124 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pac_dc_crossing_is_validated_on_every_kind() {
+        // The DC-crossing rejection is a pure function of the stored
+        // values, so it is mirrored here exactly as PXF mirrors it:
+        // the input frequencies are the core `ac_frequencies`
+        // log-spaced vector over start..=stop at points points
+        // (endpoints exact; a single point is the start), each
+        // refused on a crossing `f_in + k*f0 = 0`, `|k| <= H`, at
+        // the core's 1e-9 relative tolerance.
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        let pac = |period: &str, harmonics: &str, start: &str, stop: &str, points: &str| {
+            format!(
+                r##","pacPeriod":{period},"pacHarmonics":{harmonics},"pacStartFrequency":{start},"pacStopFrequency":{stop},"pacPoints":{points}"##
+            )
+        };
+        // Endpoint crossing (1 kHz at period 1e-3, sideband k = -1),
+        // an interior generated point crossing (the middle of
+        // 250..=4000 at 3 points is exactly 1000 Hz; neither endpoint
+        // crosses at H = 1), and the audit extreme (period 1e-9,
+        // start = stop = 1e9, H = 1: f0 = 1e9 Hz).
+        let cases: Vec<(String, String)> = vec![
+            (
+                pac("1e-3", "1", "1000", "1700", "2"),
+                "'pacStartFrequency'/'pacStopFrequency' must not cross DC at a \
+                 sideband, found pacPeriod '1e-3', pacStartFrequency '1000' \
+                 and pacStopFrequency '1700': input frequency 1e3 Hz crosses \
+                 DC at sideband k = -1 (f_in + k*f0 = 0 within relative \
+                 tolerance 1e-9, f0 = 1e3 Hz, harmonics = 1)"
+                    .to_string(),
+            ),
+            (
+                pac("1e-3", "1", "250", "4000", "3"),
+                "'pacStartFrequency'/'pacStopFrequency' must not cross DC at a \
+                 sideband, found pacPeriod '1e-3', pacStartFrequency '250' \
+                 and pacStopFrequency '4000': input frequency 1e3 Hz crosses \
+                 DC at sideband k = -1 (f_in + k*f0 = 0 within relative \
+                 tolerance 1e-9, f0 = 1e3 Hz, harmonics = 1)"
+                    .to_string(),
+            ),
+            (
+                pac("1e-9", "1", "1e9", "1e9", "1"),
+                "'pacStartFrequency'/'pacStopFrequency' must not cross DC at a \
+                 sideband, found pacPeriod '1e-9', pacStartFrequency '1e9' \
+                 and pacStopFrequency '1e9': input frequency 1e9 Hz crosses \
+                 DC at sideband k = -1 (f_in + k*f0 = 0 within relative \
+                 tolerance 1e-9, f0 = 9.999999999999999e8 Hz, harmonics = 1)"
+                    .to_string(),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+        // A refused save stores nothing, on every kind.
+        let root = temporary("pac-dc-crossing");
+        for (kind, template) in templates {
+            let spec = parse(&template.replace("__EXTRA__", &cases[0].0)).unwrap();
+            let error = ExperimentStore::save_new(&root, "bad", kind, &spec).unwrap_err();
+            assert_eq!(error.to_string(), cases[0].1, "{kind}");
+            assert!(!ExperimentStore::root(&root).exists(), "{kind}");
+        }
+        // Clear of the tolerance (2e-6 Hz from the 1 kHz crossing,
+        // twice the 1e-6 Hz tolerance there) and the ordinary valid
+        // sweep stay accepted; the DC refusal also wins over a
+        // wrong-typed `pacSteps` (it runs before the steps key,
+        // mirroring PXF).
+        for extra in [
+            pac("1e-3", "1", "1000.000002", "1700", "2"),
+            pac("1e-3", "1", "300", "1700", "2"),
+        ] {
+            for (kind, template) in templates {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {extra}"
+                );
+            }
+        }
+        let spec = parse(
+            &templates[0]
+                .1
+                .replace("__EXTRA__", &format!(r#"{},"pacSteps":"x""#, cases[0].0)),
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &spec).unwrap_err(),
+            cases[0].1
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

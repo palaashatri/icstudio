@@ -68,7 +68,9 @@ impl ProjectCodec {
             return Err(ProjectError::new("project file is empty"));
         }
         let lines: Vec<&str> = input.split('\n').collect();
-        if lines.len() < 2 || lines[0] != format!("{}\t1", Self::FORMAT_MAGIC) {
+        if lines.len() < 2
+            || lines[0] != format!("{}\t{}", Self::FORMAT_MAGIC, PROJECT_FORMAT_VERSION)
+        {
             let header = lines.first().copied().unwrap_or("");
             return Err(ProjectError::new(format!(
                 "unsupported project header '{header}'"
@@ -244,6 +246,33 @@ mod tests {
         assert_eq!(
             unescape_field(&escape_field("a\\b\tc\nd\re")).unwrap(),
             "a\\b\tc\nd\re"
+        );
+    }
+
+    #[test]
+    fn decode_header_version_comes_from_the_format_version_constant() {
+        // The accepted header is built from `PROJECT_FORMAT_VERSION`
+        // (the same source `encode` uses), so a header naming any
+        // other version is unsupported.
+        let project_line = "project\t8edcffed14f32d0a3b5c7ce748f49995\t0\tproj\n";
+        let current = format!(
+            "{}\t{}\n{project_line}",
+            ProjectCodec::FORMAT_MAGIC,
+            PROJECT_FORMAT_VERSION
+        );
+        assert!(ProjectCodec::decode(&current).is_ok());
+        let other = format!(
+            "{}\t{}\n{project_line}",
+            ProjectCodec::FORMAT_MAGIC,
+            PROJECT_FORMAT_VERSION + 1
+        );
+        let error = ProjectCodec::decode(&other).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "unsupported project header 'ICSTUDIO_PROJECT\t{}'",
+                PROJECT_FORMAT_VERSION + 1
+            )),
+            "{error}"
         );
     }
 }
