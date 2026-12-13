@@ -1,0 +1,27 @@
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 A clk $end
+$var wire 4 B bus $end
+$var real 64 C voltage $end
+$upscope $end
+$enddefinitions $end
+#0
+0A
+b0000 B
+r0.0 C
+#5
+1A
+b1010 B
+r1.5 C
+#10
+0A
+b1111 B
+r-2.25 C
+#15
+xA
+b0001 B
+r3.0 C
+#20
+zA
+b10x1 B
+r0.5 C

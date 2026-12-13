@@ -5408,4 +5408,113 @@ b1x10 !
                 .all(|character| ('!'..='~').contains(&character))
         }));
     }
+
+    // --- Real GTKWave-generated FST fixtures ------------------------------
+    //
+    // `supported.fst` / `string.fst` under `tests/fixtures/fst/` are
+    // verbatim `vcd2fst -Z` output (see `generate.sh` / `PROVENANCE.md`
+    // there for the tool commit, commands, and a python type-code census
+    // of the generated files). libfst writes the hierarchy stream with
+    // `gzwrite` (gzip) in non-fourpack mode, while `fst_zlib` above only
+    // accepts zlib, so both real files currently fail the whole read at
+    // the hierarchy block, before any variable type is examined. The
+    // tests below encode that current refusal; they must be flipped to
+    // exact-value assertions once the reader accepts the gzip hierarchy
+    // stream. The expected supported values (axis 0,5,10,15,20;
+    // top.clk 0,1,0,x,z; top.bus 0,10,15,1,x-bits; top.voltage
+    // 0.0,1.5,-2.25,3.0,0.5) are recorded in PROVENANCE.md and were
+    // confirmed through GTKWave's own `fst2vcd` on the committed bytes.
+
+    fn gtkwave_fixture(name: &str) -> Vec<u8> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fst")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {path:?}: {error}"))
+    }
+
+    #[test]
+    fn fst_gtkwave_supported_fixture_blocked_at_gzip_hierarchy() {
+        let bytes = gtkwave_fixture("supported.fst");
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("hierarchy block"), "{error}");
+        assert!(error.0.contains("zlib stream"), "{error}");
+    }
+
+    #[test]
+    fn fst_gtkwave_string_fixture_blocked_at_gzip_hierarchy() {
+        // The census in PROVENANCE.md shows the hierarchy carries a
+        // GEN_STRING (21) variable, `top.label`, but the whole-read
+        // type-21 refusal (covered synthetically by
+        // `fst_unsupported_block_and_var_types_error_by_name`) is
+        // unreachable on this real file until the gzip hierarchy stream
+        // is accepted: hierarchy decompression fails first.
+        let bytes = gtkwave_fixture("string.fst");
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("hierarchy block"), "{error}");
+        assert!(error.0.contains("zlib stream"), "{error}");
+    }
+
+    fn fst2vcd_binary() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("ICSTUDIO_FST2VCD") {
+            return Some(std::path::PathBuf::from(path));
+        }
+        let paths = std::env::var_os("PATH")?;
+        std::env::split_paths(&paths)
+            .map(|directory| directory.join("fst2vcd"))
+            .find(|candidate| candidate.is_file())
+    }
+
+    #[test]
+    fn fst_write_output_currently_rejected_by_real_fst2vcd() {
+        // External-interop check against a real GTKWave `fst2vcd` binary:
+        // named skip when none is available (CI has none) — set
+        // ICSTUDIO_FST2VCD or put a GTKWave build's helpers directory on
+        // PATH to run it. With the binary present, the current writer
+        // output (zlib hierarchy stream; libfst reads the hierarchy via
+        // `gzread`, and its own files carry gzip) is rejected: this
+        // three-signal scalar/vector/real set aborts in libfst's
+        // TALOS-2023-1791 time-index check. Flip to success assertions
+        // once `write_fst` emits a hierarchy stream libfst accepts and
+        // the value-change trailer validates externally. Single-signal
+        // outputs are likewise not read with their hierarchy (fst2vcd
+        // exits 0 but emits no `$var` lines); see PROVENANCE.md.
+        let Some(binary) = fst2vcd_binary() else {
+            eprintln!(
+                "skip: fst2vcd not found (set ICSTUDIO_FST2VCD or extend PATH); \
+                 write_fst external-interop check not run"
+            );
+            return;
+        };
+        let axis = [0.0, 10.0, 20.0];
+        let set = fst_write_set(vec![
+            fst_write_signal("top.clk", &axis, &[0.0, 1.0, 0.0]),
+            fst_write_signal("top.bus", &axis, &[0.0, 10.0, 15.0]),
+            fst_write_signal("top.voltage", &axis, &[0.0, 1.5, -2.25]),
+        ]);
+        let bytes = write_fst(&set).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-fst2vcd-fixture-{}.fst",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let output = std::process::Command::new(&binary)
+            .arg(&path)
+            .output()
+            .unwrap_or_else(|error| panic!("run {}: {error}", binary.display()));
+        let _ = std::fs::remove_file(&path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprintln!(
+            "fst2vcd on write_fst output: status={} stderr={stderr} stdout-head={}",
+            output.status,
+            stdout.chars().take(300).collect::<String>()
+        );
+        assert!(
+            !output.status.success(),
+            "expected current TALOS-2023-1791 rejection; fst2vcd succeeded with:\n{stdout}"
+        );
+        assert!(stderr.contains("TALOS-2023-1791"), "{stderr}");
+    }
 }
