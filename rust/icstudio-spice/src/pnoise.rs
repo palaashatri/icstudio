@@ -233,6 +233,51 @@
 //! here but not fixed -- `AF < 0` with `KF == 0` stays admitted
 //! and is the exact legacy flicker-off behaviour).
 //!
+//! ### Input referral (D1-PXF pair, phase-1 core)
+//!
+//! When [`PnoiseOptions::input_source`] is `Some(p)` the core
+//! additionally reports the pair-referred density
+//!
+//! ```text
+//! S_in^(κ)(f_in) := S_out^full(f_out) / |G_{p,κ}(f_in)|^2,
+//! f_out = f_in + κ·f0 > 0,  f_in = f_out - κ·f0,
+//! ```
+//!
+//! textbook mixer noise referral (public knowledge, clean-room):
+//! `G_{p,κ}(f_in)` is the existing PXF forward transfer -- the
+//! sideband-`κ` output-node phasor produced by a unit phasor
+//! drive of probe `p` in block 0 at `f_in`, i.e. exactly the
+//! `pac_block_system` solve PXF performs. Only the FULL output
+//! density is referred (there is no diagonal referred density).
+//! The pair `(p, κ)` is named explicitly in the options and
+//! echoed in the solution; it is never defaulted silently:
+//! `input_source = None` (referral off, requiring
+//! `conversion_sideband = 0`) reproduces the legacy densities
+//! bit-identically and leaves every referral solution field
+//! `None`/`0`. Nonzero `κ` without a probe, a blank probe name,
+//! `|κ| > H`, a non-positive or DC-crossing derived `f_in`, and
+//! a zero/non-finite forward gain are each named rejections
+//! (see [`PnoiseOptions::validate`] and the run). The
+//! derived-axis DC check uses the label `"PNoise conversion"`
+//! (distinct from the output-axis `"PNoise"` label) so a
+//! refusal names which axis crossed DC.
+//!
+//! Units of the stored raw referred values follow the probe
+//! kind through `G`: a voltage-source probe is driven with a
+//! unit phasor in volts, so `G` is dimensionless (V/V) and the
+//! referred density is in V^2/Hz; a current-source probe is
+//! driven with a unit phasor in amperes, so `G` is in ohms
+//! (V/A) and the referred density is in A^2/Hz. The core stores
+//! the raw quotient in both cases; unit naming on surfaces is
+//! phase 2's job. `input_frequencies` is the derived `f_in`
+//! axis (aligned with `frequencies`), and
+//! `integrate_input_referred()` mirrors
+//! [`PnoiseSolution::integrate`]'s log-trapezoid on that derived
+//! axis. No simulate/CLI/MCP/GUI referral surface exists in
+//! this phase (the simulate arm constructs
+//! `input_source: None` mechanically, so its identity is
+//! unchanged); surfaces naming units and the pair are phase 2.
+//!
 //! ### Positivity
 //!
 //! The full density is a true power density and must not be
@@ -266,6 +311,9 @@
 //! `k = +/-H` against the PAC tail formula) is reported only,
 //! following the PAC precedent that the tail does not
 //! discriminate accuracy at spike fixtures (see [`crate::pac`]).
+//! When referral is on, the forward PXF solve is gated the same
+//! way (`pac_weighted_ratio <= 1`, mirroring PXF), and its ratio
+//! folds into the reported worst `residual_ratio`.
 //!
 //! ## Scope and named rejections
 //!
@@ -298,6 +346,14 @@
 //! generalized with the label `"PNoise"`; PAC's own error strings
 //! are byte-identical). An unknown `output_node` is refused by
 //! name, listing the nodes, before any trajectory work.
+//! Referral validation (above) additionally requires a
+//! non-blank probe when `input_source` is `Some`, `|κ| <= H`,
+//! finite positive derived `f_in` values clear of every DC
+//! crossing under the `"PNoise conversion"` label; probe
+//! existence is not pre-checked here -- the run resolves it
+//! through `Circuit::driven_rhs`, whose unknown-source error
+//! propagates by name, exactly as OP noise resolves its gain
+//! probe.
 //! Everything HB/PSS-trajectory rejection inherits by name
 //! through the trajectory (sine-only LO on the HB path, no
 //! autonomous circuit, no Verilog-A, and the PSS rules on the PSS
@@ -306,8 +362,12 @@
 //! ## Cost
 //!
 //! One adjoint LU per output frequency, independent of the noise
-//! source count: `points * block^3 <= 2e9` with NO source
-//! multiplier (contrast PXF's total-work cap). Per frequency the
+//! source count, plus one forward PXF LU per output frequency
+//! when referral is on: the graded cap is therefore
+//! `points * block^3 * (1 + referral) <= 2e9`, where the
+//! presence-keyed multiplier is `1` with referral off (the
+//! legacy cap, NO source multiplier -- contrast PXF's
+//! total-work cap) and `2` with referral on. Per frequency the
 //! extra work against one PAC point is one matrix assembly
 //! (shared formula) plus one conjugate-transpose copy and one
 //! `O(block^2)` residual check -- the same order as PAC's own
@@ -325,7 +385,7 @@ use crate::{
     linalg::{Matrix, solve_complex},
     pac::{
         PAC_MAX_INPUT_POINTS, PAC_MAX_WORK_UNITS, complex_coefficients, pac_block_matrix,
-        pac_conversion_coefficients, pac_tail_ratio, pac_weighted_ratio,
+        pac_block_system, pac_conversion_coefficients, pac_tail_ratio, pac_weighted_ratio,
         validate_input_frequency_values,
     },
 };
@@ -363,6 +423,24 @@ pub struct PnoiseOptions {
     /// superseded by the HB context temperature for the `4 k T`
     /// prefactors -- see the module docs.
     pub noise: NoiseParameters,
+    /// Named independent source element used as the referral
+    /// probe `p` (see the module docs' referral section).
+    /// `None` is referral off: the legacy behaviour,
+    /// bit-identical densities, and every referral solution
+    /// field `None`. `Some` names the probe explicitly (a
+    /// blank/whitespace name is refused by name, mirroring
+    /// PAC's blank-probe rule; existence is resolved in the
+    /// run through `Circuit::driven_rhs`). There is no
+    /// default probe when referral is on.
+    pub input_source: Option<String>,
+    /// Conversion sideband `κ` paired with `input_source`:
+    /// the PXF sideband offset whose gain at the derived
+    /// `f_in = f_out - κ*f0` refers the full output density
+    /// at `f_out = f_in + κ*f0`. Must satisfy `|κ| <= H`.
+    /// Nonzero requires `input_source = Some(..)` (the pair
+    /// is never defaulted silently); with referral off it
+    /// must be `0`.
+    pub conversion_sideband: i32,
 }
 
 impl PnoiseOptions {
@@ -372,12 +450,42 @@ impl PnoiseOptions {
     /// noise parameters, then the PNoise-specific frequency and
     /// work rules (mirroring `PacOptions::validate`;
     /// work has NO source multiplier because the adjoint solve is
-    /// once per frequency).
+    /// once per frequency, doubled only by the presence-keyed
+    /// `(1 + referral)` factor when referral is on), and finally
+    /// the referral pair rules and the derived-`f_in` checks
+    /// (module docs).
     pub(crate) fn validate(&self, unknowns: usize) -> Result<(), SimError> {
         if self.output_node.trim().is_empty() {
             return Err(invalid(
                 "PNoise output_node is required (there is no default output node \
                  in this spike): name the node whose noise density to report",
+            ));
+        }
+        // Referral pair rules (module docs): the probe name and
+        // the conversion sideband are named together, never
+        // defaulted silently. A blank probe mirrors PAC's
+        // blank-probe rule (`PacOptions::validate`); a nonzero
+        // sideband without a probe is impossible by construction.
+        if self.input_source.is_none() && self.conversion_sideband != 0 {
+            return Err(invalid(format!(
+                "PNoise conversion_sideband requires input_source: \
+                 conversion_sideband = {} is nonzero while input_source is \
+                 None; name the independent source element to drive with a \
+                 unit phasor for the referral (input_source = Some(..)), or \
+                 set conversion_sideband = 0 with input_source = None for \
+                 referral off",
+                self.conversion_sideband
+            )));
+        }
+        if self
+            .input_source
+            .as_deref()
+            .is_some_and(|source| source.trim().is_empty())
+        {
+            return Err(invalid(
+                "PNoise input_source is required (there is no default probe \
+                 in this spike): name an independent source element to \
+                 drive with a unit phasor for the referral",
             ));
         }
         let hb = HbOptions {
@@ -386,6 +494,16 @@ impl PnoiseOptions {
             ..HbOptions::default()
         };
         hb.validate(unknowns)?;
+        if self.conversion_sideband.unsigned_abs() as usize > self.harmonics {
+            return Err(invalid(format!(
+                "PNoise conversion_sideband {} exceeds the harmonic cap: \
+                 |conversion_sideband| must be <= harmonics H = {} (the PXF \
+                 forward gain is read at sideband κ, which must be a retained \
+                 block -H..=H); reduce |conversion_sideband| or increase \
+                 harmonics",
+                self.conversion_sideband, self.harmonics
+            )));
+        }
         self.noise.validate()?;
         // PNoise-specific flicker guard (module docs): with
         // KF > 0 the POST numerator KF*|Id|^AF is singular at
@@ -419,8 +537,28 @@ impl PnoiseOptions {
             )));
         }
         let block = (2 * self.harmonics + 1) as u64 * unknowns as u64;
-        let work = (block as u128).pow(3) * self.output_frequencies.len() as u128;
+        // Presence-keyed referral multiplier (module docs): one
+        // adjoint LU per point always, plus one forward PXF LU
+        // per point when referral is on, so the work estimate is
+        // points * block^3 * (1 + referral) with referral = 1
+        // iff input_source is Some. The referral-off message
+        // below is byte-identical to the legacy one.
+        let referral: u128 = if self.input_source.is_some() { 1 } else { 0 };
+        let work = (block as u128).pow(3) * self.output_frequencies.len() as u128 * (1 + referral);
         if work > PAC_MAX_WORK_UNITS as u128 {
+            if referral == 1 {
+                return Err(invalid(format!(
+                    "PNoise work estimate {work} block^3-units ({} points x \
+                     block {block}^3 x (1 + referral) = x2, referral on) \
+                     exceeds the cap {PAC_MAX_WORK_UNITS}: each point solves \
+                     one adjoint dense complex block system by LU and, with \
+                     referral on, one forward PXF block system by LU, so the \
+                     referral work is counted (1 + referral); reduce the \
+                     harmonic count, the output-point count, or the circuit \
+                     size, or disable referral (input_source = None)",
+                    self.output_frequencies.len()
+                )));
+            }
             return Err(invalid(format!(
                 "PNoise work estimate {work} block^3-units ({} points x block \
                  {block}^3) exceeds the cap {PAC_MAX_WORK_UNITS}: each point \
@@ -436,6 +574,42 @@ impl PnoiseOptions {
             self.harmonics,
             &self.output_frequencies,
         )?;
+        if self.input_source.is_some() {
+            // Derived input axis f_in = f_out - κ*f0 (module
+            // docs): every derived frequency must be finite and
+            // positive (named with f_out, κ and f0), then clear
+            // of every DC crossing of the forward block system
+            // at f_in. The DC check's label is "PNoise
+            // conversion" (not "PNoise") so a refusal names the
+            // derived axis, not the output axis.
+            let f0 = 1.0 / self.period;
+            let kappa = self.conversion_sideband;
+            let derived: Vec<f64> = self
+                .output_frequencies
+                .iter()
+                .map(|f_out| f_out - kappa as f64 * f0)
+                .collect();
+            for (index, (&f_out, &f_in)) in self.output_frequencies.iter().zip(&derived).enumerate()
+            {
+                if !f_in.is_finite() || f_in <= 0.0 {
+                    return Err(invalid(format!(
+                        "PNoise conversion derived input frequency at index \
+                         {index} from output frequency f_out = {f_out:e} Hz \
+                         with conversion_sideband κ = {kappa} and f0 = \
+                         {f0:e} Hz is f_in = {f_in:e} Hz: f_in = f_out - \
+                         κ*f0 must be finite and positive (Hz); choose a \
+                         conversion_sideband/output frequency pair whose \
+                         derived f_in is positive"
+                    )));
+                }
+            }
+            validate_input_frequency_values(
+                "PNoise conversion",
+                self.period,
+                self.harmonics,
+                &derived,
+            )?;
+        }
         Ok(())
     }
 }
@@ -449,8 +623,19 @@ impl PnoiseOptions {
 /// `cross_term_fraction[f] = (full - diag) / full` at each
 /// frequency (`0` where `full == 0`), with
 /// `cross_term_fraction_max` its maximum over frequencies.
+/// When referral is on, `input_source`/`conversion_sideband`
+/// echo the named pair `(p, κ)`, `input_frequencies` is the
+/// derived `f_in` axis aligned with `frequencies`,
+/// `input_referred[i]` is the FULL output density at
+/// `frequencies[i]` divided by `|G_{p,κ}(f_in,i)|^2` (raw
+/// values: V^2/Hz for a voltage probe, A^2/Hz for a current
+/// probe -- module docs), and `integrated_input_variance` is
+/// [`PnoiseSolution::integrate_input_referred`]'s log-trapezoid
+/// over the derived axis; all referral fields are
+/// `None`/`0` when referral is off (legacy).
 /// `residual_ratio` is the worst adjoint weighted residual ratio
-/// over frequencies (gated `<= 1` in the run); `tail_ratio` is
+/// over frequencies (extended to the forward referral solves
+/// when referral is on; gated `<= 1` in the run); `tail_ratio` is
 /// the worst reported-only adjoint-solution tail ratio (the PAC
 /// precedent; reinterpreted onto the adjoint solution `y`, see
 /// the module docs).
@@ -509,6 +694,28 @@ pub struct PnoiseSolution {
     pub trajectory: PacTrajectory,
     pub trajectory_phase_time: f64,
     pub pss_period_evaluations: usize,
+    /// Referral probe `p` echoed from the options (`None`
+    /// when referral is off, the legacy behaviour).
+    pub input_source: Option<String>,
+    /// Conversion sideband `κ` echoed from the options (`0`
+    /// when referral is off).
+    pub conversion_sideband: i32,
+    /// Derived input frequencies `f_in = f_out - κ*f0` (Hz),
+    /// aligned with `frequencies`/`input_referred`; `None`
+    /// when referral is off.
+    pub input_frequencies: Option<Vec<f64>>,
+    /// Pair-referred FULL output density
+    /// `S_out^full(f_out) / |G_{p,κ}(f_in)|^2` per output
+    /// point. Raw stored values: V^2/Hz for a voltage-source
+    /// probe (dimensionless `G`, V/V), A^2/Hz for a
+    /// current-source probe (`G` in ohms, V/A); unit naming
+    /// is phase-2 surfaces' job. `None` when referral is off.
+    pub input_referred: Option<Vec<f64>>,
+    /// Log-trapezoidal integral of `input_referred` over the
+    /// derived `input_frequencies` axis (see
+    /// [`PnoiseSolution::integrate_input_referred`]); `None`
+    /// when referral is off.
+    pub integrated_input_variance: Option<f64>,
 }
 
 impl PnoiseSolution {
@@ -528,6 +735,39 @@ impl PnoiseSolution {
         }
         total
     }
+
+    /// Log-trapezoidal integral of `input_referred` over the
+    /// derived `input_frequencies` axis, mirroring
+    /// [`PnoiseSolution::integrate`] exactly (same
+    /// `integral S df = integral S f d(ln f)` formula and
+    /// pair-skipping rule; a single point integrates to
+    /// `Some(0.0)`). Its unit is Hz times the referred-density
+    /// unit (V^2 for a voltage probe, A^2 for a current
+    /// probe). `None` when referral is off.
+    pub fn integrate_input_referred(&self) -> Option<f64> {
+        match (&self.input_frequencies, &self.input_referred) {
+            (Some(frequencies), Some(density)) => {
+                Some(log_trapezoid_integral(frequencies, density))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Log-trapezoidal integral `integral S df = integral S f
+/// d(ln f)` over `frequencies`, the [`crate::noise`] formula
+/// [`PnoiseSolution::integrate`] uses; pairs stack to the
+/// shorter of the two slices and non-ascending pairs are
+/// skipped. Arithmetic/loop order match `integrate` exactly.
+fn log_trapezoid_integral(frequencies: &[f64], density: &[f64]) -> f64 {
+    let mut total = 0.0;
+    for index in 1..frequencies.len().min(density.len()) {
+        let (f0, f1) = (frequencies[index - 1], frequencies[index]);
+        if f1 > f0 {
+            total += 0.5 * (density[index - 1] * f0 + density[index] * f1) * (f1 / f0).ln();
+        }
+    }
+    total
 }
 
 /// Included/excluded noise-source metadata (names, counts derived
@@ -774,9 +1014,13 @@ impl Circuit {
     /// module docs and [`crate::pac`]).
     ///
     /// One adjoint solve per output frequency (no source
-    /// multiplier); a singular adjoint system or a weighted
+    /// multiplier), plus -- when `options.input_source` is
+    /// `Some` -- one forward PXF solve per output frequency at
+    /// the derived `f_in` for the pair-referred density (module
+    /// docs); a singular adjoint or forward system or a weighted
     /// residual ratio above one is a named error carrying the
-    /// frequency and harmonic context.
+    /// frequency and harmonic context (and, for the forward
+    /// solve, the probe/`f_in`/`f_out`/`κ`/output names).
     pub fn periodic_noise_with_trajectory(
         &self,
         options: &PnoiseOptions,
@@ -799,6 +1043,30 @@ impl Circuit {
                     node_names.join(", ")
                 ))
             })?;
+        // Referral probe RHS, resolved before the trajectory
+        // (the PAC/PXF pattern) through `Circuit::driven_rhs`
+        // exactly as OP noise resolves its gain probe: an
+        // unknown source propagates that method's named
+        // unknown-source error, with no separate pre-check.
+        // `pac_block_system` places this block in sideband
+        // block 0 and assembles A(f_in) -- the PXF solve at
+        // f_in -- so no pac.rs change is needed.
+        let referral_rhs_block: Option<Vec<Complex>> = match &options.input_source {
+            Some(source) => Some(self.driven_rhs(source, Complex::real(1.0))?),
+            None => None,
+        };
+        // Derived input axis (validated finite/positive and
+        // DC-clear in `validate`); recomputed with the same
+        // arithmetic `f_out - κ*f0` used there and in the loop.
+        let f0 = 1.0 / options.period;
+        let kappa = options.conversion_sideband;
+        let input_frequencies: Option<Vec<f64>> = referral_rhs_block.as_ref().map(|_| {
+            options
+                .output_frequencies
+                .iter()
+                .map(|f_out| f_out - kappa as f64 * f0)
+                .collect()
+        });
         let harmonics = options.harmonics;
         let context = self.pac_context(options.period, harmonics, trajectory)?;
         let trajectory_data =
@@ -821,6 +1089,9 @@ impl Circuit {
         let mut diagonal_density: Vec<f64> = Vec::with_capacity(options.output_frequencies.len());
         let mut cross_term_fraction: Vec<f64> =
             Vec::with_capacity(options.output_frequencies.len());
+        let mut input_referred: Option<Vec<f64>> = input_frequencies
+            .as_ref()
+            .map(|axis| Vec::with_capacity(axis.len()));
         let mut residual_ratio = 0.0f64;
         let mut tail_ratio = 0.0f64;
         // S~_{i,0} per source (real by construction).
@@ -829,7 +1100,7 @@ impl Circuit {
             .map(|coefficients| coefficients[2 * harmonics].re)
             .collect();
 
-        for frequency in &options.output_frequencies {
+        for (index, frequency) in options.output_frequencies.iter().enumerate() {
             let matrix = pac_block_matrix(&context, &j_tilde, &c_tilde, harmonics, *frequency);
             let adjoint = conjugate_transpose(&matrix);
             let mut rhs = vec![Complex::ZERO; adjoint.size()];
@@ -970,6 +1241,89 @@ impl Circuit {
             });
             output_density.push(full);
             diagonal_density.push(diag);
+            // Referral (module docs): one PXF forward solve at
+            // the derived f_in per output point, reusing
+            // `pac_block_system` (block-0 unit-phasor drive) and
+            // the PXF `pac_weighted_ratio <= 1` gate. The gain
+            // is the sideband-κ output entry
+            // x[(κ+H)*n + out_unknown]; a ground output has no
+            // unknown, so its gain is structurally zero and is
+            // handled explicitly BEFORE any gain read (IR-Z).
+            if let (Some(source), Some(rhs_block), Some(axis), Some(referred)) = (
+                &options.input_source,
+                &referral_rhs_block,
+                &input_frequencies,
+                &mut input_referred,
+            ) {
+                // Identical (bit-for-bit) to the value
+                // `validate` checked: axis[index] was
+                // computed as f_out - κ*f0 there and above.
+                let f_in = axis[index];
+                let (forward_matrix, forward_rhs) =
+                    pac_block_system(&context, &j_tilde, &c_tilde, harmonics, f_in, rhs_block);
+                let x = solve_complex(&forward_matrix, &forward_rhs).map_err(|message| {
+                    invalid(format!(
+                        "PNoise forward block system is singular for referral \
+                             probe '{source}' at input frequency f_in = {f_in:e} \
+                             Hz derived from output frequency f_out = \
+                             {frequency:e} Hz with conversion_sideband κ = \
+                             {kappa} to output node '{}' with harmonics = \
+                             {harmonics} (block size {}): {message}",
+                        options.output_node,
+                        forward_matrix.size()
+                    ))
+                })?;
+                let forward_ratio =
+                    pac_weighted_ratio(&forward_matrix, &x, &forward_rhs, &context, &settings);
+                if forward_ratio > 1.0 || forward_ratio.is_nan() {
+                    return Err(invalid(format!(
+                        "PNoise forward block solve did not meet its \
+                             acceptance for referral probe '{source}' at input \
+                             frequency f_in = {f_in:e} Hz derived from output \
+                             frequency f_out = {frequency:e} Hz with \
+                             conversion_sideband κ = {kappa} to output node \
+                             '{}' with harmonics = {harmonics}: weighted \
+                             residual ratio {forward_ratio:e} exceeds 1 \
+                             (direct LU residual this large indicates an \
+                             ill-conditioned block system or an assembly \
+                             scaling defect, not a tolerance to widen)",
+                        options.output_node
+                    )));
+                }
+                residual_ratio = residual_ratio.max(forward_ratio);
+                let gain = if output_node_index == 0 {
+                    Complex::ZERO
+                } else {
+                    x[(kappa + harmonics as i32) as usize * n + (output_node_index - 1)]
+                };
+                let gain_squared = gain.abs_squared();
+                if gain_squared <= 0.0 || !gain_squared.is_finite() {
+                    return Err(invalid(format!(
+                        "PNoise input referral has zero gain: input_source \
+                             '{source}' at input frequency f_in = {f_in:e} Hz \
+                             derived from output frequency f_out = \
+                             {frequency:e} Hz with conversion_sideband \
+                             κ = {kappa} (f0 = {f0:e} Hz) has zero gain to \
+                             output node '{}' (|G|^2 = {gain_squared:e}): \
+                             refusing to divide the output density by zero \
+                             gain (a ground output has no unknown, so its \
+                             gain is structurally zero)",
+                        options.output_node
+                    )));
+                }
+                let value = full / gain_squared;
+                if !value.is_finite() {
+                    return Err(invalid(format!(
+                        "PNoise input referral '{source}' (f_in = {f_in:e} \
+                             Hz from f_out = {frequency:e} Hz, conversion_\
+                             sideband κ = {kappa}) to output node '{}' is not \
+                             finite ({value:e} = {full:e} / {gain_squared:e}): \
+                             refusing to return a non-finite referred density",
+                        options.output_node
+                    )));
+                }
+                referred.push(value);
+            }
         }
         // True maximum over frequencies (may be negative when
         // every fraction is; frequencies are non-empty by
@@ -978,6 +1332,10 @@ impl Circuit {
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
+        let integrated_input_variance = match (&input_frequencies, &input_referred) {
+            (Some(axis), Some(density)) => Some(log_trapezoid_integral(axis, density)),
+            _ => None,
+        };
 
         Ok(PnoiseSolution {
             frequencies: options.output_frequencies.clone(),
@@ -1003,6 +1361,11 @@ impl Circuit {
             trajectory,
             trajectory_phase_time: trajectory_data.phase_time,
             pss_period_evaluations: trajectory_data.pss_period_evaluations,
+            input_source: options.input_source.clone(),
+            conversion_sideband: options.conversion_sideband,
+            input_frequencies,
+            input_referred,
+            integrated_input_variance,
         })
     }
 }
@@ -1234,6 +1597,8 @@ mod tests {
             output_node: "out".to_string(),
             output_frequencies: vec![900.0; points],
             noise: NoiseParameters::default(),
+            input_source: None,
+            conversion_sideband: 0,
         };
         make(2, 10)
             .validate(42)
@@ -1282,6 +1647,132 @@ mod tests {
             .validate(3)
             .expect("AF<0 with KF=0 admitted (legacy flicker-off)");
         println!("PNoise validate unit gate: all named refusals fired");
+    }
+
+    /// IR0 (in-crate unit gate): referral-pair validation --
+    /// blank probe named (PAC blank rule), `|κ| > H` named,
+    /// `κ != 0` without a probe named, derived `f_in <= 0`
+    /// named with `f_out`/`κ`/`f0`, derived-axis DC crossing
+    /// under the `"PNoise conversion"` label, and the
+    /// presence-keyed work-cap boundary at block 882
+    /// (`882^3 = 686128968`; referral: 1 point =
+    /// `2 * 686128968 = 1372257936 <= 2e9` admitted, 2 points =
+    /// `2744515872 > 2e9` refused with the computed total).
+    /// Derived-axis example: `f_out = 125 Hz`, `κ = +1`,
+    /// `f0 = 1 kHz` gives `f_in = 125 - 1000 = -875 Hz`
+    /// (with `κ = -1` the derived axis is `1125 Hz`, the IR-G3
+    /// mixer case, which is positive).
+    #[test]
+    fn ir0_referral_validate_named_rejections_and_work_cap() {
+        let make = |points: usize, harmonics: usize| PnoiseOptions {
+            period: 1.0e-3,
+            harmonics,
+            output_node: "out".to_string(),
+            output_frequencies: vec![900.0; points],
+            noise: NoiseParameters::default(),
+            input_source: Some("VIN".to_string()),
+            conversion_sideband: 0,
+        };
+        // Admitted referral pair at κ = 0 and at |κ| = H.
+        make(1, 5).validate(3).expect("κ=0 referral admitted");
+        let mut options = make(1, 5);
+        options.conversion_sideband = -5;
+        options.output_frequencies = vec![125.0];
+        options.validate(3).expect("κ=-H referral admitted");
+        println!("IR0 admitted: κ=0 and κ=-H referral pairs validate");
+
+        // Blank/whitespace probe named.
+        let mut options = make(1, 5);
+        options.input_source = Some("  ".to_string());
+        let error = options
+            .validate(3)
+            .expect_err("blank referral probe refused");
+        println!("IR0 blank probe: {}", error.0);
+        assert!(error.0.contains("input_source is required"), "{}", error.0);
+
+        // |κ| > H named.
+        let mut options = make(1, 5);
+        options.conversion_sideband = 6;
+        let error = options.validate(3).expect_err("|κ|>H refused");
+        println!("IR0 |κ|>H: {}", error.0);
+        assert!(
+            error.0.contains("conversion_sideband") && error.0.contains("harmonics"),
+            "{}",
+            error.0
+        );
+
+        // κ != 0 without a probe named (pair never defaulted).
+        let mut options = make(1, 5);
+        options.input_source = None;
+        options.conversion_sideband = -1;
+        let error = options.validate(3).expect_err("κ!=0 without probe refused");
+        println!("IR0 κ without probe: {}", error.0);
+        assert!(
+            error
+                .0
+                .contains("conversion_sideband requires input_source"),
+            "{}",
+            error.0
+        );
+
+        // Derived f_in <= 0 named with f_out, κ, f0.
+        let mut options = make(1, 5);
+        options.output_frequencies = vec![125.0];
+        options.conversion_sideband = 1;
+        let error = options.validate(3).expect_err("derived f_in<=0 refused");
+        println!("IR0 derived f_in<=0: {}", error.0);
+        assert!(
+            error.0.contains("conversion") && error.0.contains("1.25e2"),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("-8.75e2"), "{}", error.0);
+        assert!(error.0.contains("κ = 1"), "{}", error.0);
+
+        // Derived-axis DC crossing under the conversion label:
+        // f_out = 10000 Hz clears the output axis (|k| <= 5
+        // crossings reach only 5000 Hz), but κ = +5 derives
+        // f_in = 5000 Hz, which crosses DC at k = -5.
+        let mut options = make(1, 5);
+        options.output_frequencies = vec![10_000.0];
+        options.conversion_sideband = 5;
+        let error = options
+            .validate(3)
+            .expect_err("derived DC crossing refused");
+        println!("IR0 derived DC crossing: {}", error.0);
+        assert!(
+            error.0.contains("PNoise conversion") && error.0.contains("crosses DC"),
+            "{}",
+            error.0
+        );
+
+        // Work-cap boundary at block 882 with referral on.
+        let block3: u128 = 882u128.pow(3);
+        let one = block3 * 2;
+        let two = 2 * block3 * 2;
+        assert_eq!(block3, 686_128_968);
+        assert_eq!(one, 1_372_257_936);
+        assert_eq!(two, 2_744_515_872);
+        make(1, 10)
+            .validate(42)
+            .expect("1pt referral at block 882 fits (2*882^3 < 2e9)");
+        let error = make(2, 10)
+            .validate(42)
+            .expect_err("2pt referral at block 882 exceeds the work cap");
+        println!(
+            "IR0 work cap: block^3={block3} 1pt referral={one} (admitted) \
+             2pt referral={two} (refused): {}",
+            error.0
+        );
+        assert!(error.0.contains("work estimate"), "{}", error.0);
+        assert!(error.0.contains("2744515872"), "{}", error.0);
+        assert!(error.0.contains("referral"), "{}", error.0);
+        // Referral off at the same block keeps the legacy
+        // boundary (2 points admitted, no multiplier).
+        let mut legacy = make(2, 10);
+        legacy.input_source = None;
+        legacy.validate(42).expect("2pt legacy at block 882 fits");
+        println!("IR0 validate unit gate: all referral refusals fired");
     }
 
     /// F3 (in-crate unit gate, synthetic kernel): hand-derived

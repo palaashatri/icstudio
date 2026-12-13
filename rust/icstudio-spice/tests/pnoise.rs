@@ -30,13 +30,25 @@
 //! bit-identical regression gate and the AF<0 named rejection.
 //! The F3 synthetic-kernel gate lives in `src/pnoise.rs` unit
 //! tests (the kernel is crate-private).
+//! IR gates (D1-PXF pair referral, phase-1 core): IR-G1b LTI
+//! exact referred vs OP `input_referred`, IR-G1a zero-LO
+//! referred quadratic, IR-F1/F2 flicker referred (zero-LO
+//! quadratic; isolated-LO Level-1 global-Cox and BSIM4
+//! card-Cox vs OP flicker-inclusive referred, with the KF=0
+//! charge-stamp control), IR-G3 mixer algebra against the
+//! public PXF/PNoise calls (honestly a tautology check:
+//! the same forward machinery is recomputed through the
+//! public API) plus referred(-1)/referred(0) discrimination,
+//! IR-Z ground-output zero-gain named error, and IR-legacy
+//! (referral off is bit-identical). The IR0 validation gate
+//! lives in `src/pnoise.rs` unit tests.
 
 use std::time::Instant;
 
 use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_spice::{
     AccuracyMode, Circuit, Complex, DiodeModel, MosfetModel, NoiseParameters, PacTrajectory,
-    PnoiseOptions, Waveform,
+    PnoiseOptions, PxfOptions, Waveform,
 };
 
 const BOLTZMANN: f64 = 1.380_649e-23;
@@ -76,6 +88,8 @@ fn pnoise_options_with(
         output_node: output_node.to_string(),
         output_frequencies: frequencies.to_vec(),
         noise,
+        input_source: None,
+        conversion_sideband: 0,
     }
 }
 
@@ -91,6 +105,30 @@ fn pnoise_options(
         output_node: output_node.to_string(),
         output_frequencies: frequencies.to_vec(),
         noise: thermal_noise(),
+        input_source: None,
+        conversion_sideband: 0,
+    }
+}
+
+/// Referral-on options (D1-PXF pair): probe `p` and conversion
+/// sideband `κ` named explicitly, never defaulted.
+fn pnoise_options_referred(
+    period: f64,
+    harmonics: usize,
+    output_node: &str,
+    frequencies: &[f64],
+    noise: NoiseParameters,
+    probe: &str,
+    kappa: i32,
+) -> PnoiseOptions {
+    PnoiseOptions {
+        period,
+        harmonics,
+        output_node: output_node.to_string(),
+        output_frequencies: frequencies.to_vec(),
+        noise,
+        input_source: Some(probe.to_string()),
+        conversion_sideband: kappa,
     }
 }
 
@@ -1625,4 +1663,617 @@ fn af_negative_rejected_with_kf_admitted_with_kf0() {
         solution.included_source_classes,
         vec!["resistor thermal", "Level-1 MOSFET thermal"]
     );
+}
+
+/// Switching diode detector (the G3/KF0 fixture shape): `V1`
+/// sine (offset 1 V, amplitude 0.3 V, 1 kHz) -> `R1` -> `out`,
+/// `D1` to ground, `R2` to ground, `C1` to ground; optionally a
+/// zero-valued current probe `IPROBE` at `out` (no branch
+/// unknown, no trajectory effect at value 0).
+fn diode_detector_stage(with_iprobe: bool) -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_waveform(
+        "V1",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude: 0.3,
+            frequency: 1.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("R1", input, output, 1_000.0);
+    circuit.diode("D1", output, ground, DiodeModel::default());
+    circuit.resistor("R2", output, ground, 1_000.0);
+    circuit.capacitor("C1", output, ground, 1.0e-7);
+    if with_iprobe {
+        circuit.current_source("IPROBE", output, ground, 0.0);
+    }
+    (circuit, 1.0e-3)
+}
+
+#[test]
+fn ir_g1b_lti_isolated_lo_referred_matches_op_input_referred() {
+    // IR-G1b (LTI exact, referred): resistor+MOSFET DC-biased
+    // fixture with the LO on an isolated branch (the F2
+    // fixture), so Id/gm/intensities are constant along the
+    // trajectory and the κ=0 referred density must reproduce
+    // the OP `Circuit::noise` input_referred, flicker-inclusive
+    // on both sides (explicit KF, explicit global Cox). Band
+    // decomposition, printed per frequency: density rel <= 5e-9
+    // (the GMIN-derived G1b band: 1e-12 S shunt against ~1e-3 S
+    // branches perturbs a transfer ~1e-9 relative, a density
+    // ~2e-9, band 5e-9) and gain^2 rel <= 1e-8 (2x the S1 gain
+    // band of 5e-9 for the transfer itself), so the referred
+    // total (density / gain^2) is asserted at <= 2e-8.
+    const DENSITY_BAND: f64 = 5.0e-9;
+    const GAIN2_BAND: f64 = 1.0e-8;
+    const TOTAL_BAND: f64 = 2.0e-8;
+    let frequencies = [2_000.0, 17_000.0, 1.3e6];
+    let (circuit, period) = isolated_lo_level1_stage();
+    let mut noise = flicker_noise();
+    noise.oxide_capacitance = 0.008;
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "out", &frequencies, noise, "VG", 0),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    println!(
+        "IR-G1b: residual={:e} tail={:e} hb_res={:e} classes={:?} probe={:?} κ={} \
+         fin={:?}",
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.hb_residual_ratio,
+        solution.included_source_classes,
+        solution.input_source,
+        solution.conversion_sideband,
+        solution.input_frequencies,
+    );
+    assert_eq!(solution.input_source, Some("VG".to_string()));
+    assert_eq!(solution.conversion_sideband, 0);
+    assert_eq!(solution.input_frequencies, Some(frequencies.to_vec()));
+    assert_eq!(
+        solution.integrated_input_variance,
+        solution.integrate_input_referred()
+    );
+    let referred = solution
+        .input_referred
+        .as_ref()
+        .expect("referral on must carry input_referred");
+    assert!(solution.residual_ratio <= 1.0);
+    for (i, &f) in frequencies.iter().enumerate() {
+        let op = circuit
+            .noise_with_parameters("out", "VG", f, f, 1, &noise)
+            .unwrap();
+        let density_rel =
+            (solution.output_density[i] - op.output_density[0]).abs() / op.output_density[0];
+        let gain2_pnoise = solution.output_density[i] / referred[i];
+        let gain2_op = op.output_density[0] / op.input_referred[0];
+        let gain2_rel = (gain2_pnoise - gain2_op).abs() / gain2_op;
+        let total_rel = (referred[i] - op.input_referred[0]).abs() / op.input_referred[0];
+        println!(
+            "IR-G1b f={f}: pnoise_out={:e} op_out={:e} density_rel={density_rel:e} (band \
+             {DENSITY_BAND:e}); referred={:e} op_referred={:e} total_rel={total_rel:e} (band \
+             {TOTAL_BAND:e}); gain2_pnoise={gain2_pnoise:e} gain2_op={gain2_op:e} \
+             gain2_rel={gain2_rel:e} (band {GAIN2_BAND:e})",
+            solution.output_density[i], op.output_density[0], referred[i], op.input_referred[0],
+        );
+        assert!(op.output_density[0] > 0.0 && op.input_referred[0] > 0.0);
+        assert!(
+            density_rel <= DENSITY_BAND,
+            "IR-G1b f={f}: density component {density_rel:e} over {DENSITY_BAND:e}"
+        );
+        assert!(
+            gain2_rel <= GAIN2_BAND,
+            "IR-G1b f={f}: gain^2 component {gain2_rel:e} over {GAIN2_BAND:e}"
+        );
+        assert!(
+            total_rel <= TOTAL_BAND,
+            "IR-G1b f={f}: referred total {total_rel:e} over derived band {TOTAL_BAND:e}"
+        );
+    }
+}
+
+#[test]
+fn ir_g1a_zero_lo_referred_approaches_op_quadratically() {
+    // IR-G1a: the G1a zero-LO ladder with the κ=0 referred
+    // density (probe VIN) against the OP input_referred on the
+    // same thermal slice. Both the density and the gain are
+    // even in eps, so the referred deviation also expands as
+    // O(eps^2): shrink ~4x per halving asserted in [2, 8] and
+    // cumulative >= 32 over the three halvings, exactly as G1a.
+    let frequency = 1.3e6;
+    let amplitudes = [0.08, 0.04, 0.02, 0.01];
+    let mut deviations: Vec<f64> = Vec::new();
+    for &eps in &amplitudes {
+        let (circuit, period) = mosfet_stage(eps);
+        let solution = circuit
+            .periodic_noise(
+                &pnoise_options_referred(period, 5, "out", &[frequency], thermal_noise(), "VIN", 0),
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+        let op = circuit
+            .noise_with_parameters("out", "VIN", frequency, frequency, 1, &thermal_noise())
+            .unwrap();
+        let referred = solution.input_referred.as_ref().unwrap()[0];
+        let deviation = (referred - op.input_referred[0]) / op.input_referred[0];
+        deviations.push(deviation);
+        println!(
+            "IR-G1a eps={eps:e}: pnoise_out={:e} referred={referred:e} op_out={:e} \
+             op_referred={:e} rel_dev={deviation:e} gain2_pnoise={:e} gain2_op={:e} \
+             residual={:e}",
+            solution.output_density[0],
+            op.output_density[0],
+            op.input_referred[0],
+            solution.output_density[0] / referred,
+            op.output_density[0] / op.input_referred[0],
+            solution.residual_ratio,
+        );
+        assert!(solution.residual_ratio <= 1.0);
+        assert!(op.input_referred[0] > 0.0 && referred > 0.0);
+    }
+    for pair in deviations.windows(2) {
+        let ratio = pair[0].abs() / pair[1].abs();
+        println!(
+            "IR-G1a shrink ratio: {:e} -> {:e} = {ratio:e} (quadratic theory 4)",
+            pair[0].abs(),
+            pair[1].abs()
+        );
+        assert!(
+            (2.0..=8.0).contains(&ratio),
+            "IR-G1a referred shrink ratio {ratio:e} outside [2, 8]"
+        );
+    }
+    let cumulative = deviations[0].abs() / deviations[3].abs();
+    println!(
+        "IR-G1a cumulative shrink eps=0.08 -> 0.01: {cumulative:e} (quadratic theory 64); \
+         smallest-eps deviation={:e}",
+        deviations[3].abs()
+    );
+    assert!(cumulative >= 32.0, "IR-G1a cumulative {cumulative:e} < 32");
+}
+
+#[test]
+fn ir_f1_flicker_zero_lo_referred_approaches_op_quadratically() {
+    // IR-F1: the F1 zero-LO flicker ladder (same saturation
+    // stage, flicker ON with explicit KF/AF on both sides) with
+    // the κ=0 referred density (probe VIN) against the OP
+    // flicker-inclusive input_referred. The POST flicker term
+    // dominates this fixture (F1: ~50x over thermal at the
+    // probe), so the quadratic shrink exercised here is the
+    // flicker kernel's, as in F1 -- asserted in [2, 8] per
+    // halving and cumulative >= 32, as in IR-G1a.
+    let frequency = 1.3e6;
+    let amplitudes = [0.08, 0.04, 0.02, 0.01];
+    let mut deviations: Vec<f64> = Vec::new();
+    for &eps in &amplitudes {
+        let (circuit, period) = mosfet_stage(eps);
+        let noise = flicker_noise();
+        let solution = circuit
+            .periodic_noise(
+                &pnoise_options_referred(period, 5, "out", &[frequency], noise, "VIN", 0),
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+        let op = circuit
+            .noise_with_parameters("out", "VIN", frequency, frequency, 1, &noise)
+            .unwrap();
+        let referred = solution.input_referred.as_ref().unwrap()[0];
+        let deviation = (referred - op.input_referred[0]) / op.input_referred[0];
+        deviations.push(deviation);
+        println!(
+            "IR-F1 eps={eps:e}: pnoise_out={:e} referred={referred:e} op_out={:e} \
+             op_referred={:e} rel_dev={deviation:e} classes={:?} residual={:e}",
+            solution.output_density[0],
+            op.output_density[0],
+            op.input_referred[0],
+            solution.included_source_classes,
+            solution.residual_ratio,
+        );
+        assert!(solution.residual_ratio <= 1.0);
+        assert!(op.input_referred[0] > 0.0 && referred > 0.0);
+        assert_eq!(
+            solution.included_source_classes,
+            vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"]
+        );
+    }
+    for pair in deviations.windows(2) {
+        let ratio = pair[0].abs() / pair[1].abs();
+        println!(
+            "IR-F1 shrink ratio: {:e} -> {:e} = {ratio:e} (quadratic theory 4)",
+            pair[0].abs(),
+            pair[1].abs()
+        );
+        assert!(
+            (2.0..=8.0).contains(&ratio),
+            "IR-F1 referred shrink ratio {ratio:e} outside [2, 8]"
+        );
+    }
+    let cumulative = deviations[0].abs() / deviations[3].abs();
+    println!(
+        "IR-F1 cumulative shrink eps=0.08 -> 0.01: {cumulative:e} (quadratic theory 64); \
+         smallest-eps deviation={:e}",
+        deviations[3].abs()
+    );
+    assert!(cumulative >= 32.0, "IR-F1 cumulative {cumulative:e} < 32");
+}
+
+#[test]
+fn ir_f2_flicker_isolated_lo_referred_matches_op() {
+    // IR-F2 (mirror of F2's structure, referred): isolated-LO
+    // fixtures collapse Id/gm/a(t) to constants, so the κ=0
+    // referred density (probe VG) must equal the OP
+    // flicker-inclusive input_referred. Level-1 band: the
+    // IR-G1b derived total 2e-8 (density 5e-9 + gain^2 1e-8),
+    // Conservative, explicit global Cox 0.008 both sides, with
+    // the F2 flicker-dominance print (>100 at the lowest probe
+    // against the KF=0 OP density).
+    const TOTAL_BAND: f64 = 2.0e-8;
+    let frequencies = [2_000.0, 17_000.0, 1.3e6];
+    let (circuit, period) = isolated_lo_level1_stage();
+    let mut noise = flicker_noise();
+    noise.oxide_capacitance = 0.008;
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "out", &frequencies, noise, "VG", 0),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let referred = solution.input_referred.as_ref().unwrap();
+    println!(
+        "IR-F2-L1: residual={:e} classes={:?}",
+        solution.residual_ratio, solution.included_source_classes
+    );
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"]
+    );
+    for (i, &f) in frequencies.iter().enumerate() {
+        let op = circuit
+            .noise_with_parameters("out", "VG", f, f, 1, &noise)
+            .unwrap();
+        let total_rel = (referred[i] - op.input_referred[0]).abs() / op.input_referred[0];
+        println!(
+            "IR-F2-L1 f={f}: pnoise_out={:e} op_out={:e} referred={:e} \
+             op_referred={:e} total_rel={total_rel:e} (band {TOTAL_BAND:e})",
+            solution.output_density[i], op.output_density[0], referred[i], op.input_referred[0],
+        );
+        assert!(op.input_referred[0] > 0.0);
+        assert!(
+            total_rel <= TOTAL_BAND,
+            "IR-F2-L1 f={f}: referred rel {total_rel:e} over band {TOTAL_BAND:e}"
+        );
+    }
+    let op_thermal = circuit
+        .noise_with_parameters(
+            "out",
+            "VG",
+            frequencies[0],
+            frequencies[0],
+            1,
+            &thermal_noise(),
+        )
+        .unwrap();
+    let dominance = solution.output_density[0] / op_thermal.output_density[0];
+    println!(
+        "IR-F2-L1 flicker dominance at {} Hz: {:e} / KF=0 OP {:e} = {dominance:e}",
+        frequencies[0], solution.output_density[0], op_thermal.output_density[0]
+    );
+    assert!(dominance > 100.0, "IR-F2-L1 dominance {dominance:e}");
+
+    // BSIM4 variant (card Cox): band 1e-8 as documented for F2
+    // (the GMIN 5e-9 widened 2x for the BSIM intrinsic-charge
+    // displacement stamped in the HB/PAC block matrix but absent
+    // from the conductive-only OP AC matrix, plus the OP
+    // Moderate operating-point tolerance), asserted on both the
+    // density component and the referred total at 100/1000 Hz,
+    // where flicker dominates and the charge susceptance is
+    // negligible.
+    const BSIM_BAND: f64 = 1.0e-8;
+    let frequencies = [100.0, 1_000.0];
+    let (circuit, period) = isolated_lo_bsim_stage();
+    let noise = flicker_noise();
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "out", &frequencies, noise, "VG", 0),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let referred = solution.input_referred.as_ref().unwrap();
+    println!(
+        "IR-F2-BSIM: residual={:e} classes={:?}",
+        solution.residual_ratio, solution.included_source_classes
+    );
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "BSIM4 MOSFET thermal+flicker"]
+    );
+    for (i, &f) in frequencies.iter().enumerate() {
+        let op = circuit
+            .noise_with_parameters("out", "VG", f, f, 1, &noise)
+            .unwrap();
+        let density_rel =
+            (solution.output_density[i] - op.output_density[0]).abs() / op.output_density[0];
+        let total_rel = (referred[i] - op.input_referred[0]).abs() / op.input_referred[0];
+        println!(
+            "IR-F2-BSIM f={f}: pnoise_out={:e} op_out={:e} density_rel={density_rel:e} \
+             referred={:e} op_referred={:e} total_rel={total_rel:e} (band {BSIM_BAND:e})",
+            solution.output_density[i], op.output_density[0], referred[i], op.input_referred[0],
+        );
+        assert!(op.output_density[0] > 0.0 && op.input_referred[0] > 0.0);
+        assert!(
+            density_rel <= BSIM_BAND,
+            "IR-F2-BSIM f={f}: density rel {density_rel:e} over {BSIM_BAND:e}"
+        );
+        assert!(
+            total_rel <= BSIM_BAND,
+            "IR-F2-BSIM f={f}: referred total {total_rel:e} over {BSIM_BAND:e}"
+        );
+    }
+    let op_thermal = circuit
+        .noise_with_parameters(
+            "out",
+            "VG",
+            frequencies[0],
+            frequencies[0],
+            1,
+            &thermal_noise(),
+        )
+        .unwrap();
+    let dominance = solution.output_density[0] / op_thermal.output_density[0];
+    println!(
+        "IR-F2-BSIM flicker dominance at {} Hz: {:e} / KF=0 OP {:e} = {dominance:e}",
+        frequencies[0], solution.output_density[0], op_thermal.output_density[0]
+    );
+    assert!(dominance > 100.0, "IR-F2-BSIM dominance {dominance:e}");
+
+    // KF=0 control at 12.5 MHz (mirror of F2): the OP-vs-core
+    // deviation there is the pre-existing charge-stamp
+    // difference (BSIM charge susceptance in the block matrix,
+    // absent from the OP AC matrix), present with flicker off
+    // exactly as on -- asserting it stays large, on both the
+    // density and the referred total, pins that attribution:
+    // the growing high-frequency deviation is the charge stamp,
+    // not the flicker kernel or the referral quotient.
+    let sol0 = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "out", &[1.25e7], thermal_noise(), "VG", 0),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let op0 = circuit
+        .noise_with_parameters("out", "VG", 1.25e7, 1.25e7, 1, &thermal_noise())
+        .unwrap();
+    let density_rel0 =
+        (sol0.output_density[0] - op0.output_density[0]).abs() / op0.output_density[0];
+    let referred0 = sol0.input_referred.as_ref().unwrap()[0];
+    let referred_rel0 = (referred0 - op0.input_referred[0]).abs() / op0.input_referred[0];
+    println!(
+        "IR-F2-BSIM KF0 control f=1.25e7: pnoise={:e} op={:e} density_rel={density_rel0:e}; \
+         referred={referred0:e} op_referred={:e} referred_rel={referred_rel0:e} \
+         (pre-existing charge-stamp difference, flicker-independent)",
+        sol0.output_density[0], op0.output_density[0], op0.input_referred[0],
+    );
+    assert!(
+        density_rel0 > 5.0e-2,
+        "IR-F2-BSIM KF0 density control rel {density_rel0:e}: expected the \
+         documented charge-stamp OP-vs-core difference to remain"
+    );
+    assert!(
+        referred_rel0 > 5.0e-2,
+        "IR-F2-BSIM KF0 referred control rel {referred_rel0:e}: expected the \
+         documented charge-stamp OP-vs-core difference to remain"
+    );
+}
+
+#[test]
+fn ir_g3_mixer_algebra_tautology_check_and_discrimination() {
+    // IR-G3 (honestly labelled tautology check): on the diode
+    // detector with a current probe IPROBE at `out`, the κ=-1
+    // referred density at f_out must equal the PUBLIC
+    // periodic_noise S_out(f_out) divided by |public
+    // periodic_pxf G_-1(f_in)|^2 -- the same forward machinery
+    // recomputed through the public PXF API, so this pins the
+    // pair bookkeeping (f_in derivation, sideband read, output
+    // node, full-only quotient, derived-axis integral), not an
+    // independent physics reference. Band 1e-9 relative: both
+    // sides solve the identical block systems deterministically,
+    // so agreement is at LU-rounding level. Discrimination:
+    // referred(-1)/referred(0) >= 5 at 125 Hz (the feasibility
+    // probe measured ~22x; printed below).
+    let (circuit, period) = diode_detector_stage(true);
+    let frequencies = [125.0, 375.0];
+    let derived = [1_125.0, 1_375.0];
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_referred(
+                period,
+                5,
+                "out",
+                &frequencies,
+                thermal_noise(),
+                "IPROBE",
+                -1,
+            ),
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    let public_off = circuit
+        .periodic_noise(
+            &pnoise_options(period, 5, "out", &frequencies),
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    let pxf = circuit
+        .periodic_pxf(
+            &PxfOptions {
+                period,
+                harmonics: 5,
+                input_sources: vec!["IPROBE".to_string()],
+                input_frequencies: derived.to_vec(),
+            },
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    let referred = solution.input_referred.as_ref().unwrap().clone();
+    assert_eq!(solution.input_frequencies, Some(derived.to_vec()));
+    assert_eq!(solution.input_source, Some("IPROBE".to_string()));
+    println!(
+        "IR-G3: residual={:e} pxf_residual={:e} off==on output_density={} \
+         integrated_field={:?} method={:?}",
+        solution.residual_ratio,
+        pxf.residual_ratio,
+        public_off.output_density == solution.output_density,
+        solution.integrated_input_variance,
+        solution.integrate_input_referred(),
+    );
+    assert!(solution.residual_ratio <= 1.0 && pxf.residual_ratio <= 1.0);
+    assert_eq!(
+        public_off.output_density, solution.output_density,
+        "referral on must not perturb the output densities at all"
+    );
+    let mut expected_referred: Vec<f64> = Vec::new();
+    for (i, &f_out) in frequencies.iter().enumerate() {
+        let gain = pxf.value_at(0, i, -1, "out").unwrap();
+        let expected = public_off.output_density[i] / gain.abs_squared();
+        expected_referred.push(expected);
+        let rel = (referred[i] - expected).abs() / expected;
+        println!(
+            "IR-G3 f_out={f_out} f_in={}: public_Sout={:e} core_Sout={:e} G_-1={gain:?} \
+             |G|^2={:e} expected_referred={expected:e} referred={:e} rel={rel:e} (band 1e-9)",
+            derived[i],
+            public_off.output_density[i],
+            solution.output_density[i],
+            gain.abs_squared(),
+            referred[i],
+        );
+        assert!(gain.abs_squared() > 0.0);
+        assert!(
+            rel <= 1.0e-9,
+            "IR-G3 f_out={f_out}: referred rel {rel:e} over 1e-9"
+        );
+    }
+    // Integrated check on the derived axis (two points: the
+    // single log-trapezoid interval, recomputed here from the
+    // public-API expected referred values).
+    let expected_integral = 0.5
+        * (expected_referred[0] * derived[0] + expected_referred[1] * derived[1])
+        * (derived[1] / derived[0]).ln();
+    let integrated = solution.integrate_input_referred().unwrap();
+    let rel_integral = (integrated - expected_integral).abs() / expected_integral;
+    println!(
+        "IR-G3 integrated: method={integrated:e} field={:?} expected={expected_integral:e} \
+         rel={rel_integral:e} (band 1e-9)",
+        solution.integrated_input_variance
+    );
+    assert_eq!(
+        solution.integrated_input_variance,
+        solution.integrate_input_referred()
+    );
+    assert!(
+        rel_integral <= 1.0e-9,
+        "IR-G3 integrated rel {rel_integral:e} over 1e-9"
+    );
+    // Discrimination against κ=0 at the same output frequency.
+    let solution0 = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "out", &[125.0], thermal_noise(), "IPROBE", 0),
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    let referred0 = solution0.input_referred.as_ref().unwrap()[0];
+    let ratio = referred[0] / referred0;
+    println!(
+        "IR-G3 discrimination at f_out=125 Hz: referred(-1)={:e} (f_in=1125) \
+         referred(0)={referred0:e} (f_in=125) ratio={ratio:e} (assert >= 5)",
+        referred[0]
+    );
+    assert!(
+        ratio >= 5.0,
+        "IR-G3 referred(-1)/referred(0) discrimination {ratio:e} below 5"
+    );
+}
+
+#[test]
+fn ir_z_ground_output_zero_gain_named_error() {
+    // IR-Z: ground output ("0") has no unknown, so the forward
+    // gain is structurally zero; referral on must refuse by
+    // name (probe, f_in, f_out, κ, output) and never panic on
+    // a ground-index read.
+    let (circuit, period) = mosfet_stage(0.3);
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "0", &[1.3e6], thermal_noise(), "VIN", 0),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("ground output with referral on must be a named zero-gain error");
+    let message = error.to_string();
+    println!("IR-Z ground zero-gain rejection: {message}");
+    assert!(message.contains("zero gain"), "{message}");
+    assert!(message.contains("'VIN'"), "{message}");
+    assert!(message.contains("f_in = 1.3e6"), "{message}");
+    assert!(message.contains("f_out = 1.3e6"), "{message}");
+    assert!(message.contains("κ = 0"), "{message}");
+    assert!(message.contains("'0'"), "{message}");
+
+    // Probe existence is resolved by reusing `driven_rhs`
+    // (no separate pre-check): an unknown probe propagates
+    // its named unknown-source error before any trajectory work.
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options_referred(period, 5, "out", &[1.3e6], thermal_noise(), "NOPE", 0),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("unknown referral probe must be refused by name");
+    let message = error.to_string();
+    println!("IR-Z unknown-probe rejection: {message}");
+    assert!(
+        message.contains("unknown independent source 'NOPE'"),
+        "{message}"
+    );
+}
+
+#[test]
+fn ir_legacy_referral_none_bit_identical_and_fields_none() {
+    // IR-legacy: referral None reproduces the recorded
+    // pre-referral densities bit-identically (the KF0
+    // switching-detector fixture: full 6.330208193197779e-18,
+    // diagonal 8.858915799123063e-18, recorded with the spike)
+    // and every referral solution field is None/0.
+    let (detector, period) = diode_detector_stage(false);
+    let solution = detector
+        .periodic_noise(
+            &pnoise_options(period, 5, "out", &[1_125.0]),
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    let recorded_full = 6.330208193197779e-18_f64;
+    println!(
+        "IR-legacy: full={:e} (recorded {recorded_full:e}, exact-equal={}) diag={:e} \
+         probe={:?} κ={} fin={:?} referred={:?} integrated={:?} method={:?}",
+        solution.output_density[0],
+        solution.output_density[0] == recorded_full,
+        solution.diagonal_density[0],
+        solution.input_source,
+        solution.conversion_sideband,
+        solution.input_frequencies,
+        solution.input_referred,
+        solution.integrated_input_variance,
+        solution.integrate_input_referred(),
+    );
+    assert_eq!(solution.output_density[0], recorded_full);
+    assert_eq!(solution.diagonal_density[0], 8.858915799123063e-18_f64);
+    assert_eq!(solution.input_source, None);
+    assert_eq!(solution.conversion_sideband, 0);
+    assert_eq!(solution.input_frequencies, None);
+    assert_eq!(solution.input_referred, None);
+    assert_eq!(solution.integrated_input_variance, None);
+    assert_eq!(solution.integrate_input_referred(), None);
 }

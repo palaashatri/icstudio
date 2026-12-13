@@ -355,6 +355,9 @@ pub enum Analysis {
     /// `points * block^3` with no source multiplier, and the
     /// DC-crossing rejection) surface as named runtime errors.
     ///
+    /// Input referral is not surfaced by this variant in this
+    /// phase (the core pair-referral surfaces are phase 2; this
+    /// arm always constructs the core options with referral off).
     /// Experiments measure PNoise density (HB-trajectory only;
     /// PSS-trajectory experiments are deferred, as in PAC). The empty
     /// `output_node` selects the first non-ground node (filled in
@@ -4391,6 +4394,11 @@ fn run_bound(
             // arm. `summary.iterations` remains the trajectory's
             // `hb_newton_iterations` (PSS path: shooting
             // iterations, per the solution reinterpretation).
+            // Input referral surfaces are deferred to phase 2:
+            // this arm constructs the core options with
+            // `input_source: None, conversion_sideband: 0`, so
+            // the run identity is unchanged because referral is
+            // off (legacy core behaviour).
             let output_node = resolve_pnoise_output_node(circuit, output_node)?;
             let output_frequencies =
                 crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
@@ -4400,6 +4408,8 @@ fn run_bound(
                 output_node: output_node.clone(),
                 output_frequencies,
                 noise: NoiseParameters::default(),
+                input_source: None,
+                conversion_sideband: 0,
             };
             let solution = circuit.periodic_noise_with_trajectory(
                 &options,
@@ -10983,6 +10993,8 @@ mod tests {
                     output_node: "out".to_string(),
                     output_frequencies: frequencies,
                     noise: NoiseParameters::default(),
+                    input_source: None,
+                    conversion_sideband: 0,
                 },
                 PacTrajectory::Hb,
                 AccuracyMode::Moderate,
@@ -11206,6 +11218,8 @@ mod tests {
                         flicker_kf: 0.0,
                         ..NoiseParameters::default()
                     },
+                    input_source: None,
+                    conversion_sideband: 0,
                 },
                 PacTrajectory::Hb,
                 AccuracyMode::Conservative,
