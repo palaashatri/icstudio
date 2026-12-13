@@ -54,8 +54,8 @@ Commands:\n\
 \x20   pss: --period S --time-step S\n\
 \x20   pss-auto: --period S --time-step S\n\
 \x20   hb: --period S --harmonics N\n\
-\x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME]\n\
-\x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K\n\
+\x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]\n\
+\x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1124,10 +1124,11 @@ fn commit_manager_mutation(
 /// pss-auto; for pss-auto `--period` is the initial period guess),
 /// `--period/--harmonics` (hb),
 /// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
-/// (pac; `--input-source` optional, see the PAC paragraph below),
+/// (pac; `--input-source` optional and `--pac-steps` optional, see
+/// the PAC paragraph below),
 /// `--period/--harmonics` plus the repeatable `--input-source` and
-/// `--start-frequency/--stop-frequency/--points` (pxf; see the PXF
-/// paragraph below),
+/// `--start-frequency/--stop-frequency/--points` (pxf; `--pxf-steps`
+/// optional, see the PXF paragraph below),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1251,7 +1252,9 @@ fn commit_manager_mutation(
 /// PAC (`--analysis pac`) is bounded periodic AC: the circuit is
 /// linearized about the single-tone HB trajectory at `--period`
 /// (exactly as `hb`, retaining `--harmonics` harmonics `H` in
-/// `1..=10`) and solved for the small-signal sideband response at
+/// `1..=10`; `--pac-steps N > 0` instead selects the PSS shooting
+/// trajectory, see below) and solved for the small-signal sideband
+/// response at
 /// `f_in + k*f0`, `k = -H..=H`, at each of `--points` log-spaced
 /// `--start-frequency`..`--stop-frequency` input frequencies, driven
 /// with a unit phasor in the `k = 0` block at `--input-source`.
@@ -1261,7 +1264,10 @@ fn commit_manager_mutation(
 /// flag and input, before any schematic is loaded or run starts);
 /// `--harmonics` takes the shared HB `required_harmonics` (an
 /// integer in `1..=10`); `--points` takes the shared `required_usize`
-/// parser the `ac` arm uses (a non-negative integer). Ordering
+/// parser the `ac` arm uses (a non-negative integer), and the
+/// optional `--pac-steps` takes the same parser's optional form
+/// (absent or `0` = the HB trajectory; the `[4*H+1, 20000]` range is
+/// core validation at run time, not pre-validated here). Ordering
 /// (`start <= stop`), the points/work caps, and DC-crossing
 /// rejections below are core validation, surfaced as named runtime
 /// errors: this surface pre-validates only the flag shapes above,
@@ -1273,11 +1279,11 @@ fn commit_manager_mutation(
 /// to the core builder and the core resolves it to the first
 /// independent source, so omission and explicitly naming that first
 /// source produce the same analysis and run. Passing `--period`,
-/// `--harmonics`, `--start-frequency`, `--stop-frequency`, or
-/// `--points` with another analysis that does not consume the flag
-/// leaves it unconsumed, so `require_empty` rejects it as an
-/// unexpected argument. A stored-schematic PAC run is built through
-/// `SimulationRequest::pac(...)` chained with the same setters as
+/// `--harmonics`, `--start-frequency`, `--stop-frequency`,
+/// `--points`, or `--pac-steps` with another analysis that does not
+/// consume the flag leaves it unconsumed, so `require_empty` rejects
+/// it as an unexpected argument. A stored-schematic PAC run is built
+/// through `SimulationRequest::pac(...)` chained with the same setters as
 /// driven `pss` (model and structural device packages, persist,
 /// solver, adaptive flag, temperature); the `--param` flattened and
 /// `--netlist` paths thread `Analysis::Pac` through the unified
@@ -1290,14 +1296,40 @@ fn commit_manager_mutation(
 /// (summary-only readout, as for `hb` -- no extra readout line), and
 /// a persisted PAC run's manifest is `analysis == "pac"`, with the
 /// full sideband magnitudes persisted as `<node>|sb{k:+d}|mag|`
-/// signals over the input-frequency axis. Bounded scope: the
-/// sine-only LO rule is inherited from HB -- every periodic source
-/// must be an undamped sine at frequency `1/period`, and the core
-/// rejects each unsupported shape by name at run time (pulse, PWL
-/// and damped-sine sources, an AC-phasor-only source as the LO or
-/// as the probe element, a circuit with no periodic source --
-/// autonomous circuits belong to `pss-auto` -- and Verilog-A
-/// elements); `H <= 10` at this surface and the core block cap
+/// signals over the input-frequency axis. Trajectory selection:
+/// `--pac-steps N` is optional; absent or `0` selects the HB
+/// trajectory above byte-identically (the legacy run identity), and
+/// `N > 0` selects the PSS shooting trajectory at `N` steps per
+/// period instead. The flag takes the shared `required_usize`-style
+/// shape validation only (a non-negative integer text; a valueless
+/// occurrence is the shared `--pac-steps requires a value` error),
+/// before any schematic is loaded or run starts; the semantic range
+/// is NOT pre-validated here (exactly as `--points`): on the PSS
+/// trajectory the core's trajectory validation requires
+/// `4*H + 1 <= N <= 20000` and refuses out-of-range counts by name
+/// at run time, with nothing persisted. Explicit `--pac-steps 0`
+/// is allowed and documented as the HB trajectory: it folds nothing
+/// extra into the run identity, so it is byte-identical to omitting
+/// the flag. On the PSS trajectory the trajectory cost is NOT in
+/// the graded block-work cap (it is one shooting run at `N` steps,
+/// bounded separately by the `20000`-step core cap named above);
+/// honestly, the finite-difference shooting cost at these CLI
+/// fixtures is unmeasured -- the spike's warmup-converged timings
+/// were measured, and the FD shooting cost extrapolates to roughly
+/// ~40 s in a debug build at the worst sketch -- so a large `N` can
+/// cost far more wall time than the work cap suggests. Bounded
+/// scope: on the HB trajectory the sine-only LO rule is inherited
+/// from HB -- every periodic source must be an undamped sine at
+/// frequency `1/period`, and the core rejects each unsupported
+/// shape by name at run time (pulse, PWL and damped-sine sources,
+/// an AC-phasor-only source as the LO or as the probe element, a
+/// circuit with no periodic source -- autonomous circuits belong
+/// to `pss-auto` -- and Verilog-A elements); a pulse LO is
+/// admissible only on the PSS trajectory (`--pac-steps N > 0`),
+/// where the driven-PSS source rules apply instead (periodic
+/// pulse and sine sources whose fundamental divides `--period`),
+/// while HB mode refuses a pulse LO by name. `H <= 10` at this
+/// surface and the core block cap
 /// `(2H + 1) * n <= 900`, at most 64 input-frequency points, and the
 /// core's graded work cap on `points * ((2H + 1) * n)^3` are enforced
 /// by core validation with named refusals; an input frequency within
@@ -1313,13 +1345,16 @@ fn commit_manager_mutation(
 /// [`icstudio_spice::pac_k0_node_magnitude`], and the core-only
 /// work-cap/DC-crossing constraints surface by name at run time
 /// through each arm's usual failure routing (not pre-checked at
-/// parse time).
+/// parse time). The `experiment` arms gain NO trajectory flags:
+/// experiment PAC measures are HB-trajectory only in this slice
+/// (`trajectory_steps` is always the HB selection there), and a
+/// PSS-trajectory measure mode is documented deferred.
 ///
 /// PXF (`--analysis pxf`) is bounded periodic transfer function:
 /// the single-probe PAC computation above generalized to several
 /// probe sources at once. The circuit is linearized about the
 /// single-tone HB trajectory at `--period` (exactly as `hb`/`pac`,
-/// retaining `--harmonics` harmonics `H` in `1..=10`) -- the HB
+/// retaining `--harmonics` harmonics `H` in `1..=10`) -- the
 /// trajectory and conversion coefficients are computed ONCE and
 /// shared by every probe column -- and for each input frequency
 /// each named `--input-source` is driven in turn with a unit
@@ -1333,7 +1368,18 @@ fn commit_manager_mutation(
 /// shared HB `required_harmonics`, and `--points` takes the
 /// shared `required_usize` parser the `ac`/`pac` arms use --
 /// literally the pac arm's flag shapes, before any schematic is
-/// loaded or run starts. `--input-source` is repeatable and
+/// loaded or run starts. `--pxf-steps` takes that parser's optional
+/// form exactly as `--pac-steps` does (see the PAC paragraph):
+/// absent or `0` selects the HB trajectory byte-identically, and
+/// `N > 0` selects the PSS shooting trajectory at `N` steps per
+/// period, ONE trajectory shared by every probe column; the
+/// `[4*H+1, 20000]` range and the trajectory-cost caveat (the PSS
+/// shooting cost is not in the graded TOTAL work budget above and
+/// is bounded instead by the separate `20000`-step core cap; the
+/// finite-difference shooting cost at these CLI fixtures is
+/// unmeasured, extrapolating to roughly ~40 s in a debug build at
+/// the worst sketch from the spike's warmup-converged timings) are
+/// the PAC paragraph's, verbatim. `--input-source` is repeatable and
 /// required at least once: occurrences accumulate in argv order
 /// through `take_all_options` (the `--param`/`--verilog-a`
 /// precedent on this command; a valueless occurrence is the shared
@@ -1358,7 +1404,8 @@ fn commit_manager_mutation(
 /// `--start-frequency`, `--stop-frequency`, `--points`, or
 /// `--input-source` with another analysis that does not consume
 /// the flag leaves it unconsumed, so `require_empty` rejects it
-/// as an unexpected argument. A stored-schematic PXF run is built
+/// as an unexpected argument; `--pxf-steps` is likewise consumed
+/// only by this arm. A stored-schematic PXF run is built
 /// through `SimulationRequest::pxf(...)` chained with the same
 /// setters as driven `pss`; the `--param` flattened and
 /// `--netlist` paths thread `Analysis::Pxf` through the unified
@@ -1374,15 +1421,20 @@ fn commit_manager_mutation(
 /// per probe, non-ground node, and sideband offset over the
 /// input-frequency axis; the unit is `V` for a voltage-source
 /// probe and `V/A` for a current-source probe, per probe).
-/// Bounded scope is inherited from HB/PAC unchanged: the
-/// sine-only LO rule, the core block cap, the DC-crossing
-/// rejection within relative tolerance `1e-9`, and the sideband
-/// tail ratios reported, not gated. Unlike pac, pxf has NO
-/// default probe: there is no first-independent-source fallback,
+/// Bounded scope is inherited from HB/PAC unchanged, per
+/// trajectory: on the HB trajectory the sine-only LO rule (a pulse
+/// LO is refused by name), on the PSS trajectory (`--pxf-steps
+/// N > 0`) the driven-PSS source rules instead (a pulse LO is
+/// admissible only there), plus the core block cap, the
+/// DC-crossing rejection within relative tolerance `1e-9`, and the
+/// sideband tail ratios reported, not gated. Unlike pac, pxf has
+/// NO default probe: there is no first-independent-source fallback,
 /// so `--input-source` omission is a usage error, never a run.
 /// The `experiment` arms gain NO pxf flags in this slice: PXF
 /// measure experiments are deferred (no measure surface reads a
-/// multi-probe column).
+/// multi-probe column), and no experiment arm gains trajectory
+/// flags either (experiment pac measures stay HB-trajectory only,
+/// documented deferred above).
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1606,6 +1658,10 @@ fn simulate_command(
             let start_frequency = required_positive_number(args, "--start-frequency")?;
             let stop_frequency = required_positive_number(args, "--stop-frequency")?;
             let points = required_usize(args, "--points")?;
+            // Trajectory selection: shape only here (absent/0 = HB,
+            // byte-identical legacy); the `[4*H+1, 20000]` range is
+            // the core trajectory validation at run time.
+            let trajectory_steps = optional_usize(args, "--pac-steps")?;
             let input_source = match take_option(args, "--input-source")? {
                 Some(requested) => {
                     let circuit = source_circuit(
@@ -1630,6 +1686,7 @@ fn simulate_command(
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             }
         }
         "pxf" => {
@@ -1657,6 +1714,11 @@ fn simulate_command(
             let start_frequency = required_positive_number(args, "--start-frequency")?;
             let stop_frequency = required_positive_number(args, "--stop-frequency")?;
             let points = required_usize(args, "--points")?;
+            // Trajectory selection: shape only here (absent/0 = HB,
+            // byte-identical legacy); the `[4*H+1, 20000]` range is
+            // the core trajectory validation at run time. One PSS
+            // trajectory is shared by every probe column.
+            let trajectory_steps = optional_usize(args, "--pxf-steps")?;
             let requested_sources = take_all_options(args, "--input-source")?;
             if requested_sources.is_empty() {
                 return Err(usage(
@@ -1685,6 +1747,7 @@ fn simulate_command(
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             }
         }
         "ac" => icstudio_spice::Analysis::Ac {
@@ -1825,6 +1888,7 @@ fn simulate_command(
                     start_frequency,
                     stop_frequency,
                     points,
+                    trajectory_steps,
                 } => icstudio_spice::SimulationRequest::pac(
                     name.clone(),
                     period,
@@ -1833,6 +1897,7 @@ fn simulate_command(
                     start_frequency,
                     stop_frequency,
                     points,
+                    trajectory_steps,
                 )
                 .with_device_package(device_package_binding.clone())
                 .with_model_package(package)
@@ -1847,6 +1912,7 @@ fn simulate_command(
                     start_frequency,
                     stop_frequency,
                     points,
+                    trajectory_steps,
                 } => icstudio_spice::SimulationRequest::pxf(
                     name.clone(),
                     period,
@@ -1855,6 +1921,7 @@ fn simulate_command(
                     start_frequency,
                     stop_frequency,
                     points,
+                    trajectory_steps,
                 )
                 .with_device_package(device_package_binding.clone())
                 .with_model_package(package)
@@ -4609,6 +4676,9 @@ fn experiment_measure_analysis(
             start_frequency: start,
             stop_frequency: stop,
             points,
+            // Experiments are HB-trajectory only: no trajectory
+            // flags on any experiment arm (documented deferred).
+            trajectory_steps: 0,
         },
         Some(ExperimentPssMeasure::Pxf {
             period,
@@ -4624,6 +4694,9 @@ fn experiment_measure_analysis(
             start_frequency: start,
             stop_frequency: stop,
             points,
+            // Experiments are HB-trajectory only: no trajectory
+            // flags on any experiment arm (documented deferred).
+            trajectory_steps: 0,
         },
         None => icstudio_spice::Analysis::Op,
     }
@@ -12643,9 +12716,11 @@ fn bound_experiment_dc_analysis(
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         } => Ok(icstudio_spice::Analysis::Pac {
             period: *period,
             harmonics: *harmonics,
+            trajectory_steps: *trajectory_steps,
             // The DC precedent, siblinged onto PAC: a typed
             // instance name or a flattened bound name resolves to
             // the flattened bound name; an unmatched name passes
@@ -12668,6 +12743,7 @@ fn bound_experiment_dc_analysis(
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         } => {
             // The DC/PAC precedent, siblinged onto PXF: each typed
             // instance name or flattened bound name resolves to the
@@ -12692,6 +12768,7 @@ fn bound_experiment_dc_analysis(
                 start_frequency: *start_frequency,
                 stop_frequency: *stop_frequency,
                 points: *points,
+                trajectory_steps: *trajectory_steps,
             })
         }
         other => Ok(other.clone()),
@@ -19931,6 +20008,29 @@ fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError>
     })
 }
 
+/// An optional non-negative integer option value (`--pac-steps` /
+/// `--pxf-steps`): the [`required_usize`] shape validation for a
+/// flag that may be absent. Absent is `0` (the HB-trajectory
+/// selection, byte-identical to the legacy behaviour); a present
+/// value must be non-negative integer text (the `required_usize`
+/// wording, echoing the input), and a valueless occurrence never
+/// reaches here ([`take_option`] already reports `--pac-steps
+/// requires a value` / `--pxf-steps requires a value`). The
+/// semantic range is deliberately NOT pre-validated here -- on the
+/// PSS trajectory the core's trajectory validation
+/// (`[4*H+1, 20000]`) refuses out-of-range counts by name at run
+/// time, exactly as `--points` leaves its caps to the core.
+fn optional_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
+    let Some(text) = take_option(args, name)? else {
+        return Ok(0);
+    };
+    text.parse::<usize>().map_err(|_| {
+        usage(format!(
+            "{name} requires a non-negative integer, found '{text}'"
+        ))
+    })
+}
+
 /// Removes a valueless flag, reporting whether it was present.
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     match args.iter().position(|arg| arg == name) {
@@ -20125,8 +20225,8 @@ mod tests {
             "pss: --period S --time-step S",
             "pss-auto: --period S --time-step S",
             "hb: --period S --harmonics N",
-            "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME]",
-            "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K",
+            "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]",
+            "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -25105,6 +25205,590 @@ mod tests {
         // No rejected invocation started a run: nothing was persisted.
         assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pac_pss_trajectory_sine_matches_analytic_and_run_ids() {
+        // PAC PSS-trajectory selection on the LTI RC fixture (the
+        // `simulate_pac_rc_probe_matches_ac_analytic_and_zero_sidebands`
+        // shape): `--pac-steps 100` linearizes about the driven-PSS
+        // shooting trajectory at 100 steps/period instead of the HB
+        // trajectory. A linear circuit's device terms are constant,
+        // so its conversion coefficients vanish at every `q != 0` on
+        // either trajectory and the `k = 0` block must reproduce the
+        // same analytic `1 / |1/R + j*w*C|` response to the unit
+        // probe current -- the pac RC test's band derivation applies
+        // verbatim (exact f64 LU solve; GMIN/LU error ~1e-9 relative,
+        // hence the 1e-7 persisted / 1e-5 summary bands).
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ];
+        let run_id_of = |out: &str| {
+            summary(out)
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string()
+        };
+        // Omitted steps: the legacy HB run.
+        let (status, omitted_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let hb_run_id = run_id_of(&omitted_out);
+        let hb = summary(&omitted_out);
+        let hb_pac = hb.get("pac").expect("pac block");
+        for key in [
+            "trajectory",
+            "trajectorySteps",
+            "trajectoryPhaseTime",
+            "pssPeriodEvaluations",
+        ] {
+            assert!(
+                hb_pac.get(key).is_none(),
+                "HB pac block must not carry '{key}': {hb_pac:?}"
+            );
+        }
+        // Explicit `--pac-steps 0` is the documented HB selection:
+        // byte-identical output (and therefore run id) to omitting it.
+        let mut zero_args = base.clone();
+        zero_args.extend(["--pac-steps", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(run_id_of(&zero_out), hb_run_id, "steps=0 run id");
+        assert_eq!(zero_out, omitted_out, "steps=0 output byte-identical");
+        // PSS trajectory: a distinct run id, the PSS-only summary
+        // keys, `samplesPerPeriod` the step count, and the analytic
+        // k = 0 magnitudes on both surfaces.
+        let mut pss_args = base.clone();
+        pss_args.extend(["--pac-steps", "100", "--persist"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_run_id = run_id_of(&pss_out);
+        assert_ne!(pss_run_id, hb_run_id, "PSS trajectory folds into run id");
+        let pss = summary(&pss_out);
+        let pss_pac = pss.get("pac").expect("pac block");
+        assert_eq!(
+            pss_pac.get("trajectory").and_then(|value| value.as_str()),
+            Some("pss")
+        );
+        assert_eq!(
+            pss_pac
+                .get("trajectorySteps")
+                .and_then(|value| value.as_i64()),
+            Some(100)
+        );
+        assert_eq!(
+            pss_pac
+                .get("samplesPerPeriod")
+                .and_then(|value| value.as_i64()),
+            Some(100)
+        );
+        assert!(
+            pss_pac.get("trajectoryPhaseTime").is_some()
+                && pss_pac.get("pssPeriodEvaluations").is_some(),
+            "PSS pac block trajectory keys: {pss_pac:?}"
+        );
+        let analytic = |frequency: f64| {
+            let susceptance = 2.0 * std::f64::consts::PI * frequency * 1.0e-6;
+            1.0 / (1.0e-3_f64.powi(2) + susceptance * susceptance).sqrt()
+        };
+        let out_preview: Vec<f64> = pss
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out|mag|"))
+            .expect("summary out|mag|")
+            .get("preview")
+            .and_then(|value| value.as_array())
+            .expect("out preview")
+            .iter()
+            .map(|point| {
+                point.as_array().expect("preview point")[1]
+                    .as_f64()
+                    .expect("value")
+            })
+            .collect();
+        assert_eq!(out_preview.len(), 2, "summary preview {out_preview:?}");
+        for (frequency, value) in [1200.0, 1800.0].into_iter().zip(out_preview.iter()) {
+            let expected = analytic(frequency);
+            let relative = (value - expected).abs() / expected;
+            println!("pac PSS summary k=0 f={frequency}: rel={relative:e}");
+            assert!(
+                relative <= 1.0e-5,
+                "PSS summary k=0 f={frequency}: {value} vs analytic {expected} (rel {relative:e})"
+            );
+        }
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pss_run_id))
+                .expect("persisted pac PSS manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+        for node in ["in", "out"] {
+            for k in -2..=2 {
+                let name = format!("{node}|sb{k:+}|mag|");
+                let signal = stored
+                    .signals()
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("persisted signal '{name}'"));
+                assert!(
+                    signal.values.iter().all(|value| value.is_finite()),
+                    "{name} finite"
+                );
+                if k == 0 && node == "out" {
+                    for (frequency, value) in [1200.0, 1800.0].into_iter().zip(signal.values.iter())
+                    {
+                        let expected = analytic(frequency);
+                        let relative = (value - expected).abs() / expected;
+                        println!("pac PSS persisted k=0 f={frequency}: rel={relative:e}");
+                        assert!(
+                            relative <= 1.0e-7,
+                            "PSS persisted k=0 f={frequency}: {value} vs analytic {expected} (rel {relative:e})"
+                        );
+                    }
+                } else if k != 0 {
+                    let worst = signal.values.iter().copied().fold(0.0f64, f64::max);
+                    assert!(
+                        worst <= 1.0e-9,
+                        "{name} LTI sideband must vanish on the PSS trajectory, got {worst:e}"
+                    );
+                }
+            }
+        }
+        // The `--param` flattened path threads the same
+        // `Analysis::Pac` selection: an (unreferenced) override run
+        // at `--pac-steps 100` reports the PSS trajectory block.
+        let mut param_args = base.clone();
+        param_args.extend(["--pac-steps", "100", "--param", "UNUSED=1"]);
+        let (status, param_out, err) = run_capture(&param_args);
+        assert_eq!(status, 0, "{err}");
+        let param_pac = summary(&param_out);
+        assert_eq!(
+            param_pac
+                .get("pac")
+                .and_then(|pac| pac.get("trajectorySteps"))
+                .and_then(|value| value.as_i64()),
+            Some(100),
+            "--param path must thread trajectory_steps: {param_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pac_pulse_lo_pss_trajectory_finite_sidebands_and_hb_refusal() {
+        // Pulse-LO PAC through the netlist path (the spike S6c diode
+        // detector shape: 0.7/1.3 V pulse, 10 us edges, 480 us high
+        // plateau over a 1 ms period, biased diode with a 0.1 uF
+        // output capacitor and a distinct zero-valued current
+        // probe). A pulse LO is admissible only on the PSS
+        // trajectory: HB mode (omitted steps) refuses it by name,
+        // `--pac-steps 1000` (1 us grid: every edge on-grid at
+        // `H = 5`) solves finite sidebands with genuine nonlinear
+        // conversion (the diode conductance is modulated by the
+        // large pulse swing, so the asserted floor is the pac diode
+        // test's 0.1% of k = 0 -- an order below the percent-level
+        // estimate there, and the pulse swing here is larger).
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = root.join("diode_pac_pulse.spice");
+        std::fs::write(
+            &file,
+            "pac pulse diode detector\n\
+             .model dmod D (IS=1e-14 N=1)\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=pulse:0.7,1.3,0,10u,10u,480u,1m\n\
+             R1 in out 1k\n\
+             D1 out 0 dmod\n\
+             R2 out 0 1k\n\
+             C1 out 0 0.1u\n\
+             IPROBE out 0 0\n\
+             .ends top\n",
+        )
+        .expect("write pac pulse deck");
+        let file_string = file.to_string_lossy().to_string();
+        let base: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--netlist",
+            file_string.as_str(),
+            "--analysis",
+            "pac",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "5",
+            "--input-source",
+            "IPROBE",
+            // 1250/1750 Hz: clear of every DC crossing at multiples
+            // of f0 = 1000 Hz for |k| <= 5.
+            "--start-frequency",
+            "1250",
+            "--stop-frequency",
+            "1750",
+            "--points",
+            "2",
+        ];
+        // HB mode: the pulse LO is refused by name at run time (a
+        // core refusal, no usage text), and nothing is persisted.
+        let mut hb_args = base.clone();
+        hb_args.push("--persist");
+        let (status, out, err) = run_capture(&hb_args);
+        assert_eq!(status, 1, "HB pulse must refuse: {out}");
+        assert!(out.is_empty());
+        assert!(
+            err.contains("HB does not support pulse source 'V1'"),
+            "HB pulse refusal named: {err}"
+        );
+        assert!(!err.contains("Usage: icstudio"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+        // PSS trajectory: finite sidebands with conversion.
+        let mut pss_args = base.clone();
+        pss_args.extend(["--pac-steps", "1000", "--persist"]);
+        let (status, out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let pac = parsed.get("pac").expect("pac block");
+        assert_eq!(
+            pac.get("trajectory").and_then(|value| value.as_str()),
+            Some("pss")
+        );
+        assert_eq!(
+            pac.get("trajectorySteps").and_then(|value| value.as_i64()),
+            Some(1000)
+        );
+        assert_eq!(
+            pac.get("samplesPerPeriod").and_then(|value| value.as_i64()),
+            Some(1000)
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pac pulse manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+        let mut k0_worst = 0.0f64;
+        let mut converted_worst = 0.0f64;
+        for k in -5..=5 {
+            let name = format!("out|sb{k:+}|mag|");
+            let signal = stored
+                .signals()
+                .get(&name)
+                .unwrap_or_else(|| panic!("persisted signal '{name}'"));
+            assert_eq!(signal.axis, [1250.0, 1750.0], "{name} axis");
+            assert!(
+                signal.values.iter().all(|value| value.is_finite()),
+                "{name} finite: {:?}",
+                signal.values
+            );
+            let worst = signal.values.iter().copied().fold(0.0f64, f64::max);
+            println!("pac pulse PSS persisted {name}: worst = {worst:e}");
+            if k == 0 {
+                k0_worst = worst;
+            } else {
+                converted_worst = converted_worst.max(worst);
+            }
+        }
+        assert!(k0_worst > 0.0, "k=0 response must be nonzero");
+        assert!(
+            converted_worst >= 1.0e-3 * k0_worst,
+            "pulse conversion sideband {converted_worst:e} below 0.1% of k=0 {k0_worst:e}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pxf_pss_trajectory_matches_pac_pss_trajectory() {
+        // PXF PSS-trajectory spot check on the two-probe RC fixture:
+        // a two-probe pxf run (`IPROBE` first, then `VPROBE`) at
+        // `--pxf-steps 100` against a single-probe pac run at
+        // `--pac-steps 100` for the first probe. Both linearize
+        // about the same PSS trajectory (the other probe sits at
+        // zero in both runs) and solve the same block systems with
+        // the same deterministic LU, so the first-probe column must
+        // reproduce the pac values to the existing single-probe
+        // test's 1e-9 relative band (values compared, not run ids:
+        // the analysis and trajectory identities differ). The HB
+        // pxf run id differs from the PSS one, and explicit
+        // `--pxf-steps 0` reproduces the omitted HB run id.
+        let root = pxf_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let common: [&str; 8] = [
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpxf",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+        ];
+        let mut pac_args = vec!["simulate", "--analysis", "pac"];
+        pac_args.extend(common.iter().copied());
+        pac_args.extend([
+            "--input-source",
+            "IPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--pac-steps",
+            "100",
+            "--persist",
+        ]);
+        let (status, pac_out, err) = run_capture(&pac_args);
+        assert_eq!(status, 0, "pac PSS: {err}");
+        let mut pxf_args = vec!["simulate", "--analysis", "pxf"];
+        pxf_args.extend(common.iter().copied());
+        pxf_args.extend([
+            "--input-source",
+            "IPROBE",
+            "--input-source",
+            "VPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--pxf-steps",
+            "100",
+            "--persist",
+        ]);
+        let (status, pxf_out, err) = run_capture(&pxf_args);
+        assert_eq!(status, 0, "pxf PSS: {err}");
+        let pac_parsed = summary(&pac_out);
+        let pxf_parsed = summary(&pxf_out);
+        for (parsed, block) in [(&pac_parsed, "pac"), (&pxf_parsed, "pxf")] {
+            let counters = parsed.get(block).expect("trajectory block");
+            assert_eq!(
+                counters.get("trajectory").and_then(|value| value.as_str()),
+                Some("pss"),
+                "{block} trajectory"
+            );
+            assert_eq!(
+                counters
+                    .get("trajectorySteps")
+                    .and_then(|value| value.as_i64()),
+                Some(100),
+                "{block} trajectorySteps"
+            );
+            assert_eq!(
+                counters
+                    .get("samplesPerPeriod")
+                    .and_then(|value| value.as_i64()),
+                Some(100),
+                "{block} samplesPerPeriod"
+            );
+        }
+        let pac_run = pac_parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("pac run id")
+            .to_string();
+        let pxf_run = pxf_parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("pxf run id")
+            .to_string();
+        assert_ne!(pac_run, pxf_run, "analysis identity folds into run id");
+        // HB identities: omitted steps vs explicit steps=0 agree,
+        // and both differ from the PSS run id.
+        let mut hb_pxf_args = vec!["simulate", "--analysis", "pxf"];
+        hb_pxf_args.extend(common.iter().copied());
+        hb_pxf_args.extend([
+            "--input-source",
+            "IPROBE",
+            "--input-source",
+            "VPROBE",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ]);
+        let (status, hb_out, err) = run_capture(&hb_pxf_args);
+        assert_eq!(status, 0, "pxf HB: {err}");
+        let hb_run = summary(&hb_out)
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("hb pxf run id")
+            .to_string();
+        assert_ne!(hb_run, pxf_run, "PSS trajectory folds into pxf run id");
+        let mut zero_pxf_args = hb_pxf_args.clone();
+        zero_pxf_args.extend(["--pxf-steps", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_pxf_args);
+        assert_eq!(status, 0, "pxf steps=0: {err}");
+        assert_eq!(
+            summary(&zero_out)
+                .get("runId")
+                .and_then(|value| value.as_str()),
+            Some(hb_run.as_str()),
+            "--pxf-steps 0 run id must equal the omitted HB run id"
+        );
+        assert_eq!(zero_out, hb_out, "--pxf-steps 0 output byte-identical");
+        // First-probe column equality (pac PSS vs pxf PSS), the
+        // single-probe test's comparison and band.
+        let pac_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pac_run))
+                .expect("persisted pac PSS manifest");
+        let pxf_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pxf_run))
+                .expect("persisted pxf PSS manifest");
+        let mut worst_rel = 0.0f64;
+        let mut k0_worst_rel = 0.0f64;
+        for node in ["in", "in2", "out"] {
+            for k in -2..=2 {
+                let pac_name = format!("{node}|sb{k:+}|mag|");
+                let pxf_name = format!("I_IPROBE|{node}|sb{k:+}|mag|");
+                let pac_signal = pac_stored
+                    .signals()
+                    .get(&pac_name)
+                    .unwrap_or_else(|| panic!("pac signal '{pac_name}'"));
+                let pxf_signal = pxf_stored
+                    .signals()
+                    .get(&pxf_name)
+                    .unwrap_or_else(|| panic!("pxf signal '{pxf_name}'"));
+                assert_eq!(pxf_signal.unit, pac_signal.unit, "{pxf_name} unit");
+                assert_eq!(pxf_signal.axis, pac_signal.axis, "{pxf_name} axis");
+                for (pxf_value, pac_value) in pxf_signal
+                    .values
+                    .iter()
+                    .copied()
+                    .zip(pac_signal.values.iter().copied())
+                {
+                    let scale = pac_value.abs().max(pxf_value.abs());
+                    let relative = if scale > 0.0 {
+                        (pxf_value - pac_value).abs() / scale
+                    } else {
+                        (pxf_value - pac_value).abs()
+                    };
+                    worst_rel = worst_rel.max(relative);
+                    if k == 0 {
+                        k0_worst_rel = k0_worst_rel.max(relative);
+                    }
+                }
+            }
+        }
+        println!("pxf PSS vs pac PSS first-probe worst rel = {worst_rel:e} (k=0 {k0_worst_rel:e})");
+        assert!(
+            worst_rel <= 1.0e-9,
+            "pxf PSS first-probe values must equal pac PSS values (worst rel {worst_rel:e})"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pac_pxf_steps_validation_and_core_refusals() {
+        // Trajectory-step flag shapes are CLI usage errors before
+        // any run (the shared non-negative-integer wording; a
+        // valueless occurrence is the shared `requires a value`),
+        // while the semantic range `[4*H+1, 20000]` is core
+        // validation: named runtime refusals (no usage text) with
+        // nothing persisted. `H = 2` here, so the core minimum is 9.
+        let expect_usage_steps = |root: &Path, analysis: &str, schematic: &str, flag: &str| {
+            let path = root.to_string_lossy().to_string();
+            let mut base: Vec<&str> = vec![
+                "simulate",
+                "--path",
+                path.as_str(),
+                "--schematic",
+                schematic,
+                "--analysis",
+                analysis,
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "2",
+                "--start-frequency",
+                "1200",
+                "--stop-frequency",
+                "1800",
+                "--points",
+                "2",
+                "--persist",
+            ];
+            base.extend(["--input-source", "IPROBE"]);
+            for value in ["abc", "-1", "1.5"] {
+                let mut arguments = base.clone();
+                arguments.extend([flag, value]);
+                let (status, out, err) = run_capture(&arguments);
+                assert_eq!(status, 1, "{flag}={value}");
+                assert!(out.is_empty(), "{flag}={value}");
+                assert!(
+                    err.contains(&format!(
+                        "{flag} requires a non-negative integer, found '{value}'"
+                    )),
+                    "{flag}={value}: {err}"
+                );
+                assert!(err.contains("Usage: icstudio"), "{flag}={value}: {err}");
+            }
+            // A valueless trailing flag is the shared wording.
+            let mut arguments = base.clone();
+            arguments.push(flag);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "valueless {flag}");
+            assert!(out.is_empty(), "valueless {flag}");
+            assert!(
+                err.contains(&format!("{flag} requires a value")),
+                "valueless {flag}: {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "valueless {flag}: {err}");
+            // Below the core minimum and above the core cap: named
+            // runtime refusals, not usage errors.
+            for (value, needle) in [
+                (
+                    "8",
+                    "steps_per_period 8 is below the minimum 9 (= 4*harmonics + 1)",
+                ),
+                ("20001", "steps_per_period 20001 exceeds the cap 20000"),
+            ] {
+                let mut arguments = base.clone();
+                arguments.extend([flag, value]);
+                let (status, out, err) = run_capture(&arguments);
+                assert_eq!(status, 1, "{flag}={value}");
+                assert!(out.is_empty(), "{flag}={value}");
+                assert!(err.contains(needle), "{flag}={value}: {err}");
+                assert!(
+                    !err.contains("Usage: icstudio"),
+                    "{flag}={value} must be a runtime refusal: {err}"
+                );
+            }
+            assert!(
+                !root.join(".icstudio/results").exists(),
+                "no rejected {flag} invocation may persist a run"
+            );
+        };
+        let pac_root = pac_rc_project();
+        expect_usage_steps(&pac_root, "pac", "rcpac", "--pac-steps");
+        let _ = std::fs::remove_dir_all(&pac_root);
+        let pxf_root = pxf_rc_project();
+        expect_usage_steps(&pxf_root, "pxf", "rcpxf", "--pxf-steps");
+        let _ = std::fs::remove_dir_all(&pxf_root);
     }
 
     #[test]
