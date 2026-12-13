@@ -27,29 +27,18 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION,
-    EXPERIMENT_DC_AC_MUTUAL_EXCLUSION, EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION, EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION, EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_DC_AC_MUTUAL_EXCLUSION,
+    EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION,
     EXPERIMENT_HB_AC_MUTUAL_EXCLUSION, EXPERIMENT_HB_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION,
-    EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION,
-    EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_AC_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
+    EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_MUTUAL_EXCLUSION, EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION,
+    EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION, experiment_mutual_exclusion_refusal, json_string,
+    optional_string, optional_usize, pac_keys_spelling, pnoise_keys_spelling, pxf_keys_spelling,
     reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
@@ -552,7 +541,13 @@ impl McpServer {
     /// the PXF group, refused by name at store open or at
     /// synthesis), so a saved PNoise run measures the periodic
     /// noise density in V/sqrt(Hz) at `pnoiseFreq`, persists, and
-    /// records history exactly like the direct PNoise call.
+    /// records history exactly like the direct PNoise call. A
+    /// spec's optional `pacSteps`/`pxfSteps`/`pnoiseSteps`
+    /// trajectory-steps key likewise passes through within its
+    /// mode fragment in its exact stored source text when present
+    /// (absent stays absent, explicit 0 included verbatim), so a
+    /// saved PSS-trajectory run measures, persists, and records
+    /// history exactly like the direct call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -809,6 +804,59 @@ fn experiment_optional_device_package(
     }
 }
 
+/// The `,"pacSteps":<exact stored source text>` (or `pxfSteps` /
+/// `pnoiseSteps`) fragment for a stored spec's optional
+/// trajectory-steps key, when present (absent stays absent; an
+/// explicit 0 passes through verbatim): an unsigned integer in
+/// `0..=20000` through [`experiment_integer_value`] (`'<key>' must
+/// be an unsigned 64-bit integer`), with an integral out-of-range
+/// value refused as `'<key>' must be between 0 and 20000, found
+/// '<text>'` and a positive count below `4*<harmonics label> + 1`
+/// for the same spec's mode harmonics refused as `'<key>' must be
+/// 0 or at least <minimum> (4*<harmonics label> + 1), found
+/// '<text>'` — the project validator's trajectory-steps check
+/// (`experiment_validate_trajectory_steps` in `icstudio-project`),
+/// in its wordings with the exact stored texts. Callers invoke
+/// this last within their mode stage, after the mode grouping and
+/// existing values (including its harmonics, already proved in
+/// `1..=10`) have passed.
+fn experiment_optional_trajectory_steps_fragment(
+    spec: &JsonValue,
+    key: &str,
+    harmonics_label: &str,
+    harmonics: u64,
+) -> Result<String, ExperimentRunArgumentsError> {
+    match spec.get(key) {
+        Some(steps) => {
+            let steps_value = experiment_integer_value(steps, key)?;
+            let steps_text = match steps {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => {
+                    return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                        "'{key}' must be an unsigned 64-bit integer"
+                    )));
+                }
+            };
+            if steps_value > 20_000 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'{key}' must be between 0 and 20000, found '{steps_text}'"
+                )));
+            }
+            if steps_value > 0 {
+                let minimum = 4 * harmonics + 1;
+                if steps_value < minimum {
+                    return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                        "'{key}' must be 0 or at least {minimum} \
+                         (4*{harmonics_label} + 1), found '{steps_text}'"
+                    )));
+                }
+            }
+            Ok(format!(",\"{key}\":{steps_text}"))
+        }
+        None => Ok(String::new()),
+    }
+}
+
 /// The PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
@@ -890,7 +938,7 @@ fn experiment_optional_device_package(
 /// `pacInputSource` alone -- with any driven key (driven wording
 /// first), autonomous key, HB key, DC key, Tran key, AC key, or
 /// `noiseFreq` is the PAC mutual-exclusion failure naming both modes
-/// ([`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`] and analogs), before the
+/// ([`experiment_mutual_exclusion_refusal`] and analogs), before the
 /// PAC grouping or any PAC value; the five required keys are
 /// all-or-none (the first present key, `pacInputSource` alone naming
 /// itself, requires the first missing required key); then in the
@@ -900,13 +948,15 @@ fn experiment_optional_device_package(
 /// 1..=64 (the validator's range wordings), the optional
 /// `pacInputSource` a string in its exact stored text when present,
 /// and `pacStopFrequency >= pacStartFrequency` (the validator's
-/// progression wording), synthesizing
-/// `,"pacPeriod":<exact text>,"pacHarmonics":<exact text>[,"pacInputSource":"<text>"],"pacStartFrequency":<exact text>,"pacStopFrequency":<exact text>,"pacPoints":<exact text>`
+/// progression wording), then the optional `pacSteps` trajectory
+/// steps last (validator wordings, exact stored texts; the key
+/// alone counts as PAC presence), synthesizing
+/// `,"pacPeriod":<exact text>,"pacHarmonics":<exact text>[,"pacInputSource":"<text>"],"pacStartFrequency":<exact text>,"pacStopFrequency":<exact text>,"pacPoints":<exact text>[,"pacSteps":<exact text>]`
 /// after the Noise argument's position. Finally the PXF group: any
 /// PXF key with any driven key (driven wording first), autonomous
 /// key, HB key, DC key, Tran key, AC key, `noiseFreq`, or any PAC
 /// key is the PXF mutual-exclusion failure naming both modes
-/// ([`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`] and analogs), before the
+/// ([`experiment_mutual_exclusion_refusal`] and analogs), before the
 /// PXF grouping or any PXF value; the six required keys are
 /// all-or-none (the first present key requires the first missing
 /// key); then in the validator's value order `pxfPeriod` finite and
@@ -921,8 +971,11 @@ fn experiment_optional_device_package(
 /// rejection (the swept log-spaced frequencies reconstructed
 /// exactly as the core builds them, refused when any lands on
 /// `f_in + k*f0 = 0` within relative tolerance 1e-9, in the
-/// validator's wording with the exact stored texts), synthesizing
-/// `,"pxfPeriod":<exact text>,"pxfHarmonics":<exact text>,"pxfInputSources":[<text>,...],"pxfStartFrequency":<exact text>,"pxfStopFrequency":<exact text>,"pxfPoints":<exact text>`
+/// validator's wording with the exact stored texts), then the
+/// optional `pxfSteps` trajectory steps last (validator wordings,
+/// exact stored texts; the key alone counts as PXF presence),
+/// synthesizing
+/// `,"pxfPeriod":<exact text>,"pxfHarmonics":<exact text>,"pxfInputSources":[<text>,...],"pxfStartFrequency":<exact text>,"pxfStopFrequency":<exact text>,"pxfPoints":<exact text>[,"pxfSteps":<exact text>]`
 /// after the PAC group's position (the probe names in their exact
 /// stored strings, spelled through [`json_string`]; the graded
 /// work cap and probe existence are core-at-run, not mirrored
@@ -930,7 +983,7 @@ fn experiment_optional_device_package(
 /// driven key (driven wording first), autonomous key, HB key, DC
 /// key, Tran key, AC key, `noiseFreq`, any PAC key, or any PXF
 /// key is the PNoise mutual-exclusion failure naming both modes
-/// ([`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`] and analogs),
+/// ([`experiment_mutual_exclusion_refusal`] and analogs),
 /// before the PNoise grouping or any PNoise value; the three
 /// required keys are all-or-none (the first present key requires
 /// the first missing key); then in the validator's value order
@@ -939,8 +992,10 @@ fn experiment_optional_device_package(
 /// mirrored DC-crossing rejection (the single output frequency
 /// refused when it lands on `f + k*f0 = 0` within relative
 /// tolerance 1e-9, in the validator's wording with the exact
-/// stored texts), synthesizing
-/// `,"pnoisePeriod":<exact text>,"pnoiseHarmonics":<exact text>,"pnoiseFreq":<exact text>`
+/// stored texts), then the optional `pnoiseSteps` trajectory
+/// steps last (validator wordings, exact stored texts; the key
+/// alone counts as PNoise presence), synthesizing
+/// `,"pnoisePeriod":<exact text>,"pnoiseHarmonics":<exact text>,"pnoiseFreq":<exact text>[,"pnoiseSteps":<exact text>]`
 /// after the PXF group's position (the graded work/block caps
 /// are core-at-run, not mirrored here).
 fn experiment_optional_pss(
@@ -1384,7 +1439,8 @@ fn experiment_optional_pss(
     }
     // The PAC mutual exclusions, mirroring the validator (which
     // checks the PAC keys immediately after `noiseFreq`): any PAC key
-    // -- the five required keys or `pacInputSource` alone -- together
+    // -- the five required keys, `pacInputSource`, or `pacSteps`
+    // alone -- together
     // with any driven key (driven wording first), then any autonomous
     // key, then any HB key, then any DC key, then any Tran key, then
     // `acFreq`, then `noiseFreq` is refused naming both modes, before
@@ -1396,21 +1452,37 @@ fn experiment_optional_pss(
         ("pacStopFrequency", spec.get("pacStopFrequency")),
         ("pacPoints", spec.get("pacPoints")),
         ("pacInputSource", spec.get("pacInputSource")),
+        ("pacSteps", spec.get("pacSteps")),
     ];
     if pac_keys.iter().any(|(_, value)| value.is_some()) {
         if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pssPeriod",
+                    "pssPeriod/pssTimeStep",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pssAutoPeriod",
+                    "pssAutoPeriod/pssAutoTimeStep",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "hbPeriod",
+                    "hbPeriod/hbHarmonics",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         if spec.get("dcSource").is_some()
@@ -1419,27 +1491,47 @@ fn experiment_optional_pss(
             || spec.get("dcStep").is_some()
         {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "dcSource",
+                    "dcSource/dcStart/dcStop/dcStep",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "tranStop",
+                    "tranStop/tranStep",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         if spec.get("acFreq").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "acFreq",
+                    "acFreq",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         if spec.get("noiseFreq").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "noiseFreq",
+                    "noiseFreq",
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                ),
             ));
         }
         // The five required keys are all-or-none; `pacInputSource`
-        // alone still counts as present (the last entry of `pac_keys`),
-        // so it names itself against the first missing required key.
+        // or `pacSteps` alone still counts as present, so it names
+        // itself against the first missing required key.
         let pac_required = &pac_keys[..5];
         if pac_required.iter().any(|(_, value)| value.is_none()) {
             let present = pac_keys
@@ -1461,7 +1553,8 @@ fn experiment_optional_pss(
         // positive, `pacHarmonics` an integer in 1..=10,
         // `pacStartFrequency`/`pacStopFrequency` finite and positive,
         // `pacPoints` an integer in 1..=64, the optional
-        // `pacInputSource` a string, then the progression bound.
+        // `pacInputSource` a string, then the progression bound,
+        // then the optional `pacSteps` trajectory steps last.
         let (period, harmonics, start, stop, points) = (
             pac_keys[0].1.expect("all required PAC keys present"),
             pac_keys[1].1.expect("all required PAC keys present"),
@@ -1536,10 +1629,20 @@ fn experiment_optional_pss(
                  and pacStopFrequency '{stop_text}'"
             )));
         }
+        // The optional trajectory-steps key, last within the PAC
+        // group: its fragment lands after `pacPoints` in the
+        // synthesized arguments (present only when stored, explicit
+        // 0 included verbatim).
+        let steps_fragment = experiment_optional_trajectory_steps_fragment(
+            spec,
+            "pacSteps",
+            "pacHarmonics",
+            harmonics_value,
+        )?;
         fragment.push_str(&format!(
             ",\"pacPeriod\":{period_text},\"pacHarmonics\":{harmonics_text}{source_fragment},\
              \"pacStartFrequency\":{start_text},\"pacStopFrequency\":{stop_text},\
-             \"pacPoints\":{points_text}"
+             \"pacPoints\":{points_text}{steps_fragment}"
         ));
     }
     // The PXF mutual exclusions, mirroring the validator (which
@@ -1556,21 +1659,37 @@ fn experiment_optional_pss(
         ("pxfStartFrequency", spec.get("pxfStartFrequency")),
         ("pxfStopFrequency", spec.get("pxfStopFrequency")),
         ("pxfPoints", spec.get("pxfPoints")),
+        ("pxfSteps", spec.get("pxfSteps")),
     ];
     if pxf_keys.iter().any(|(_, value)| value.is_some()) {
         if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pssPeriod",
+                    "pssPeriod/pssTimeStep",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pssAutoPeriod",
+                    "pssAutoPeriod/pssAutoTimeStep",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "hbPeriod",
+                    "hbPeriod/hbHarmonics",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("dcSource").is_some()
@@ -1579,22 +1698,42 @@ fn experiment_optional_pss(
             || spec.get("dcStep").is_some()
         {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "dcSource",
+                    "dcSource/dcStart/dcStop/dcStep",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "tranStop",
+                    "tranStop/tranStep",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("acFreq").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "acFreq",
+                    "acFreq",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("noiseFreq").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "noiseFreq",
+                    "noiseFreq",
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         if spec.get("pacPeriod").is_some()
@@ -1603,24 +1742,33 @@ fn experiment_optional_pss(
             || spec.get("pacStopFrequency").is_some()
             || spec.get("pacPoints").is_some()
             || spec.get("pacInputSource").is_some()
+            || spec.get("pacSteps").is_some()
         {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                ),
             ));
         }
         // The six required keys are all-or-none: the first present
-        // key requires the first missing key.
-        if pxf_keys.iter().any(|(_, value)| value.is_none()) {
+        // key requires the first missing key. `pxfSteps` is
+        // optional within the mode and does not join the required
+        // group (it still counts as PXF presence above).
+        let pxf_required = &pxf_keys[..6];
+        if pxf_required.iter().any(|(_, value)| value.is_none()) {
             let present = pxf_keys
                 .iter()
                 .find(|(_, value)| value.is_some())
                 .map(|(name, _)| *name)
                 .expect("a PXF key is present");
-            let missing = pxf_keys
+            let missing = pxf_required
                 .iter()
                 .find(|(_, value)| value.is_none())
                 .map(|(name, _)| *name)
-                .expect("a PXF key is missing");
+                .expect("a required PXF key is missing");
             return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
                 "'{present}' requires '{missing}'; pxfPeriod, pxfHarmonics, \
                  pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
@@ -1633,7 +1781,8 @@ fn experiment_optional_pss(
         // strings, `pxfStartFrequency`/`pxfStopFrequency` finite and
         // positive, `pxfPoints` an integer in 1..=64, then the
         // progression bound, then the mirrored DC-crossing
-        // rejection.
+        // rejection, then the optional `pxfSteps` trajectory steps
+        // last.
         let (period, harmonics, sources, start, stop, points) = (
             pxf_keys[0].1.expect("all PXF keys present"),
             pxf_keys[1].1.expect("all PXF keys present"),
@@ -1775,10 +1924,20 @@ fn experiment_optional_pss(
                 }
             }
         }
+        // The optional trajectory-steps key, last within the PXF
+        // group: its fragment lands after `pxfPoints` in the
+        // synthesized arguments (present only when stored, explicit
+        // 0 included verbatim).
+        let steps_fragment = experiment_optional_trajectory_steps_fragment(
+            spec,
+            "pxfSteps",
+            "pxfHarmonics",
+            harmonics_value,
+        )?;
         fragment.push_str(&format!(
             ",\"pxfPeriod\":{period_text},\"pxfHarmonics\":{harmonics_text},\
              \"pxfInputSources\":[{sources_text}],\"pxfStartFrequency\":{start_text},\
-             \"pxfStopFrequency\":{stop_text},\"pxfPoints\":{points_text}"
+             \"pxfStopFrequency\":{stop_text},\"pxfPoints\":{points_text}{steps_fragment}"
         ));
     }
     // The PNoise mutual exclusions, mirroring the validator
@@ -1793,21 +1952,37 @@ fn experiment_optional_pss(
         ("pnoisePeriod", spec.get("pnoisePeriod")),
         ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
         ("pnoiseFreq", spec.get("pnoiseFreq")),
+        ("pnoiseSteps", spec.get("pnoiseSteps")),
     ];
     if pnoise_keys.iter().any(|(_, value)| value.is_some()) {
         if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pssPeriod",
+                    "pssPeriod/pssTimeStep",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pssAutoPeriod",
+                    "pssAutoPeriod/pssAutoTimeStep",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "hbPeriod",
+                    "hbPeriod/hbHarmonics",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("dcSource").is_some()
@@ -1816,22 +1991,42 @@ fn experiment_optional_pss(
             || spec.get("dcStep").is_some()
         {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "dcSource",
+                    "dcSource/dcStart/dcStop/dcStep",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "tranStop",
+                    "tranStop/tranStep",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("acFreq").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "acFreq",
+                    "acFreq",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("noiseFreq").is_some() {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "noiseFreq",
+                    "noiseFreq",
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("pacPeriod").is_some()
@@ -1840,9 +2035,15 @@ fn experiment_optional_pss(
             || spec.get("pacStopFrequency").is_some()
             || spec.get("pacPoints").is_some()
             || spec.get("pacInputSource").is_some()
+            || spec.get("pacSteps").is_some()
         {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pacPeriod",
+                    pac_keys_spelling(spec.get("pacSteps").is_some()),
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         if spec.get("pxfPeriod").is_some()
@@ -1851,24 +2052,33 @@ fn experiment_optional_pss(
             || spec.get("pxfStartFrequency").is_some()
             || spec.get("pxfStopFrequency").is_some()
             || spec.get("pxfPoints").is_some()
+            || spec.get("pxfSteps").is_some()
         {
             return Err(ExperimentRunArgumentsError::InvalidSpec(
-                EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION.to_string(),
+                experiment_mutual_exclusion_refusal(
+                    "pxfPeriod",
+                    pxf_keys_spelling(spec.get("pxfSteps").is_some()),
+                    "pnoisePeriod",
+                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                ),
             ));
         }
         // The three required keys are all-or-none: the first
-        // present key requires the first missing key.
-        if pnoise_keys.iter().any(|(_, value)| value.is_none()) {
+        // present key requires the first missing key. `pnoiseSteps`
+        // is optional within the mode and does not join the
+        // required group (it still counts as PNoise presence).
+        let pnoise_required = &pnoise_keys[..3];
+        if pnoise_required.iter().any(|(_, value)| value.is_none()) {
             let present = pnoise_keys
                 .iter()
                 .find(|(_, value)| value.is_some())
                 .map(|(name, _)| *name)
                 .expect("a PNoise key is present");
-            let missing = pnoise_keys
+            let missing = pnoise_required
                 .iter()
                 .find(|(_, value)| value.is_none())
                 .map(|(name, _)| *name)
-                .expect("a PNoise key is missing");
+                .expect("a required PNoise key is missing");
             return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
                 "'{present}' requires '{missing}'; pnoisePeriod, pnoiseHarmonics \
                  and pnoiseFreq must be given together"
@@ -1877,7 +2087,8 @@ fn experiment_optional_pss(
         // The validator's value order: `pnoisePeriod` finite and
         // positive, `pnoiseHarmonics` an integer in 1..=10,
         // `pnoiseFreq` finite and positive, then the mirrored
-        // DC-crossing rejection.
+        // DC-crossing rejection, then the optional `pnoiseSteps`
+        // trajectory steps last.
         let (period, harmonics, freq) = (
             pnoise_keys[0].1.expect("all PNoise keys present"),
             pnoise_keys[1].1.expect("all PNoise keys present"),
@@ -1930,9 +2141,19 @@ fn experiment_optional_pss(
                 )));
             }
         }
+        // The optional trajectory-steps key, last within the
+        // PNoise group: its fragment lands after `pnoiseFreq` in
+        // the synthesized arguments (present only when stored,
+        // explicit 0 included verbatim).
+        let steps_fragment = experiment_optional_trajectory_steps_fragment(
+            spec,
+            "pnoiseSteps",
+            "pnoiseHarmonics",
+            harmonics_value,
+        )?;
         fragment.push_str(&format!(
             ",\"pnoisePeriod\":{period_text},\"pnoiseHarmonics\":{harmonics_text},\
-             \"pnoiseFreq\":{freq_text}"
+             \"pnoiseFreq\":{freq_text}{steps_fragment}"
         ));
     }
     Ok(if fragment.is_empty() {

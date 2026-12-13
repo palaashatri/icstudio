@@ -7702,229 +7702,105 @@ pub(crate) const EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION: &str = "'acFreq'/'noiseFr
     mutually exclusive; acFreq and noiseFreq must not be \
     given together";
 
-/// The driven-PSS/PAC both-modes refusal shared by the direct
-/// `experiment.*` handlers and the saved-experiment synthesis,
-/// verbatim from the project validator's PAC check
-/// (`experiment_validate_optional_pac` in `icstudio-project`):
-/// the driven pair and any PAC key (the five required keys or
-/// `pacInputSource`) are mutually exclusive, naming both modes
-/// (driven wording first).
-pub(crate) const EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pacPeriod' are \
-    mutually exclusive; pssPeriod/pssTimeStep and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
+/// Stored-spec spelling of the PAC key group as it appears in the
+/// mutual-exclusion refusals, verbatim from the project validator
+/// (`experiment_validate_optional_pac_keys` in `icstudio-project`):
+/// the legacy spelling (no steps key) is kept byte-identical when
+/// `pacSteps` is absent; when it is present the spelling gains
+/// `/pacSteps` (the steps key lives within the PAC group, after
+/// `pacInputSource`).
+pub(crate) const EXPERIMENT_PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
+    pacStopFrequency/pacPoints/pacInputSource";
 
-/// The autonomous-PSS/PAC both-modes refusal, verbatim from the
-/// project validator's PAC check (the autonomous analog of
-/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the autonomous pair and
-/// any PAC key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'pacPeriod' \
-    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
+/// The PAC key-group spelling with a present `pacSteps` key (see
+/// [`EXPERIMENT_PAC_KEYS`]).
+pub(crate) const EXPERIMENT_PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/\
+    pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacSteps";
 
-/// The HB/PAC both-modes refusal, verbatim from the project
-/// validator's PAC check (the HB analog of
-/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the HB pair and any PAC
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'pacPeriod' are \
-    mutually exclusive; hbPeriod/hbHarmonics and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
+/// The PAC key-group spelling for a spec with steps key present
+/// (`with_steps`) or absent (legacy, byte-identical).
+pub(crate) fn pac_keys_spelling(with_steps: bool) -> &'static str {
+    if with_steps {
+        EXPERIMENT_PAC_KEYS_WITH_STEPS
+    } else {
+        EXPERIMENT_PAC_KEYS
+    }
+}
 
-/// The DC-quad/PAC both-modes refusal, verbatim from the project
-/// validator's PAC check (the DC analog of
-/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the DC quad and any PAC
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION: &str = "'dcSource'/'pacPeriod' are \
-    mutually exclusive; dcSource/dcStart/dcStop/dcStep and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
-
-/// The Tran-pair/PAC both-modes refusal, verbatim from the project
-/// validator's PAC check (the Tran analog of
-/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): the Tran pair and any
-/// PAC key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION: &str = "'tranStop'/'pacPeriod' are \
-    mutually exclusive; tranStop/tranStep and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
-
-/// The AC/PAC both-modes refusal, verbatim from the project
-/// validator's PAC check (the AC analog of
-/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): `acFreq` and any PAC
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION: &str = "'acFreq'/'pacPeriod' are \
-    mutually exclusive; acFreq and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
-
-/// The Noise/PAC both-modes refusal, verbatim from the project
-/// validator's PAC check (the Noise analog of
-/// [`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`]): `noiseFreq` and any PAC
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pacPeriod' are \
-    mutually exclusive; noiseFreq and \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
-    given together";
-
-/// The driven-PSS/PXF both-modes refusal shared by the direct
-/// `experiment.*` handlers and the saved-experiment synthesis,
-/// verbatim from the project validator's PXF check
+/// Stored-spec spelling of the PXF key group as it appears in the
+/// mutual-exclusion refusals, verbatim from the project validator
 /// (`experiment_validate_optional_pxf_keys` in `icstudio-project`):
-/// the driven pair and any PXF key (the six required keys) are
-/// mutually exclusive, naming both modes (driven wording first).
-pub(crate) const EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pxfPeriod' are \
-    mutually exclusive; pssPeriod/pssTimeStep and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
+/// the legacy spelling (no steps key) is kept byte-identical when
+/// `pxfSteps` is absent; when it is present the spelling gains
+/// `/pxfSteps` (the steps key lives within the PXF group, after
+/// `pxfPoints`).
+pub(crate) const EXPERIMENT_PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
+    pxfStartFrequency/pxfStopFrequency/pxfPoints";
 
-/// The autonomous-PSS/PXF both-modes refusal, verbatim from the
-/// project validator's PXF check (the autonomous analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the autonomous pair and
-/// any PXF key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'pxfPeriod' \
-    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
+/// The PXF key-group spelling with a present `pxfSteps` key (see
+/// [`EXPERIMENT_PXF_KEYS`]).
+pub(crate) const EXPERIMENT_PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/\
+    pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
 
-/// The HB/PXF both-modes refusal, verbatim from the project
-/// validator's PXF check (the HB analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the HB pair and any PXF
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'pxfPeriod' are \
-    mutually exclusive; hbPeriod/hbHarmonics and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
+/// The PXF key-group spelling for a spec with steps key present
+/// (`with_steps`) or absent (legacy, byte-identical).
+pub(crate) fn pxf_keys_spelling(with_steps: bool) -> &'static str {
+    if with_steps {
+        EXPERIMENT_PXF_KEYS_WITH_STEPS
+    } else {
+        EXPERIMENT_PXF_KEYS
+    }
+}
 
-/// The DC-quad/PXF both-modes refusal, verbatim from the project
-/// validator's PXF check (the DC analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the DC quad and any PXF
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION: &str = "'dcSource'/'pxfPeriod' are \
-    mutually exclusive; dcSource/dcStart/dcStop/dcStep and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
+/// Stored-spec spelling of the PNoise key group as it appears in
+/// the mutual-exclusion refusals, verbatim from the project
+/// validator (`experiment_validate_optional_pnoise_keys` in
+/// `icstudio-project`): the legacy spelling (no steps key) is kept
+/// byte-identical when `pnoiseSteps` is absent; when it is present
+/// the spelling gains `/pnoiseSteps` (the steps key lives within
+/// the PNoise group, after `pnoiseFreq`).
+pub(crate) const EXPERIMENT_PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
 
-/// The Tran-pair/PXF both-modes refusal, verbatim from the project
-/// validator's PXF check (the Tran analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the Tran pair and any
-/// PXF key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION: &str = "'tranStop'/'pxfPeriod' are \
-    mutually exclusive; tranStop/tranStep and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
+/// The PNoise key-group spelling with a present `pnoiseSteps` key
+/// (see [`EXPERIMENT_PNOISE_KEYS`]).
+pub(crate) const EXPERIMENT_PNOISE_KEYS_WITH_STEPS: &str =
+    "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps";
 
-/// The AC/PXF both-modes refusal, verbatim from the project
-/// validator's PXF check (the AC analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): `acFreq` and any PXF
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION: &str = "'acFreq'/'pxfPeriod' are \
-    mutually exclusive; acFreq and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
+/// The PNoise key-group spelling for a spec with steps key present
+/// (`with_steps`) or absent (legacy, byte-identical).
+pub(crate) fn pnoise_keys_spelling(with_steps: bool) -> &'static str {
+    if with_steps {
+        EXPERIMENT_PNOISE_KEYS_WITH_STEPS
+    } else {
+        EXPERIMENT_PNOISE_KEYS
+    }
+}
 
-/// The Noise/PXF both-modes refusal, verbatim from the project
-/// validator's PXF check (the Noise analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): `noiseFreq` and any PXF
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pxfPeriod' are \
-    mutually exclusive; noiseFreq and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
-
-/// The PAC/PXF both-modes refusal, verbatim from the project
-/// validator's PXF check (the PAC analog of
-/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the PAC group (the five
-/// required keys or `pacInputSource`) and any PXF key are mutually
-/// exclusive, naming both modes (PAC wording first, as the last
-/// prior mode in the PXF check's mutual-exclusion order).
-pub(crate) const EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION: &str = "'pacPeriod'/'pxfPeriod' are \
-    mutually exclusive; \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
-    given together";
-
-/// The driven-PSS/PNoise both-modes refusal shared by the direct
+/// The both-modes mutual-exclusion refusal shared by the direct
 /// `experiment.*` handlers and the saved-experiment synthesis,
-/// verbatim from the project validator's PNoise check
-/// (`experiment_validate_optional_pnoise_keys` in `icstudio-project`):
-/// the driven pair and any PNoise key (the three required keys)
-/// are mutually exclusive, naming both modes (driven wording
-/// first).
-pub(crate) const EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pnoisePeriod' are \
-    mutually exclusive; pssPeriod/pssTimeStep and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The autonomous-PSS/PNoise both-modes refusal, verbatim from
-/// the project validator's PNoise check (the autonomous analog
-/// of [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the autonomous
-/// pair and any PNoise key are mutually exclusive, naming both
-/// modes.
-pub(crate) const EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'pnoisePeriod' \
-    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The HB/PNoise both-modes refusal, verbatim from the project
-/// validator's PNoise check (the HB analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the HB pair and
-/// any PNoise key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'pnoisePeriod' are \
-    mutually exclusive; hbPeriod/hbHarmonics and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The DC-quad/PNoise both-modes refusal, verbatim from the
-/// project validator's PNoise check (the DC analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the DC quad and
-/// any PNoise key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION: &str = "'dcSource'/'pnoisePeriod' are \
-    mutually exclusive; dcSource/dcStart/dcStop/dcStep and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The Tran-pair/PNoise both-modes refusal, verbatim from the
-/// project validator's PNoise check (the Tran analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the Tran pair and
-/// any PNoise key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION: &str = "'tranStop'/'pnoisePeriod' are \
-    mutually exclusive; tranStop/tranStep and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The AC/PNoise both-modes refusal, verbatim from the project
-/// validator's PNoise check (the AC analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): `acFreq` and any
-/// PNoise key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION: &str = "'acFreq'/'pnoisePeriod' are \
-    mutually exclusive; acFreq and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The Noise/PNoise both-modes refusal, verbatim from the
-/// project validator's PNoise check (the Noise analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): `noiseFreq` and
-/// any PNoise key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pnoisePeriod' are \
-    mutually exclusive; noiseFreq and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The PAC/PNoise both-modes refusal, verbatim from the project
-/// validator's PNoise check (the PAC analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the PAC group
-/// (the five required keys or `pacInputSource`) and any PNoise
-/// key are mutually exclusive, naming both modes.
-pub(crate) const EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION: &str = "'pacPeriod'/'pnoisePeriod' are \
-    mutually exclusive; \
-    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
-
-/// The PXF/PNoise both-modes refusal, verbatim from the project
-/// validator's PNoise check (the PXF analog of
-/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the PXF group
-/// (the six required keys) and any PNoise key are mutually
-/// exclusive, naming both modes (PXF wording first, as the last
-/// prior mode in the PNoise check's mutual-exclusion order).
-pub(crate) const EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION: &str = "'pxfPeriod'/'pnoisePeriod' are \
-    mutually exclusive; \
-    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints and \
-    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+/// verbatim from the project validator's PAC/PXF/PNoise checks
+/// (`experiment_validate_optional_pac_keys`,
+/// `experiment_validate_optional_pxf_keys`, and
+/// `experiment_validate_optional_pnoise_keys` in
+/// `icstudio-project`): `'<first>'/'<second>' are mutually
+/// exclusive; <first group> and <second group> must not be given
+/// together`, naming both modes (the first-named mode's wording
+/// first). The PAC/PXF/PNoise group spellings are the
+/// [`pac_keys_spelling`]/[`pxf_keys_spelling`]/
+/// [`pnoise_keys_spelling`] forms, so a present steps key gains
+/// its `/pacSteps`/`/pxfSteps`/`/pnoiseSteps` suffix in the
+/// refusal exactly as the validator spells it, while an absent
+/// steps key keeps the legacy spelling byte-identical.
+pub(crate) fn experiment_mutual_exclusion_refusal(
+    first: &str,
+    first_group: &str,
+    second: &str,
+    second_group: &str,
+) -> String {
+    format!(
+        "'{first}'/'{second}' are mutually exclusive; {first_group} and {second_group} must not be given together"
+    )
+}
 
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
@@ -8073,9 +7949,11 @@ enum ExperimentPss {
     },
     /// Periodic AC (PAC): the `k = 0` sideband magnitude at the
     /// measure node at the first input frequency (`start`, in hertz;
-    /// [`pac_k0_node_magnitude`]), about the harmonic-balance
-    /// trajectory at the LO `period` (seconds, finite and positive)
-    /// truncated to `harmonics` sidebands each way (1..=10). The five
+    /// [`pac_k0_node_magnitude`]), about the LO trajectory at
+    /// `period` (seconds, finite and positive) truncated to
+    /// `harmonics` sidebands each way (1..=10): the harmonic-balance
+    /// trajectory (`steps` 0, the legacy default) or a PSS shooting
+    /// trajectory (`steps` > 0, steps per LO period). The five
     /// required keys are given together; `input_source` is the
     /// caller's schematic instance name (or its bound element name),
     /// kept exactly as typed and resolved per evaluation (see
@@ -8099,13 +7977,20 @@ enum ExperimentPss {
         stop: f64,
         /// Input-frequency points (`pacPoints`), 1..=64.
         points: usize,
+        /// Trajectory steps per LO period (`pacSteps`): 0 (absent or
+        /// explicit 0) is the HB trajectory; > 0 (in
+        /// `4*pacHarmonics+1..=20000`) is a PSS trajectory.
+        steps: usize,
     },
     /// Periodic transfer functions (PXF): the first probe's `k = 0`
     /// sideband magnitude at the measure node at the first input
     /// frequency (`start`, in hertz;
-    /// [`pxf_first_k0_node_magnitude`]), about the harmonic-balance
-    /// trajectory at the LO `period` (seconds, finite and positive)
-    /// truncated to `harmonics` sidebands each way (1..=10). The six
+    /// [`pxf_first_k0_node_magnitude`]), about the LO trajectory at
+    /// `period` (seconds, finite and positive)
+    /// truncated to `harmonics` sidebands each way (1..=10): the
+    /// harmonic-balance trajectory (`steps` 0, the legacy default)
+    /// or a PSS shooting trajectory (`steps` > 0, steps per LO
+    /// period). The six
     /// required keys are given together; `input_sources` are the
     /// caller's schematic instance names (or their bound element
     /// names), kept exactly as typed, in list order, and resolved
@@ -8131,16 +8016,21 @@ enum ExperimentPss {
         stop: f64,
         /// Input-frequency points per probe (`pxfPoints`), 1..=64.
         points: usize,
+        /// Trajectory steps per LO period (`pxfSteps`): 0 (absent or
+        /// explicit 0) is the HB trajectory; > 0 (in
+        /// `4*pxfHarmonics+1..=20000`) is a PSS trajectory.
+        steps: usize,
     },
     /// Periodic noise (PNoise): the periodic noise density
     /// (V/sqrt(Hz), [`pnoise_node_density`]) at the measure node at
     /// `freq` hertz ([`experiment_analysis`]'s single-point bound),
-    /// about the harmonic-balance trajectory at the LO `period`
+    /// about the LO trajectory at `period`
     /// (seconds, finite and positive) truncated to `harmonics`
-    /// sidebands each way (1..=10). The three required keys are
+    /// sidebands each way (1..=10): the harmonic-balance trajectory
+    /// (`steps` 0, the legacy default) or a PSS shooting trajectory
+    /// (`steps` > 0, steps per LO period). The three required keys are
     /// given together; the run's output node is the measure node
-    /// (see [`experiment_analysis`]). Experiments are
-    /// HB-trajectory only: there is no trajectory selection.
+    /// (see [`experiment_analysis`]).
     /// The density is the same full flicker-inclusive density
     /// as `simulate` pnoise at the `NoiseParameters` defaults
     /// (MOSFET flicker under the POST convention, KF = 1e-25
@@ -8155,6 +8045,10 @@ enum ExperimentPss {
         /// Output frequency in hertz (`pnoiseFreq`), finite and
         /// positive; the density is measured here.
         freq: f64,
+        /// Trajectory steps per LO period (`pnoiseSteps`): 0
+        /// (absent or explicit 0) is the HB trajectory; > 0 (in
+        /// `4*pnoiseHarmonics+1..=20000`) is a PSS trajectory.
+        steps: usize,
     },
 }
 
@@ -8227,14 +8121,16 @@ enum ExperimentPss {
 /// frequency bounds in `ac_frequencies`, with no frequency cap),
 /// mirroring the project validator's Noise check exactly. Finally
 /// the periodic-AC group: any PAC key (`pacPeriod`, `pacHarmonics`,
-/// `pacStartFrequency`, `pacStopFrequency`, `pacPoints`, or the
-/// optional `pacInputSource`) with any driven key (driven wording
+/// `pacStartFrequency`, `pacStopFrequency`, `pacPoints`, the
+/// optional `pacInputSource`, or the optional `pacSteps`) with any
+/// driven key (driven wording
 /// first), autonomous key, HB key, DC key, Tran key, AC key, or
 /// `noiseFreq` is refused naming both modes
-/// ([`EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION`] and analogs), before the
+/// ([`experiment_mutual_exclusion_refusal`] and analogs), before the
 /// PAC grouping or any PAC value; then the five required keys are
-/// all-or-none (the first present key -- `pacInputSource` alone
-/// counting as present and naming itself -- requires the first
+/// all-or-none (the first present key -- `pacInputSource` or
+/// `pacSteps` alone counting as present and naming itself --
+/// requires the first
 /// missing required key, in
 /// `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`
 /// order); then `pacPeriod`, `pacStartFrequency`, and
@@ -8247,14 +8143,19 @@ enum ExperimentPss {
 /// absent, empty, or whitespace-only selects the core default first
 /// independent source at run time); then the progression
 /// bound `pacStopFrequency >= pacStartFrequency` (the validator's
-/// wording), mirroring the project validator's PAC check exactly.
+/// wording); then, last within the PAC stage, the optional
+/// `pacSteps` trajectory steps
+/// ([`optional_experiment_trajectory_steps`]: absent or 0 is the HB
+/// trajectory, > 0 (range `4*pacHarmonics+1..=20000`) a PSS
+/// trajectory), mirroring the project validator's PAC check exactly.
 /// Finally the periodic-transfer-functions group: any PXF key
 /// (`pxfPeriod`, `pxfHarmonics`, `pxfInputSources`,
-/// `pxfStartFrequency`, `pxfStopFrequency`, or `pxfPoints`) with any
+/// `pxfStartFrequency`, `pxfStopFrequency`, `pxfPoints`, or the
+/// optional `pxfSteps`) with any
 /// driven key (driven wording first), autonomous key, HB key, DC
 /// key, Tran key, AC key, `noiseFreq`, or any PAC key is refused
 /// naming both modes
-/// ([`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`] and analogs), before the
+/// ([`experiment_mutual_exclusion_refusal`] and analogs), before the
 /// PXF grouping or any PXF value; then the six required keys are
 /// all-or-none (the first present key requires the first missing
 /// key, in
@@ -8276,14 +8177,21 @@ enum ExperimentPss {
 /// DC-crossing rejection (the swept log-spaced input frequencies
 /// reconstructed exactly as the core `ac_frequencies` builds them,
 /// refused when any lands on `f_in + k*f0 = 0` within the core
-/// relative tolerance `1e-9`), mirroring the project validator's
+/// relative tolerance `1e-9`); then, last within the PXF stage,
+/// the optional `pxfSteps` trajectory steps
+/// ([`optional_experiment_trajectory_steps`]: absent or 0 is the HB
+/// trajectory, > 0 (range `4*pxfHarmonics+1..=20000`) a PSS
+/// trajectory; `pxfSteps` alone counts as PXF presence for the
+/// mutual exclusions and names itself against the first missing
+/// required key), mirroring the project validator's
 /// PXF check (`experiment_validate_optional_pxf_keys`) exactly.
 /// Finally the periodic-noise group: any PNoise key
-/// (`pnoisePeriod`, `pnoiseHarmonics`, or `pnoiseFreq`) with any
+/// (`pnoisePeriod`, `pnoiseHarmonics`, `pnoiseFreq`, or the
+/// optional `pnoiseSteps`) with any
 /// driven key (driven wording first), autonomous key, HB key, DC
 /// key, Tran key, AC key, `noiseFreq`, any PAC key, or any PXF key
 /// is refused naming both modes
-/// ([`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`] and analogs), before
+/// ([`experiment_mutual_exclusion_refusal`] and analogs), before
 /// the PNoise grouping or any PNoise value; then the three
 /// required keys are all-or-none (the first present key requires
 /// the first missing key, in `pnoisePeriod`/`pnoiseHarmonics`/
@@ -8293,7 +8201,13 @@ enum ExperimentPss {
 /// a bounded integer 1..=10 ([`required_hb_harmonics_for`]) between
 /// them; then the validator's mirrored DC-crossing rejection (the
 /// single output frequency refused when it lands on
-/// `f + k*f0 = 0` within the core relative tolerance `1e-9`),
+/// `f + k*f0 = 0` within the core relative tolerance `1e-9`); then,
+/// last within the PNoise stage, the optional `pnoiseSteps`
+/// trajectory steps ([`optional_experiment_trajectory_steps`]:
+/// absent or 0 is the HB trajectory, > 0 (range
+/// `4*pnoiseHarmonics+1..=20000`) a PSS trajectory; `pnoiseSteps`
+/// alone counts as PNoise presence for the mutual exclusions and
+/// names itself against the first missing required key),
 /// mirroring the project validator's PNoise check
 /// (`experiment_validate_optional_pnoise_keys`) exactly.
 /// NOT mirrored here (core-at-run, needing the bound circuit): the
@@ -8626,12 +8540,16 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     // The PAC mutual exclusions, mirroring the project validator's
     // PAC check (`experiment_validate_optional_pac_keys`, which runs
     // immediately after the Noise check): any PAC key -- the five
-    // required keys or the optional `pacInputSource` alone -- together
+    // required keys, the optional `pacInputSource`, or the optional
+    // `pacSteps` alone -- together
     // with any key of a mode validated above is refused naming both
     // modes, driven wording first, before the PAC grouping or any PAC
     // value. A present prior mode that was invalid already refused
     // above (its pairing/values stage), so validated-value presence
     // here is exactly the prior mode's presence.
+    let pac_steps_present = object.get("pacSteps").is_some();
+    let pxf_steps_present = object.get("pxfSteps").is_some();
+    let pnoise_steps_present = object.get("pnoiseSteps").is_some();
     let pac_keys = [
         ("pacPeriod", object.get("pacPeriod")),
         ("pacHarmonics", object.get("pacHarmonics")),
@@ -8639,34 +8557,70 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         ("pacStopFrequency", object.get("pacStopFrequency")),
         ("pacPoints", object.get("pacPoints")),
         ("pacInputSource", object.get("pacInputSource")),
+        ("pacSteps", object.get("pacSteps")),
     ];
     let pac_present = pac_keys.iter().any(|(_, value)| value.is_some());
     if pac_present && driven_values.is_some() {
-        return Err(EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pssPeriod",
+            "pssPeriod/pssTimeStep",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     if pac_present && autonomous_values.is_some() {
-        return Err(EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pssAutoPeriod",
+            "pssAutoPeriod/pssAutoTimeStep",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     if pac_present && hb_values.is_some() {
-        return Err(EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "hbPeriod",
+            "hbPeriod/hbHarmonics",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     if pac_present && dc_values.is_some() {
-        return Err(EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "dcSource",
+            "dcSource/dcStart/dcStop/dcStep",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     if pac_present && tran_values.is_some() {
-        return Err(EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "tranStop",
+            "tranStop/tranStep",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     if pac_present && ac_values.is_some() {
-        return Err(EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "acFreq",
+            "acFreq",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     if pac_present && noise_values.is_some() {
-        return Err(EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "noiseFreq",
+            "noiseFreq",
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+        ));
     }
     let pac_values = if pac_present {
         // The five required keys are all-or-none; `pacInputSource`
-        // alone still counts as present (it is the last entry of
-        // `pac_keys`), so it names itself against the first missing
-        // required key -- the validator's grouping, verbatim.
+        // or `pacSteps` alone still counts as present, so it names
+        // itself against the first missing required key -- the
+        // validator's grouping, verbatim.
         let pac_required = &pac_keys[..5];
         if pac_required.iter().any(|(_, value)| value.is_none()) {
             let present = pac_keys
@@ -8686,7 +8640,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         }
         // The validator's value order: `pacPeriod`, `pacHarmonics`,
         // `pacStartFrequency`, `pacStopFrequency`, `pacPoints`, the
-        // optional `pacInputSource` string, then the progression.
+        // optional `pacInputSource` string, then the progression,
+        // then the optional `pacSteps` trajectory steps last.
         let period = required_positive_finite_number(object, "pacPeriod")?;
         let harmonics = required_hb_harmonics_for(object, "pacHarmonics")?;
         let start = required_positive_finite_number(object, "pacStartFrequency")?;
@@ -8714,6 +8669,10 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
                  and pacStopFrequency '{stop}'"
             ));
         }
+        // The optional trajectory-steps key, last within the PAC
+        // group (the validator's sub-stage order).
+        let steps =
+            optional_experiment_trajectory_steps(object, "pacSteps", "pacHarmonics", harmonics)?;
         Some(ExperimentPss::Pac {
             period,
             harmonics,
@@ -8721,6 +8680,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             start,
             stop,
             points,
+            steps,
         })
     } else {
         None
@@ -8728,7 +8688,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     // The PXF mutual exclusions, mirroring the project validator's
     // PXF check (`experiment_validate_optional_pxf_keys`, which runs
     // immediately after the PAC check): any PXF key -- the six
-    // required keys -- together with any key of a mode validated
+    // required keys or the optional `pxfSteps` alone -- together
+    // with any key of a mode validated
     // above is refused naming both modes, driven wording first,
     // before the PXF grouping or any PXF value. A present prior
     // mode that was invalid already refused above (its
@@ -8742,46 +8703,90 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         ("pxfStartFrequency", object.get("pxfStartFrequency")),
         ("pxfStopFrequency", object.get("pxfStopFrequency")),
         ("pxfPoints", object.get("pxfPoints")),
+        ("pxfSteps", object.get("pxfSteps")),
     ];
     let pxf_present = pxf_keys.iter().any(|(_, value)| value.is_some());
     if pxf_present && driven_values.is_some() {
-        return Err(EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pssPeriod",
+            "pssPeriod/pssTimeStep",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && autonomous_values.is_some() {
-        return Err(EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pssAutoPeriod",
+            "pssAutoPeriod/pssAutoTimeStep",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && hb_values.is_some() {
-        return Err(EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "hbPeriod",
+            "hbPeriod/hbHarmonics",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && dc_values.is_some() {
-        return Err(EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "dcSource",
+            "dcSource/dcStart/dcStop/dcStep",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && tran_values.is_some() {
-        return Err(EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "tranStop",
+            "tranStop/tranStep",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && ac_values.is_some() {
-        return Err(EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "acFreq",
+            "acFreq",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && noise_values.is_some() {
-        return Err(EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "noiseFreq",
+            "noiseFreq",
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     if pxf_present && pac_values.is_some() {
-        return Err(EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+        ));
     }
     let pxf_values = if pxf_present {
-        // The six required keys are all-or-none (the validator's
-        // grouping, verbatim).
-        if pxf_keys.iter().any(|(_, value)| value.is_none()) {
+        // The six required keys are all-or-none; `pxfSteps` is
+        // optional within the mode and does not join the required
+        // group (it still counts as PXF presence above) -- the
+        // validator's grouping, verbatim.
+        let pxf_required = &pxf_keys[..6];
+        if pxf_required.iter().any(|(_, value)| value.is_none()) {
             let present = pxf_keys
                 .iter()
                 .find(|(_, value)| value.is_some())
                 .map(|(name, _)| *name)
                 .expect("a PXF key is present");
-            let missing = pxf_keys
+            let missing = pxf_required
                 .iter()
                 .find(|(_, value)| value.is_none())
                 .map(|(name, _)| *name)
-                .expect("a PXF key is missing");
+                .expect("a required PXF key is missing");
             return Err(format!(
                 "'{present}' requires '{missing}'; pxfPeriod, pxfHarmonics, \
                  pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
@@ -8791,7 +8796,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         // The validator's value order: `pxfPeriod`, `pxfHarmonics`,
         // `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`,
         // `pxfPoints`, then the progression bound, then the mirrored
-        // DC-crossing rejection.
+        // DC-crossing rejection, then the optional `pxfSteps`
+        // trajectory steps last.
         let period = required_positive_finite_number(object, "pxfPeriod")?;
         let harmonics = required_hb_harmonics_for(object, "pxfHarmonics")?;
         let input_sources = required_experiment_pxf_input_sources(object)?;
@@ -8808,6 +8814,10 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         if let Some(message) = pxf_dc_crossing_refusal(period, harmonics, start, stop, points) {
             return Err(message);
         }
+        // The optional trajectory-steps key, last within the PXF
+        // group (the validator's sub-stage order).
+        let steps =
+            optional_experiment_trajectory_steps(object, "pxfSteps", "pxfHarmonics", harmonics)?;
         Some(ExperimentPss::Pxf {
             period,
             harmonics,
@@ -8815,6 +8825,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             start,
             stop,
             points,
+            steps,
         })
     } else {
         None
@@ -8823,7 +8834,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     // validator's PNoise check
     // (`experiment_validate_optional_pnoise_keys`, which runs
     // immediately after the PXF check): any PNoise key -- the
-    // three required keys -- together with any key of a mode
+    // three required keys or the optional `pnoiseSteps` alone --
+    // together with any key of a mode
     // validated above is refused naming both modes, driven
     // wording first, before the PNoise grouping or any PNoise
     // value. A present prior mode that was invalid already
@@ -8835,49 +8847,98 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         ("pnoisePeriod", object.get("pnoisePeriod")),
         ("pnoiseHarmonics", object.get("pnoiseHarmonics")),
         ("pnoiseFreq", object.get("pnoiseFreq")),
+        ("pnoiseSteps", object.get("pnoiseSteps")),
     ];
     let pnoise_present = pnoise_keys.iter().any(|(_, value)| value.is_some());
     if pnoise_present && driven_values.is_some() {
-        return Err(EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pssPeriod",
+            "pssPeriod/pssTimeStep",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && autonomous_values.is_some() {
-        return Err(EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pssAutoPeriod",
+            "pssAutoPeriod/pssAutoTimeStep",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && hb_values.is_some() {
-        return Err(EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "hbPeriod",
+            "hbPeriod/hbHarmonics",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && dc_values.is_some() {
-        return Err(EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "dcSource",
+            "dcSource/dcStart/dcStop/dcStep",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && tran_values.is_some() {
-        return Err(EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "tranStop",
+            "tranStop/tranStep",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && ac_values.is_some() {
-        return Err(EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "acFreq",
+            "acFreq",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && noise_values.is_some() {
-        return Err(EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "noiseFreq",
+            "noiseFreq",
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && pac_values.is_some() {
-        return Err(EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pacPeriod",
+            pac_keys_spelling(pac_steps_present),
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     if pnoise_present && pxf_values.is_some() {
-        return Err(EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION.to_string());
+        return Err(experiment_mutual_exclusion_refusal(
+            "pxfPeriod",
+            pxf_keys_spelling(pxf_steps_present),
+            "pnoisePeriod",
+            pnoise_keys_spelling(pnoise_steps_present),
+        ));
     }
     let pnoise_values = if pnoise_present {
-        // The three required keys are all-or-none (the
-        // validator's grouping, verbatim).
-        if pnoise_keys.iter().any(|(_, value)| value.is_none()) {
+        // The three required keys are all-or-none; `pnoiseSteps`
+        // is optional within the mode and does not join the
+        // required group (it still counts as PNoise presence
+        // above) -- the validator's grouping, verbatim.
+        let pnoise_required = &pnoise_keys[..3];
+        if pnoise_required.iter().any(|(_, value)| value.is_none()) {
             let present = pnoise_keys
                 .iter()
                 .find(|(_, value)| value.is_some())
                 .map(|(name, _)| *name)
                 .expect("a PNoise key is present");
-            let missing = pnoise_keys
+            let missing = pnoise_required
                 .iter()
                 .find(|(_, value)| value.is_none())
                 .map(|(name, _)| *name)
-                .expect("a PNoise key is missing");
+                .expect("a required PNoise key is missing");
             return Err(format!(
                 "'{present}' requires '{missing}'; pnoisePeriod, pnoiseHarmonics \
                  and pnoiseFreq must be given together"
@@ -8892,10 +8953,19 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         if let Some(message) = pnoise_dc_crossing_refusal(period, harmonics, freq) {
             return Err(message);
         }
+        // The optional trajectory-steps key, last within the
+        // PNoise group (the validator's sub-stage order).
+        let steps = optional_experiment_trajectory_steps(
+            object,
+            "pnoiseSteps",
+            "pnoiseHarmonics",
+            harmonics,
+        )?;
         Some(ExperimentPss::Pnoise {
             period,
             harmonics,
             freq,
+            steps,
         })
     } else {
         None
@@ -9127,6 +9197,7 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start,
             stop,
             points,
+            steps,
         }) => Analysis::Pac {
             period,
             harmonics,
@@ -9134,9 +9205,9 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start_frequency: start,
             stop_frequency: stop,
             points,
-            // Experiments are HB-only: no trajectory argument
-            // (documented deferred).
-            trajectory_steps: 0,
+            // 0 (absent or explicit 0) is the HB trajectory legacy;
+            // > 0 selects the PSS shooting trajectory.
+            trajectory_steps: steps,
         },
         Some(ExperimentPss::Pxf {
             period,
@@ -9145,6 +9216,7 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start,
             stop,
             points,
+            steps,
         }) => Analysis::Pxf {
             period,
             harmonics,
@@ -9152,14 +9224,15 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start_frequency: start,
             stop_frequency: stop,
             points,
-            // Experiments are HB-only: no trajectory argument
-            // (documented deferred).
-            trajectory_steps: 0,
+            // 0 (absent or explicit 0) is the HB trajectory legacy;
+            // > 0 selects the PSS shooting trajectory.
+            trajectory_steps: steps,
         },
         Some(ExperimentPss::Pnoise {
             period,
             harmonics,
             freq,
+            steps,
         }) => Analysis::Pnoise {
             period,
             harmonics,
@@ -9167,9 +9240,9 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start_frequency: freq,
             stop_frequency: freq,
             points: 1,
-            // Experiments are HB-only: no trajectory argument
-            // (documented deferred).
-            trajectory_steps: 0,
+            // 0 (absent or explicit 0) is the HB trajectory legacy;
+            // > 0 selects the PSS shooting trajectory.
+            trajectory_steps: steps,
         },
         None => Analysis::Op,
     }
@@ -9281,7 +9354,7 @@ fn bound_experiment_analysis<'a>(
 /// the Noise argument appends `,"noiseFreq":<number>` last, after the
 /// AC argument's position, with the number in the shared history
 /// spelling; the PAC group appends
-/// `,"pacPeriod":<number>,"pacHarmonics":<int>[,"pacInputSource":"<escaped>"],"pacStartFrequency":<number>,"pacStopFrequency":<number>,"pacPoints":<int>`
+/// `,"pacPeriod":<number>,"pacHarmonics":<int>[,"pacInputSource":"<escaped>"],"pacStartFrequency":<number>,"pacStopFrequency":<number>,"pacPoints":<int>[,"pacSteps":<int>]`
 /// last, after the Noise argument's position, with the numbers in the
 /// shared history spelling, the counts as plain integers, and the
 /// `pacInputSource` member present only when the typed source is
@@ -9290,17 +9363,21 @@ fn bound_experiment_analysis<'a>(
 /// explicit empty one produce the identical descriptor and hash;
 /// a whitespace-only source is non-empty as typed and spells its
 /// member, while still resolving to the core default at run time);
-/// the PXF group appends
-/// `,"pxfPeriod":<number>,"pxfHarmonics":<int>,"pxfInputSources":[<escaped>,...],"pxfStartFrequency":<number>,"pxfStopFrequency":<number>,"pxfPoints":<int>`
+/// the `pacSteps` member is present only when the PSS trajectory
+/// was selected (`steps` > 0), so absent and explicit 0 produce
+/// the identical legacy descriptor and hash; the PXF group appends
+/// `,"pxfPeriod":<number>,"pxfHarmonics":<int>,"pxfInputSources":[<escaped>,...],"pxfStartFrequency":<number>,"pxfStopFrequency":<number>,"pxfPoints":<int>[,"pxfSteps":<int>]`
 /// last, after the PAC group's position, with the numbers in the
 /// shared history spelling, the counts as plain integers, and the
 /// probe list as a JSON array with no spaces, each name spelled
 /// exactly as typed through [`json_string`] and list order
-/// preserved (the first entry is the measured probe); the PNoise
+/// preserved (the first entry is the measured probe), the
+/// `pxfSteps` member present only when `steps` > 0 as for PAC; the PNoise
 /// group appends
-/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>`
+/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>[,"pnoiseSteps":<int>]`
 /// last, after the PXF group's position, with the numbers in the
-/// shared history spelling and the count as a plain integer.
+/// shared history spelling and the count as a plain integer, the
+/// `pnoiseSteps` member present only when `steps` > 0 as for PAC.
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -9397,6 +9474,7 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             start,
             stop,
             points,
+            steps,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
@@ -9412,10 +9490,17 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
                 ));
             }
             extended.push_str(&format!(
-                ",\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                ",\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
                 experiment_history_number(*start),
                 experiment_history_number(*stop)
             ));
+            // The steps member is present only for a PSS trajectory
+            // (`steps` > 0): absent and explicit 0 both spell nothing
+            // (byte-identical legacy descriptor and hash).
+            if *steps > 0 {
+                extended.push_str(&format!(",\"pacSteps\":{steps}"));
+            }
+            extended.push('}');
             extended
         }
         Some(ExperimentPss::Pxf {
@@ -9425,6 +9510,7 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             start,
             stop,
             points,
+            steps,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
@@ -9436,26 +9522,41 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
                 .join(",");
             extended.push_str(&format!(
                 ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\"pxfInputSources\":[{sources}],\
-                 \"pxfStartFrequency\":{},\"pxfStopFrequency\":{},\"pxfPoints\":{points}}}",
+                 \"pxfStartFrequency\":{},\"pxfStopFrequency\":{},\"pxfPoints\":{points}",
                 experiment_history_number(*period),
                 experiment_history_number(*start),
                 experiment_history_number(*stop)
             ));
+            // The steps member is present only for a PSS trajectory
+            // (`steps` > 0): absent and explicit 0 both spell nothing
+            // (byte-identical legacy descriptor and hash).
+            if *steps > 0 {
+                extended.push_str(&format!(",\"pxfSteps\":{steps}"));
+            }
+            extended.push('}');
             extended
         }
         Some(ExperimentPss::Pnoise {
             period,
             harmonics,
             freq,
+            steps,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
             extended.pop();
             extended.push_str(&format!(
-                ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}}}",
+                ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}",
                 experiment_history_number(*period),
                 experiment_history_number(*freq)
             ));
+            // The steps member is present only for a PSS trajectory
+            // (`steps` > 0): absent and explicit 0 both spell nothing
+            // (byte-identical legacy descriptor and hash).
+            if *steps > 0 {
+                extended.push_str(&format!(",\"pnoiseSteps\":{steps}"));
+            }
+            extended.push('}');
             extended
         }
         None => descriptor,
@@ -9976,6 +10077,49 @@ fn optional_trajectory_steps(object: &JsonValue, key: &str) -> Result<usize, Str
             "invalid '{key}': {message}; expected a non-negative integer"
         )),
     }
+}
+
+/// Reads an optional experiment trajectory-step count (`pacSteps`/
+/// `pxfSteps`/`pnoiseSteps` for the `experiment.*` PAC/PXF/PNoise
+/// groups): absent is `0` (the HB legacy trajectory), and a present
+/// value must first pass the [`optional_trajectory_steps`] shape
+/// discipline (a non-negative integer; wrong-typed including `null`
+/// or a boolean, negative, or non-integer such as `1.5` is `-32602`
+/// naming `key`). The range and floor are then mirrored from the
+/// project validator's pure-value check
+/// (`experiment_validate_trajectory_steps` in `icstudio-project`,
+/// the landed split): a count above 20000 is refused as
+/// `'<key>' must be between 0 and 20000, found '<steps>'`, and a
+/// positive count below `4*harmonics + 1` for the same mode's
+/// harmonics is refused as `'<key>' must be 0 or at least
+/// <minimum> (4*<harmonics label> + 1), found '<steps>'` — both
+/// `-32602` before the active-project check, in the steps
+/// sub-stage (last within each mode stage; see
+/// [`optional_experiment_pss`]). `harmonics` is the mode's already
+/// validated retained-harmonic count and `harmonics_label` its
+/// argument name (`pacHarmonics`/`pxfHarmonics`/`pnoiseHarmonics`).
+fn optional_experiment_trajectory_steps(
+    object: &JsonValue,
+    key: &str,
+    harmonics_label: &str,
+    harmonics: usize,
+) -> Result<usize, String> {
+    let steps = optional_trajectory_steps(object, key)?;
+    if steps > 20_000 {
+        return Err(format!(
+            "'{key}' must be between 0 and 20000, found '{steps}'"
+        ));
+    }
+    if steps > 0 {
+        let minimum = 4 * harmonics + 1;
+        if steps < minimum {
+            return Err(format!(
+                "'{key}' must be 0 or at least {minimum} \
+                 (4*{harmonics_label} + 1), found '{steps}'"
+            ));
+        }
+    }
+    Ok(steps)
 }
 
 /// Reads an optional non-negative integer member, falling back to `default`.
