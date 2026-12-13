@@ -162,11 +162,12 @@ fn project_with(layout: &Layout) -> PathBuf {
 
 /// LEF fixture for `rulesFromAttached:true`, mirroring the CLI
 /// `--rules-from-attached` fixture: `metal1` ROUTING with WIDTH/SPACING,
-/// CUT `via1` (counted in the numbering, emits nothing), and `metal2`
-/// ROUTING with WIDTH only. Included-order numbering therefore gives
-/// `metal1` `(1, 0)` and `metal2` `(3, 2)`, and the generated partial
-/// base deck has exactly three rules (`metal1.WIDTH` 200,
-/// `metal1.SPACE` 100, `metal2.WIDTH` 100 at 1000 DBU/micron).
+/// CUT `via1` (counted in the numbering; emits WIDTH/SPACING rules),
+/// and `metal2` ROUTING with WIDTH only. Included-order numbering
+/// therefore gives `metal1` `(1, 0)` and `metal2` `(3, 2)`, and the
+/// generated partial base deck has exactly five rules (`metal1.WIDTH`
+/// 200, `metal1.SPACE` 100, `via1.WIDTH` 200, `via1.SPACE` 200,
+/// `metal2.WIDTH` 100 at 1000 DBU/micron).
 const ATTACHED_LEF: &str = r#"VERSION 5.8 ;
 UNITS
   DATABASE MICRONS 1000 ;
@@ -193,7 +194,7 @@ END LIBRARY
 /// `metal1.SPACE` rule and both extents at least the 200-DBU width rule
 /// (the engine's `min_width` is the smaller extent, so the width rule
 /// is clean); on `(3, 2)` one 50-DBU-wide rect below the 100-DBU
-/// `metal2.WIDTH` rule. Hence `checkedRules` 3, `checkedShapes` 3 and
+/// `metal2.WIDTH` rule. Hence `checkedRules` 5, `checkedShapes` 3 and
 /// exactly two violations: `metal1.SPACE` and `metal2.WIDTH`.
 fn attached_layout() -> Layout {
     layout(
@@ -455,7 +456,7 @@ fn drc_errors_map_to_the_documented_codes() {
 #[test]
 fn drc_run_rules_from_attached_generates_partial_base_deck() {
     // Counts derived in the `attached_layout` fixture comment: the
-    // generated deck has three rules over three shapes, with exactly
+    // generated deck has five rules over three shapes, with exactly
     // the `metal1.SPACE` (50 < 100 gap) and `metal2.WIDTH` (50 < 100
     // smaller extent) violations; `metal1.WIDTH` is clean because both
     // rects have both extents at the 200-DBU minimum.
@@ -474,7 +475,7 @@ fn drc_run_rules_from_attached_generates_partial_base_deck() {
         summary.get("layout").unwrap().as_str(),
         Some("drc_attached_demo")
     );
-    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(5));
     assert_eq!(summary.get("checkedShapes").unwrap().as_i64(), Some(3));
     assert_eq!(summary.get("violationCount").unwrap().as_i64(), Some(2));
     let by_rule = summary.get("byRule").unwrap();
@@ -718,7 +719,7 @@ fn drc_run_per_layout_sidecar_beats_workspace_attachment() {
         )],
     );
     let summary = structured(&responses[0]);
-    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(5));
     assert_eq!(
         summary.get("violationCount").unwrap().as_i64(),
         Some(1),
@@ -881,7 +882,7 @@ fn drc_run_rules_from_attached_uses_library_rung() {
     // attachment (tech1, spacing 100): the 50-DBU gap is clean, so
     // exactly the `metal2.WIDTH` violation remains.
     let summary = run(50);
-    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(3));
+    assert_eq!(summary.get("checkedRules").unwrap().as_i64(), Some(5));
     assert_eq!(
         summary.get("violationCount").unwrap().as_i64(),
         Some(1),

@@ -57049,7 +57049,11 @@ mod tests {
         let path = root.to_string_lossy().to_string();
         let cases: Vec<(PathBuf, &str)> = vec![
             (
-                diode_detector_deck(&root, "diode_eg.spice", ".model dmod D (IS=1e-14 N=1 EG=1.11)"),
+                diode_detector_deck(
+                    &root,
+                    "diode_eg.spice",
+                    ".model dmod D (IS=1e-14 N=1 EG=1.11)",
+                ),
                 "unsupported diode model parameter 'EG' in model 'dmod'",
             ),
             (
