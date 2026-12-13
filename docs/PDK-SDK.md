@@ -450,5 +450,13 @@ These are repository policy, not just documentation
 - The PDK pack manifest is a strict TOML subset, not a full TOML parser.
 - `to_device_package` cannot carry pack-level model cards that are not part of
   the technology.
-- No MCP tool exposes PDK pack loading yet; the MCP `package`/`modelPackage`
-  arguments select the built-in structural and model packages only.
+- MCP exposes PDK pack loading: `pdk.importSymbols` imports a pack's device
+  symbols (dispatch `rust/icstudio-mcp/src/lib.rs:870`), the nine
+  `technology.*` tools (`technology.list`/`show`/`import`/`export`/
+  `update`/`attached`/`attach`/`detach`/`canonicalize`, dispatch
+  `lib.rs:861-869`) manage stored technologies, and `simulate` (likewise
+  the experiment tools) accepts `devicePackage` with a project-relative
+  `pdkRegistry` naming an external pack (`rust/icstudio-mcp/src/tools.rs`,
+  `devicePackage`/`pdkRegistry` handling). Without `devicePackage`, the MCP
+  `package`/`modelPackage` arguments still select the built-in structural
+  and model packages only.

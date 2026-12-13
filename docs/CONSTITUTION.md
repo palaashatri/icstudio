@@ -385,6 +385,14 @@ Production desktop targets are:
 
 Headless workers support Linux first when a capability requires platform-specific acceleration, but ordinary desktop use MUST NOT require a Linux VM.
 
+Current-scope qualifier (owner decision; cf. `CONTRIBUTING.md` §1): production
+acceptance is macOS-only. Windows and Linux are CI build/test presence only
+and are not acceptance targets in the current scope, even though they remain
+named production desktop targets above. The desktop workbench and the recorded
+release artifacts are macOS (`aarch64-apple-darwin`); CI runs Ubuntu and
+Windows jobs, but those are recorded CI runs, not part of the current
+acceptance review.
+
 ## 7.4 Migration gates under ADR-0002
 
 The Java J0/J1/J2 gates of ADR-0001 are retired history. `CP-JAVA-M0-FACTORY` and `CP-JAVA-M1-KERNEL` remain recorded checkpoints, but the 8/100 Java score is historical evidence, not current implementation credit.
@@ -2349,6 +2357,27 @@ Every stable release includes:
 # 28. Canonical commands
 
 The following commands must eventually exist and remain stable:
+
+> **Current status — target/planned forms, not yet runnable as written.**
+> This block is normative as a target. Not every form below exists today:
+> `just mcp-http` has no justfile recipe (and no HTTP MCP transport is
+> implemented); there is no `icstudio pdk install`, no top-level
+> `icstudio netlist`, no top-level `icstudio export`, and no
+> `icstudio mcp serve`/`inspect`/`conformance`/`permissions` subcommand
+> (the CLI dispatch in `rust/icstudio-cli/src/lib.rs` has no
+> `mcp`/`netlist`/`export` top-level command). Current real equivalents,
+> where they exist: the CLI binary is `icstudio-cli`
+> (`cargo run -p icstudio-cli -- ...`), e.g.
+> `project create --path demo.icstudio --name demo`,
+> `schematic export --path <project> --name <name> --output <file> --format cdl|spectre`
+> (the netlist equivalent), `layout export --path <project> --name <name> --output <file> --format gds`
+> (the GDS export equivalent), `technology import`/`export`, and
+> `pdk symbols --path <project> [--pdk-registry <dir> --pack <name>]`
+> (not `pdk install`). MCP runs as the separate `icstudio-mcp` binary over
+> stdio (`cargo run -p icstudio-mcp`, with `ICSTUDIO_PROJECT_ROOT` /
+> `ICSTUDIO_ACTIVE_PROJECT`; see `docs/MCP.md` §1) — there is no
+> `icstudio mcp serve` form and no HTTP listener; `just mcp-smoke` is a
+> stdio smoke test only.
 
 ```bash
 # Environment

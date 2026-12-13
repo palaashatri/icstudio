@@ -59,7 +59,7 @@ The Java 25 + Swing stack (ADR-0001) was retired under ADR-0002; the Rust worksp
 | `icstudio-project` | Project model, deterministic codec and store, GDSII record framing |
 | `icstudio-command` | Revision-checked transactions, write-ahead journal, crash recovery |
 | `icstudio-geometry` | Exact signed 64-bit rectangles and the reference spatial index |
-| `icstudio-connectivity` | Connectivity contract types (net merging) |
+| `icstudio-connectivity` | Connectivity contract types (net merging), plus PDK-free ERC and antenna-ratio checks |
 | `icstudio-experiment` | Experiment contract types |
 | `icstudio-pdk` | PDK metadata, layers, model references, primitive-device packages |
 | `icstudio-netlist` | Structural SPICE netlist IR, bounded parser and canonical writer |
@@ -70,10 +70,12 @@ The Java 25 + Swing stack (ADR-0001) was retired under ADR-0002; the Rust worksp
 | `icstudio-mcp` | Model Context Protocol stdio gateway over the shared services |
 | `icstudio-schematic` | Schematic IR, connectivity and hierarchical netlisting |
 | `icstudio-spice` | Native SPICE engine (MNA, Newton iteration, DC/AC/transient) |
+| `icstudio-models` | Compact MOS device models (Level-1 / BSIM4-subset cards) and device-model packages for the native SPICE engine |
 | `icstudio-waveform` | Waveform calculator over exact result signals |
 | `icstudio-drc` | Native design-rule checking over the layout model |
 | `icstudio-lvs` | Native layout-versus-schematic extraction and matching |
 | `icstudio-pex` | Parasitic extraction and back-annotation |
+| `icstudio-parity` | Parity and convergence audit harness for the solver stack (registry of engine checks and convergence studies, recorded audit JSON) |
 | `icstudio-ui` | gpui + gpui-kit workbench (project, schematic, layout, waveform) |
 
 ## Developer commands
@@ -87,7 +89,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all -- --check
 ```
 
-Linux needs the system libraries CI installs (X11/Wayland, Vulkan, fontconfig); the apt line and the Xvfb/Vulkan-ICD note for a headless GUI are in [`CONTRIBUTING.md`](CONTRIBUTING.md#1-prerequisites).
+Linux needs the system libraries CI installs (X11/Wayland, Vulkan, fontconfig); the apt line and the Xvfb/Vulkan-ICD note for a headless GUI are in [`CONTRIBUTING.md`](CONTRIBUTING.md#1-prerequisites). Current scope is macOS for production acceptance (owner decision; cf. `CONTRIBUTING.md` §1 and `docs/CONSTITUTION.md` §7.3): the desktop workbench and recorded release artifacts are macOS, and Windows/Linux are CI build/test presence only, not acceptance targets.
 
 The [`justfile`](justfile) wraps the same tasks: `just bootstrap`, `just test-fast`, `just verify`, `just ci`.
 

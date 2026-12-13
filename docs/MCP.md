@@ -123,7 +123,7 @@ Handled in `McpServer::respond` (`rust/icstudio-mcp/src/lib.rs`):
 | `ping` | Returns `{}` |
 | `resources/list` | Lists `icstudio://status`, plus project resources when an active project is configured and openable |
 | `resources/read` | Reads one resource by `uri` |
-| `tools/list` | Returns the 29 tool definitions with input schemas and annotations |
+| `tools/list` | Returns the 82 tool definitions with input schemas and annotations |
 | `tools/call` | Dispatches one tool by `name` and `arguments` |
 | `prompts/list` | Returns the 3 prompt definitions |
 | `prompts/get` | Returns one prompt by `name` |
@@ -149,18 +149,22 @@ envelope).
 
 Every tool declares `readOnlyHint`, `destructiveHint`, `idempotentHint`, and
 `openWorldHint` in its input schema. The defaults are read-only; the
-mutating tools are exactly the six with `readOnlyHint: false`
-(`.project/validation/mcp-audit.toml`, case
-`mutating_tool_inventory_matches_permission_model`):
-
-| Mutating tool | What it changes |
-|---|---|
-| `schematic.patch` | Stored schematic, through the revision-checked `SchematicStore` |
-| `layout.patch` | Stored layout, through the revision-checked `LayoutStore::save_at` |
-| `agent.recipe` | Commits one revision-checked schematic patch (and optionally persists derived DRC output) |
-| `branch.create` | A branch snapshot under `<project>/.icstudio` |
-| `review.package` | A review package under `<project>/.icstudio` |
-| `job.cancel` | One job's status record under `<project>/.icstudio/jobs` |
+mutating tools are exactly the 37 with `readOnlyHint: false` in the `TOOLS`
+const (`rust/icstudio-mcp/src/lib.rs`); §5 marks each tool's hint (`false` =
+mutating). Category-wise, by name prefix: project (9)
+`project.copyLibrary`, `project.renameLibrary`, `project.deleteLibrary`,
+`project.copyCell`, `project.renameCell`, `project.deleteCell`,
+`project.copyView`, `project.renameView`, `project.deleteView`; layout (7)
+`layout.create`, `layout.patch`, `layout.export`, `layout.import`,
+`layout.route`, `layout.attachTechnology`, `layout.detachTechnology`;
+technology (6) `technology.import`, `technology.export`,
+`technology.update`, `technology.attach`, `technology.detach`,
+`technology.canonicalize`; schematic (4) `schematic.create`,
+`schematic.patch`, `schematic.import`, `schematic.export`; experiment (2)
+`experiment.save`, `experiment.delete`; library (2)
+`library.attachTechnology`, `library.detachTechnology`; and one each:
+`agent.recipe`, `branch.create`, `job.cancel`, `review.package`,
+`pdk.importSymbols`, `symbol.generate`, `lef.emit`.
 
 Rules enforced by the gateway and the stores (mcp-audit `[permission_model]`):
 
@@ -170,11 +174,22 @@ Rules enforced by the gateway and the stores (mcp-audit `[permission_model]`):
   `expectedRevision`; a missing value is `-32602`, a stale one `-32004`. The
   guarded recipe commits with the revision it just inspected and verifies the
   store moved to exactly `R + 1`.
-- **Path containment.** No tool accepts a filesystem path. Every name
-  (schematic, layout, branch, review id, job id, result run id) is validated as
-  one safe path component by the store it addresses; traversal, absolute paths,
-  NULs, and oversized names are rejected. Resource URIs carrying a hostile run
-  id are answered `-32002`.
+- **Path containment.** Some tools accept a filesystem path, validated as
+  project-relative: `waveform.import_fst` (`path`), `layout.export`
+  (`path`), and `simulate` (`netlist`, project-relative; likewise
+  `verilogA`/`pdkRegistry`). The actual rule (`validate_fst_path`,
+  `rust/icstudio-mcp/src/tools.rs:7410`; `validate_layout_path`,
+  `rust/icstudio-mcp/src/layout.rs:388`; `validate_netlist_path`,
+  `rust/icstudio-mcp/src/tools.rs:7060`) is: non-empty; relative to the
+  active project (`path.is_absolute()`, or a `Prefix`/`RootDir` component,
+  is rejected); no `..` (`ParentDir`) component — it "escapes the active
+  project"; and at least one `Normal` component (it must name a file or
+  directory under the active project). CurDir (`.`) components are skipped.
+  Absolute or `..` paths answer `-32602`. Every other name (schematic,
+  layout, branch, review id, job id, result run id) is validated as one safe
+  path component by the store it addresses; traversal, absolute paths,
+  NULs, and oversized names are rejected. Resource URIs carrying a hostile
+  run id are answered `-32002`.
 - **Derived writes only.** `persist` options of `simulate`, `drc.run`,
   `lvs.run`, `pex.run`, `thermal.solve`, `emir.solve`, `reliability.solve`,
   `photonics.solve`, `pex.field`, and `em3d.solve` write derived artifacts under
@@ -190,112 +205,124 @@ Rules enforced by the gateway and the stores (mcp-audit `[permission_model]`):
   a host needs to ask for approval. There is no authentication layer on stdio
   (the local-host model); remote/HTTP transport is not implemented.
 
-## 5. Tool catalogue (29 tools)
+## 5. Tool catalogue (82 tools)
 
 Every tool answers with MCP `content` (one text block) plus
 `structuredContent`, except where noted. Inputs are `arguments` members.
 
-### 5.1 Programme and project
+The table below is mechanically regenerated from the `TOOLS` const in
+`rust/icstudio-mcp/src/lib.rs` (82 tools: 45 with `readOnlyHint: true` and
+37 with `readOnlyHint: false`, the mutating tools in §4), in `TOOLS` order.
+`Description` is the first sentence of each tool's `description`. The
+`simulate` analyses are op, dc, tran, ac, noise, pss, pss-auto, hb, pac,
+pxf, pnoise.
 
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `capability.report` | Evidence-backed capability matrix and truth score | none | Markdown capability report; `structuredContent` `{truthScore, maximumScore: 100, milestone: "M1", claim}` | `-32001` |
-| `project.inspect` | Same project/revision summary as the CLI | none | `{schemaVersion, projectId, name, revision, libraries, cells, views}` | `-32003`, `-32001` |
+| Tool | readOnlyHint | Description (first sentence) |
+|---|---|---|
+| `capability.report` | true | Return the evidence-backed capability matrix and conservative truth score. |
+| `project.inspect` | true | Return the same authoritative project and revision summary exposed by the CLI. |
+| `schematic.create` | false | Create a new empty stored schematic and persist it at revision 1. |
+| `schematic.inspect` | true | Return the bounded revision, ports, instances, and parameters of a stored schematic. |
+| `schematic.patch` | false | Apply semantic operations all-or-nothing; dry runs preview the canonical netlist summary. |
+| `simulate` | true | Simulate a stored schematic (by name) or a SPICE netlist file such as the PEX back-annotated netlist (by netlist, a path relative to the active project; mutually exclusive with name) with the native SPICE engine (op, dc, tran, pss, pss-auto, hb, pac, pxf, pnoise, ac, or noise; hb is bounded single-tone harmonic balance over one stimulus period, requiring period (seconds) and harmonics (retained harmonics, 1 to 10); pac is bounded periodic AC, the small-signal sideband response about the HB trajectory at the LO period (or about a PSS trajectory when pacSteps > 0, steps per LO period; 0/absent = HB legacy; core range 4*harmonics+1..20000 enforced at runtime; pulse LO only in PSS mode), requiring period (seconds), harmonics (retained sidebands each way, 1 to 10), startFrequency/stopFrequency (Hz) and points (log-spaced input frequencies, core cap 64), with inputSource optionally naming the probe independent source (absent or empty selects the first independent source); pxf is bounded periodic transfer functions, the multi-probe pac solved in turn for each independent source named in inputSources (required, 1 to 8 distinct non-blank names, no default probe), requiring the same period, harmonics, startFrequency/stopFrequency and points (core cap 64 points per probe), with pxfSteps optionally selecting a PSS trajectory (steps per LO period; 0/absent = HB legacy; core range 4*harmonics+1..20000 enforced at runtime; pulse LO only in PSS mode), at a cost of one shared trajectory (HB, or PSS shooting when pxfSteps > 0) plus probes*points dense LU solves (experiments HB-only, deferred); pnoise is bounded periodic noise, the adjoint full cross-term output density (V^2/Hz) about the HB trajectory at the LO period (or about a PSS trajectory when pnoiseSteps > 0, steps per LO period; 0/absent = HB legacy; core range 4*harmonics+1..20000 enforced at runtime; pulse LO only in PSS mode), requiring period (seconds), harmonics (retained sidebands each way, 1 to 10), startFrequency/stopFrequency (Hz) and points (log-spaced output frequencies, core cap 64), with outputNode optionally naming the output node (absent or empty selects the first non-ground node); with inputSource optionally naming the referral probe for the D1 pair referral (SSB-style: the input-referred density divides the output density by \|G(inputSource,conversionSideband)\|^2 at the derived f_in = f_out - conversionSideband*f0; absent, empty, or whitespace-only turns pnoise referral off, no default probe, unlike pac); conversionSideband optionally selecting the signed conversion sideband kappa (default 0, the carrier sideband, when inputSource is present; present without inputSource rejected; \|kappa\| <= harmonics enforced at runtime by the core; experiments measure referral through pnoiseInputSource/pnoiseConversionSideband); white noise plus MOSFET flicker at the NoiseParameters defaults (POST convention, KF=1e-25 representative not process data; resistors included with flicker zero, MOSFET thermal+flicker included, diode shot+thermal included with diode flicker zero, and capacitor/inductor/Verilog-A noise excluded by name; HB-trajectory experiments at the same defaults, PSS-trajectory experiments deferred); solver selects the dense or sparse linear solver, adaptive enables LTE step control for tran, and temperatureCelsius optionally sets the simulation temperature in degrees Celsius converted to kelvin (+273.15) for the spice temperature hook; absent keeps the engine nominal behaviour and the legacy run identity), returning a bounded summary (at most 16 samples and 16 signals with min/max/first/last per signal); persist stores the exact result set under the active project. |
+| `drc.run` | true | Compile a text rule deck (or, with rulesFromAttached:true, a generated partial base deck from the layout effective stored technology: per-layout sidecar first, else the per-cell registry assignment for a cell the layout is linked from, else the per-library registry assignment for a library the layout is linked from, else the workspace-attached stored technology) and check a stored layout, returning a bounded violation summary; persist stores the full report under the active project. |
+| `lvs.run` | true | Extract devices and nets from a stored layout with a text extraction deck, compare them with a stored schematic's flattened netlist, and return a bounded match summary; persist stores the full report under the active project. |
+| `pex.run` | true | Extract resistance, ground capacitance, and coupling from a stored layout with a text PEX deck, optionally back-annotating a stored schematic netlist, and return a bounded summary; persist stores the full report and annotated SPICE text under the active project. |
+| `layout.create` | false | Create a new empty stored layout with one top cell and persist it at revision 1; top defaults to the layout name and dbu defaults to 1e-9. |
+| `layout.inspect` | true | Return the bounded revision, top cell, per-cell shape and instance counts, and layers of a stored layout. |
+| `layout.patch` | false | Apply rectangle add, shape remove, and shape move operations all-or-nothing through the revision-checked layout store; dry runs preview the next revision without writing. |
+| `agent.recipe` | false | Execute a fixed, guarded multi-step workflow over the active project with per-step provenance. |
+| `rf.sparams` | true | Solve a stored schematic at its operating point and return bounded two-port S-parameters (magnitudes at up to 16 sampled frequencies) with reciprocity and unitarity worst-case metrics. |
+| `fastspice.report` | true | Partition a stored schematic, group repeated instances, run a partitioned operating point, and return a bounded FastSPICE accuracy report (counts, convergence, and at most 16 block summaries). |
+| `digital.simulate` | true | Parse an inline four-state gate netlist, run the event-driven simulator (inertial delay, DFF), and return a bounded transition summary: at most 16 nets with at most 32 transitions each, plus truncation flags. |
+| `em.extract` | true | Extract a bounded capacitance matrix from a stored layout with either the 2.5D electrostatic finite-difference solver or the planar method of moments, and return at most 16 conductors, a 16x16 matrix with six significant digits, the smallest eigenvalue, and a passivity flag. |
+| `branch.create` | false | Copy the active project's authoritative snapshot into an independent branch for bounded multi-agent exploration. |
+| `branch.list` | true | Return the sorted branch names with their snapshot revisions, bounded to 64 entries. |
+| `branch.compare` | true | Return the semantic project diff (added and removed libraries, cells, and views) from branch a to branch b. |
+| `review.package` | false | Write a deterministic review package (manifest, project diff, branch summaries, FNV-1a-64 content hash) under the active project and return the canonical manifest. |
+| `job.status` | true | Read one job's bounded status record from the active project's job registry. |
+| `job.cancel` | false | Mark a job cancelled unless it is already done; returns the resulting state and whether it was cancelled. |
+| `thermal.solve` | true | Map a stored layout's flattened shapes to planar heat sources (power density times area) on a layered stack, solve steady or transient heat conduction with the finite-volume thermal solver, and return a bounded summary (max temperature and rise, node count, residual, at most 16 sampled time points and 16 sampled source regions); persist stores the full result under the active project. |
+| `emir.solve` | true | Extract the resistive network of a stored layout, solve static IR drop for one net with an ideal supply pad and a load current, and return a bounded summary (max IR drop, worst electromigration ratio, at most 32 violated branches and 64 sampled nodes, dissipated power, residual); persist stores the full result under the active project. |
+| `reliability.solve` | true | Drive HCI and BTI aging from the layout EM/IR branch currents and thermal temperature (or a supplied temperature or mission profile), and return a bounded summary: at most 16 sampled devices, the worst threshold shift and lifetime over all devices, HCI and BTI damage fractions, and the maximum temperature; persist stores the full result under the active project. |
+| `photonics.solve` | true | Solve a slab waveguide eigenmode, a microring, or a Mach-Zehnder compact model and return a bounded summary: at most 16 slab modes, 16 resonances, and 32 transmission samples with six significant digits; persist stores the full JSON under the active project. |
+| `pex.field` | true | Build a 3D tensor mesh over a stored layout's flattened shapes with a dielectric stack derived from the layer heights (uniform vacuum default), solve the finite-difference electrostatic field, reduce it passivity-aware, and return a bounded summary: at most 16 conductors, a 16x16 capacitance matrix with six significant digits, at most 8 dominant eigenvalues, passivity, and the worst PCG iterations/residual; persist stores the full JSON under the active project. |
+| `em3d.solve` | true | Run a bounded 3D Yee-grid FDTD reference simulation on a uniform vacuum box with PEC walls: a soft Gaussian-pulse point source on one E component, point probes recording E/H series, DFT wave impedance at requested frequencies, and resonance peak detection from the probe spectrum. |
+| `tapeout.package` | true | Collect the stored layout GDSII, the schematic netlist, the latest DRC/LVS/PEX/EM/thermal/reliability reports, and the model versions into a deterministic, atomically staged package under <activeProject>/.icstudio/tapeout/<design> with a SHA-256 manifest and a README checklist; returns the design name and file count. |
+| `tapeout.verify` | true | Re-hash every packaged file, reject unlisted files and missing required kinds, require a zero-violation DRC report and a matched LVS report, and require the GDSII to round-trip through the layout reader; returns the bounded gate summary {design, files, allHashesMatch, drcClean, lvsMatched, gdsRoundTrip, ready, reasons}. |
+| `waveform.import_vcd` | true | Read a bounded VCD file relative to the active project (absolute paths and '..' are rejected), parse it with the bounded VCD reader (x/z become NaN), and return the same bounded summary as a result read: at most 16 signals with at most 256 preview points each; persist stores the exact result set under <activeProject>/.icstudio/results/<runId> and returns persistedRun. |
+| `waveform.import_fst` | true | Read a bounded FST file relative to the active project (absolute paths and '..' are rejected), parse it with the bounded FST reader (big-endian TLV blocks, zlib hierarchy/geometry, FST_BL_VCDATA/FST_BL_VCDATA_DYN_ALIAS2 value-change blocks; unsupported DYN_ALIAS/LZ4/wrapper/fastlz/lz4-pack and real/string/sparse-array variable types fail the whole read, timescale exponents are not applied so times stay in file units, values map like VCD with x/z and other IEEE-1164 letters as NaN, at most 256 signals and 1000000 changes/samples; not yet validated against real GTKWave files), and return the same bounded summary as a result read: at most 16 signals with at most 256 preview points each; persist stores the exact result set under <activeProject>/.icstudio/results/<runId> and returns persistedRun. |
+| `waveform.export_vcd` | true | Export a persisted result run as a one-bit VCD file at a project-relative .vcd path (absolute paths and '..' are rejected): each sample digitizes to 1 at or above threshold (default: the per-signal midpoint of finite min/max; NaN becomes x) and times are the signal axis values in VCD timescale units, not converted to seconds. |
+| `waveform.export_fst` | true | Export a persisted result run as a bounded-subset FST file at a project-relative .fst path (absolute paths and '..' are rejected). |
+| `waveform.export` | true | Export a persisted result run at a project-relative output path (absolute paths and '..' are rejected) as CSV (header row plus one row per axis point of the first signal, other signals resampled onto it by linear interpolation when their axes differ, NaN as an empty field) or as a PNG waveform raster (1px traces over a light background, width/height in pixels, default 800x600, at most 4096 each). |
+| `waveform.stats` | true | Compute per-signal statistics of a persisted result run over each signal's stored values (count, mean, sample standard deviation, min, max, and nearest-rank p05/p50/p95), mirroring the CLI results stats command. |
+| `layout.export` | false | Export a stored layout to a project-relative file (absolute paths and '..' are rejected) as OASIS, GDSII or DEF, creating parent directories and truncating/replacing any existing file. |
+| `layout.import` | false | Read a project-relative OASIS, GDSII or DEF file (absolute paths and '..' are rejected; for format def the LEF library resolves explicit lef first, then the workspace-attached stored technology (.icstudio/workspace.json attachedTechnology) when no lef is given, and with neither it is an error; lef is rejected for oasis\|gds and those formats never consult the attachment; a DEF import that uses the workspace-attached fallback records that technology in the new layout's per-layout sidecar, while an explicit lef import never sets it), rename the parsed layout to name (the top cell is unchanged; for DEF the top stays the DEF design name), validate it, and store it at revision 1, refusing to clobber an existing layout of the same name. |
+| `layout.route` | false | Route one named net (net) or every associated candidate net (all:true; exactly one of net and all is required) of a stored schematic against a stored layout with the project maze router, appending the segments to the layout's top cell as exactly one revision. |
+| `layout.attachTechnology` | false | Record the stored technology name as the per-layout technology of the stored layout (write its .tech sidecar) and return {layout,technology}. |
+| `layout.detachTechnology` | false | Clear the per-layout technology sidecar of the stored layout and return {layout,technology:null}, so the layout falls back to the per-cell registry assignment, then the per-library registry assignment, then the workspace-attached stored technology (then none) in the effective-technology precedence for layout.route and drc.run with rulesFromAttached:true (per-layout sidecar first). |
+| `schematic.import` | false | Read a project-relative CDL or Spectre netlist file (absolute paths and '..' are rejected), convert every circuit to a stored schematic and save each at revision 1, refusing to write anything if any destination name already exists. |
+| `schematic.export` | false | Export a stored schematic, flattened (subcircuit boundaries lost, schematic parameters substituted into the generated devices, no graphical data carried), to a project-relative CDL or Spectre file, creating parent directories and truncating/replacing any existing file. |
+| `symbol.generate` | false | Generate a symbol for a stored schematic from its ports (one pin per port, in declaration order, each pin's direction the port's effective direction) and store it as a symbol artifact under the active project (.icstudio/symbols/<schematic>.icsym), mirroring the CLI symbol generate semantics. |
+| `lef.inspect` | true | Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and return the same bounded summary as the CLI lef inspect: version, busbitchars, dividerchar, dbuPerMicron, layerCount and at most 64 layers, viaCount and at most 64 vias, and macroCount and at most 64 macros, with exact counts. |
+| `lef.emit` | false | Read and parse a project-relative LEF library file (absolute paths and '..' are rejected), serialize it with the LEF writer before writing anything, and write it to a project-relative output path (absolute paths and '..' are rejected), creating parent directories and truncating/replacing any existing file. |
+| `lef.technology` | true | Read and parse a project-relative LEF library file (absolute paths and '..' are rejected), convert it in memory to the local lefdef Technology view (not icstudio_pdk::Technology), and return the same bounded summary as the CLI lef technology: name (default 'lef'), dbuPerMicron, layerCount and at most 64 layers with name, purpose, gdsLayer, gdsDatatype and type, with exact counts. |
+| `technology.list` | true | Return the sorted names of the technologies stored under the active project (.icstudio/technology/<name>.lef) as {technologies:[{name}...]}. |
+| `technology.show` | true | Open the stored technology name under the active project and return the same bounded summary as lef.inspect (version, busbitchars, dividerchar, dbuPerMicron, layerCount and at most 64 layers, viaCount and at most 64 vias, and macroCount and at most 64 macros, with exact counts); an unknown name is a named error. |
+| `technology.import` | false | Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and store it as a new technology name under the active project (.icstudio/technology/<name>.lef), create-only: an existing technology of the same name is refused and nothing is written. |
+| `technology.export` | false | Open the stored technology name under the active project, serialize it with the LEF writer before writing anything, and write it to a project-relative output path (absolute paths and '..' are rejected), creating parent directories and truncating/replacing any existing file. |
+| `technology.update` | false | Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and replace the stored technology name under the active project (.icstudio/technology/<name>.lef) only when its current revision equals expectedRevision, bumping the revision by one; a stale or zero expectedRevision is a revision-conflict error and nothing is written, and an unknown name is a named error. |
+| `technology.attached` | true | Return the stored-technology name recorded as attached for the active project workspace session (.icstudio/workspace.json attachedTechnology) as {attached,exists}: attached is that name, or null when nothing is attached (a missing workspace file, or an absent, null, or blank attachedTechnology), and exists is whether the technology store lists that name (false when nothing is attached or the named technology is no longer stored). |
+| `technology.attach` | false | Record the stored technology name as attached in the active project workspace session (.icstudio/workspace.json attachedTechnology), preserving every other session key and creating a minimal GUI-shaped session file when none exists yet; an unknown name is a named error and the workspace file is untouched. |
+| `technology.detach` | false | Clear the attached technology in the active project workspace session (.icstudio/workspace.json attachedTechnology), writing the GUI detached representation (the key present with an explicit null) and preserving every other session key. |
+| `technology.canonicalize` | false | Open the stored technology name under the active project (.icstudio/technology/<name>.lef), convert it through the LEF technology view and the canonical icstudio_pdk Technology bridge, serialize it with the PDK codec, and write the sibling <name>.ictech in the same technology-store directory (the path layout.route derives for its canonical rung). |
+| `pdk.importSymbols` | false | Import generated device symbols for every device in a PDK pack into the active project's symbol store (.icstudio/symbols/<device>.icsym) through the same core import the CLI uses, returning {imported:[...],skipped:[...]} with imported the newly imported device names and skipped the input device names not newly imported (identical existing symbols are skipped unchanged; a conflicting existing symbol or a generation failure aborts with a named error and nothing written). |
+| `experiment.corners` | true | Sweep one declared schematic parameter of a stored schematic over 1 to 64 literal string values: for each value, in input order, an in-memory overridden copy is flattened over the project library and run at an operating point (moderate accuracy, dense solver; the measure is taken from a first non-persisted run and, when persist is true, only a successfully measured corner is re-run persisted under <activeProject>/.icstudio/results, and the stored schematic is unchanged), and the voltage of the measure node is read. |
+| `experiment.montecarlo` | true | Draw deterministic Monte Carlo samples for a stored schematic: for each sample, in draw order, an in-memory copy with every varied parameter overridden by its drawn value (absolute base units, formatted with Display and no suffix scaling, so uniform 1000 to 3000 for a resistor is ohms) is flattened over the project library and run at an operating point (moderate accuracy, dense solver; the measure is taken from a first non-persisted run and, when persist is true, only a successfully measured sample is re-run persisted under <activeProject>/.icstudio/results, and the stored schematic is unchanged), and the voltage of the measure node is read. |
+| `experiment.optimize` | true | Minimize the squared error between the operating-point voltage of a measure node and a target over one or more bounded declared schematic parameters of a stored schematic, using projected steepest descent with an Armijo backtracking line search in normalized unit-box coordinates u = (actual - low) / (high - low) with bounds (0, 1). |
+| `experiment.sensitivity` | true | Compute the relative sensitivity d(output)/d(parameter) * parameter / output of the operating-point voltage of a measure node with respect to 1 to 64 declared schematic parameters of a stored schematic, at their declared nominal values parsed as SPICE literals (so 1k is 1000). |
+| `experiment.yield` | true | Estimate the yield of a stored schematic over deterministic Monte Carlo samples: for each sample, in draw order, an in-memory copy with every varied parameter overridden by its drawn value (absolute base units, formatted with Display and no suffix scaling, so uniform 1000 to 3000 for a resistor is ohms) is flattened over the project library and run at an operating point (moderate accuracy, dense solver; the measure is taken from a first non-persisted run and, when persist is true, only a successfully measured sample is re-run persisted under <activeProject>/.icstudio/results, and the stored schematic is unchanged), and the voltage of the measure node is read. |
+| `experiment.list` | true | Return the saved experiment setups stored under the active project (.icstudio/experiments/<name>.json) as {experiments:[{name,kind}...]}, sorted by name, with each kind read from its stored document. |
+| `experiment.show` | true | Open the saved experiment setup name under the active project and return its stored document {kind,spec:{...}} as canonical JSON (object keys sorted, number source text preserved). |
+| `experiment.save` | false | Store a new saved experiment setup under the active project (.icstudio/experiments/<name>.json), create-only: an existing setup of the same name is refused and nothing is written. |
+| `experiment.delete` | false | Remove the saved experiment setup name from under the active project (.icstudio/experiments/<name>.json) and return {name,deleted:true}; an unknown name is a named error. |
+| `experiment.run` | true | Load the saved experiment setup name under the active project, shallow-validate it exactly as a save, and execute it through the corresponding experiment tool (corners, montecarlo, optimize, sensitivity, or yield) with its stored per-kind arguments, returning that tool's structured result unchanged. |
+| `experiment.history` | true | Return the experiment run-history records stored under the active project (.icstudio/experiments/history.jsonl) as {entries,total,shown}, in log order, mirroring the CLI experiment history command: entries are the stored records, total is the exact number matching the filters, and shown is the number actually returned. |
+| `experiment.check` | true | Evaluate the experiment run-history records stored under the active project (.icstudio/experiments/history.jsonl) against caller-supplied spec bounds, mirroring the CLI experiment check command, and return {total,evaluated,passed,failed,skipped,entries:[{seq,kind,schematic,status,reason}...]} with entries in seq order and every matching entry shown (no cap). |
+| `project.copyLibrary` | false | Copy the library source to newName (re-deriving every id below it) through the revision-checked transactional project service, duplicating its view links and library-technology assignment under the new name, and return the post-commit project summary at the bumped revision. |
+| `project.renameLibrary` | false | Rename the library oldName to newName, keeping its identity and every id below it, through the revision-checked transactional project service, rekeying its view links and library-technology assignment to the new name, and return the post-commit project summary at the bumped revision. |
+| `project.deleteLibrary` | false | Delete the library name through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. |
+| `project.copyCell` | false | Copy the cell cell of library library to newCell in newLibrary (default: library itself), re-deriving the cell and view ids, through the revision-checked transactional project service; the source cell view links are duplicated under the destination cell. |
+| `project.renameCell` | false | Rename the cell oldName in library library to newName, keeping its identity and every view id below it, through the revision-checked transactional project service, rekeying its view links under the new cell name, and return the post-commit project summary at the bumped revision. |
+| `project.deleteCell` | false | Delete the cell cell of library library through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. |
+| `project.copyView` | false | Copy the view name of the cell cell of library library to newName in newCell of newLibrary (each destination defaulting to its source: newLibrary defaults to library and newCell defaults to cell), re-deriving the view id and preserving its kind, through the revision-checked transactional project service; the source view link is duplicated under the destination view. |
+| `project.renameView` | false | Rename the view oldName of the cell cell in library library to newName, keeping its identity and kind, through the revision-checked transactional project service, rekeying its view link under the new view name, and return the post-commit project summary at the bumped revision. |
+| `project.deleteView` | false | Delete the view name of the cell cell of library library through the revision-checked transactional project service, returning the post-commit project summary at the bumped revision. |
+| `library.attachTechnology` | false | Record the stored technology name as the technology of the project library library in the per-library assignment registry (.icstudio/library-technology.json) and return {library,technology}; with the optional cell argument it instead records the per-cell rung for that cell and returns {library,cell,technology}, the cell rung outranking the library rung in the layout.route and drc.run effective-technology precedence (sidecar > cell > library > workspace) while leaving the library rung untouched. |
+| `library.detachTechnology` | false | Clear the per-library technology assignment of the project library library from the per-library assignment registry (.icstudio/library-technology.json) and return {library,technology:null}; with the optional cell argument only that cell's rung assignment is cleared (returning {library,cell,technology:null} and leaving the library rung untouched, so the cell falls back to it in the sidecar > cell > library > workspace effective-technology precedence). |
+| `library.attachedTechnology` | true | Return {library,technology,exists} for the project library library from the per-library assignment registry (.icstudio/library-technology.json): technology is the assigned stored technology name, or null when the library has no assignment, and exists is whether the technology store currently lists that name (false when nothing is assigned or the named technology is no longer stored); with the optional cell argument it instead echoes the cell rung entry {library,cell,technology,exists} for that cell (the cell rung outranks the library rung in the sidecar > cell > library > workspace effective-technology precedence, but this read reports exactly the addressed rung). |
 
-### 5.2 Schematic and simulation
 
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `schematic.inspect` | Inspect a stored schematic | `name` | `{name, revision, ports, instances, parameters}`, each list at most 64 entries | `-32602`, `-32003`, `-32001` |
-| `schematic.patch` | All-or-nothing semantic patch | `name`, `expectedRevision`, `operations`, `dryRun?` | Dry run: `{dryRun: true, describe, revision, nextRevision, netlist}` with at most 32 netlist instances. Commit: `{dryRun: false, describe, revision}` | `-32602`, `-32003`, `-32001`, `-32004` |
-| `simulate` | Netlist and run native SPICE: `op`, `dc`, `tran`, `ac`, `noise` | `name`, `analysis`; `package` (`sky130_style`\|`gf180_style`), `modelPackage` (`open_demo_level1`\|`open_demo_bsim4`), sweep fields, `accuracy`, `persist` | At most 16 samples and 16 signals, each with `min`/`max`/`first`/`last`; `persistedRun` when persisted | `-32602`, `-32003`, `-32001` |
-| `rf.sparams` | Two-port S-parameters at the operating point | `schematic`, `port1`, `port2` (two different nets each), `z0?`, `start?`, `stop?`, `points?` (1-512) | At most 16 strided frequency samples (endpoints included) with S11/S21/S12/S22 magnitudes; reciprocity and unitarity worst cases | `-32602`, `-32003`, `-32001` |
-| `fastspice.report` | Partitioning and block Gauss-Seidel operating point | `schematic`, `accuracy?` | Counts, convergence, at most 16 block summaries | `-32602`, `-32003`, `-32001` |
-| `digital.simulate` | Four-state event simulation of an inline gate netlist | `circuit`, `inputs?` (logic string or `[time, logic]` array per net), `stopTime?`, `maxEvents?` (1-1000000) | At most 16 nets with at most 32 transitions each, first/last time, truncation flags | `-32602`, `-32001` |
+Notes from the prior catalogue, preserved as prose (not tool rows):
 
-`schematic.patch` operations (each rejects unknown fields):
-
-| Operation | Required fields |
-|---|---|
-| `add_instance` | `name`, `master`, `terminals`; optional `modelOrValue`, `parameters` |
-| `remove_instance` | `name` |
-| `add_port` / `remove_port` | `name` |
-| `set_parameter` / `remove_parameter` | `name` (and `value` for set) |
-| `set_instance_parameter` | `instance`, `name`, `value` |
-
-### 5.3 Physical verification
-
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `drc.run` | Compile an `ICSTUDIO_DRC` deck and check a stored layout | `layout`, `rules`, `persist?` | Violation summary: counts, per-rule totals, at most 32 violation entries; `persistedRun` when persisted | `-32602`, `-32003`, `-32001` |
-| `lvs.run` | Extract a stored layout, compare with a stored schematic's flattened netlist | `layout`, `schematic`, `rules`, `persist?` | Match summary with at most 16 mismatches; `persistedRun` | `-32602`, `-32003`, `-32001` |
-| `pex.run` | RC extraction with an `ICSTUDIO_PEX` deck, optional back-annotation | `layout`, `rules`, `schematic?`, `persist?` | Totals plus at most 16 per-net entries; persists `report.json` and `backannotated.spice` | `-32602`, `-32003`, `-32001` |
-| `em.extract` | Capacitance matrix from a stored layout | `layout`, `mode` (`electrostatic`\|`mom`), `refinement?` (1-8 electrostatic, 1-4 MoM) | At most 16 conductors, 16x16 matrix with six significant digits, smallest eigenvalue, passivity flag | `-32602`, `-32003`, `-32001` |
-
-### 5.4 Layout
-
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `layout.inspect` | Bounded layout summary | `name` | `{name, revision, top, cells, layers}` with at most 64 cells and 64 layer entries | `-32602`, `-32003`, `-32001` |
-| `layout.patch` | All-or-nothing edit through `LayoutStore::save_at` | `name`, `expectedRevision`, `operations`, `dryRun?` | Dry run: `{dryRun: true, describe, revision, nextRevision, top, cells, layers}`. Commit: `{dryRun: false, describe, revision}` | `-32602`, `-32003`, `-32001`, `-32004` |
-
-`layout.patch` operations (each rejects unknown fields):
-
-| Operation | Required fields |
-|---|---|
-| `add_rectangle` | `cell`, `layer`, `datatype`, `x`, `y`, `w`, `h` |
-| `remove_shape` | `cell`, `index` |
-| `move_shape` | `cell`, `index`, `dx`, `dy` |
-
-A dry run previews against the current revision; `expectedRevision` is
-enforced only when committing.
-
-### 5.5 Solvers
-
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `thermal.solve` | Steady or transient finite-volume thermal conduction over a stored layout | `layout`, `powerDensityWPerUm2?`, `stack?` (at most 32 layers), `transient?`, `persist?` | Max temperature and rise, node count, residual, at most 16 sampled time points and 16 sampled source regions; `persistedRun` | `-32602`, `-32003`, `-32001` |
-| `emir.solve` | Static IR drop and electromigration on one net | `layout`, `supplyNet?`, `supplyVoltage?`, `loadCurrentA?`, `currentDensityLimitAPerUm2?`, `temperatureK?`, `persist?` | Max IR drop, worst EM ratio, at most 32 violated branches and 64 sampled nodes, dissipated power, residual; `persistedRun` | `-32602`, `-32003`, `-32001` |
-| `reliability.solve` | HCI/BTI aging from EM/IR currents and temperature or a mission profile | `layout`, `temperatureK?`, `supplyVoltage?`, `stressTimeS?`, `vthLimitMv?`, `profile?` (at most 1024 segments), `persist?` | At most 16 sampled devices, worst threshold shift and lifetime, HCI/BTI damage fractions, max temperature; `persistedRun` | `-32602`, `-32003`, `-32001` |
-| `photonics.solve` | Slab waveguide modes, microring, or Mach-Zehnder compact model | `model` (`slab`\|`ring`\|`mzi`), `parameters`, `persist?` | At most 16 slab modes, 16 resonances, and 32 transmission samples with six significant digits; `persistedRun` | `-32602`, `-32001`; `-32003` when persisting |
-| `pex.field` | 3D finite-difference field capacitance over a stored layout | `layout`, `refinement?` (1-4), `maxOrder?` (1-16), `persist?` | At most 16 conductors, 16x16 matrix with six significant digits, at most 8 dominant eigenvalues, passivity, worst PCG iterations/residual; `persistedRun` | `-32602`, `-32003`, `-32001` |
-| `em3d.solve` | Bounded 3D Yee-grid FDTD reference run | `grid` (3 cells, product at most 32768), `cellsPerWavelength?` (4-64), `steps?` (1-4096), `courant?`, `source?`, `probes?` (at most 16), `frequencies?` (at most 16), `persist?` | Probe E/H series, DFT wave impedance, resonance peaks (at most 16); `persistedRun` | `-32602`, `-32001`; `-32003` when persisting |
-
-The `slab` parameters are `nCore`, `nClad`, optional `nCladLower`/`nCladUpper`,
-`thicknessUm`, `wavelengthUm`, `polarization` (`te`\|`tm`); `ring` uses
-`radiusUm`, `groupIndex`, optional `lossDbPerCm`, `couplingKappa`,
-`centerWavelengthUm`, `spanNm`; `mzi` uses `deltaLUm`, `groupIndex`, optional
-`centerWavelengthUm`, `spanNm`. Unknown parameter names are rejected.
-
-### 5.6 Agent recipes
-
-| Tool | Purpose | Input | Output | Errors |
-|---|---|---|---|---|
-| `agent.recipe` | Guarded multi-step workflow with per-step provenance | `recipe` (`inverter_characterize` only), `schematic`, `layout?` | `{recipe, steps[], finalRevision, ok}`; each step `{step, tool, requestId, revision?, runId?, violations?, error?}` | `-32602`, `-32003`, `-32001`, `-32004` |
-
-A failure of the very first step is returned as a JSON-RPC error; a later
-failure is recorded in `steps` with `ok: false`.
-
-### 5.7 Collaboration and jobs
-
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `branch.create` | Copy the active snapshot into an independent branch | `name` (1-128 safe ASCII) | `{name, revision}` | `-32602`, `-32002`, `-32003`, `-32001` |
-| `branch.list` | Sorted branch names with snapshot revisions | none | `{branches: [...], truncated}`, at most 64 entries | `-32002`, `-32003`, `-32001` |
-| `branch.compare` | Semantic project diff from `a` to `b` | `a`, `b` | `{a, b, diff}` (added/removed libraries, cells, views) | `-32602`, `-32002`, `-32003`, `-32001` |
-| `review.package` | Deterministic review package under the active project | `id` (1-128 safe ASCII), `a`, `b`, `notes?` (at most 4096 bytes) | Canonical manifest (FNV-1a-64 content hash) | `-32602`, `-32002`, `-32003`, `-32001` |
-| `job.status` | One bounded job status record | `id` | `{id, kind, state, detail, revision}` | `-32602`, `-32002`, `-32003`, `-32001` |
-| `job.cancel` | Cancel a job unless done | `id` | `{id, state, cancelled}` | `-32602`, `-32002`, `-32003`, `-32001` |
-
-Job states are `queued`, `running`, `done`, `failed`, `cancelled`; listing is
-capped at 32 records (`MAX_LISTED_JOBS`, `rust/icstudio-mcp/src/jobs.rs`).
-
-### 5.8 Tapeout
-
-| Tool | Purpose | Input | Bounded output | Errors |
-|---|---|---|---|---|
-| `tapeout.package` | Collect GDSII, netlist, latest verification reports and model versions into a staged package with a SHA-256 manifest | `design` | Design name and file count | `-32602`, `-32003`, `-32001` |
-| `tapeout.verify` | Re-hash the package, reject unlisted/missing files, require clean DRC and matched LVS, round-trip the GDSII | `design` | `{design, files, allHashesMatch, drcClean, lvsMatched, gdsRoundTrip, ready, reasons}` | `-32602`, `-32003`, `-32001` |
+- `schematic.patch` operations (each rejects unknown fields):
+  `add_instance` (`name`, `master`, `terminals`; optional `modelOrValue`,
+  `parameters`), `remove_instance` (`name`), `add_port`/`remove_port`
+  (`name`), `set_parameter`/`remove_parameter` (`name`, and `value` for
+  set), `set_instance_parameter` (`instance`, `name`, `value`).
+- `layout.patch` operations (each rejects unknown fields):
+  `add_rectangle` (`cell`, `layer`, `datatype`, `x`, `y`, `w`, `h`),
+  `remove_shape` (`cell`, `index`), `move_shape` (`cell`, `index`, `dx`,
+  `dy`). A dry run previews against the current revision; `expectedRevision`
+  is enforced only when committing.
+- `photonics.solve`: the `slab` parameters are `nCore`, `nClad`, optional
+  `nCladLower`/`nCladUpper`, `thicknessUm`, `wavelengthUm`, `polarization`
+  (`te`|`tm`); `ring` uses `radiusUm`, `groupIndex`, optional `lossDbPerCm`,
+  `couplingKappa`, `centerWavelengthUm`, `spanNm`; `mzi` uses `deltaLUm`,
+  `groupIndex`, optional `centerWavelengthUm`, `spanNm`. Unknown parameter
+  names are rejected.
+- Job states are `queued`, `running`, `done`, `failed`, `cancelled`; listing
+  is capped at 32 records (`MAX_LISTED_JOBS`, `rust/icstudio-mcp/src/jobs.rs`).
 
 ## 6. Resource catalogue
 
