@@ -349,20 +349,49 @@ pub enum Analysis {
     /// core caps `4 * harmonics + 1 <= trajectory_steps <=
     /// 20_000`. Cost is one adjoint LU per output point — PAC
     /// per point, with no noise-source multiplier — plus one
-    /// shared trajectory (HB, or one PSS shooting run). The
-    /// caps inherited from [`crate::PnoiseOptions::validate`]
-    /// (at most 64 output frequencies, the graded work cap
-    /// `points * block^3` with no source multiplier, and the
-    /// DC-crossing rejection) surface as named runtime errors.
+    /// shared trajectory (HB, or one PSS shooting run), and —
+    /// with input referral on (below) — one additional forward
+    /// PXF LU per output point. The caps inherited from
+    /// [`crate::PnoiseOptions::validate`] (at most 64 output
+    /// frequencies, the graded work cap `points * block^3`
+    /// (times `2` with referral on) with no source multiplier,
+    /// and the DC-crossing rejection) surface as named runtime
+    /// errors.
     ///
-    /// Input referral is not surfaced by this variant in this
-    /// phase (the core pair-referral surfaces are phase 2; this
-    /// arm always constructs the core options with referral off).
+    /// Input referral (phase-2 surface of the landed D1 core
+    /// pair; see the core module docs in [`crate::pnoise`]):
+    /// `input_source = Some(p)` with `conversion_sideband = κ`
+    /// additionally reports, at every output frequency
+    /// `f_out`, the pair-referred density
+    /// `S_out^full(f_out) / |G_{p,κ}(f_in)|^2` over the derived
+    /// input axis `f_in = f_out - κ*f0` (`f0 = 1/period`), where
+    /// `G_{p,κ}` is the PXF forward transfer from the named
+    /// independent-source probe `p`. This is a single
+    /// SSB-style attribution of the FULL output density to the
+    /// named `(p, κ)` pair — not a per-noise-source and not a
+    /// per-sideband spectrum (there is no diagonal referred
+    /// density). `input_source = None` (requiring `κ = 0` in
+    /// the core) is referral off: legacy densities
+    /// bit-identically, identity and summary JSON byte-identical
+    /// to the pre-referral form. The referred values are
+    /// reported only for positive output frequencies — the
+    /// phase-1 restriction inherited from the core: `f_out > 0`
+    /// (sweep validation) together with the derived `f_in > 0`
+    /// and DC-crossing checks on the derived axis, so no
+    /// negative-frequency conversion is ever formed. A blank
+    /// `Some(..)` probe passes this layer unchanged (surfaces
+    /// trim/omit instead) and is refused by name by the core;
+    /// a named probe that is not an independent source of the
+    /// bound circuit is refused by `resolve` in the PAC voice
+    /// (`unknown independent source '<name>'`).
+    ///
     /// Experiments measure PNoise density (HB-trajectory only;
-    /// PSS-trajectory experiments are deferred, as in PAC). The empty
-    /// `output_node` selects the first non-ground node (filled in
-    /// by `resolve`, mirroring the noise output-node default; see
-    /// [`Analysis::resolve`]).
+    /// PSS-trajectory experiments are deferred, as in PAC) and
+    /// gain NO referral arguments in this phase (referral
+    /// experiments are deferred, like PSS-trajectory
+    /// experiments). The empty `output_node` selects the first
+    /// non-ground node (filled in by `resolve`, mirroring the
+    /// noise output-node default; see [`Analysis::resolve`]).
     Pnoise {
         /// LO period in seconds (the trajectory period).
         period: f64,
@@ -386,6 +415,18 @@ pub enum Analysis {
         /// period (`4 * harmonics + 1 <= n <= 20_000`, enforced by
         /// the core at run time; see the variant docs).
         trajectory_steps: usize,
+        /// Input-referral probe: the named independent source
+        /// element `p` of the bound circuit (filled in / checked
+        /// by `resolve` — a non-blank name must exist there, a
+        /// blank `Some(..)` passes through to the core's named
+        /// blank-probe refusal), or `None` for referral off (the
+        /// legacy behaviour). See the variant docs.
+        input_source: Option<String>,
+        /// Conversion sideband `κ` paired with `input_source`
+        /// (`|κ| <= harmonics`, enforced by the core; nonzero
+        /// requires `input_source = Some(..)`). With referral
+        /// off it must be `0`. See the variant docs.
+        conversion_sideband: i32,
     },
     /// Small-signal noise sweep at the operating point.
     Noise {
@@ -511,14 +552,17 @@ impl Analysis {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             } => format!(
                 "analysis: pnoise period={} harmonics={harmonics} output={output_node} \
-                 start={} stop={} points={points}{}{}\n",
+                 start={} stop={} points={points}{}{}{}\n",
                 canonical_number(*period),
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency),
                 pac_trajectory_identity(*trajectory_steps),
-                pnoise_flicker_identity(&NoiseParameters::default())
+                pnoise_flicker_identity(&NoiseParameters::default()),
+                pnoise_referral_identity(input_source.as_deref(), *conversion_sideband)
             ),
             Analysis::Noise {
                 start_frequency,
@@ -544,7 +588,13 @@ impl Analysis {
     /// non-ground node — the noise output-node default in the
     /// `String` form this variant carries, as PAC's empty
     /// `input_source` is the noise input-source default in `String`
-    /// form), and
+    /// form), the PNoise referral probe (a non-blank
+    /// `Some(..)` probe must name an independent source of the
+    /// bound circuit — the PAC check, in the noise voice —
+    /// while `None` is referral off untouched and a blank
+    /// `Some(..)` passes through to the core's named
+    /// blank-probe refusal; see [`resolve_pnoise_input_source`]),
+    /// and
     /// rejects names the circuit does not have. PXF has no default:
     /// each non-blank named probe must name an independent source of
     /// the bound circuit (the PAC check per source, in the noise
@@ -598,6 +648,8 @@ impl Analysis {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             } => Ok(Analysis::Pnoise {
                 period: *period,
                 harmonics: *harmonics,
@@ -606,6 +658,8 @@ impl Analysis {
                 stop_frequency: *stop_frequency,
                 points: *points,
                 trajectory_steps: *trajectory_steps,
+                input_source: resolve_pnoise_input_source(circuit, input_source)?,
+                conversion_sideband: *conversion_sideband,
             }),
             Analysis::Noise {
                 start_frequency,
@@ -784,6 +838,56 @@ fn resolve_pnoise_output_node(
     Ok(resolved)
 }
 
+/// The PNoise referral probe of a bound circuit: `None` (referral
+/// off) passes through untouched, and a non-blank `Some(p)`
+/// passes through (as the bound element name the resolved
+/// analysis stores) only when `p` names an independent source
+/// element of the circuit — checked exactly as
+/// [`resolve_pac_input_source`] checks its single source, in the
+/// same runtime voice (`unknown independent source '<name>'`
+/// for an unknown or non-source name). Unlike PAC there is NO
+/// default probe: a blank/whitespace `Some(..)` also passes
+/// through unchanged (the PXF blank-entry precedent in
+/// [`resolve_pxf_input_sources`]), so the core
+/// [`PnoiseOptions::validate`] surfaces its named blank-probe
+/// refusal at run time; surfaces trim/omit instead of relying
+/// on this. Entry points resolve before dispatch against the
+/// bound circuit, and the `run_bound` PNoise arm resolves again
+/// so a direct caller gets the same check, and the probe name
+/// stored here is the bound name the arm hands to the core
+/// options.
+///
+/// [`PnoiseOptions::validate`]: crate::PnoiseOptions::validate
+fn resolve_pnoise_input_source(
+    circuit: &Circuit,
+    input_source: &Option<String>,
+) -> Result<Option<String>, SimulationError> {
+    let Some(source) = input_source else {
+        return Ok(None);
+    };
+    // No defaulting: a blank probe is left for the core PNoise
+    // validation, which names it.
+    if source.trim().is_empty() {
+        return Ok(Some(source.clone()));
+    }
+    let independent = |element: &Element| match element {
+        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    if !circuit
+        .elements()
+        .iter()
+        .any(|element| independent(element).as_deref() == Some(source.as_str()))
+    {
+        return Err(SimulationError::runtime(format!(
+            "unknown independent source '{source}'"
+        )));
+    }
+    Ok(Some(source.clone()))
+}
+
 /// The PAC/PXF trajectory selection as folded into the run identity
 /// (see [`Analysis::identity_text`]): `""` for `trajectory_steps ==
 /// 0` (the HB trajectory — byte-identical legacy identity, so every
@@ -840,6 +944,27 @@ fn pnoise_flicker_identity(noise: &NoiseParameters) -> String {
     }
 }
 
+/// The PNoise input-referral pair as folded into the run identity
+/// (see [`Analysis::identity_text`]), presence-keyed on
+/// `input_source.is_some()`: `""` when referral is off (`None`,
+/// whatever `conversion_sideband` carries — the legacy PNoise
+/// identity text, byte-identical), and at `Some(p)` the token
+/// ` input=<p> sb=<κ>` (probe name verbatim, `<κ>` as a plain
+/// signed decimal, so the carrier reads `sb=0`), appended
+/// AFTER the flicker token (itself after the
+/// points/trajectory position) and before the closing newline
+/// — e.g. a referral-on HB fold ends
+/// `... gamma=0.6666666666666666 cox=0.017265666234960002 input=VLO sb=0\n`.
+/// Presence-keyed (not value-keyed), so `κ = 0` with a probe
+/// still folds the token and distinguishes that run from the
+/// referral-off run at the same fields.
+fn pnoise_referral_identity(input_source: Option<&str>, conversion_sideband: i32) -> String {
+    match input_source {
+        Some(source) => format!(" input={source} sb={conversion_sideband}"),
+        None => String::new(),
+    }
+}
+
 /// The PAC/PXF [`PacTrajectory`] a `trajectory_steps` selection maps
 /// to in `run_bound`: `0` is [`PacTrajectory::Hb`], any positive
 /// count is [`PacTrajectory::Pss`] with that `steps_per_period`.
@@ -878,6 +1003,35 @@ fn pac_trajectory_json(
              \"trajectoryPhaseTime\":{},\"pssPeriodEvaluations\":{period_evaluations}",
             format_voltage(phase_time)
         ),
+    }
+}
+
+/// The PNoise referral keys of a summary JSON block, appended
+/// after `integratedOutputVariance` (at the end of the block,
+/// before its closing brace) ONLY when referral is on
+/// (`input_source.is_some()`, presence-keyed like the identity
+/// token):
+/// `,"inputSource":"<p>","conversionSideband":<κ>,"integratedInputVariance":<v>`
+/// (`<v>` via [`format_voltage`], or `null` when a hand-built
+/// referral-on block carries no integrated variance — a real
+/// run always carries `Some`). With referral off this is the
+/// empty string, so HB PNoise JSON is byte-identical to its
+/// pre-referral form (legacy keys and values unchanged).
+fn pnoise_referral_json(pnoise: &PnoiseSummary) -> String {
+    match &pnoise.input_source {
+        Some(source) => {
+            let integrated = match pnoise.integrated_input_variance {
+                Some(value) => format_voltage(value),
+                None => "null".to_string(),
+            };
+            format!(
+                ",\"inputSource\":\"{}\",\"conversionSideband\":{},\
+                 \"integratedInputVariance\":{integrated}",
+                escape(source),
+                pnoise.conversion_sideband
+            )
+        }
+        None => String::new(),
     }
 }
 
@@ -1170,7 +1324,22 @@ impl SimulationRequest {
     /// (folded into the run identity, see [`Analysis::Pnoise`]).
     /// Cost is one adjoint LU per output point (no noise-source
     /// multiplier) plus one shared trajectory; experiments are
-    /// deferred (Phase-1 surfaces only). See [`Analysis::Pnoise`].
+    /// deferred (Phase-1 surfaces only) and gain NO referral
+    /// arguments. See [`Analysis::Pnoise`].
+    ///
+    /// Input referral: trailing `input_source` /
+    /// `conversion_sideband` (the D1 pair `(p, κ)`; see
+    /// [`Analysis::Pnoise`]). `input_source = None` with
+    /// `conversion_sideband = 0` is referral off — the
+    /// historical behaviour and run identity. A non-blank
+    /// `Some(p)` must name an independent source of the bound
+    /// circuit (checked by `resolve`); a blank `Some(..)`
+    /// passes through and is refused by name by the core.
+    ///
+    /// Note: `input_source` / `conversion_sideband` are trailing
+    /// parameters added with referral — a breaking-within-workspace
+    /// builder change (in-workspace callers pass `None` / `0` for
+    /// the historical referral-off behaviour and run identity).
     #[allow(clippy::too_many_arguments)]
     pub fn pnoise(
         schematic_name: impl Into<String>,
@@ -1181,6 +1350,8 @@ impl SimulationRequest {
         stop_frequency: f64,
         points: usize,
         trajectory_steps: usize,
+        input_source: Option<String>,
+        conversion_sideband: i32,
     ) -> Self {
         Self::new(
             schematic_name,
@@ -1192,6 +1363,8 @@ impl SimulationRequest {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             },
         )
     }
@@ -1687,7 +1860,18 @@ pub struct PxfSummary {
 /// [`PacSummary`], including the PSS-path reinterpretation); in
 /// summary JSON the trajectory keys are emitted ONLY on the PSS
 /// path (omitted when HB), and the struct fields are always
-/// present with the HB defaults.
+/// present with the HB defaults. The referral fields mirror the
+/// solution's D1 pair (see [`Analysis::Pnoise`]): `input_source`
+/// / `conversion_sideband` echo the named probe/sideband
+/// (`None` / `0` with referral off) and
+/// `integrated_input_variance` is the log-trapezoidal integral
+/// of the referred density over the derived input axis
+/// ([`PnoiseSolution::integrate_input_referred`], `None` when
+/// referral is off); in summary JSON all three keys are emitted
+/// ONLY when `input_source.is_some()` (presence-keyed, after
+/// `integratedOutputVariance` at the end of the `pnoise`
+/// block), so referral-off JSON is byte-identical to the
+/// pre-referral form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PnoiseSummary {
     /// LO period in seconds.
@@ -1751,6 +1935,18 @@ pub struct PnoiseSummary {
     /// the output frequencies (V^2), from
     /// [`PnoiseSolution::integrate`].
     pub integrated_output_variance: f64,
+    /// Input-referral probe `p` echoed from the solution
+    /// (`None` when referral is off, the legacy behaviour).
+    pub input_source: Option<String>,
+    /// Conversion sideband `κ` echoed from the solution (`0`
+    /// when referral is off).
+    pub conversion_sideband: i32,
+    /// Log-trapezoidal integral of the pair-referred density
+    /// over the derived input axis (V^2 for a voltage probe,
+    /// A^2 for a current probe), from the solution's
+    /// `integrated_input_variance` / [`PnoiseSolution::integrate_input_referred`];
+    /// `None` when referral is off.
+    pub integrated_input_variance: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2029,6 +2225,11 @@ impl SimulationSummary {
                 // only on the PSS path (see `pac_trajectory_json`), so
                 // HB PNoise JSON carries no trajectory keys. The block
                 // sits after `pxf` and before the flat noise fields.
+                // The referral keys are emitted only when referral is on
+                // (see `pnoise_referral_json`), after
+                // `integratedOutputVariance` at the end of the block, so
+                // referral-off PNoise JSON is byte-identical to its
+                // pre-referral form.
                 let pnoise = match &self.pnoise {
                     Some(pnoise) => format!(
                         ",\"pnoise\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\
@@ -2036,7 +2237,7 @@ impl SimulationSummary {
 \"hbNewtonIterations\":{},\"hbResidualRatio\":{},\"hbTailRatio\":{}{},\
 \"includedSourceCount\":{},\"excludedSourceCount\":{},\
 \"includedSourceClasses\":[{}],\"excludedSourceClasses\":[{}],\
-\"crossTermMaxFraction\":{},\"integratedOutputVariance\":{}}}",
+\"crossTermMaxFraction\":{},\"integratedOutputVariance\":{}{}}}",
                         format_voltage(pnoise.period),
                         pnoise.harmonics,
                         pnoise.samples_per_period,
@@ -2067,7 +2268,8 @@ impl SimulationSummary {
                             .collect::<Vec<_>>()
                             .join(","),
                         format_voltage(pnoise.cross_term_max_fraction),
-                        format_voltage(pnoise.integrated_output_variance)
+                        format_voltage(pnoise.integrated_output_variance),
+                        pnoise_referral_json(pnoise)
                     ),
                     None => String::new(),
                 };
@@ -4347,6 +4549,8 @@ fn run_bound(
             stop_frequency,
             points,
             trajectory_steps,
+            input_source,
+            conversion_sideband,
         } => {
             // Periodic noise about the selected trajectory at
             // these options (library trajectory budgets; the
@@ -4361,10 +4565,22 @@ fn run_bound(
             // naming no output node (empty string) still gets the
             // documented default (the first non-ground node), and
             // an unknown name the named unknown-output-node
-            // rejection. The output frequencies are the AC sweep's
-            // log-spaced vector; the single-point (64), graded
-            // work (no source multiplier), and DC-crossing caps
-            // are inherited from `PnoiseOptions::validate` inside
+            // rejection. The referral probe is resolved here
+            // with the `resolve_pnoise_input_source` pattern as
+            // well as in `Analysis::resolve` (the PAC arm's
+            // resolved-name flow): entry points resolve before
+            // dispatch against the bound circuit, so this is
+            // idempotent there, the resolved/stored bound name
+            // is what the core options carry, and a direct
+            // `run_bound` caller naming an unknown/non-source
+            // probe still gets the named rejection (a blank
+            // `Some(..)` passes through to the core's named
+            // blank-probe refusal). The output frequencies are
+            // the AC sweep's log-spaced vector; the single-point
+            // (64), graded work (no source multiplier, x2 with
+            // referral on), derived-`f_in` positivity/DC-crossing,
+            // and zero-gain caps are inherited from
+            // `PnoiseOptions::validate` / the core run inside
             // the core entry, and the PSS step caps
             // (`4H + 1..=20_000`) from `PacTrajectory::validate`,
             // all surfacing by name as runtime simulation errors.
@@ -4386,20 +4602,30 @@ fn run_bound(
             // and are never recomputed on read.
             // Full mode (WG evidence): the summary sweep and the
             // persisted set carry the full `output_density` as the
-            // single `outputDensity` signal (V^2/Hz, the noise
-            // precedent), over the output-frequency axis. Cost is
-            // one adjoint LU per output point (no source
-            // multiplier). Experiments are deferred (Phase-1
-            // surfaces only): no experiment wiring reaches this
+            // `outputDensity` signal (V^2/Hz, the noise
+            // precedent), over the output-frequency axis, unchanged
+            // whether referral is on or off. Cost is one adjoint LU
+            // per output point (no source multiplier), plus one
+            // forward PXF LU per output point with referral on.
+            // Experiments are deferred (Phase-1 surfaces only, no
+            // referral arguments): no experiment wiring reaches this
             // arm. `summary.iterations` remains the trajectory's
             // `hb_newton_iterations` (PSS path: shooting
             // iterations, per the solution reinterpretation).
-            // Input referral surfaces are deferred to phase 2:
-            // this arm constructs the core options with
-            // `input_source: None, conversion_sideband: 0`, so
-            // the run identity is unchanged because referral is
-            // off (legacy core behaviour).
+            // Input referral (phase-2 surface of the D1 core pair):
+            // this arm constructs the core options with the resolved
+            // `input_source` / `conversion_sideband`, so referral-off
+            // runs keep the legacy identity and densities, and core
+            // referral refusals (work x2, derived-axis DC crossing /
+            // `f_in <= 0`, zero gain) surface by name through the
+            // existing core-to-runtime conversion. The persisted
+            // second signal and the summary-sweep preview are built
+            // in `pnoise_persisted_signals` / `pnoise_summary` below
+            // (persisted contract normative on the derived input
+            // axis; the sweep preview is index-aligned on the
+            // output axis — see those helpers).
             let output_node = resolve_pnoise_output_node(circuit, output_node)?;
+            let input_source = resolve_pnoise_input_source(circuit, input_source)?;
             let output_frequencies =
                 crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
             let options = PnoiseOptions {
@@ -4408,8 +4634,8 @@ fn run_bound(
                 output_node: output_node.clone(),
                 output_frequencies,
                 noise: NoiseParameters::default(),
-                input_source: None,
-                conversion_sideband: 0,
+                input_source: input_source.clone(),
+                conversion_sideband: *conversion_sideband,
             };
             let solution = circuit.periodic_noise_with_trajectory(
                 &options,
@@ -4437,16 +4663,19 @@ fn run_bound(
                 excluded_source_classes: solution.excluded_source_classes.clone(),
                 cross_term_max_fraction: solution.cross_term_fraction_max,
                 integrated_output_variance: solution.integrate(),
+                input_source: solution.input_source.clone(),
+                conversion_sideband: solution.conversion_sideband,
+                integrated_input_variance: solution.integrated_input_variance,
             });
-            summary.sweep = Some(pnoise_summary(&solution));
+            let referral_unit = input_source
+                .as_deref()
+                .map(|source| source_noise_unit(circuit, source));
+            summary.sweep = Some(pnoise_summary(&solution, referral_unit));
             if persist {
-                let signals = vec![Signal {
-                    name: "outputDensity".to_string(),
-                    unit: "V^2/Hz".to_string(),
-                    axis: solution.frequencies.clone(),
-                    values: solution.output_density.clone(),
-                }];
-                stored = Some(ResultSet::new(manifest.clone(), signals)?);
+                stored = Some(ResultSet::new(
+                    manifest.clone(),
+                    pnoise_persisted_signals(&solution, referral_unit),
+                )?);
             }
         }
         Analysis::Ac {
@@ -4756,17 +4985,39 @@ fn noise_summary(noise: &NoiseResult, input_unit: &str) -> SweepSummary {
     }
 }
 
-/// Sweep summary of a PNoise analysis: the single full-mode output
-/// density. Mirrors `noise_summary`'s `outputDensity` signal (name
-/// and `V^2/Hz` unit, the OP-noise precedent) over the output
-/// frequencies; PNoise has no input-referred signal.
-fn pnoise_summary(solution: &PnoiseSolution) -> SweepSummary {
-    let signals = vec![signal_summary(
+/// Sweep summary of a PNoise analysis: the full-mode output
+/// density, plus — with referral on — a second preview signal.
+///
+/// Mirrors `noise_summary`'s `outputDensity` signal (name and
+/// `V^2/Hz` unit, the OP-noise precedent) over the output
+/// frequencies. The referral preview is deliberately
+/// index-aligned on the OUTPUT axis: its sample at index `i`
+/// pairs the output-axis coordinate `frequencies[i]` (the axis
+/// every signal in this sweep shares) with
+/// `input_referred[i]`, whose normative frequency is the
+/// derived `f_in,i = frequencies[i] - κ*f0` — i.e. preview
+/// index `i` <-> `f_in,i`, not `<-> frequencies[i]` as an
+/// input-frequency coordinate. The persisted contract
+/// ([`pnoise_persisted_signals`]) is normative on the derived
+/// `f_in` axis; this preview only preserves the index-aligned
+/// carried values under the shared-axis sweep shape (the
+/// investigation §7 minor detail). With referral off the sweep
+/// is the single legacy `outputDensity` signal.
+fn pnoise_summary(solution: &PnoiseSolution, referral_unit: Option<&str>) -> SweepSummary {
+    let mut signals = vec![signal_summary(
         "outputDensity",
         "V^2/Hz",
         &solution.frequencies,
         &solution.output_density,
     )];
+    if let Some(referred) = &solution.input_referred {
+        signals.push(signal_summary(
+            "inputReferred",
+            referral_unit.unwrap_or("1/Hz"),
+            &solution.frequencies,
+            referred,
+        ));
+    }
     SweepSummary {
         points: solution.frequencies.len(),
         sampled: solution.frequencies.len().min(MAX_SUMMARY_POINTS),
@@ -4775,6 +5026,38 @@ fn pnoise_summary(solution: &PnoiseSolution) -> SweepSummary {
         truncated: solution.frequencies.len() > MAX_SUMMARY_POINTS,
         signals,
     }
+}
+
+/// The persisted PNoise signals: the full density contract.
+///
+/// `outputDensity` (V^2/Hz, the OP-noise precedent) over the
+/// output-frequency axis, always — unchanged with referral on.
+/// With referral on, a second `inputReferred` signal (the
+/// OP-noise precedent name) over the DERIVED input axis
+/// (`solution.input_frequencies`, `f_in = f_out - κ*f0`),
+/// holding `solution.input_referred`, unit by probe element
+/// kind via [`source_noise_unit`] (V^2/Hz for a voltage probe,
+/// A^2/Hz for a current probe). This persisted contract is
+/// normative on the input axis; the summary-sweep preview is
+/// only index-aligned on the output axis (see
+/// [`pnoise_summary`]). With referral off this is the single
+/// legacy signal.
+fn pnoise_persisted_signals(solution: &PnoiseSolution, referral_unit: Option<&str>) -> Vec<Signal> {
+    let mut signals = vec![Signal {
+        name: "outputDensity".to_string(),
+        unit: "V^2/Hz".to_string(),
+        axis: solution.frequencies.clone(),
+        values: solution.output_density.clone(),
+    }];
+    if let (Some(axis), Some(values)) = (&solution.input_frequencies, &solution.input_referred) {
+        signals.push(Signal {
+            name: "inputReferred".to_string(),
+            unit: referral_unit.unwrap_or("1/Hz").to_string(),
+            axis: axis.clone(),
+            values: values.clone(),
+        });
+    }
+    signals
 }
 
 /// Project id and revision of the snapshot at `root`.
@@ -7053,6 +7336,8 @@ mod tests {
                 stop_frequency: 1_700.0,
                 points: 1,
                 trajectory_steps: 0,
+                input_source: None,
+                conversion_sideband: 0,
             },
             AccuracyMode::Moderate,
             false,
@@ -10280,6 +10565,8 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
         }
     }
 
@@ -10384,6 +10671,9 @@ mod tests {
             excluded_source_classes: vec!["capacitor".to_string()],
             cross_term_max_fraction: 0.375,
             integrated_output_variance: 0.25,
+            input_source: None,
+            conversion_sideband: 0,
+            integrated_input_variance: None,
         }
     }
 
@@ -10404,6 +10694,8 @@ mod tests {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source: None,
+                conversion_sideband: 0,
             }
         };
         let analysis = variant(1e-3, 1, "out", 300.0, 1700.0, 2, 0);
@@ -10473,7 +10765,8 @@ mod tests {
         // analysis only, trailing `trajectory_steps`, generic
         // setters chain onto it, an empty output node is carried
         // as the empty string (the documented default).
-        let request = SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "out", 300.0, 1700.0, 2, 0);
+        let request =
+            SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "out", 300.0, 1700.0, 2, 0, None, 0);
         assert_eq!(request.schematic_name, "pnoiserc");
         assert_eq!(request.analysis, analysis);
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
@@ -10483,7 +10776,8 @@ mod tests {
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);
-        let defaulted = SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "", 300.0, 1700.0, 2, 0);
+        let defaulted =
+            SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "", 300.0, 1700.0, 2, 0, None, 0);
         assert_eq!(
             defaulted.analysis,
             variant(1e-3, 1, "", 300.0, 1700.0, 2, 0)
@@ -10513,6 +10807,8 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
         };
         assert!(
             analysis.identity_text().ends_with(&format!("{token}\n")),
@@ -10977,6 +11273,8 @@ mod tests {
             stop_frequency: 3.7e6,
             points: 3,
             trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
         };
         let summary =
             run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, false).unwrap();
@@ -11038,6 +11336,17 @@ mod tests {
             solution.integrate(),
             "summary variance must be PnoiseSolution::integrate()"
         );
+        // Referral off on this fixture: the summary referral fields
+        // mirror the solution's `None`/`0`/`None` exactly.
+        assert_eq!(counters.input_source, solution.input_source);
+        assert_eq!(counters.input_source, None);
+        assert_eq!(counters.conversion_sideband, solution.conversion_sideband);
+        assert_eq!(counters.conversion_sideband, 0);
+        assert_eq!(
+            counters.integrated_input_variance,
+            solution.integrated_input_variance
+        );
+        assert_eq!(counters.integrated_input_variance, None);
         assert_eq!(summary.iterations(), solution.hb_newton_iterations);
 
         // Included/excluded metadata on this fixture (G3 shape):
@@ -11129,6 +11438,8 @@ mod tests {
             stop_frequency: FREQUENCY,
             points: 1,
             trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
         };
         let summary = run_bound(
             &root,
@@ -11306,6 +11617,8 @@ mod tests {
             stop_frequency: 1700.0,
             points: 65,
             trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
         };
         let error =
             run_bound_for_test(&root, &circuit, &many, AccuracyMode::Moderate, false).unwrap_err();
@@ -11322,6 +11635,8 @@ mod tests {
             stop_frequency: 2_000.0,
             points: 1,
             trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
         };
         let error = run_bound_for_test(&root, &circuit, &crossing, AccuracyMode::Moderate, false)
             .unwrap_err();
@@ -11346,6 +11661,621 @@ mod tests {
             direct.message()
         );
         let error = run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, true)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_referral_identity_is_presence_keyed_after_the_flicker_token() {
+        // Presence-keyed on `input_source.is_some()`, appended
+        // AFTER the flicker token: ` input=<src> sb=<κ>`.
+        // Referral off is the empty token, so the exact legacy
+        // identity strings pinned in
+        // `pnoise_identity_folds_all_fields_and_trajectory_only_when_positive`
+        // (None/0, HB and PSS) are byte-identical — hard
+        // constraint, repeated here against the helper.
+        assert_eq!(pnoise_referral_identity(None, 0), "");
+        assert_eq!(
+            pnoise_referral_identity(None, 5),
+            "",
+            "off folds nothing, whatever kappa carries (core refuses it)"
+        );
+        assert_eq!(pnoise_referral_identity(Some("VLO"), 0), " input=VLO sb=0");
+        assert_eq!(
+            pnoise_referral_identity(Some("VIN2"), -1),
+            " input=VIN2 sb=-1"
+        );
+        assert_eq!(pnoise_referral_identity(Some(""), 0), " input= sb=0");
+
+        let referral = |input_source: Option<&str>, kappa: i32, steps: usize| Analysis::Pnoise {
+            period: 1e-3,
+            harmonics: 1,
+            output_node: "out".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: steps,
+            input_source: input_source.map(str::to_string),
+            conversion_sideband: kappa,
+        };
+        let flicker = " flicker kf=0.0000000000000000000000001 af=1 \
+                       gamma=0.6666666666666666 cox=0.017265666234960002";
+        // Off: byte-identical legacy fold (existing goldens).
+        assert_eq!(
+            referral(None, 0, 0).identity_text(),
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2{flicker}\n"
+            )
+        );
+        assert_eq!(
+            referral(None, 0, 2000).identity_text(),
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2 trajectory=pss steps=2000{flicker}\n"
+            )
+        );
+        // On at the carrier kappa=0: the token is PRESENT with
+        // `sb=0` (presence-keyed, not value-keyed), after flicker.
+        assert_eq!(
+            referral(Some("VLO"), 0, 0).identity_text(),
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2{flicker} input=VLO sb=0\n"
+            )
+        );
+        assert_eq!(
+            referral(Some("VIN2"), -1, 2000).identity_text(),
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2 trajectory=pss steps=2000\
+                 {flicker} input=VIN2 sb=-1\n"
+            )
+        );
+        // Per-probe and per-kappa folds differ, and on != off.
+        let base = referral(None, 0, 0).identity_text();
+        for other in [
+            referral(Some("VLO"), 0, 0),
+            referral(Some("VIN"), 0, 0),
+            referral(Some("VLO"), 1, 0),
+            referral(Some("VLO"), -1, 0),
+        ] {
+            assert_ne!(other.identity_text(), base, "{other:?}");
+        }
+        assert_ne!(
+            referral(Some("VLO"), 0, 0).identity_text(),
+            referral(Some("VIN"), 0, 0).identity_text()
+        );
+        assert_ne!(
+            referral(Some("VLO"), 1, 0).identity_text(),
+            referral(Some("VLO"), -1, 0).identity_text()
+        );
+        // The builder threads the trailing pair verbatim.
+        let built = SimulationRequest::pnoise(
+            "pnoiserc",
+            1e-3,
+            1,
+            "out",
+            300.0,
+            1700.0,
+            2,
+            0,
+            Some("VLO".to_string()),
+            0,
+        );
+        assert_eq!(built.analysis, referral(Some("VLO"), 0, 0));
+    }
+
+    #[test]
+    fn pnoise_referral_json_keys_only_when_on_after_integrated_output_variance() {
+        // Off: the pre-referral block byte-for-byte (the pin in
+        // `pnoise_json_block_is_absent_from_legacy_summaries_and_present_for_pnoise`
+        // stays unmodified); on: exactly
+        // `,"inputSource":"<p>","conversionSideband":<κ>,"integratedInputVariance":<v>`
+        // appended after `integratedOutputVariance` at the end
+        // of the pnoise block, presence-keyed (kappa=0 emits).
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let mut summary = endpoint_test_summary("pnoise", None, Some(sweep()));
+        summary.pnoise = Some(endpoint_pnoise_block());
+        let off = summary.to_json();
+        assert!(
+            off.contains("\"crossTermMaxFraction\":0.375,\"integratedOutputVariance\":0.25}"),
+            "{off}"
+        );
+        assert!(!off.contains("\"inputSource\":"), "{off}");
+        assert!(!off.contains("\"conversionSideband\":"), "{off}");
+        assert!(!off.contains("\"integratedInputVariance\":"), "{off}");
+        let block = summary.pnoise.as_mut().expect("endpoint block");
+        block.input_source = Some("VG".to_string());
+        block.conversion_sideband = -1;
+        block.integrated_input_variance = Some(0.125);
+        let on = summary.to_json();
+        assert!(
+            on.contains(
+                "\"crossTermMaxFraction\":0.375,\"integratedOutputVariance\":0.25,\
+                 \"inputSource\":\"VG\",\"conversionSideband\":-1,\
+                 \"integratedInputVariance\":0.125}"
+            ),
+            "{on}"
+        );
+        // Presence-keyed: kappa=0 with a probe still emits all
+        // three keys; a missing variance emits `null` (a real
+        // referral-on run always carries `Some`).
+        let block = summary.pnoise.as_mut().expect("endpoint block");
+        block.conversion_sideband = 0;
+        block.integrated_input_variance = None;
+        let carrier = summary.to_json();
+        assert!(
+            carrier.contains(
+                "\"inputSource\":\"VG\",\"conversionSideband\":0,\
+                 \"integratedInputVariance\":null}"
+            ),
+            "{carrier}"
+        );
+    }
+
+    #[test]
+    fn pnoise_referral_resolve_checks_probe_like_pac_and_passes_blank_through() {
+        // Mirror of `resolve_pac_input_source`'s existence check
+        // in the noise voice, with NO PAC first-source default:
+        // `None` untouched, a valid bound source name passes as
+        // the stored bound name, an unknown/non-source name is
+        // `unknown independent source '<name>'`, and a blank
+        // `Some(..)` passes through unchanged for the core's
+        // named blank-probe refusal at run time.
+        let (circuit, period) = pnoise_resistive_circuit();
+        let referral = |input_source: Option<&str>| Analysis::Pnoise {
+            period,
+            harmonics: 2,
+            output_node: "out".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 0,
+            input_source: input_source.map(str::to_string),
+            conversion_sideband: 0,
+        };
+        assert_eq!(
+            referral(None).resolve(&circuit).unwrap(),
+            referral(None),
+            "None (referral off) is untouched"
+        );
+        assert_eq!(
+            referral(Some("VLO")).resolve(&circuit).unwrap(),
+            referral(Some("VLO")),
+            "a valid bound probe name passes as the stored bound name"
+        );
+        for blank in ["", "  "] {
+            assert_eq!(
+                referral(Some(blank)).resolve(&circuit).unwrap(),
+                referral(Some(blank)),
+                "blank Some({blank:?}) passes through to the core"
+            );
+        }
+        for unknown in ["NOPE", "R1", "out"] {
+            let error = referral(Some(unknown)).resolve(&circuit).unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert_eq!(
+                error.message(),
+                format!("unknown independent source '{unknown}'"),
+                "{unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn pnoise_run_bound_referral_on_matches_off_and_op_and_persists_input_referred() {
+        // End-to-end referral on vs off, same LTI resistive
+        // fixture (`pnoise_resistive_circuit`, probe `VLO`,
+        // kappa=0 carrier): `outputDensity` values unchanged
+        // (exact persisted equality), the persisted second
+        // signal `inputReferred` on the derived axis
+        // (kappa=0: [300, 1700]), and the referred values vs OP
+        // `Circuit::noise` input_referred within the IR-G1b
+        // derived band — density rel <= 5e-9 (the 1e-12 S GMIN
+        // shunt against ~1e-3 S branches perturbs a transfer
+        // ~1e-9 relative, a density ~2e-9), gain^2 rel <= 1e-8
+        // (2x the 5e-9 transfer band), referred total <= 2e-8.
+        // A current-source probe run then pins the A^2/Hz unit
+        // arm of `source_noise_unit`.
+        const DENSITY_BAND: f64 = 5.0e-9;
+        const GAIN2_BAND: f64 = 1.0e-8;
+        const TOTAL_BAND: f64 = 2.0e-8;
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pnoise-referral-demo",
+            icstudio_project::ObjectId::new(0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc),
+        )
+        .unwrap();
+        let (circuit, period) = pnoise_resistive_circuit();
+        let run_persisted = |analysis: &Analysis| {
+            run_bound(
+                &root,
+                &circuit,
+                "pnoise-referral-canonical",
+                "pnoiserc",
+                "open_demo_level1",
+                analysis,
+                AccuracyMode::Conservative,
+                true,
+                SolverKind::Dense,
+                false,
+                None,
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let off_analysis = pnoise_test_analysis(period, "out");
+        let mut on_analysis = pnoise_test_analysis(period, "out");
+        if let Analysis::Pnoise {
+            input_source,
+            conversion_sideband,
+            ..
+        } = &mut on_analysis
+        {
+            *input_source = Some("VLO".to_string());
+            *conversion_sideband = 0;
+        }
+        let off = run_persisted(&off_analysis);
+        let on = run_persisted(&on_analysis);
+        println!("pnoise referral on summary: {}", on.to_json());
+        assert_ne!(off.run_id(), on.run_id(), "referral folds the identity");
+        // Summary referral fields (voltage probe).
+        let counters = on.pnoise().expect("pnoise counters");
+        assert_eq!(counters.input_source, Some("VLO".to_string()));
+        assert_eq!(counters.conversion_sideband, 0);
+        assert!(counters.integrated_input_variance.is_some());
+        let off_counters = off.pnoise().expect("pnoise counters");
+        assert_eq!(off_counters.input_source, None);
+        assert_eq!(off_counters.conversion_sideband, 0);
+        assert_eq!(off_counters.integrated_input_variance, None);
+        // JSON: on gains the three keys (in order, after
+        // integratedOutputVariance); off carries none of them.
+        let json = on.to_json();
+        let out_var = json.find("\"integratedOutputVariance\":").expect("out var");
+        let in_src = json.find("\"inputSource\":\"VLO\"").expect("input source");
+        let sb = json.find("\"conversionSideband\":0").expect("sideband");
+        let in_var = json
+            .find("\"integratedInputVariance\":")
+            .expect("integrated input");
+        assert!(
+            out_var < in_src && in_src < sb && sb < in_var,
+            "referral key order in {json}"
+        );
+        let off_json = off.to_json();
+        assert!(!off_json.contains("\"inputSource\":"), "{off_json}");
+        assert!(!off_json.contains("\"conversionSideband\":"), "{off_json}");
+        assert!(
+            !off_json.contains("\"integratedInputVariance\":"),
+            "{off_json}"
+        );
+        // Sweep preview: outputDensity unchanged; second signal
+        // index-aligned on the OUTPUT axis (preview x = f_out,i,
+        // carrying referred[i], whose normative frequency is
+        // f_in,i — coincident at kappa=0).
+        let on_sweep = on.sweep().expect("on sweep");
+        let off_sweep = off.sweep().expect("off sweep");
+        assert_eq!(on_sweep.signals.len(), 2);
+        assert_eq!(off_sweep.signals.len(), 1);
+        assert_eq!(on_sweep.signals[0].name, "outputDensity");
+        assert_eq!(
+            on_sweep.signals[0].preview, off_sweep.signals[0].preview,
+            "referral on must not change outputDensity preview values"
+        );
+        let referred_preview = &on_sweep.signals[1];
+        assert_eq!(referred_preview.name, "inputReferred");
+        assert_eq!(referred_preview.unit, "V^2/Hz");
+        assert_eq!(
+            referred_preview
+                .preview
+                .iter()
+                .map(|&(f, _)| f)
+                .collect::<Vec<_>>(),
+            vec![300.0, 1700.0],
+            "preview axis is the shared output axis (index-aligned)"
+        );
+        // Persisted: outputDensity identical off vs on; the
+        // second signal on the derived axis.
+        let off_stored = ResultStore::open(&results_root(&root).join(off.run_id())).unwrap();
+        let on_stored = ResultStore::open(&results_root(&root).join(on.run_id())).unwrap();
+        assert_eq!(off_stored.signals().len(), 1);
+        assert_eq!(on_stored.signals().len(), 2);
+        let off_density = off_stored
+            .signals()
+            .get("outputDensity")
+            .expect("off outputDensity");
+        let on_density = on_stored
+            .signals()
+            .get("outputDensity")
+            .expect("on outputDensity");
+        assert_eq!(on_density.unit, "V^2/Hz");
+        assert_eq!(on_density.axis, vec![300.0, 1700.0]);
+        assert_eq!(
+            on_density.values, off_density.values,
+            "referral on must not change persisted outputDensity values"
+        );
+        let persisted_referred = on_stored
+            .signals()
+            .get("inputReferred")
+            .expect("persisted inputReferred");
+        assert_eq!(persisted_referred.unit, "V^2/Hz");
+        assert_eq!(
+            persisted_referred.axis,
+            vec![300.0, 1700.0],
+            "persisted axis is the derived f_in axis (kappa=0)"
+        );
+        assert_eq!(
+            persisted_referred.values,
+            referred_preview
+                .preview
+                .iter()
+                .map(|&(_, v)| v)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(on_sweep.points, 2);
+        assert_eq!(on_sweep.start, 300.0);
+        assert_eq!(on_sweep.stop, 1700.0);
+        // Integrated input variance = log-trapezoid of the
+        // persisted referred values over the derived axis.
+        let (f0, v0) = (persisted_referred.axis[0], persisted_referred.values[0]);
+        let (f1, v1) = (persisted_referred.axis[1], persisted_referred.values[1]);
+        let expected_integrated = 0.5 * (v0 * f0 + v1 * f1) * (f1 / f0).ln();
+        let integrated = counters.integrated_input_variance.expect("integrated");
+        assert!(
+            (integrated - expected_integrated).abs() <= 1e-12 * expected_integrated,
+            "integrated {integrated:e} vs persisted integral {expected_integrated:e}"
+        );
+        // Values vs OP noise (IR-G1b decomposition).
+        let op = circuit.noise("out", "VLO", 300.0, 1700.0, 2).unwrap();
+        assert_eq!(op.frequencies, vec![300.0, 1700.0]);
+        for (index, &f) in op.frequencies.iter().enumerate() {
+            let density_rel = (on_density.values[index] - op.output_density[index]).abs()
+                / op.output_density[index];
+            let gain2_pnoise = on_density.values[index] / persisted_referred.values[index];
+            let gain2_op = op.output_density[index] / op.input_referred[index];
+            let gain2_rel = (gain2_pnoise - gain2_op).abs() / gain2_op;
+            let total_rel = (persisted_referred.values[index] - op.input_referred[index]).abs()
+                / op.input_referred[index];
+            println!(
+                "referral e2e f={f}: density_rel={density_rel:e} (band {DENSITY_BAND:e}) \
+                 gain2_rel={gain2_rel:e} (band {GAIN2_BAND:e}) \
+                 total_rel={total_rel:e} (band {TOTAL_BAND:e})"
+            );
+            assert!(density_rel <= DENSITY_BAND, "density component at {f}");
+            assert!(gain2_rel <= GAIN2_BAND, "gain^2 component at {f}");
+            assert!(total_rel <= TOTAL_BAND, "referred total at {f}");
+            assert!(persisted_referred.values[index] > 0.0);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Current-source probe: unit A^2/Hz, values vs OP noise
+        // referred to the same current probe (0 A DC probe on
+        // `out` leaves the trajectory and densities unchanged).
+        let root2 = package_unique_temp();
+        let (mut circuit2, period2) = pnoise_resistive_circuit();
+        let out_node = circuit2.node("out");
+        let ground = circuit2.ground();
+        circuit2.current_source("IPROBE", out_node, ground, 0.0);
+        let mut current_analysis = pnoise_test_analysis(period2, "out");
+        if let Analysis::Pnoise {
+            input_source,
+            conversion_sideband,
+            ..
+        } = &mut current_analysis
+        {
+            *input_source = Some("IPROBE".to_string());
+            *conversion_sideband = 0;
+        }
+        let current_summary = run_bound_for_test(
+            &root2,
+            &circuit2,
+            &current_analysis,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!(
+            "pnoise current-probe referral summary: {}",
+            current_summary.to_json()
+        );
+        let current_counters = current_summary.pnoise().expect("pnoise counters");
+        assert_eq!(current_counters.input_source, Some("IPROBE".to_string()));
+        assert!(current_counters.integrated_input_variance.is_some());
+        let current_sweep = current_summary.sweep().expect("current sweep");
+        assert_eq!(current_sweep.signals.len(), 2);
+        assert_eq!(current_sweep.signals[1].name, "inputReferred");
+        assert_eq!(current_sweep.signals[1].unit, "A^2/Hz");
+        let op_current = circuit2.noise("out", "IPROBE", 300.0, 1700.0, 2).unwrap();
+        for (index, &(_, value)) in current_sweep.signals[1].preview.iter().enumerate() {
+            let total_rel =
+                (value - op_current.input_referred[index]).abs() / op_current.input_referred[index];
+            println!(
+                "referral current-probe idx={index}: referred={value:e} \
+                 op={:e} total_rel={total_rel:e} (band {TOTAL_BAND:e})",
+                op_current.input_referred[index]
+            );
+            assert!(value > 0.0 && value.is_finite());
+            assert!(total_rel <= TOTAL_BAND, "current-probe total at {index}");
+        }
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn pnoise_run_bound_referral_named_refusals_surface() {
+        // Core referral refusals surface by name as runtime
+        // errors through the arm: blank probe, kappa without a
+        // probe, derived f_in <= 0, derived-axis DC crossing,
+        // zero gain at the ground output node, and the referral
+        // work cap x2 on a 42-unknown ladder (block 882 at
+        // H=10: 2 points x 882^3 x2 = 2744515872 > 2e9, refused
+        // before any trajectory work). The generic adaptive
+        // guard is unchanged for a referral-carrying analysis.
+        let root = package_unique_temp();
+        let (circuit, period) = pnoise_resistive_circuit();
+        let make = |output_node: &str,
+                    start: f64,
+                    stop: f64,
+                    points: usize,
+                    harmonics: usize,
+                    input_source: Option<String>,
+                    kappa: i32| Analysis::Pnoise {
+            period,
+            harmonics,
+            output_node: output_node.to_string(),
+            start_frequency: start,
+            stop_frequency: stop,
+            points,
+            trajectory_steps: 0,
+            input_source,
+            conversion_sideband: kappa,
+        };
+        // Blank probe: resolve passes it through, core names it.
+        for blank in ["", "  "] {
+            let error = run_bound_for_test(
+                &root,
+                &circuit,
+                &make("out", 300.0, 1700.0, 2, 2, Some(blank.to_string()), 0),
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert!(
+                error.message().contains("input_source is required"),
+                "blank {blank:?}: {error}"
+            );
+        }
+        // Kappa without a probe: the pair is never defaulted.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &make("out", 300.0, 1700.0, 2, 2, None, -1),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("conversion_sideband requires input_source"),
+            "{error}"
+        );
+        // Derived f_in <= 0 named on the conversion axis:
+        // f_out=300, kappa=+1, f0=1000 gives f_in=-700.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &make("out", 300.0, 300.0, 1, 2, Some("VLO".to_string()), 1),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("derived input frequency") && error.message().contains("-7e2"),
+            "{error}"
+        );
+        // Derived-axis DC crossing: f_out=10000 clears the
+        // output axis at H=5, kappa=+5 derives f_in=5000,
+        // which crosses DC at k=-5 on the conversion axis.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &make("out", 10_000.0, 10_000.0, 1, 5, Some("VLO".to_string()), 5),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("PNoise conversion") && error.message().contains("crosses DC"),
+            "{error}"
+        );
+        // Zero gain: the ground output node hears nothing from
+        // any probe, so the referral quotient is named-refused.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &make("0", 300.0, 1700.0, 2, 2, Some("VLO".to_string()), 0),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("input referral has zero gain"),
+            "{error}"
+        );
+        // Work cap x2: 41 non-ground ladder nodes + the VLO
+        // branch = 42 unknowns, block 882 at H=10.
+        let mut ladder = Circuit::new();
+        let mut previous = ladder.node("n0");
+        let ground_l = ladder.ground();
+        ladder.voltage_waveform(
+            "VLO",
+            previous,
+            ground_l,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 2.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        for index in 1..=40 {
+            let node = ladder.node(&format!("n{index}"));
+            ladder.resistor(&format!("R{index}"), previous, node, 1_000.0);
+            previous = node;
+        }
+        let last = format!("n{}", 40);
+        let error = run_bound_for_test(
+            &root,
+            &ladder,
+            &make(&last, 900.0, 1700.0, 2, 10, Some("VLO".to_string()), 0),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("work estimate")
+                && error.message().contains("2744515872")
+                && error.message().contains("(1 + referral) = x2, referral on"),
+            "{error}"
+        );
+        // Adaptive guard unchanged (generic, request error) for
+        // a referral-carrying analysis, direct and via run_bound.
+        let referral = make("out", 300.0, 1700.0, 2, 2, Some("VLO".to_string()), 0);
+        let direct = validate_adaptive(true, &referral).unwrap_err();
+        assert_eq!(direct.kind(), SimulationErrorKind::Request);
+        assert!(
+            direct
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{}",
+            direct.message()
+        );
+        let error = run_bound_for_test(&root, &circuit, &referral, AccuracyMode::Moderate, true)
             .unwrap_err();
         assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
         assert!(
