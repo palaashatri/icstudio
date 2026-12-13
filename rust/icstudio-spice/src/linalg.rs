@@ -14,10 +14,18 @@
 //!   fill-reducing permutation, a relative-residual tolerance and an iteration
 //!   cap ([`IterativeOptions`]), and a documented dense-LU fallback when the
 //!   iteration stalls. An error is returned only when both paths fail.
+//! - [`SolverKind::SparseLu`] runs a direct sparse LU ([`solve_sparse_lu`]):
+//!   a minimum-degree column ordering on the symmetrized pattern plus a
+//!   pivot sequence discovered on the first matrix of each pattern are
+//!   computed once per pattern (the symbolic factorisation) and replayed —
+//!   pivot-frozen — for every later matrix with that pattern, so solutions
+//!   are exact solves like the dense path. A zero or non-finite frozen
+//!   pivot falls back to dense LU under the same contract as the iterative
+//!   path. The default remains [`SolverKind::Dense`].
 //!
 //! AC and noise analysis still use the dense complex LU ([`solve_complex`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::complex::Complex;
 
@@ -69,6 +77,13 @@ pub enum SolverKind {
     Dense,
     /// Sparse BiCGStab with an ILU(0) preconditioner, dense LU on non-convergence.
     Sparse,
+    /// Direct sparse LU with a per-pattern symbolic factorisation (minimum-degree
+    /// ordering on the symmetrized pattern, pivot sequence discovered on the
+    /// first matrix of the pattern and replayed pivot-frozen afterwards),
+    /// dense LU when the frozen factorisation cannot be formed. Selectable
+    /// only; the default stays [`SolverKind::Dense`] until a benchmark gates
+    /// a default change (see [`solve_sparse_lu`]).
+    SparseLu,
 }
 
 impl SolverKind {
@@ -77,6 +92,7 @@ impl SolverKind {
         match self {
             SolverKind::Dense => "dense",
             SolverKind::Sparse => "sparse",
+            SolverKind::SparseLu => "sparse-lu",
         }
     }
 
@@ -85,6 +101,7 @@ impl SolverKind {
         match name {
             "dense" => Some(SolverKind::Dense),
             "sparse" => Some(SolverKind::Sparse),
+            "sparse-lu" => Some(SolverKind::SparseLu),
             _ => None,
         }
     }
@@ -508,7 +525,9 @@ impl Default for IterativeOptions {
 pub enum SolveMethod {
     /// BiCGStab reached its tolerance (with an ILU(0) or Jacobi preconditioner).
     Bicgstab,
-    /// The iteration stalled and dense LU solved the system instead.
+    /// Direct sparse LU factored and solved the system (see [`solve_sparse_lu`]).
+    SparseLu,
+    /// The primary path failed and dense LU solved the system instead.
     DenseFallback,
 }
 
@@ -517,7 +536,8 @@ pub enum SolveMethod {
 pub struct SparseSolution {
     pub solution: Vec<f64>,
     pub method: SolveMethod,
-    /// BiCGStab iterations (zero when the dense fallback ran).
+    /// BiCGStab iterations (zero for the direct sparse-LU path and when the
+    /// dense fallback ran).
     pub iterations: usize,
 }
 
@@ -646,11 +666,485 @@ pub fn solve_sparse_with_options(
     }
 }
 
+/// Exact structural pattern of a [`SparseMatrix`]: the size plus, per row,
+/// the sorted stamped columns (explicit zeros included, exactly as stamped).
+///
+/// Used as the cache key for a symbolic sparse-LU factorisation: two matrices
+/// share a symbolic factorisation iff their signatures compare equal, so a
+/// hash collision can never silently reuse a wrong fill pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PatternSignature {
+    size: usize,
+    row_ptr: Vec<usize>,
+    columns: Vec<usize>,
+}
+
+impl PatternSignature {
+    fn of(matrix: &SparseMatrix) -> PatternSignature {
+        let size = matrix.size();
+        let mut row_ptr = Vec::with_capacity(size + 1);
+        let mut columns = Vec::new();
+        row_ptr.push(0);
+        for row in 0..size {
+            columns.extend(matrix.row_entries(row).map(|(column, _)| column));
+            row_ptr.push(columns.len());
+        }
+        PatternSignature {
+            size,
+            row_ptr,
+            columns,
+        }
+    }
+}
+
+/// Minimum-degree ordering of the symmetrized pattern: repeatedly eliminate
+/// the lowest-degree active node (ties broken by the lowest index, so the
+/// order is deterministic), connecting its neighbours into a clique.
+///
+/// `adjacency` is consumed in place. Returns the elimination order: position
+/// `j` holds the original unknown eliminated at step `j`.
+fn minimum_degree_ordering(adjacency: &mut [BTreeSet<usize>]) -> Vec<usize> {
+    let size = adjacency.len();
+    let mut active = vec![true; size];
+    let mut order = Vec::with_capacity(size);
+    for _ in 0..size {
+        let mut chosen: Option<usize> = None;
+        let mut chosen_degree = usize::MAX;
+        for node in 0..size {
+            if active[node] && adjacency[node].len() < chosen_degree {
+                chosen_degree = adjacency[node].len();
+                chosen = Some(node);
+            }
+        }
+        let node = chosen.expect("an active node remains");
+        let neighbours: Vec<usize> = adjacency[node].iter().copied().collect();
+        for (index, &left) in neighbours.iter().enumerate() {
+            adjacency[left].remove(&node);
+            for &right in neighbours.iter().skip(index + 1) {
+                adjacency[left].insert(right);
+                adjacency[right].insert(left);
+            }
+        }
+        active[node] = false;
+        order.push(node);
+    }
+    order
+}
+
+/// A symbolic sparse-LU factorisation for one [`PatternSignature`]: the
+/// minimum-degree column permutation, the pivot-row sequence discovered on
+/// the first matrix with that pattern, and the filled `L`/`U` pattern (in
+/// pivot-row order and permuted-column coordinates) that sequence induces.
+///
+/// The pivot sequence is *frozen*: later matrices with the same pattern are
+/// factored by replaying exactly these row interchanges in the same column
+/// order, with the new values. If a frozen pivot is zero or non-finite for
+/// the new values, the factorisation fails and the caller falls back to
+/// dense LU (see [`SparseLuSolver`]).
+#[derive(Debug, Clone)]
+struct SparseLuSymbolic {
+    signature: PatternSignature,
+    /// `perm[j]` is the original column at permuted position `j`.
+    perm: Vec<usize>,
+    inv_perm: Vec<usize>,
+    /// `pivot_rows[k]` is the original row that pivots at step `k`.
+    pivot_rows: Vec<usize>,
+    row_ptr: Vec<usize>,
+    columns: Vec<usize>,
+    diagonal: Vec<usize>,
+    /// Per step, the `(row position, factor slot)` pairs eliminated by that
+    /// step's pivot row.
+    elim_rows: Vec<Vec<(usize, usize)>>,
+}
+
+impl SparseLuSymbolic {
+    /// Builds the symbolic factorisation for `matrix` by discovering the
+    /// pivot sequence on it: sparse Gaussian elimination in the
+    /// minimum-degree column order, with partial pivoting (the largest
+    /// magnitude entry in the current column among not-yet-pivoted rows)
+    /// deciding the row sequence. Entries created by elimination are
+    /// inserted into the working rows unconditionally (even when the
+    /// computed value is exactly zero), so the extracted pattern is closed
+    /// under replaying this elimination with any other values on the same
+    /// pattern.
+    fn build(matrix: &SparseMatrix) -> Result<SparseLuSymbolic, String> {
+        let size = matrix.size();
+        let signature = PatternSignature::of(matrix);
+        // Symmetrized pattern for the ordering (the MNA matrix itself is
+        // nonsymmetric through its branch rows/columns).
+        let mut adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); size];
+        for row in 0..size {
+            for (column, _) in matrix.row_entries(row) {
+                if column != row {
+                    adjacency[row].insert(column);
+                    adjacency[column].insert(row);
+                }
+            }
+        }
+        let perm = minimum_degree_ordering(&mut adjacency);
+        let mut inv_perm = vec![0; size];
+        for (position, &column) in perm.iter().enumerate() {
+            inv_perm[column] = position;
+        }
+        // Working rows keyed by permuted column.
+        let mut work: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); size];
+        for row in 0..size {
+            for (column, value) in matrix.row_entries(row) {
+                work[row].insert(inv_perm[column], value);
+            }
+        }
+        let mut alive = vec![true; size];
+        let mut pivot_rows: Vec<usize> = Vec::with_capacity(size);
+        let mut pattern_rows: Vec<Vec<usize>> = Vec::with_capacity(size);
+        for step in 0..size {
+            let mut pivot_row: Option<usize> = None;
+            let mut best = 0.0_f64;
+            for row in 0..size {
+                if alive[row]
+                    && let Some(&value) = work[row].get(&step)
+                    && value.abs() > best
+                {
+                    best = value.abs();
+                    pivot_row = Some(row);
+                }
+            }
+            let pivot_row = match pivot_row {
+                Some(row) if best > 0.0 && best.is_finite() => row,
+                _ => {
+                    return Err(format!(
+                        "sparse LU symbolic discovery found no nonzero pivot in \
+                         column {step} of {size} under the minimum-degree order"
+                    ));
+                }
+            };
+            let pivot_value = work[pivot_row][&step];
+            pattern_rows.push(work[pivot_row].keys().copied().collect());
+            pivot_rows.push(pivot_row);
+            alive[pivot_row] = false;
+            let pivot_entries: Vec<(usize, f64)> = work[pivot_row]
+                .iter()
+                .filter(|entry| *entry.0 > step)
+                .map(|(&column, &value)| (column, value))
+                .collect();
+            for row in 0..size {
+                if alive[row] && work[row].contains_key(&step) {
+                    let factor = work[row][&step] / pivot_value;
+                    work[row].insert(step, factor);
+                    for &(column, value) in &pivot_entries {
+                        *work[row].entry(column).or_insert(0.0) -= factor * value;
+                    }
+                }
+            }
+        }
+        let mut row_ptr = Vec::with_capacity(size + 1);
+        let mut columns = Vec::new();
+        let mut diagonal = vec![0; size];
+        row_ptr.push(0);
+        for (row, pattern) in pattern_rows.iter().enumerate() {
+            for &column in pattern {
+                if column == row {
+                    diagonal[row] = columns.len();
+                }
+                columns.push(column);
+            }
+            row_ptr.push(columns.len());
+        }
+        let mut elim_rows: Vec<Vec<(usize, usize)>> = vec![Vec::new(); size];
+        for step in 0..size {
+            for row in step + 1..size {
+                let start = row_ptr[row];
+                let pattern = &pattern_rows[row];
+                if let Ok(offset) = pattern.binary_search(&step) {
+                    elim_rows[step].push((row, start + offset));
+                }
+            }
+        }
+        Ok(SparseLuSymbolic {
+            signature,
+            perm,
+            inv_perm,
+            pivot_rows,
+            row_ptr,
+            columns,
+            diagonal,
+            elim_rows,
+        })
+    }
+
+    /// Slot of `(row, column)` in the filled pattern, if present. Rows are in
+    /// pivot order and columns in permuted coordinates, both sorted.
+    fn slot(&self, row: usize, column: usize) -> Option<usize> {
+        let start = self.row_ptr[row];
+        let end = self.row_ptr[row + 1];
+        self.columns[start..end]
+            .binary_search(&column)
+            .ok()
+            .map(|offset| start + offset)
+    }
+
+    /// Numeric refactorisation of `matrix` (which must carry this symbolic
+    /// factorisation's pattern) by replaying the frozen pivot sequence.
+    /// Returns the combined `L`/`U` values in pattern slots, or an error when
+    /// a frozen pivot is zero/non-finite or a factor becomes non-finite.
+    fn factor(&self, matrix: &SparseMatrix) -> Result<Vec<f64>, String> {
+        let size = self.perm.len();
+        let mut values = vec![0.0; self.columns.len()];
+        for (step, &row) in self.pivot_rows.iter().enumerate() {
+            for (column, value) in matrix.row_entries(row) {
+                let slot = self.slot(step, self.inv_perm[column]).ok_or_else(|| {
+                    format!("sparse LU pattern is missing stamped entry ({row}, {column})")
+                })?;
+                values[slot] = value;
+            }
+        }
+        for step in 0..size {
+            let diagonal = self.diagonal[step];
+            let pivot = values[diagonal];
+            if pivot == 0.0 || !pivot.is_finite() {
+                return Err(format!(
+                    "sparse LU refactorisation pivot {step} is zero or non-finite \
+                     under the pivot-frozen ordering"
+                ));
+            }
+            // Slots after the diagonal in the pivot row are its `U` entries
+            // (columns are sorted), the only sources an elimination reads.
+            let row_end = self.row_ptr[step + 1];
+            for &(row, factor_slot) in &self.elim_rows[step] {
+                let factor = values[factor_slot] / pivot;
+                values[factor_slot] = factor;
+                if factor != 0.0 {
+                    for source in diagonal + 1..row_end {
+                        let target = self.slot(row, self.columns[source]).ok_or_else(|| {
+                            "sparse LU pattern is not closed under the frozen \
+                                 elimination"
+                                .to_string()
+                        })?;
+                        values[target] -= factor * values[source];
+                    }
+                }
+            }
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(
+                "sparse LU refactorisation produced non-finite factors under the \
+                 pivot-frozen ordering"
+                    .to_string(),
+            );
+        }
+        Ok(values)
+    }
+
+    /// Solves with factored values from [`SparseLuSymbolic::factor`]:
+    /// `P A1 = L U` with `A1` the column-permuted matrix and `P` the frozen
+    /// pivot-row order, then un-permutes the columns.
+    fn solve_factored(&self, lu: &[f64], b: &[f64]) -> Vec<f64> {
+        let size = self.perm.len();
+        let mut x: Vec<f64> = self.pivot_rows.iter().map(|&row| b[row]).collect();
+        // Forward substitution with the unit-diagonal L (slots before the
+        // diagonal in each row).
+        for row in 0..size {
+            let mut sum = x[row];
+            for slot in self.row_ptr[row]..self.diagonal[row] {
+                sum -= lu[slot] * x[self.columns[slot]];
+            }
+            x[row] = sum;
+        }
+        // Back substitution with U (slots from the diagonal on).
+        for row in (0..size).rev() {
+            let mut sum = x[row];
+            for slot in self.diagonal[row] + 1..self.row_ptr[row + 1] {
+                sum -= lu[slot] * x[self.columns[slot]];
+            }
+            x[row] = sum / lu[self.diagonal[row]];
+        }
+        let mut solution = vec![0.0; size];
+        for (position, &column) in self.perm.iter().enumerate() {
+            solution[column] = x[position];
+        }
+        solution
+    }
+}
+
+/// Direct sparse-LU solver with a per-pattern symbolic cache.
+///
+/// The first matrix of each pattern pays the symbolic build (minimum-degree
+/// ordering plus the discovery factorisation that freezes the pivot
+/// sequence); every later solve with the same pattern only replays the
+/// numeric refactorisation. Counters make the reuse observable:
+/// [`SparseLuSolver::symbolic_builds`] counts symbolic builds,
+/// [`SparseLuSolver::numeric_factorizations`] counts successful primary
+/// factorisations, and [`SparseLuSolver::dense_fallbacks`] counts solves the
+/// dense fallback produced.
+///
+/// Failure contract (mirroring [`solve_sparse_with_options`]): when symbolic
+/// discovery finds no usable pivot, or a frozen pivot is zero/non-finite on
+/// refactorisation, the system is solved by dense LU with partial pivoting
+/// instead ([`SolveMethod::DenseFallback`]); an error is returned only when
+/// the dense fallback also fails, naming both failures.
+#[derive(Debug, Default)]
+pub struct SparseLuSolver {
+    symbolic: Option<SparseLuSymbolic>,
+    symbolic_builds: usize,
+    numeric_factorizations: usize,
+    dense_fallbacks: usize,
+}
+
+impl SparseLuSolver {
+    /// An empty solver with no cached symbolic factorisation.
+    pub fn new() -> SparseLuSolver {
+        SparseLuSolver::default()
+    }
+
+    /// How many symbolic factorisations this solver has built.
+    pub fn symbolic_builds(&self) -> usize {
+        self.symbolic_builds
+    }
+
+    /// How many primary (sparse-LU) numeric factorisations succeeded.
+    pub fn numeric_factorizations(&self) -> usize {
+        self.numeric_factorizations
+    }
+
+    /// How many solves fell back to dense LU.
+    pub fn dense_fallbacks(&self) -> usize {
+        self.dense_fallbacks
+    }
+
+    /// Solves `A x = b`, reusing the cached symbolic factorisation when `a`
+    /// carries its pattern and building a new one otherwise.
+    pub fn solve(&mut self, a: &SparseMatrix, b: &[f64]) -> Result<SparseSolution, String> {
+        if b.len() != a.size() {
+            return Err("right-hand side has the wrong size".to_string());
+        }
+        let signature = PatternSignature::of(a);
+        let needs_build = match &self.symbolic {
+            Some(symbolic) => symbolic.signature != signature,
+            None => true,
+        };
+        if needs_build {
+            match SparseLuSymbolic::build(a) {
+                Ok(symbolic) => {
+                    self.symbolic = Some(symbolic);
+                    self.symbolic_builds += 1;
+                }
+                Err(discovery_error) => {
+                    return self.dense_fallback(a, b, &discovery_error);
+                }
+            }
+        }
+        let factored = {
+            let symbolic = self
+                .symbolic
+                .as_ref()
+                .expect("symbolic factorisation built above");
+            symbolic.factor(a)
+        };
+        match factored {
+            Ok(lu) => {
+                self.numeric_factorizations += 1;
+                let symbolic = self
+                    .symbolic
+                    .as_ref()
+                    .expect("symbolic factorisation built above");
+                Ok(SparseSolution {
+                    solution: symbolic.solve_factored(&lu, b),
+                    method: SolveMethod::SparseLu,
+                    iterations: 0,
+                })
+            }
+            Err(error) => self.dense_fallback(a, b, &error),
+        }
+    }
+
+    fn dense_fallback(
+        &mut self,
+        a: &SparseMatrix,
+        b: &[f64],
+        primary_error: &str,
+    ) -> Result<SparseSolution, String> {
+        self.dense_fallbacks += 1;
+        let solution = solve_real(&a.to_dense(), b).map_err(|dense_error| {
+            format!("sparse LU failed ({primary_error}); dense fallback failed ({dense_error})")
+        })?;
+        Ok(SparseSolution {
+            solution,
+            method: SolveMethod::DenseFallback,
+            iterations: 0,
+        })
+    }
+}
+
+/// Operation counts of the thread-local sparse-LU cache (see
+/// [`solve_sparse_lu`]), on the calling thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SparseLuThreadCounts {
+    /// Symbolic factorisations built on this thread since the last reset.
+    pub symbolic_builds: usize,
+    /// Successful primary numeric factorisations on this thread.
+    pub numeric_factorizations: usize,
+    /// Solves the dense fallback produced on this thread.
+    pub dense_fallbacks: usize,
+}
+
+thread_local! {
+    /// Single-entry cache behind [`solve_sparse_lu`]: the Newton loop calls
+    /// [`solve_with_kind`] with no place to hold solver state, so the last
+    /// pattern's symbolic factorisation lives here (one per thread, replaced
+    /// whenever a different pattern arrives). Correctness never depends on
+    /// the cache: a miss rebuilds, and a hit is keyed by the exact pattern
+    /// signature.
+    static SPARSE_LU_SOLVER: std::cell::RefCell<SparseLuSolver> =
+        std::cell::RefCell::new(SparseLuSolver::new());
+}
+
+/// Counts of the thread-local sparse-LU cache on the calling thread.
+pub fn sparse_lu_counts_on_current_thread() -> SparseLuThreadCounts {
+    SPARSE_LU_SOLVER.with(|solver| {
+        let solver = solver.borrow();
+        SparseLuThreadCounts {
+            symbolic_builds: solver.symbolic_builds(),
+            numeric_factorizations: solver.numeric_factorizations(),
+            dense_fallbacks: solver.dense_fallbacks(),
+        }
+    })
+}
+
+/// Drops the thread-local sparse-LU cache and its counters on the calling
+/// thread; the next [`solve_sparse_lu`] rebuilds its symbolic factorisation.
+pub fn reset_sparse_lu_on_current_thread() {
+    SPARSE_LU_SOLVER.with(|solver| {
+        *solver.borrow_mut() = SparseLuSolver::new();
+    });
+}
+
+/// Solves `A x = b` by direct sparse LU with the default (thread-local)
+/// symbolic cache: Newton iterations that stamp the same pattern reuse one
+/// symbolic factorisation and only refactor numerically.
+///
+/// Pivot-frozen semantics: the pivot sequence is discovered on the first
+/// matrix seen for a pattern and replayed for later values on that pattern.
+/// When discovery finds no nonzero pivot in the minimum-degree column order,
+/// or a frozen pivot is zero/non-finite on refactorisation, the system falls
+/// back to dense LU with partial pivoting — the same contract as
+/// [`solve_sparse_with_options`] — so an error is returned only when both
+/// paths fail. Because every successful path is an exact direct solve, the
+/// solution is a smooth function of the matrix values (unlike the iterative
+/// sparse path, whose tolerance makes it nonsmooth).
+pub fn solve_sparse_lu(a: &SparseMatrix, b: &[f64]) -> Result<Vec<f64>, String> {
+    SPARSE_LU_SOLVER.with(|solver| {
+        solver
+            .borrow_mut()
+            .solve(a, b)
+            .map(|result| result.solution)
+    })
+}
+
 /// Solves the real MNA system `A x = b` with `kind`.
 pub fn solve_with_kind(a: &SparseMatrix, b: &[f64], kind: SolverKind) -> Result<Vec<f64>, String> {
     match kind {
         SolverKind::Dense => solve_real(&a.to_dense(), b),
         SolverKind::Sparse => solve_sparse(a, b),
+        SolverKind::SparseLu => solve_sparse_lu(a, b),
     }
 }
 
@@ -787,5 +1281,114 @@ mod tests {
         }
         assert_eq!(SolverKind::parse("iterative"), None);
         assert_eq!(SolverKind::default(), SolverKind::Dense);
+    }
+
+    #[test]
+    fn sparse_lu_kind_is_named_and_parsed_and_default_stays_dense() {
+        assert_eq!(SolverKind::SparseLu.name(), "sparse-lu");
+        assert_eq!(SolverKind::SparseLu.to_string(), "sparse-lu");
+        assert_eq!(SolverKind::parse("sparse-lu"), Some(SolverKind::SparseLu));
+        assert_eq!(SolverKind::parse("sparse_lu"), None);
+        assert_eq!(SolverKind::default(), SolverKind::Dense);
+    }
+
+    #[test]
+    fn sparse_lu_ladder_matches_dense_and_reuses_one_symbolic_build() {
+        let mut solver = SparseLuSolver::new();
+        for iteration in 0..50 {
+            let (mut matrix, mut rhs) = ladder_system(32);
+            // Same stamped pattern every iteration, changed values.
+            let scale = 1.0 + 0.01 * iteration as f64;
+            let entries: Vec<(usize, usize, f64)> = (0..matrix.size())
+                .flat_map(|row| {
+                    matrix
+                        .row_entries(row)
+                        .map(move |(column, value)| (row, column, value))
+                })
+                .collect();
+            for (row, column, value) in entries {
+                matrix.set(row, column, value * scale);
+            }
+            let branch = matrix.size() - 1;
+            rhs[branch] = 1.0 + 0.001 * iteration as f64;
+            let result = solver.solve(&matrix, &rhs).unwrap();
+            assert_eq!(
+                result.method,
+                SolveMethod::SparseLu,
+                "iteration {iteration}: sparse LU must engage, not fall back"
+            );
+            if iteration % 10 == 0 || iteration == 49 {
+                let dense = solve_real(&matrix.to_dense(), &rhs).unwrap();
+                assert_solutions_match(&dense, &result.solution, "sparse-lu ladder");
+            }
+        }
+        assert_eq!(solver.symbolic_builds(), 1);
+        assert_eq!(solver.numeric_factorizations(), 50);
+        assert_eq!(solver.dense_fallbacks(), 0);
+    }
+
+    #[test]
+    fn sparse_lu_thread_local_path_reuses_symbolic_across_solves() {
+        reset_sparse_lu_on_current_thread();
+        let (matrix, rhs) = ladder_system(16);
+        let direct = solve_sparse_lu(&matrix, &rhs).unwrap();
+        let via_kind = solve_with_kind(&matrix, &rhs, SolverKind::SparseLu).unwrap();
+        let dense = solve_real(&matrix.to_dense(), &rhs).unwrap();
+        assert_solutions_match(&dense, &direct, "thread-local sparse-lu");
+        assert_solutions_match(&dense, &via_kind, "solve_with_kind sparse-lu");
+        let counts = sparse_lu_counts_on_current_thread();
+        assert_eq!(counts.symbolic_builds, 1, "{counts:?}");
+        assert_eq!(counts.numeric_factorizations, 2, "{counts:?}");
+        assert_eq!(counts.dense_fallbacks, 0, "{counts:?}");
+    }
+
+    #[test]
+    fn sparse_lu_zero_frozen_pivot_falls_back_to_dense() {
+        // Full 2x2 pattern. On the first matrix the discovery pivot in
+        // column 0 is row 1 (3 > 1); on the second matrix that frozen pivot
+        // is exactly zero, so refactorisation must fail to dense LU (which
+        // pivots on row 0 and solves the nonsingular system exactly).
+        let mut first = SparseMatrix::zeros(2);
+        first.add(0, 0, 1.0);
+        first.add(0, 1, 2.0);
+        first.add(1, 0, 3.0);
+        first.add(1, 1, 4.0);
+        let mut second = SparseMatrix::zeros(2);
+        second.add(0, 0, 1.0);
+        second.add(0, 1, 2.0);
+        second.add(1, 0, 0.0);
+        second.add(1, 1, 4.0);
+        let mut solver = SparseLuSolver::new();
+        let initial = solver.solve(&first, &[5.0, 6.0]).unwrap();
+        assert_eq!(initial.method, SolveMethod::SparseLu);
+        let dense = solve_real(&second.to_dense(), &[5.0, 6.0]).unwrap();
+        let fallback = solver.solve(&second, &[5.0, 6.0]).unwrap();
+        assert_eq!(fallback.method, SolveMethod::DenseFallback);
+        assert_eq!(solver.dense_fallbacks(), 1);
+        assert_solutions_match(&dense, &fallback.solution, "zero frozen pivot");
+    }
+
+    #[test]
+    fn sparse_lu_both_paths_fail_with_a_clear_error_on_an_inconsistent_system() {
+        // Structurally singular and inconsistent: discovery finds no pivot
+        // for the second column and the dense fallback is singular too.
+        let mut matrix = SparseMatrix::zeros(2);
+        matrix.add(0, 0, 1.0);
+        matrix.add(0, 1, 2.0);
+        matrix.add(1, 0, 2.0);
+        matrix.add(1, 1, 4.0);
+        let mut solver = SparseLuSolver::new();
+        let error = solver
+            .solve(&matrix, &[1.0, 3.0])
+            .expect_err("singular system must error");
+        assert!(
+            error.contains("sparse LU failed"),
+            "unexpected message: {error}"
+        );
+        assert!(
+            error.contains("dense fallback failed"),
+            "unexpected message: {error}"
+        );
+        assert!(error.contains("singular"), "unexpected message: {error}");
     }
 }

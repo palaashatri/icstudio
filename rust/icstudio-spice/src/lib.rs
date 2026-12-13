@@ -677,8 +677,12 @@ impl Circuit {
     /// Selects the real linear solver for subsequent analyses.
     ///
     /// [`SolverKind::Sparse`] runs BiCGStab with an ILU(0) preconditioner and
-    /// falls back to dense LU when it does not converge; AC and noise analysis
-    /// stay on the dense complex solve. The default is [`SolverKind::Dense`].
+    /// falls back to dense LU when it does not converge;
+    /// [`SolverKind::SparseLu`] runs a direct sparse LU whose symbolic
+    /// factorisation is reused across Newton iterations of one pattern, with
+    /// the same dense fallback when a frozen pivot fails. AC and noise
+    /// analysis stay on the dense complex solve. The default is
+    /// [`SolverKind::Dense`].
     pub fn set_solver(&mut self, solver: SolverKind) {
         self.solver = solver;
     }
