@@ -1256,6 +1256,35 @@ impl Circuit {
     /// Builds the HB context: validates options, applies the named
     /// rejections, and stamps the linear blocks and source harmonics.
     pub(crate) fn hb_context(&self, options: &HbOptions) -> Result<HbContext, SimError> {
+        self.hb_context_inner(options, false)
+    }
+
+    /// Builds the HB context for a PAC run linearizing about a PSS
+    /// (shooting) trajectory instead of the HB trajectory: the linear
+    /// stamps (`linear_g`/`linear_susc`, GMIN, charge/nonlinear flags)
+    /// are identical to [`Circuit::hb_context`], but the source
+    /// handling differs because the PSS integrator, not the HB source
+    /// harmonics, drives the trajectory. Sine-only HB source rules
+    /// (undamped sine at `1/period`, no pulse/PWL/AC-phasor-only) are
+    /// NOT applied here; periodic pulse/sine sources are left to the
+    /// PSS period detection, which rejects non-periodic/PWL/Verilog-A
+    /// by name. `source_rhs` stays zero and is unused in this mode
+    /// (PAC consumes only the linear stamps and the per-sample device
+    /// terms from the context). The HB path above is byte-identical:
+    /// with `pss_trajectory == false` every branch executes exactly as
+    /// before.
+    pub(crate) fn hb_context_for_pss_trajectory(
+        &self,
+        options: &HbOptions,
+    ) -> Result<HbContext, SimError> {
+        self.hb_context_inner(options, true)
+    }
+
+    fn hb_context_inner(
+        &self,
+        options: &HbOptions,
+        pss_trajectory: bool,
+    ) -> Result<HbContext, SimError> {
         let voltage_unknowns = self.node_names().len() - 1;
         let branch_count = self
             .elements()
@@ -1317,8 +1346,17 @@ impl Circuit {
                     ac,
                     waveform,
                 } => {
-                    let ((dc_coeff, cos1, sin1), periodic) =
-                        hb_source_coefficients(name, *dc, *ac, waveform, options.period, omega0)?;
+                    let ((dc_coeff, cos1, sin1), periodic) = if pss_trajectory {
+                        // PSS drives the trajectory; the HB source
+                        // harmonics are unused (left zero). Any
+                        // waveform counts toward the periodic-source
+                        // tally here — PSS period detection applies
+                        // the real rules (undamped sine / periodic
+                        // pulse fundamentals) by name.
+                        ((0.0, 0.0, 0.0), waveform.is_some())
+                    } else {
+                        hb_source_coefficients(name, *dc, *ac, waveform, options.period, omega0)?
+                    };
                     periodic_sources += periodic as usize;
                     let row = voltage_unknowns + branch;
                     stamp_branch_coupling(&mut linear_g, node_count, *positive, *negative, row);
@@ -1335,8 +1373,11 @@ impl Circuit {
                     ac,
                     waveform,
                 } => {
-                    let ((dc_coeff, cos1, sin1), periodic) =
-                        hb_source_coefficients(name, *dc, *ac, waveform, options.period, omega0)?;
+                    let ((dc_coeff, cos1, sin1), periodic) = if pss_trajectory {
+                        ((0.0, 0.0, 0.0), waveform.is_some())
+                    } else {
+                        hb_source_coefficients(name, *dc, *ac, waveform, options.period, omega0)?
+                    };
                     periodic_sources += periodic as usize;
                     for (node, sign) in [(*positive, 1.0), (*negative, -1.0)] {
                         if node == 0 || node >= node_count {
@@ -1363,22 +1404,30 @@ impl Circuit {
                     has_charge = true;
                 }
                 Element::VerilogA { name, .. } => {
-                    return Err(invalid(format!(
-                        "HB does not support Verilog-A element '{name}': a \
-                         Verilog-A instance is not a conduction-only device of \
-                         this HB phase (its committed dynamic state is not \
-                         part of the harmonic unknown vector)"
-                    )));
+                    if !pss_trajectory {
+                        return Err(invalid(format!(
+                            "HB does not support Verilog-A element '{name}': a \
+                             Verilog-A instance is not a conduction-only device of \
+                             this HB phase (its committed dynamic state is not \
+                             part of the harmonic unknown vector)"
+                        )));
+                    }
+                    // PSS trajectory mode: the PSS period detection
+                    // rejects Verilog-A by name before the trajectory
+                    // is used, so the context stamp is a no-op here.
                 }
             }
         }
-        if periodic_sources == 0 {
+        if periodic_sources == 0 && !pss_trajectory {
             return Err(invalid(
                 "no periodic source: autonomous circuits are not supported by \
                  HB; use autonomous PSS (Circuit::periodic_steady_state_autonomous) \
                  for free-running oscillators",
             ));
         }
+        // In PSS-trajectory mode a circuit with no periodic source is
+        // rejected by name by the PSS run that follows (driven PSS
+        // requires a periodic source), before any sample is used.
         // GMIN shunt to ground on every node, at every harmonic.
         for node in 1..node_count {
             linear_g.add(node - 1, node - 1, GMIN);

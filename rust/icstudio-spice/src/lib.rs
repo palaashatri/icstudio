@@ -76,7 +76,7 @@ pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
-pub use pac::{PacOptions, PacSolution, PxfOptions, PxfSolution};
+pub use pac::{PacOptions, PacSolution, PacTrajectory, PxfOptions, PxfSolution};
 pub use pss::{AutonomousPssOptions, PssOptions, PssSolution};
 pub use rf::Sparams;
 pub use simulate::{
