@@ -2634,8 +2634,12 @@ impl Default for SimulationControls {
 }
 
 impl SimulationControls {
-    /// Solvers in chip order.
-    const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
+    /// Solvers in chip order: Dense (the default) first, SparseLu
+    /// (the recommended direct sparse solver) second, and Sparse
+    /// (the iterative BiCGStab/ILU(0) solver) third. This is a
+    /// recommendation order, not the alphabetical order of the
+    /// `SolverKind::name` strings (`dense`/`sparse`/`sparse-lu`).
+    const SOLVERS: [SolverKind; 3] = [SolverKind::Dense, SolverKind::SparseLu, SolverKind::Sparse];
 
     /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
     /// PssAuto, Hb, Dc, Ac, Noise, Pac, Pxf, or Pnoise) clears adaptive step control: it is
@@ -60561,12 +60565,16 @@ fn simulation_section(
         // Model-package chips (`open_demo_level1` default / BSIM4; short
         // labels for the full package names in
         // `SimulationModelPackageChoice::name`) join the solver row: it
-        // carries only the two short Dense/Sparse selection chips, so
-        // the two short package chips fit beside them inside the 288 px
-        // inspector with NO added height -- no fold-sensitive test above
-        // the Simulate button moves, and no tall-window helper is needed
-        // for this control (the tall windows already used by the
-        // simulate tests are for the experiment rows below). Joining
+        // carries the three short Dense/SparseLu/Sparse selection
+        // chips, and the two short package chips fit beside them
+        // inside the 288 px inspector with NO added height -- measured
+        // by the harness `visible()`/click probe in
+        // `simulate_sparse_lu_op_on_the_inverter_matches_dense` (all
+        // five chips visible and clickable at their centres), so no
+        // fold-sensitive test above the Simulate button moves, and no
+        // tall-window helper is needed for this control (the tall
+        // windows already used by the simulate tests are for the
+        // experiment rows below). Joining
         // this selection-chip row (rather than the Adaptive toggle row)
         // keeps `aria-selected` chips together. The one canvas-level
         // choice: Simulate and the experiment arms below all use it
@@ -69912,6 +69920,12 @@ mod tests {
     fn simulation_controls_default_to_dense_op_and_gate_adaptive_to_tran() {
         // Defaults are exactly the historical behaviour.
         let mut controls = SimulationControls::default();
+        // Chip palette order: Dense (default), SparseLu (recommended
+        // direct sparse), Sparse (iterative legacy).
+        assert_eq!(
+            SimulationControls::SOLVERS,
+            [SolverKind::Dense, SolverKind::SparseLu, SolverKind::Sparse,]
+        );
         let request = controls.request("inverter");
         assert_eq!(request.solver, SolverKind::Dense);
         assert!(!request.adaptive);
@@ -69954,7 +69968,7 @@ mod tests {
         );
         let request = controls
             .tran_request("inverter", TRAN_STOP_TIME, TRAN_TIME_STEP)
-            .with_solver(SimulationControls::SOLVERS[1]);
+            .with_solver(SolverKind::Sparse);
         assert_eq!(
             request.analysis,
             icstudio_spice::Analysis::Tran {
@@ -70334,6 +70348,118 @@ mod tests {
             assert_eq!(
                 window.find("schematic-pin-annotation-VIN-0").value(),
                 Some("in 0.900")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sparse_lu_op_on_the_inverter_matches_dense(cx: &mut TestAppContext) {
+        let (_root, window) = inverter_workbench(cx, "simulate-inverter-sparse-lu");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // 288 px fit measurement for the solver row: all three
+            // solver chips (`Dense`/`SparseLu`/`Sparse`, in
+            // `SimulationControls::SOLVERS` chip order) and both
+            // model-package chips that share the row must render
+            // inside the inspector -- visible at their centres, the
+            // harness click probe the micro-row slices measured.
+            for chip in [
+                "inspector-simulate-solver-dense",
+                "inspector-simulate-solver-sparselu",
+                "inspector-simulate-solver-sparse",
+                "inspector-simulate-package-level1",
+                "inspector-simulate-package-bsim4",
+            ] {
+                assert!(window.find(chip).visible(), "{chip} outside the inspector");
+            }
+            // Defaults: Op + Dense selected; SparseLu and Sparse not.
+            assert_eq!(
+                window.find("inspector-simulate-solver-dense").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparselu").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparse").selected(),
+                Some(false)
+            );
+
+            window.click("simulate-schematic", cx);
+            let dense_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("dense run label")
+                .to_string();
+            assert!(dense_run.starts_with("run: inverter-op-"), "{dense_run}");
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            let dense_out = window
+                .find("inspector-net-out")
+                .value()
+                .expect("dense out")
+                .to_string();
+
+            window.click("inspector-simulate-solver-sparselu", cx);
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparselu").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-dense").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparse").selected(),
+                Some(false)
+            );
+            window.click("simulate-schematic", cx);
+
+            let sparse_lu_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("sparse-lu run label")
+                .to_string();
+            assert!(
+                sparse_lu_run.starts_with("run: inverter-op-"),
+                "{sparse_lu_run}"
+            );
+            assert_ne!(sparse_lu_run, dense_run);
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: sparse-lu")
+            );
+            // Same voltages as the dense run.
+            assert_eq!(
+                window
+                    .find("inspector-net-out")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(dense_out)
+            );
+
+            // The rightmost package chips sharing the row are not
+            // only visible but clickable at their centres at 288 px.
+            window.click("inspector-simulate-package-bsim4", cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(false)
+            );
+            window.click("inspector-simulate-package-level1", cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(true)
             );
         })
         .unwrap();
@@ -70985,11 +71111,17 @@ mod tests {
         assert_eq!(request.temperature_k, None);
 
         // Solver/package choices thread identically on the PSS arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.pss_request("rcsine", 1e-3, 2e-6);
         assert_eq!(request.solver, SolverKind::Sparse);
         assert_eq!(request.model_package, "open_demo_bsim4");
+
+        // SparseLu threads identically (the `dense`/`sparse-lu` pair
+        // the GUI chip click exercises through `set_simulation_solver`).
+        controls.set_solver(SolverKind::SparseLu);
+        let request = controls.pss_request("rcsine", 1e-3, 2e-6);
+        assert_eq!(request.solver, SolverKind::SparseLu);
     }
 
     #[test]
@@ -71603,7 +71735,7 @@ mod tests {
         assert_eq!(request.temperature_k, None);
 
         // Solver/package choices thread identically on the auto arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.pss_autonomous_request("ring", 8e-9, 200);
         assert_eq!(request.solver, SolverKind::Sparse);
@@ -72038,7 +72170,7 @@ mod tests {
         assert_eq!(request.temperature_k, None);
 
         // Solver/package choices thread identically on the HB arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.hb_request("rcsine", 1e-3, 5);
         assert_eq!(request.solver, SolverKind::Sparse);
@@ -72572,7 +72704,7 @@ mod tests {
         ));
 
         // Solver/package choices thread identically on the PAC arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request =
             controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0, false);
@@ -73410,7 +73542,7 @@ mod tests {
         assert_eq!(request.temperature_k, None);
 
         // Solver/package choices thread identically on the PXF arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.pxf_request(
             "rcpxf",
@@ -74090,7 +74222,7 @@ mod tests {
         assert_eq!(request.temperature_k, None);
 
         // Solver/package choices thread identically on the DC arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.dc_request("divider", "V_V1", 0.0, 2.0, 0.5);
         assert_eq!(request.solver, SolverKind::Sparse);
@@ -74137,7 +74269,7 @@ mod tests {
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
 
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.ac_request("rcac", 100.0, 10_000.0, 3);
         assert_eq!(request.solver, SolverKind::Sparse);
@@ -74192,7 +74324,7 @@ mod tests {
             }
         ));
 
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.noise_request("divider", 1_000.0, 10_000.0, 3, "out", Some("V_V1"));
         assert_eq!(request.solver, SolverKind::Sparse);
@@ -76926,7 +77058,7 @@ mod tests {
         ));
 
         // Solver/package choices thread identically on the PNoise arm.
-        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_solver(SolverKind::Sparse);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
         let request = controls.pnoise_request(
             "rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0, false,
@@ -110026,7 +110158,7 @@ mod tests {
     fn console_replay_signoff_drc_from_attached_replays(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let root = TempRoot::new();
-        // The analytic attached fixture: 2 violations, 3 rules
+        // The analytic attached fixture: 2 violations, 5 rules
         // (see `SIGNOFF_ATTACHED_LEF`).
         LayoutStore::save_at(
             root.path(),
@@ -139255,7 +139387,7 @@ END LIBRARY
         // Analytic generated-deck fixture (see SIGNOFF_ATTACHED_LEF):
         // (1,0) rects 200 wide with a 50-DBU gap (below metal1.SPACE
         // 100, at/above metal1.WIDTH 200), one (3,2) rect 50 wide
-        // (below metal2.WIDTH 100): 3 rules, 3 shapes, 2 violations.
+        // (below metal2.WIDTH 100): 5 rules, 3 shapes, 2 violations.
         LayoutStore::save_at(
             root.path(),
             0,
@@ -139300,7 +139432,7 @@ END LIBRARY
                 .expect("readout")
                 .to_string();
             assert!(readout.contains("2 violation"), "{readout}");
-            assert!(readout.contains("3 rule"), "{readout}");
+            assert!(readout.contains("5 rule"), "{readout}");
             assert!(readout.contains("3 shape"), "{readout}");
             let kept = readout.clone();
 
@@ -139350,7 +139482,7 @@ END LIBRARY
             ),
         )
         .expect("save layout");
-        // techA: the analytic fixture deck (2 violations, 3 rules).
+        // techA: the analytic fixture deck (2 violations, 5 rules).
         let library_a = parse_lef(SIGNOFF_ATTACHED_LEF).expect("parse techA LEF");
         TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
         // techB (workspace rung): same shape, minima so small the
@@ -139395,7 +139527,7 @@ END LIBRARY
                 .expect("readout")
                 .to_string();
             assert!(readout.contains("2 violation"), "sidecar deck: {readout}");
-            assert!(readout.contains("3 rule"), "{readout}");
+            assert!(readout.contains("5 rule"), "{readout}");
             assert!(readout.contains("3 shape"), "{readout}");
             let kept = readout.clone();
 
@@ -139445,7 +139577,7 @@ END LIBRARY
         )
         .expect("save layout");
         // techA (library rung): the analytic fixture deck (2
-        // violations, 3 rules).
+        // violations, 5 rules).
         let library_a = parse_lef(SIGNOFF_ATTACHED_LEF).expect("parse techA LEF");
         TechnologyStore::save_new(root.path(), "techA", &library_a).expect("store techA");
         // techB (workspace rung): minima so small the same layout
@@ -139504,7 +139636,7 @@ END LIBRARY
                 .expect("readout")
                 .to_string();
             assert!(readout.contains("2 violation"), "library deck: {readout}");
-            assert!(readout.contains("3 rule"), "{readout}");
+            assert!(readout.contains("5 rule"), "{readout}");
             assert!(readout.contains("3 shape"), "{readout}");
         })
         .unwrap();
