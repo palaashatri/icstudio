@@ -12,9 +12,9 @@
 //! `X`-spelling instances to companion Verilog-A modules from a registry;
 //! see its documentation for the (exact) precedence and bounds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use icstudio_models::{DeviceModel, DeviceModelPackage};
+use icstudio_models::{Bsim4Subset, DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Instance, Netlist};
 
 use crate::{
@@ -1098,6 +1098,271 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
         )));
     }
     Ok((name, model))
+}
+
+/// Parses one BSIM4-subset `.model` line,
+/// `.model <name> NMOS (LEVEL=54 VTH0=.. U0=.. ...)`, into its name and
+/// [`Bsim4Subset`] card, mirroring [`parse_level1_model_card`]'s strictness:
+/// every parameter is either mapped to a subset field by name, handled by
+/// an explicit rule below, or a named error -- nothing is silently dropped.
+///
+/// This parser reads *subset-unit* text, not a general ngspice BSIM4 card.
+/// Values are the units documented on [`Bsim4Subset`]'s fields (lengths in
+/// m, `U0` in cm^2/(V s), `TEMP` in kelvin), parsed with
+/// [`parse_spice_value`], and omitted parameters keep the
+/// [`Bsim4Subset::default`] values. Accepted spellings are the subset
+/// field names: `VTH0 K1 ETA0 NFACTOR U0 VSAT LAMBDA W L TOXE PHI TEMP
+/// KT1 UTE UA RDS CGSO CGDO CJ PB JUNCTION_LENGTH KF AF` (`TEMP` sets
+/// `temperature_k`; `JUNCTION_LENGTH` is the subset spelling of
+/// `junction_length`; `KF`/`AF` set the per-device flicker overrides).
+/// Brace-expression values (`CGSO={...}`) are never evaluated: for a
+/// mapped parameter they are a named parse error.
+///
+/// Bounds, each a named refusal rather than a silent drop:
+///
+/// - Only the `NMOS` type is accepted. The subset card is n-channel only
+///   and its evaluator has no PMOS polarity mirror, so a `PMOS` card
+///   cannot be bound honestly; it is refused by name.
+/// - `LEVEL`, if present, must be exactly `54` (the ngspice BSIM4 level,
+///   used here purely as routing to this parser). The subset declares no
+///   BSIM4 version and is not BSIM4-conformant, so any `VERSION` value is
+///   refused by name, and `TNOM` is accepted only at the subset's fixed
+///   nominal temperature ([`icstudio_models::NOMINAL_TEMPERATURE_K`]).
+/// - Selector parameters (`CAPMOD`, `MOBMOD`, `NOIMOD`, `FNOIMOD`,
+///   `BINUNIT`, and the other BSIM4 mode switches) are always refused by
+///   name with their card value: the subset implements no selector mode
+///   to select between, so no value is a safe subset value.
+/// - Any other parameter is an error naming it, in textual card order --
+///   the first unsupported parameter in the card is the one named. Real
+///   foundry BSIM4 cards (hundreds of binning, geometry, noise, and
+///   junction parameters, plus selector modes) therefore refuse wholesale
+///   on their first such parameter instead of being partially applied.
+///
+/// Unlike the single logical line [`parse_level1_model_card`] takes, this
+/// parser accepts one logical card spanning `+` continuation lines (the
+/// structural SPICE parser joins neither continuations nor `.model`
+/// lines, and rejects `.model` directives outright, so -- exactly as for
+/// Level-1 -- callers extract `.model` lines with this parser and bind the
+/// returned cards by name). Both `key=value` and the spaced `key = value`
+/// spellings parse. Bind through a package, as with programmatic cards:
+/// `DeviceModel::Bsim4(card)` in a [`DeviceModelPackage`] passed to
+/// [`from_netlist_with_model_package`], whose instance `w`/`l` parameters
+/// override the card `W`/`L` exactly as for programmatic BSIM4 cards.
+pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimError> {
+    let (name, model_type, parameters) = bsim4_model_card_tokens(line)?;
+    if !model_type.eq_ignore_ascii_case("nmos") {
+        return Err(SimError(format!(
+            "unsupported BSIM4-subset model type '{model_type}' for model '{name}'; expected NMOS only (the BSIM4-subset card is n-channel only and its evaluator has no PMOS polarity mirror)"
+        )));
+    }
+    let mut card = Bsim4Subset::default();
+    for (key, raw) in &parameters {
+        match key.as_str() {
+            "LEVEL" => {
+                let value = bsim4_model_value(&name, key, raw)?;
+                if value != 54.0 {
+                    return Err(SimError(format!(
+                        "unsupported LEVEL={raw} in BSIM4 model '{name}'; only LEVEL=54 (the ngspice BSIM4 level) routes to this parser, and the subset declares no BSIM4 version (it is not BSIM4-conformant)"
+                    )));
+                }
+            }
+            "VERSION" => {
+                return Err(SimError(format!(
+                    "unsupported VERSION={raw} in BSIM4 model '{name}': the BSIM4-subset card declares no BSIM4 version and is not BSIM4-conformant, so no VERSION value can be accepted for it; omit VERSION"
+                )));
+            }
+            "TNOM" => {
+                let value = bsim4_model_value(&name, key, raw)?;
+                if value != icstudio_models::NOMINAL_TEMPERATURE_K {
+                    return Err(SimError(format!(
+                        "unsupported TNOM={raw} in BSIM4 model '{name}': the BSIM4-subset nominal temperature is fixed at TNOM={} K and card temperatures are read in kelvin; omit TNOM or set it to that value",
+                        icstudio_models::NOMINAL_TEMPERATURE_K
+                    )));
+                }
+            }
+            "CAPMOD" | "MOBMOD" | "NOIMOD" | "FNOIMOD" | "TNOIMOD" | "BINUNIT" | "RDSMOD"
+            | "IGCMOD" | "IGBMOD" | "RBODYMOD" | "TRNQSMOD" | "ACNQSMOD" | "DIOMOD" | "TEMPMOD"
+            | "PERMOD" | "GEOMOD" | "RGATEMOD" => {
+                return Err(SimError(format!(
+                    "unsupported BSIM4 selector parameter '{key}={raw}' in model '{name}': the BSIM4-subset card implements no {key} selector (its equations are the fixed documented subset in Bsim4Subset, with no BSIM4 {key} mode to select); omit {key}"
+                )));
+            }
+            "VTH0" => card.vth0 = bsim4_model_value(&name, key, raw)?,
+            "K1" => card.k1 = bsim4_model_value(&name, key, raw)?,
+            "ETA0" => card.eta0 = bsim4_model_value(&name, key, raw)?,
+            "NFACTOR" => card.nfactor = bsim4_model_value(&name, key, raw)?,
+            "U0" => card.u0 = bsim4_model_value(&name, key, raw)?,
+            "VSAT" => card.vsat = bsim4_model_value(&name, key, raw)?,
+            "LAMBDA" => card.lambda = bsim4_model_value(&name, key, raw)?,
+            "W" => card.width = bsim4_model_value(&name, key, raw)?,
+            "L" => card.length = bsim4_model_value(&name, key, raw)?,
+            "TOXE" => card.toxe = bsim4_model_value(&name, key, raw)?,
+            "PHI" => card.phi = bsim4_model_value(&name, key, raw)?,
+            "TEMP" => card.temperature_k = bsim4_model_value(&name, key, raw)?,
+            "KT1" => card.kt1 = bsim4_model_value(&name, key, raw)?,
+            "UTE" => card.ute = bsim4_model_value(&name, key, raw)?,
+            "UA" => card.ua = bsim4_model_value(&name, key, raw)?,
+            "RDS" => card.rds = bsim4_model_value(&name, key, raw)?,
+            "CGSO" => card.cgso = bsim4_model_value(&name, key, raw)?,
+            "CGDO" => card.cgdo = bsim4_model_value(&name, key, raw)?,
+            "CJ" => card.cj = bsim4_model_value(&name, key, raw)?,
+            "PB" => card.pb = bsim4_model_value(&name, key, raw)?,
+            "JUNCTION_LENGTH" => card.junction_length = bsim4_model_value(&name, key, raw)?,
+            "KF" => card.flicker_kf = Some(bsim4_model_value(&name, key, raw)?),
+            "AF" => card.flicker_af = Some(bsim4_model_value(&name, key, raw)?),
+            other => {
+                return Err(SimError(format!(
+                    "unsupported BSIM4 model parameter '{other}' in model '{name}'"
+                )));
+            }
+        }
+    }
+    if let Err(error) = card.validate() {
+        return Err(SimError(format!(
+            "bsim4 model '{name}' is not a valid card ({error}; check for non-finite or non-physical parameters such as U0<=0, TOXE<=0, UA<0 or RDS<0)"
+        )));
+    }
+    Ok((name, card))
+}
+
+/// The numeric value of one mapped BSIM4-subset parameter, named on error
+/// (brace expressions and other non-numeric text are refused here, never
+/// evaluated).
+fn bsim4_model_value(model: &str, key: &str, raw: &str) -> Result<f64, SimError> {
+    parse_spice_value(raw).map_err(|error| {
+        SimError(format!(
+            "invalid BSIM4 model parameter '{key}={raw}' in model '{model}': {error}"
+        ))
+    })
+}
+
+type Bsim4ModelCardTokens = (String, String, Vec<(String, String)>);
+
+/// Splits one BSIM4-subset `.model` card into its name, type, and
+/// `(key, raw value)` pairs in textual card order, so the parser's named
+/// refusals name the first offending parameter as written. Physical `+`
+/// continuation lines are joined into the one logical card first (a
+/// second, non-continuation logical line is an error), and both
+/// `key=value` and spaced `key = value` spellings are accepted -- `=`,
+/// parentheses, and commas are separators, and a `{...}` brace expression
+/// scans as one value token. Keys are upper-cased; a repeated key is an
+/// error rather than a silent last-wins, as in [`model_card_tokens`].
+fn bsim4_model_card_tokens(line: &str) -> Result<Bsim4ModelCardTokens, SimError> {
+    let mut logical = String::new();
+    for raw_line in line.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('+') {
+            if logical.is_empty() {
+                return Err(SimError(format!(
+                    "BSIM4 model card continuation '{trimmed}' has no previous line"
+                )));
+            }
+            logical.push(' ');
+            logical.push_str(rest.trim_start());
+            continue;
+        }
+        if !logical.is_empty() {
+            return Err(SimError(format!(
+                "BSIM4 model card must be one logical '.model' line (join continuation lines with '+'), got extra line '{trimmed}'"
+            )));
+        }
+        logical.push_str(trimmed);
+    }
+    let form = "'.model <name> NMOS (LEVEL=54 <param>=<value> ...)'";
+    if logical.is_empty() {
+        return Err(SimError(format!(
+            "BSIM4 model card must have the form {form}, got '{}'",
+            line.trim()
+        )));
+    }
+    let tokens = bsim4_scan_tokens(&logical)?;
+    if tokens.len() < 3 || !tokens[0].eq_ignore_ascii_case(".model") {
+        return Err(SimError(format!(
+            "BSIM4 model card must have the form {form}, got '{logical}'"
+        )));
+    }
+    let name = tokens[1].clone();
+    let model_type = tokens[2].clone();
+    let mut parameters = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut index = 3;
+    while index < tokens.len() {
+        // A bare '+' token left by a caller that joined physical lines
+        // with whitespace instead of this parser's own joining.
+        if tokens[index] == "+" {
+            index += 1;
+            continue;
+        }
+        let key_token = &tokens[index];
+        if key_token == "="
+            || tokens.get(index + 1).map(String::as_str) != Some("=")
+            || tokens.get(index + 2).is_none()
+        {
+            return Err(SimError(format!(
+                "invalid BSIM4 model parameter '{key_token}' in model '{name}' (expected key=value)"
+            )));
+        }
+        let key = key_token.to_ascii_uppercase();
+        let raw_value = tokens[index + 2].clone();
+        index += 3;
+        if !seen.insert(key.clone()) {
+            return Err(SimError(format!(
+                "duplicate BSIM4 model parameter '{key}' in model '{name}'"
+            )));
+        }
+        parameters.push((key, raw_value));
+    }
+    Ok((name, model_type, parameters))
+}
+
+/// Scans one logical `.model` line into tokens: whitespace, parentheses,
+/// and commas separate, `=` is a token of its own (so spaced and unspaced
+/// `key = value` spellings scan identically), and a `{...}` brace
+/// expression is one token, spaces included.
+fn bsim4_scan_tokens(logical: &str) -> Result<Vec<String>, SimError> {
+    let is_separator = |c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',';
+    let mut tokens = Vec::new();
+    let mut chars = logical.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_separator(c) {
+            continue;
+        }
+        if c == '=' {
+            tokens.push("=".to_string());
+            continue;
+        }
+        if c == '{' {
+            let mut token = "{".to_string();
+            loop {
+                match chars.next() {
+                    Some('}') => {
+                        token.push('}');
+                        break;
+                    }
+                    Some(next) => token.push(next),
+                    None => {
+                        return Err(SimError(format!(
+                            "invalid BSIM4 model parameter '{token}' (unterminated brace expression)"
+                        )));
+                    }
+                }
+            }
+            tokens.push(token);
+            continue;
+        }
+        let mut token = c.to_string();
+        while let Some(&next) = chars.peek() {
+            if is_separator(next) || next == '=' || next == '{' {
+                break;
+            }
+            token.push(chars.next().expect("peeked char"));
+        }
+        tokens.push(token);
+    }
+    Ok(tokens)
 }
 
 /// Parses one diode `.model` line, `.model <name> D (IS=.. N=.. XTI=..)`,
