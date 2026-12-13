@@ -28,24 +28,29 @@ use icstudio_project::{
 
 use crate::tools::{
     EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_AC_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION, EXPERIMENT_DC_AC_MUTUAL_EXCLUSION,
-    EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION,
+    EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_DC_AC_MUTUAL_EXCLUSION, EXPERIMENT_DC_NOISE_MUTUAL_EXCLUSION,
+    EXPERIMENT_DC_PAC_MUTUAL_EXCLUSION, EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION,
     EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION, EXPERIMENT_DC_TRAN_MUTUAL_EXCLUSION,
     EXPERIMENT_HB_AC_MUTUAL_EXCLUSION, EXPERIMENT_HB_DC_MUTUAL_EXCLUSION,
     EXPERIMENT_HB_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION, EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION,
-    EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION, EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION,
-    EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_AC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_HB_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION,
+    EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_AC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_DC_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_HB_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_PAC_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_AUTO_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PSS_DC_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_HB_MUTUAL_EXCLUSION, EXPERIMENT_PSS_MUTUAL_EXCLUSION,
     EXPERIMENT_PSS_NOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_PAC_MUTUAL_EXCLUSION,
-    EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION, EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION, EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION,
+    EXPERIMENT_PSS_TRAN_MUTUAL_EXCLUSION, EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION,
     EXPERIMENT_TRAN_AC_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_NOISE_MUTUAL_EXCLUSION,
-    EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION, json_string,
-    optional_string, optional_usize, reject_unknown_fields, required_string, tool_result,
+    EXPERIMENT_TRAN_PAC_MUTUAL_EXCLUSION, EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION,
+    EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION, json_string, optional_string, optional_usize,
+    reject_unknown_fields, required_string, tool_result,
 };
 use crate::{McpServer, error_response};
 
@@ -537,7 +542,17 @@ impl McpServer {
     /// store open or at synthesis), so a saved PXF run measures the
     /// first probe's `k = 0` sideband magnitude at
     /// `pxfStartFrequency`, persists, and records history exactly
-    /// like the direct PXF call.
+    /// like the direct PXF call. A spec's PNoise group
+    /// (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`) likewise
+    /// passes through in its exact stored source text after the
+    /// PXF group when present (absent stays absent, before
+    /// `persist`; mutually exclusive with either PSS pair, with
+    /// the HB pair, with the DC quad, with the Tran pair, with
+    /// `acFreq`, with `noiseFreq`, with the PAC group, and with
+    /// the PXF group, refused by name at store open or at
+    /// synthesis), so a saved PNoise run measures the periodic
+    /// noise density in V/sqrt(Hz) at `pnoiseFreq`, persists, and
+    /// records history exactly like the direct PNoise call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -794,7 +809,7 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The PSS/HB/DC/Tran/AC/Noise/PAC/PXF fragment for a stored spec: when the driven pair is
+/// The PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
 /// is present, `,"pssAutoPeriod":<exact stored source text>,"pssAutoTimeStep":<exact
@@ -911,7 +926,23 @@ fn experiment_optional_device_package(
 /// after the PAC group's position (the probe names in their exact
 /// stored strings, spelled through [`json_string`]; the graded
 /// work cap and probe existence are core-at-run, not mirrored
-/// here).
+/// here). Finally the PNoise group: any PNoise key with any
+/// driven key (driven wording first), autonomous key, HB key, DC
+/// key, Tran key, AC key, `noiseFreq`, any PAC key, or any PXF
+/// key is the PNoise mutual-exclusion failure naming both modes
+/// ([`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`] and analogs),
+/// before the PNoise grouping or any PNoise value; the three
+/// required keys are all-or-none (the first present key requires
+/// the first missing key); then in the validator's value order
+/// `pnoisePeriod` finite and positive, `pnoiseHarmonics` an
+/// integer in 1..=10, `pnoiseFreq` finite and positive, and the
+/// mirrored DC-crossing rejection (the single output frequency
+/// refused when it lands on `f + k*f0 = 0` within relative
+/// tolerance 1e-9, in the validator's wording with the exact
+/// stored texts), synthesizing
+/// `,"pnoisePeriod":<exact text>,"pnoiseHarmonics":<exact text>,"pnoiseFreq":<exact text>`
+/// after the PXF group's position (the graded work/block caps
+/// are core-at-run, not mirrored here).
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -1750,6 +1781,160 @@ fn experiment_optional_pss(
              \"pxfStopFrequency\":{stop_text},\"pxfPoints\":{points_text}"
         ));
     }
+    // The PNoise mutual exclusions, mirroring the validator
+    // (which checks the PNoise keys immediately after the PXF
+    // keys): any PNoise key together with any driven key
+    // (driven wording first), then any autonomous key, then any
+    // HB key, then any DC key, then any Tran key, then `acFreq`,
+    // then `noiseFreq`, then any PAC key, then any PXF key is
+    // refused naming both modes, before the PNoise grouping or
+    // any PNoise value.
+    let pnoise_keys = [
+        ("pnoisePeriod", spec.get("pnoisePeriod")),
+        ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
+        ("pnoiseFreq", spec.get("pnoiseFreq")),
+    ];
+    if pnoise_keys.iter().any(|(_, value)| value.is_some()) {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("dcSource").is_some()
+            || spec.get("dcStart").is_some()
+            || spec.get("dcStop").is_some()
+            || spec.get("dcStep").is_some()
+        {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("acFreq").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("noiseFreq").is_some() {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pacPeriod").is_some()
+            || spec.get("pacHarmonics").is_some()
+            || spec.get("pacStartFrequency").is_some()
+            || spec.get("pacStopFrequency").is_some()
+            || spec.get("pacPoints").is_some()
+            || spec.get("pacInputSource").is_some()
+        {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        if spec.get("pxfPeriod").is_some()
+            || spec.get("pxfHarmonics").is_some()
+            || spec.get("pxfInputSources").is_some()
+            || spec.get("pxfStartFrequency").is_some()
+            || spec.get("pxfStopFrequency").is_some()
+            || spec.get("pxfPoints").is_some()
+        {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(
+                EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION.to_string(),
+            ));
+        }
+        // The three required keys are all-or-none: the first
+        // present key requires the first missing key.
+        if pnoise_keys.iter().any(|(_, value)| value.is_none()) {
+            let present = pnoise_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a PNoise key is present");
+            let missing = pnoise_keys
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a PNoise key is missing");
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'{present}' requires '{missing}'; pnoisePeriod, pnoiseHarmonics \
+                 and pnoiseFreq must be given together"
+            )));
+        }
+        // The validator's value order: `pnoisePeriod` finite and
+        // positive, `pnoiseHarmonics` an integer in 1..=10,
+        // `pnoiseFreq` finite and positive, then the mirrored
+        // DC-crossing rejection.
+        let (period, harmonics, freq) = (
+            pnoise_keys[0].1.expect("all PNoise keys present"),
+            pnoise_keys[1].1.expect("all PNoise keys present"),
+            pnoise_keys[2].1.expect("all PNoise keys present"),
+        );
+        let period_text = experiment_number_value(period, "pnoisePeriod")?;
+        let period_value: f64 = period_text.parse().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pnoisePeriod' must be positive, found '{period_text}'"
+            )));
+        }
+        let harmonics_value = experiment_integer_value(harmonics, "pnoiseHarmonics")?;
+        let harmonics_text = match harmonics {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+                ));
+            }
+        };
+        if !(1..=10).contains(&harmonics_value) {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pnoiseHarmonics' must be between 1 and 10, found '{harmonics_text}'"
+            )));
+        }
+        let freq_text = experiment_number_value(freq, "pnoiseFreq")?;
+        let freq_value: f64 = freq_text.parse().unwrap_or(f64::NAN);
+        if !freq_value.is_finite() || freq_value <= 0.0 {
+            return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                "'pnoiseFreq' must be positive, found '{freq_text}'"
+            )));
+        }
+        // The mirrored DC-crossing rejection, in the validator's
+        // wording with the exact stored texts: the single output
+        // frequency refused when it lands on `f + k*f0 = 0` within
+        // the core relative tolerance 1e-9.
+        let f0 = 1.0 / period_value;
+        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = 1.0e-9 * freq_value.abs().max(crossing.abs());
+            if (freq_value - crossing).abs() <= tolerance {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pnoiseFreq' must not cross DC at a sideband, found \
+                     pnoisePeriod '{period_text}' and pnoiseFreq '{freq_text}': \
+                     output frequency {freq_value:e} Hz crosses DC at sideband \
+                     k = {k} (f_in + k*f0 = 0 within relative tolerance \
+                     {tol:e}, f0 = {f0:e} Hz, harmonics = {harmonics_value})",
+                    tol = 1.0e-9_f64
+                )));
+            }
+        }
+        fragment.push_str(&format!(
+            ",\"pnoisePeriod\":{period_text},\"pnoiseHarmonics\":{harmonics_text},\
+             \"pnoiseFreq\":{freq_text}"
+        ));
+    }
     Ok(if fragment.is_empty() {
         None
     } else {
@@ -1829,7 +2014,17 @@ fn experiment_optional_pss(
 /// probe, `pxfStopFrequency < pxfStartFrequency`, or a swept input
 /// frequency crossing DC at a sideband is an invalid-spec synthesis
 /// failure (in practice the store's open-time validation reports
-/// it first, as a corrupt stored file).
+/// it first, as a corrupt stored file). Every kind's PNoise group
+/// (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`) likewise passes
+/// through in its exact stored source text when present (absent
+/// stays absent, after the PXF group and before `persist`); any
+/// key missing, a prior-mode key (driven, autonomous, HB, DC,
+/// Tran, AC, noise, PAC, or PXF) present with any PNoise key, a
+/// wrong-typed/non-finite or non-positive value, a
+/// non-integer/out-of-range `pnoiseHarmonics`, or the single
+/// output frequency crossing DC at a sideband is an invalid-spec
+/// synthesis failure (in practice the store's open-time validation
+/// reports it first, as a corrupt stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {

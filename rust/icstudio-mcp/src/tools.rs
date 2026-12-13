@@ -34,7 +34,7 @@ use icstudio_spice::{
     ac_node_magnitude, dc_endpoint_node_voltage, device_model_package, device_package,
     hb_endpoint_node_voltage, load_circuit, load_circuit_with_device_package, mosfet_model,
     noise_node_density, pac_k0_node_magnitude, parse_spice_value, parse_verilog_a,
-    pss_endpoint_node_voltage, pxf_first_k0_node_magnitude,
+    pnoise_node_density, pss_endpoint_node_voltage, pxf_first_k0_node_magnitude,
     run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
     tran_endpoint_node_voltage,
@@ -77,9 +77,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Maximum parameters measured by one `experiment.sensitivity` call.
 const MAX_EXPERIMENT_SENSITIVITY_PARAMETERS: usize = 64;
-/// Maximum retained harmonics of one `simulate` `hb`/`pac`/`pxf`
-/// call (the core harmonic-balance/PAC/PXF cap; at least one
-/// harmonic is required).
+/// Maximum retained harmonics of one `simulate` `hb`/`pac`/`pxf`/
+/// `pnoise` call (the core harmonic-balance/PAC/PXF/PNoise cap; at
+/// least one harmonic is required).
 const MAX_HB_HARMONICS: i64 = 10;
 
 impl McpServer {
@@ -921,8 +921,9 @@ impl McpServer {
     /// keys (PSS mode only). Cost is one adjoint LU per output
     /// point about one shared trajectory — HB by default, PSS
     /// shooting when `pnoiseSteps` is positive. The
-    /// `experiment.*` tools gain no `pnoise` arguments
-    /// (experiments deferred, as for `pac`/`pxf`).
+    /// `experiment.*` tools gain no `pnoise` trajectory argument
+    /// (HB-only experiments, documented deferred, as for
+    /// `pac`/`pxf`).
     ///
     /// Schematic-branch `pac`/`pxf` input-source resolution: on the
     /// plain stored-schematic branch only (below), a non-empty
@@ -2233,7 +2234,17 @@ impl McpServer {
     /// `pxfStartFrequency`, and no swept input frequency may cross
     /// DC at a sideband (the validator's pure-value DC-crossing
     /// mirror); the graded work cap and probe existence remain
-    /// core-at-run refusals.
+    /// core-at-run refusals. Any PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+    /// key together with any PNoise key is likewise `-32602`
+    /// mutually exclusive naming both modes (driven wording
+    /// first, PXF wording last); the three PNoise keys are
+    /// all-or-none (any one present without all three is refused
+    /// naming the first present and first missing key),
+    /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
+    /// `pnoiseHarmonics` is an integer in 1..=10, and the single
+    /// output frequency may not cross DC at a sideband (the
+    /// validator's pure-value DC-crossing mirror); the graded
+    /// work cap remains a core-at-run refusal.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2250,11 +2261,13 @@ impl McpServer {
     /// magnitude at `pacStartFrequency`, the first input frequency),
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
-    /// input frequency)
+    /// input frequency), or for PNoise [`pnoise_node_density`]
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// `acFreq`, `noiseFreq`, the PAC group, the PXF group, and
+    /// the PNoise group),
     /// every run is the
     /// legacy operating
     /// point byte-identically.
@@ -2897,7 +2910,17 @@ impl McpServer {
     /// `pxfStartFrequency`, and no swept input frequency may cross
     /// DC at a sideband (the validator's pure-value DC-crossing
     /// mirror); the graded work cap and probe existence remain
-    /// core-at-run refusals.
+    /// core-at-run refusals. Any PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+    /// key together with any PNoise key is likewise `-32602`
+    /// mutually exclusive naming both modes (driven wording
+    /// first, PXF wording last); the three PNoise keys are
+    /// all-or-none (any one present without all three is refused
+    /// naming the first present and first missing key),
+    /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
+    /// `pnoiseHarmonics` is an integer in 1..=10, and the single
+    /// output frequency may not cross DC at a sideband (the
+    /// validator's pure-value DC-crossing mirror); the graded
+    /// work cap remains a core-at-run refusal.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2914,11 +2937,13 @@ impl McpServer {
     /// magnitude at `pacStartFrequency`, the first input frequency),
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
-    /// input frequency)
+    /// input frequency), or for PNoise [`pnoise_node_density`]
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// `acFreq`, `noiseFreq`, the PAC group, the PXF group, and
+    /// the PNoise group),
     /// every run is the
     /// legacy operating
     /// point byte-identically.
@@ -3542,7 +3567,17 @@ impl McpServer {
     /// `pxfStartFrequency`, and no swept input frequency may cross
     /// DC at a sideband (the validator's pure-value DC-crossing
     /// mirror); the graded work cap and probe existence remain
-    /// core-at-run refusals.
+    /// core-at-run refusals. Any PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+    /// key together with any PNoise key is likewise `-32602`
+    /// mutually exclusive naming both modes (driven wording
+    /// first, PXF wording last); the three PNoise keys are
+    /// all-or-none (any one present without all three is refused
+    /// naming the first present and first missing key),
+    /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
+    /// `pnoiseHarmonics` is an integer in 1..=10, and the single
+    /// output frequency may not cross DC at a sideband (the
+    /// validator's pure-value DC-crossing mirror); the graded
+    /// work cap remains a core-at-run refusal.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3559,11 +3594,13 @@ impl McpServer {
     /// magnitude at `pacStartFrequency`, the first input frequency),
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
-    /// input frequency)
+    /// input frequency), or for PNoise [`pnoise_node_density`]
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// `acFreq`, `noiseFreq`, the PAC group, the PXF group, and
+    /// the PNoise group),
     /// every run is the
     /// legacy operating
     /// point byte-identically.
@@ -4207,7 +4244,17 @@ impl McpServer {
     /// `pxfStartFrequency`, and no swept input frequency may cross
     /// DC at a sideband (the validator's pure-value DC-crossing
     /// mirror); the graded work cap and probe existence remain
-    /// core-at-run refusals.
+    /// core-at-run refusals. Any PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+    /// key together with any PNoise key is likewise `-32602`
+    /// mutually exclusive naming both modes (driven wording
+    /// first, PXF wording last); the three PNoise keys are
+    /// all-or-none (any one present without all three is refused
+    /// naming the first present and first missing key),
+    /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
+    /// `pnoiseHarmonics` is an integer in 1..=10, and the single
+    /// output frequency may not cross DC at a sideband (the
+    /// validator's pure-value DC-crossing mirror); the graded
+    /// work cap remains a core-at-run refusal.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -4224,11 +4271,13 @@ impl McpServer {
     /// magnitude at `pacStartFrequency`, the first input frequency),
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
-    /// input frequency)
+    /// input frequency), or for PNoise [`pnoise_node_density`]
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// `acFreq`, `noiseFreq`, the PAC group, the PXF group, and
+    /// the PNoise group),
     /// every run is the
     /// legacy operating
     /// point byte-identically.
@@ -4914,7 +4963,17 @@ impl McpServer {
     /// `pxfStartFrequency`, and no swept input frequency may cross
     /// DC at a sideband (the validator's pure-value DC-crossing
     /// mirror); the graded work cap and probe existence remain
-    /// core-at-run refusals.
+    /// core-at-run refusals. Any PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+    /// key together with any PNoise key is likewise `-32602`
+    /// mutually exclusive naming both modes (driven wording
+    /// first, PXF wording last); the three PNoise keys are
+    /// all-or-none (any one present without all three is refused
+    /// naming the first present and first missing key),
+    /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
+    /// `pnoiseHarmonics` is an integer in 1..=10, and the single
+    /// output frequency may not cross DC at a sideband (the
+    /// validator's pure-value DC-crossing mirror); the graded
+    /// work cap remains a core-at-run refusal.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -4931,11 +4990,13 @@ impl McpServer {
     /// magnitude at `pacStartFrequency`, the first input frequency),
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
-    /// input frequency)
+    /// input frequency), or for PNoise [`pnoise_node_density`]
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// `acFreq`, `noiseFreq`, the PAC group, the PXF group, and
+    /// the PNoise group),
     /// every run is the
     /// legacy operating
     /// point byte-identically.
@@ -7770,6 +7831,87 @@ pub(crate) const EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION: &str = "'pacPeriod'/'pxfPe
     pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
     given together";
 
+/// The driven-PSS/PNoise both-modes refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's PNoise check
+/// (`experiment_validate_optional_pnoise_keys` in `icstudio-project`):
+/// the driven pair and any PNoise key (the three required keys)
+/// are mutually exclusive, naming both modes (driven wording
+/// first).
+pub(crate) const EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pnoisePeriod' are \
+    mutually exclusive; pssPeriod/pssTimeStep and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The autonomous-PSS/PNoise both-modes refusal, verbatim from
+/// the project validator's PNoise check (the autonomous analog
+/// of [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the autonomous
+/// pair and any PNoise key are mutually exclusive, naming both
+/// modes.
+pub(crate) const EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'pnoisePeriod' \
+    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The HB/PNoise both-modes refusal, verbatim from the project
+/// validator's PNoise check (the HB analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the HB pair and
+/// any PNoise key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'pnoisePeriod' are \
+    mutually exclusive; hbPeriod/hbHarmonics and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The DC-quad/PNoise both-modes refusal, verbatim from the
+/// project validator's PNoise check (the DC analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the DC quad and
+/// any PNoise key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION: &str = "'dcSource'/'pnoisePeriod' are \
+    mutually exclusive; dcSource/dcStart/dcStop/dcStep and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The Tran-pair/PNoise both-modes refusal, verbatim from the
+/// project validator's PNoise check (the Tran analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the Tran pair and
+/// any PNoise key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION: &str = "'tranStop'/'pnoisePeriod' are \
+    mutually exclusive; tranStop/tranStep and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The AC/PNoise both-modes refusal, verbatim from the project
+/// validator's PNoise check (the AC analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): `acFreq` and any
+/// PNoise key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION: &str = "'acFreq'/'pnoisePeriod' are \
+    mutually exclusive; acFreq and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The Noise/PNoise both-modes refusal, verbatim from the
+/// project validator's PNoise check (the Noise analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): `noiseFreq` and
+/// any PNoise key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pnoisePeriod' are \
+    mutually exclusive; noiseFreq and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The PAC/PNoise both-modes refusal, verbatim from the project
+/// validator's PNoise check (the PAC analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the PAC group
+/// (the five required keys or `pacInputSource`) and any PNoise
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION: &str = "'pacPeriod'/'pnoisePeriod' are \
+    mutually exclusive; \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+/// The PXF/PNoise both-modes refusal, verbatim from the project
+/// validator's PNoise check (the PXF analog of
+/// [`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`]): the PXF group
+/// (the six required keys) and any PNoise key are mutually
+/// exclusive, naming both modes (PXF wording first, as the last
+/// prior mode in the PNoise check's mutual-exclusion order).
+pub(crate) const EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION: &str = "'pxfPeriod'/'pnoisePeriod' are \
+    mutually exclusive; \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints and \
+    pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -7829,8 +7971,11 @@ fn pss_autonomous_steps_per_period(
 /// the periodic-transfer-functions group
 /// (`pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/`pxfStopFrequency`/`pxfPoints`
 /// required together, measuring the first probe's `k = 0` sideband
-/// magnitude at the first input frequency).
-/// All nine are mutually
+/// magnitude at the first input frequency), or the
+/// periodic-noise group (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`
+/// required together, measuring the periodic noise density at
+/// `pnoiseFreq`).
+/// All ten are mutually
 /// exclusive by construction ([`optional_experiment_pss`] refuses any
 /// two together), so one enum value carries whichever is present.
 #[derive(Debug, Clone, PartialEq)]
@@ -7973,6 +8118,24 @@ enum ExperimentPss {
         /// Input-frequency points per probe (`pxfPoints`), 1..=64.
         points: usize,
     },
+    /// Periodic noise (PNoise): the periodic noise density
+    /// (V/sqrt(Hz), [`pnoise_node_density`]) at the measure node at
+    /// `freq` hertz ([`experiment_analysis`]'s single-point bound),
+    /// about the harmonic-balance trajectory at the LO `period`
+    /// (seconds, finite and positive) truncated to `harmonics`
+    /// sidebands each way (1..=10). The three required keys are
+    /// given together; the run's output node is the measure node
+    /// (see [`experiment_analysis`]). Experiments are
+    /// HB-trajectory only: there is no trajectory selection.
+    Pnoise {
+        /// LO period in seconds (`pnoisePeriod`), finite and positive.
+        period: f64,
+        /// Retained sidebands each way (`pnoiseHarmonics`), 1..=10.
+        harmonics: usize,
+        /// Output frequency in hertz (`pnoiseFreq`), finite and
+        /// positive; the density is measured here.
+        freq: f64,
+    },
 }
 
 /// Reads the paired optional periodic-measure arguments of the
@@ -8095,9 +8258,28 @@ enum ExperimentPss {
 /// refused when any lands on `f_in + k*f0 = 0` within the core
 /// relative tolerance `1e-9`), mirroring the project validator's
 /// PXF check (`experiment_validate_optional_pxf_keys`) exactly.
+/// Finally the periodic-noise group: any PNoise key
+/// (`pnoisePeriod`, `pnoiseHarmonics`, or `pnoiseFreq`) with any
+/// driven key (driven wording first), autonomous key, HB key, DC
+/// key, Tran key, AC key, `noiseFreq`, any PAC key, or any PXF key
+/// is refused naming both modes
+/// ([`EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION`] and analogs), before
+/// the PNoise grouping or any PNoise value; then the three
+/// required keys are all-or-none (the first present key requires
+/// the first missing key, in `pnoisePeriod`/`pnoiseHarmonics`/
+/// `pnoiseFreq` order); then the values in the validator's order:
+/// `pnoisePeriod` and `pnoiseFreq` as finite positive numbers
+/// ([`required_positive_finite_number`]) with `pnoiseHarmonics` as
+/// a bounded integer 1..=10 ([`required_hb_harmonics_for`]) between
+/// them; then the validator's mirrored DC-crossing rejection (the
+/// single output frequency refused when it lands on
+/// `f + k*f0 = 0` within the core relative tolerance `1e-9`),
+/// mirroring the project validator's PNoise check
+/// (`experiment_validate_optional_pnoise_keys`) exactly.
 /// NOT mirrored here (core-at-run, needing the bound circuit): the
 /// graded total work cap and the probe-existence check (each named
-/// probe must be an independent source of the bound circuit).
+/// probe must be an independent source of the bound circuit), and
+/// the PNoise graded work/block caps.
 /// Callers validate this before the active-project check, exactly like
 /// `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
@@ -8617,7 +8799,88 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     } else {
         None
     };
-    Ok(pxf_values.or(pac_values
+    // The PNoise mutual exclusions, mirroring the project
+    // validator's PNoise check
+    // (`experiment_validate_optional_pnoise_keys`, which runs
+    // immediately after the PXF check): any PNoise key -- the
+    // three required keys -- together with any key of a mode
+    // validated above is refused naming both modes, driven
+    // wording first, before the PNoise grouping or any PNoise
+    // value. A present prior mode that was invalid already
+    // refused above (its pairing/values stage), so
+    // validated-value presence here is exactly the prior mode's
+    // presence; in particular a PXF error wins over the
+    // PNoise/PXF mutual exclusion.
+    let pnoise_keys = [
+        ("pnoisePeriod", object.get("pnoisePeriod")),
+        ("pnoiseHarmonics", object.get("pnoiseHarmonics")),
+        ("pnoiseFreq", object.get("pnoiseFreq")),
+    ];
+    let pnoise_present = pnoise_keys.iter().any(|(_, value)| value.is_some());
+    if pnoise_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && hb_values.is_some() {
+        return Err(EXPERIMENT_HB_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && dc_values.is_some() {
+        return Err(EXPERIMENT_DC_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && tran_values.is_some() {
+        return Err(EXPERIMENT_TRAN_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && ac_values.is_some() {
+        return Err(EXPERIMENT_AC_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && noise_values.is_some() {
+        return Err(EXPERIMENT_NOISE_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && pac_values.is_some() {
+        return Err(EXPERIMENT_PAC_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    if pnoise_present && pxf_values.is_some() {
+        return Err(EXPERIMENT_PXF_PNOISE_MUTUAL_EXCLUSION.to_string());
+    }
+    let pnoise_values = if pnoise_present {
+        // The three required keys are all-or-none (the
+        // validator's grouping, verbatim).
+        if pnoise_keys.iter().any(|(_, value)| value.is_none()) {
+            let present = pnoise_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a PNoise key is present");
+            let missing = pnoise_keys
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a PNoise key is missing");
+            return Err(format!(
+                "'{present}' requires '{missing}'; pnoisePeriod, pnoiseHarmonics \
+                 and pnoiseFreq must be given together"
+            ));
+        }
+        // The validator's value order: `pnoisePeriod`,
+        // `pnoiseHarmonics`, `pnoiseFreq`, then the mirrored
+        // DC-crossing rejection.
+        let period = required_positive_finite_number(object, "pnoisePeriod")?;
+        let harmonics = required_hb_harmonics_for(object, "pnoiseHarmonics")?;
+        let freq = required_positive_finite_number(object, "pnoiseFreq")?;
+        if let Some(message) = pnoise_dc_crossing_refusal(period, harmonics, freq) {
+            return Err(message);
+        }
+        Some(ExperimentPss::Pnoise {
+            period,
+            harmonics,
+            freq,
+        })
+    } else {
+        None
+    };
+    Ok(pnoise_values.or(pxf_values).or(pac_values
         .or(noise_values)
         .or(ac_values)
         .or(tran_values)
@@ -8719,6 +8982,38 @@ fn pxf_dc_crossing_refusal(
     None
 }
 
+/// The mirrored PNoise DC-crossing refusal for an
+/// already-validated PNoise group (finite positive
+/// `period`/`freq`, `harmonics` in 1..=10): refuses when the
+/// single output frequency lands on a DC crossing
+/// `f + k*f0 = 0` for some `|k| <= harmonics` within
+/// [`PXF_DC_CROSSING_REL_TOL`] of the larger compared frequency
+/// (`f0 = 1/period`), in the project validator's wording, with
+/// the two stored values rendered from the parsed numbers (the
+/// direct-call precedent of the PXF DC-crossing refusal above).
+/// Returns `None` when the frequency crosses no DC sideband.
+/// Mirrors `experiment_validate_optional_pnoise_keys` in
+/// `icstudio-project` exactly, including the
+/// `k = -harmonics..=harmonics` sideband order.
+fn pnoise_dc_crossing_refusal(period: f64, harmonics: usize, freq: f64) -> Option<String> {
+    let f0 = 1.0 / period;
+    for k in -(harmonics as i64)..=(harmonics as i64) {
+        let crossing = -(k as f64) * f0;
+        let tolerance = PXF_DC_CROSSING_REL_TOL * freq.abs().max(crossing.abs());
+        if (freq - crossing).abs() <= tolerance {
+            return Some(format!(
+                "'pnoiseFreq' must not cross DC at a sideband, found \
+                 pnoisePeriod '{period}' and pnoiseFreq '{freq}': output \
+                 frequency {freq:e} Hz crosses DC at sideband k = {k} \
+                 (f_in + k*f0 = 0 within relative tolerance \
+                 {PXF_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
+                 {harmonics})"
+            ));
+        }
+    }
+    None
+}
+
 /// The analysis every `experiment.*` measure/persist evaluation runs
 /// under: the legacy operating point when no periodic pair was given,
 /// else driven PSS over one stimulus `period` on the fixed `time_step`
@@ -8751,7 +9046,13 @@ fn pxf_dc_crossing_refusal(
 /// `start`, [`pxf_first_k0_node_magnitude`]; each name in
 /// `input_sources` here is the caller's instance name, resolved to
 /// its bound element name per evaluation by
-/// [`bound_experiment_analysis`], in list order).
+/// [`bound_experiment_analysis`], in list order), or a
+/// periodic-noise (PNoise) analysis at the LO `period`/`harmonics`
+/// for the single output frequency `freq` (the measure is the
+/// periodic noise density in V/sqrt(Hz) at `freq`,
+/// [`pnoise_node_density`]; the sweep's output node is `measure`,
+/// the only node the helper defines a density for, as in the
+/// noise arm above).
 /// The DC
 /// `source` here is the caller's schematic instance name; each
 /// evaluation resolves it to the flattened bound element name with
@@ -8831,6 +9132,21 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start_frequency: start,
             stop_frequency: stop,
             points,
+            // Experiments are HB-only: no trajectory argument
+            // (documented deferred).
+            trajectory_steps: 0,
+        },
+        Some(ExperimentPss::Pnoise {
+            period,
+            harmonics,
+            freq,
+        }) => Analysis::Pnoise {
+            period,
+            harmonics,
+            output_node: measure.to_string(),
+            start_frequency: freq,
+            stop_frequency: freq,
+            points: 1,
             // Experiments are HB-only: no trajectory argument
             // (documented deferred).
             trajectory_steps: 0,
@@ -8960,7 +9276,11 @@ fn bound_experiment_analysis<'a>(
 /// shared history spelling, the counts as plain integers, and the
 /// probe list as a JSON array with no spaces, each name spelled
 /// exactly as typed through [`json_string`] and list order
-/// preserved (the first entry is the measured probe).
+/// preserved (the first entry is the measured probe); the PNoise
+/// group appends
+/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>`
+/// last, after the PXF group's position, with the numbers in the
+/// shared history spelling and the count as a plain integer.
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -9103,6 +9423,21 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             ));
             extended
         }
+        Some(ExperimentPss::Pnoise {
+            period,
+            harmonics,
+            freq,
+        }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}}}",
+                experiment_history_number(*period),
+                experiment_history_number(*freq)
+            ));
+            extended
+        }
         None => descriptor,
     }
 }
@@ -9125,7 +9460,9 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
 /// `k = 0` sideband magnitude at `pacStartFrequency`, the first
 /// input frequency), or [`pxf_first_k0_node_magnitude`] for the PXF
 /// group (the first probe's `k = 0` sideband magnitude at
-/// `pxfStartFrequency`, the first input frequency). Each helper's
+/// `pxfStartFrequency`, the first input frequency), or
+/// [`pnoise_node_density`] for the PNoise group (the periodic
+/// noise density in V/sqrt(Hz) at `pnoiseFreq`). Each helper's
 /// named runtime errors
 /// surface verbatim, so each arm's existing
 /// per-slot/objective/whole-call failure routing carries them
@@ -9137,6 +9474,10 @@ fn experiment_measure_voltage(
     pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Pnoise { .. }) => {
+            return pnoise_node_density(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Pxf { .. }) => {
             return pxf_first_k0_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
