@@ -1,4 +1,4 @@
-//! Harmonic balance (HB) of a single-tone driven circuit.
+//! Harmonic balance (HB) of a commensurate multi-tone driven circuit.
 //!
 //! [`Circuit::harmonic_balance`] finds the periodic steady state truncated
 //! to `H` harmonics of a user period by solving the harmonic-domain
@@ -8,13 +8,39 @@
 //!
 //! ## Bounded scope (phases 0+1+2)
 //!
-//! Only single-tone (one undamped sine fundamental equal to `1/period`)
-//! driven circuits are supported, with hand-rolled DFT/IDFT conversion
-//! between `H` harmonics and `M = 3 * (2H + 1)` time samples. Devices in
+//! Only commensurate multi-tone driven circuits are supported (every
+//! undamped sine at an integer multiple of `1/period` up to `H`; see
+//! the bounded commensurate scope below), with hand-rolled DFT/IDFT
+//! conversion between `H` harmonics and `M = 3 * (2H + 1)` time
+//! samples. Devices in
 //! scope: linear R/C/L, independent sources, the Shockley diode,
 //! Level-1 MOSFETs (conduction, plus terminal charges when the card
 //! carries capacitances), and BSIM4-subset MOSFETs (conduction plus
 //! the subset card's terminal charges).
+//!
+//! ## Bounded commensurate multi-tone scope
+//!
+//! Every undamped sine source frequency must be an integer multiple
+//! `k_s * (1/period)` of the common fundamental, with
+//! `1 <= k_s <= H` (relative tolerance `1e-9` on
+//! `frequency * period` against the nearest integer, the same
+//! machinery the former single-tone `1/period` check used), and its
+//! coefficients land in harmonic block `k_s` with delay phase
+//! `k_s * omega0 * delay`. So tones in an `a : b` ratio (for example
+//! sines at `2*fc` and `3*fc` with `period = 1/fc`) are one periodic
+//! steady state at the common period -- the same commensurate
+//! support driven PSS already has, whose common period is an integer
+//! multiple of each source period. The coverage boundary is exact:
+//! a ratio `a : b` of tones whose own retained orders are `H1` and
+//! `H2` needs `H >= a*H1 + b*H2` to represent their mixing products
+//! (in general a mixing product of orders `a_i` needs
+//! `H >= sum a_i * order_i`), and in every case `H <= 10` and
+//! `(2H + 1) * n <= 900` cap the block. Incommensurate
+//! (non-commensurate) sine frequencies are refused by name: a true
+//! quasi-periodic steady state (QPSS) is deferred, blocked on a 2D
+//! realification of the harmonic unknown vector, a torus
+//! (two-period) solution contract for the traces, and a near-DC
+//! lattice policy for sidebands arbitrarily close to DC.
 //!
 //! ## Formulation
 //!
@@ -103,7 +129,10 @@
 //! ## Named rejections
 //!
 //! Pulse/PWL/damped-sine sources, sine sources whose frequency is not
-//! `1/period`, AC-phasor-only drive, circuits with no periodic source
+//! an integer multiple of `1/period` with `1 <= k_s <= H`
+//! (incommensurate / non-commensurate frequencies and harmonics
+//! above `H` are refused by name; see the bounded commensurate
+//! scope above), AC-phasor-only drive, circuits with no periodic source
 //! (autonomous circuits belong to PSS), and Verilog-A elements are
 //! rejected by name before any solve.
 
@@ -132,7 +161,8 @@ const HB_MAX_EVALUATIONS_CAP: usize = 100_000;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HbOptions {
     /// Stimulus period in seconds. Every sine source must have
-    /// frequency `1/period` (relative tolerance 1e-9).
+    /// frequency `k_s / period` for an integer `1 <= k_s <= harmonics`
+    /// (relative tolerance 1e-9 on `frequency * period`).
     pub period: f64,
     /// Number of retained harmonics `H` (1..=10).
     pub harmonics: usize,
@@ -1328,9 +1358,15 @@ fn stamp_branch_coupling(
     }
 }
 
-/// Analytic harmonic coefficients `(DC, cos1, sin1)` of one
+/// `(coefficients, harmonic block k_s, is_periodic)` returned by
+/// [`hb_source_coefficients`].
+type HbSourceCoefficients = ((f64, f64, f64), usize, bool);
+
+/// Analytic harmonic coefficients `(DC, cos_{k_s}, sin_{k_s})` of one
 /// independent source, with the named HB rejections for its waveform
-/// kind. Returns whether the source is a periodic (sine) source.
+/// kind. Returns the harmonic block `k_s` the sine coefficients land
+/// in (`0` for a DC-only source, which has no harmonic block) and
+/// whether the source is a periodic (sine) source.
 fn hb_source_coefficients(
     name: &str,
     dc: f64,
@@ -1338,7 +1374,8 @@ fn hb_source_coefficients(
     waveform: &Option<Waveform>,
     period: f64,
     omega0: f64,
-) -> Result<((f64, f64, f64), bool), SimError> {
+    harmonics: usize,
+) -> Result<HbSourceCoefficients, SimError> {
     match waveform {
         None => {
             if ac.re != 0.0 || ac.im != 0.0 {
@@ -1350,7 +1387,7 @@ fn hb_source_coefficients(
                     ac.re, ac.im
                 )));
             }
-            Ok(((dc, 0.0, 0.0), false))
+            Ok(((dc, 0.0, 0.0), 0, false))
         }
         Some(Waveform::Sine {
             offset,
@@ -1385,17 +1422,54 @@ fn hb_source_coefficients(
                 )));
             }
             let expected = 1.0 / period;
-            if (frequency - expected).abs() > 1e-9 * expected.abs().max(frequency.abs()) {
+            // Commensurate multi-tone: `frequency * period` must be
+            // an integer `k_s` (relative tolerance 1e-9, the same
+            // machinery as the former `frequency == 1/period` check
+            // generalized to `frequency == k_s / period`), with
+            // `1 <= k_s <= harmonics`.
+            let ratio = frequency * period;
+            let rounded = ratio.round();
+            let noncommensurate = |ratio: f64| {
+                invalid(format!(
+                    "HB sine source '{name}' frequency {frequency:e} Hz is not \
+                     commensurate with the HB fundamental 1/period ({expected:e} \
+                     Hz for period {period:e} s): frequency * period = {ratio:e} \
+                     is not an integer within relative tolerance 1e-9; \
+                     multi-tone incommensurate / non-commensurate frequencies \
+                     are not supported (QPSS deferred -- a quasi-periodic \
+                     steady state needs two incommensurate fundamentals; \
+                     choose a common fundamental period such that every sine \
+                     is an integer multiple of 1/period)"
+                ))
+            };
+            if !ratio.is_finite() || !rounded.is_finite() || rounded < 1.0 {
+                return Err(noncommensurate(ratio));
+            }
+            let target = rounded * expected;
+            if (frequency - target).abs() > 1e-9 * target.abs().max(frequency.abs()) {
+                return Err(noncommensurate(ratio));
+            }
+            if rounded > harmonics as f64 {
+                let k_s = rounded as usize;
                 return Err(invalid(format!(
-                    "HB sine source '{name}' frequency {frequency:e} Hz does not \
-                     match 1/period ({expected:e} Hz for period {period:e} s) \
-                     within relative tolerance 1e-9; single-tone HB requires \
-                     every sine source at the HB fundamental"
+                    "HB sine source '{name}' frequency {frequency:e} Hz is \
+                     harmonic {k_s} of the HB fundamental 1/period ({expected:e} \
+                     Hz for period {period:e} s) but harmonics H = {harmonics} \
+                     < {k_s}; increase harmonics to at least {k_s} (mixing \
+                     products of commensurate tones need \
+                     H >= sum a_i*order_i, and H is capped at 10); choose a \
+                     common fundamental period such that every sine is an \
+                     integer multiple of 1/period within H -- multi-tone \
+                     incommensurate / non-commensurate frequencies are not \
+                     supported (QPSS deferred -- a quasi-periodic steady \
+                     state needs two incommensurate fundamentals)"
                 )));
             }
-            let phase = omega0 * delay;
+            let k_s = rounded as usize;
+            let phase = k_s as f64 * omega0 * delay;
             Ok((
                 (*offset, -amplitude * phase.sin(), amplitude * phase.cos()),
+                k_s,
                 true,
             ))
         }
@@ -1457,7 +1531,8 @@ impl Circuit {
     /// are identical to [`Circuit::hb_context`], but the source
     /// handling differs because the PSS integrator, not the HB source
     /// harmonics, drives the trajectory. Sine-only HB source rules
-    /// (undamped sine at `1/period`, no pulse/PWL/AC-phasor-only) are
+    /// (undamped sine at an integer multiple of `1/period`, no
+    /// pulse/PWL/AC-phasor-only) are
     /// NOT applied here; periodic pulse/sine sources are left to the
     /// PSS period detection, which rejects non-periodic/PWL/Verilog-A
     /// by name. `source_rhs` stays zero and is unused in this mode
@@ -1538,23 +1613,33 @@ impl Circuit {
                     ac,
                     waveform,
                 } => {
-                    let ((dc_coeff, cos1, sin1), periodic) = if pss_trajectory {
+                    let ((dc_coeff, cos_k, sin_k), k_s, periodic) = if pss_trajectory {
                         // PSS drives the trajectory; the HB source
                         // harmonics are unused (left zero). Any
                         // waveform counts toward the periodic-source
                         // tally here — PSS period detection applies
                         // the real rules (undamped sine / periodic
                         // pulse fundamentals) by name.
-                        ((0.0, 0.0, 0.0), waveform.is_some())
+                        ((0.0, 0.0, 0.0), 0, waveform.is_some())
                     } else {
-                        hb_source_coefficients(name, *dc, *ac, waveform, options.period, omega0)?
+                        hb_source_coefficients(
+                            name,
+                            *dc,
+                            *ac,
+                            waveform,
+                            options.period,
+                            omega0,
+                            options.harmonics,
+                        )?
                     };
                     periodic_sources += periodic as usize;
                     let row = voltage_unknowns + branch;
                     stamp_branch_coupling(&mut linear_g, node_count, *positive, *negative, row);
                     source_rhs[row] += dc_coeff;
-                    source_rhs[unknowns + row] += cos1;
-                    source_rhs[2 * unknowns + row] += sin1;
+                    if k_s >= 1 {
+                        source_rhs[(2 * k_s - 1) * unknowns + row] += cos_k;
+                        source_rhs[(2 * k_s) * unknowns + row] += sin_k;
+                    }
                     branch += 1;
                 }
                 Element::CurrentSource {
@@ -1565,10 +1650,18 @@ impl Circuit {
                     ac,
                     waveform,
                 } => {
-                    let ((dc_coeff, cos1, sin1), periodic) = if pss_trajectory {
-                        ((0.0, 0.0, 0.0), waveform.is_some())
+                    let ((dc_coeff, cos_k, sin_k), k_s, periodic) = if pss_trajectory {
+                        ((0.0, 0.0, 0.0), 0, waveform.is_some())
                     } else {
-                        hb_source_coefficients(name, *dc, *ac, waveform, options.period, omega0)?
+                        hb_source_coefficients(
+                            name,
+                            *dc,
+                            *ac,
+                            waveform,
+                            options.period,
+                            omega0,
+                            options.harmonics,
+                        )?
                     };
                     periodic_sources += periodic as usize;
                     for (node, sign) in [(*positive, 1.0), (*negative, -1.0)] {
@@ -1577,8 +1670,10 @@ impl Circuit {
                         }
                         let index = node - 1;
                         source_rhs[index] += sign * dc_coeff;
-                        source_rhs[unknowns + index] += sign * cos1;
-                        source_rhs[2 * unknowns + index] += sign * sin1;
+                        if k_s >= 1 {
+                            source_rhs[(2 * k_s - 1) * unknowns + index] += sign * cos_k;
+                            source_rhs[(2 * k_s) * unknowns + index] += sign * sin_k;
+                        }
                     }
                 }
                 Element::Diode { .. } => {
@@ -1640,7 +1735,9 @@ impl Circuit {
         })
     }
 
-    /// Harmonic balance of a single-tone driven circuit.
+    /// Harmonic balance of a commensurately driven circuit (every
+    /// sine at an integer multiple of `1/period`; see the module
+    /// documentation).
     ///
     /// Solves the truncated balance equations (see the module
     /// documentation) by block Newton iteration with harmonic

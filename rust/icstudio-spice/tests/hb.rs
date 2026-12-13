@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_spice::{
-    AccuracyMode, Circuit, Complex, DiodeModel, HbOptions, HbSolution, MosfetModel, PssOptions,
-    Waveform, parse_verilog_a,
+    AccuracyMode, Circuit, Complex, DiodeModel, HbOptions, HbSolution, MosfetModel, PacOptions,
+    PacTrajectory, PssOptions, Waveform, parse_verilog_a,
 };
 
 const TAU: f64 = 1e-3;
@@ -946,7 +946,12 @@ fn named_rejections_are_named() {
         expect_hb_rejection(&circuit, &valid, &["damped sine", "VD"]);
     }
 
-    // Sine frequency mismatch (2 kHz into a 1 ms period).
+    // Sine frequency mismatch (1.5 kHz into a 1 ms period): formerly
+    // the only refusal shape (any frequency but exactly 1/period);
+    // under bounded commensurate multi-tone HB a non-integer
+    // frequency * period is the named incommensurate refusal (the
+    // dedicated commensurate refusal test below prints it verbatim).
+    // A 2 kHz sine into the same period is now harmonic 2, accepted.
     {
         let mut circuit = Circuit::new();
         let input = circuit.node("in");
@@ -958,13 +963,17 @@ fn named_rejections_are_named() {
             Waveform::Sine {
                 offset: 0.0,
                 amplitude: 1.0,
-                frequency: 2.0e3,
+                frequency: 1.5e3,
                 delay: 0.0,
                 damping: 0.0,
             },
         );
         circuit.resistor("R1", input, ground, 1_000.0);
-        expect_hb_rejection(&circuit, &valid, &["does not match 1/period", "VS", "2e3"]);
+        expect_hb_rejection(
+            &circuit,
+            &valid,
+            &["not commensurate", "VS", "1.5e3", "QPSS deferred"],
+        );
     }
 
     // AC-phasor-only drive.
@@ -1131,4 +1140,524 @@ fn bsim_threshold_crossing_swing_is_refused_at_the_harmonic_cap() {
     assert!(message.contains("harmonics truncated"), "{message}");
     assert!(message.contains("tail_ratio"), "{message}");
     assert!(message.contains("(raise H)"), "{message}");
+}
+
+/// Gate 5 (bit-identical single tone): the `k_s = 1` path is
+/// unchanged by the commensurate generalization (phase
+/// `1.0 * omega0 * delay` is exact, blocks `(2k_s-1, 2k_s) = (1, 2)`),
+/// so the recorded single-tone fixtures must reproduce the exact
+/// pre-generalization bit patterns captured from the code before
+/// the generalization (RC H=5 Conservative and diode-detector H=5
+/// Liberal; newton counts, residual/tail ratios, and sampled trace
+/// values asserted by `to_bits`).
+#[test]
+fn single_tone_fixtures_bit_identical_after_commensurate_generalization() {
+    let (circuit, period) = rc_sine();
+    let sol = circuit
+        .harmonic_balance(&hb_options(period, 5), AccuracyMode::Conservative)
+        .unwrap();
+    println!(
+        "gate5 rc5: newton={} residual_bits={:016x} tail_bits={:016x}",
+        sol.newton_iterations,
+        sol.residual_ratio.to_bits(),
+        sol.tail_ratio.to_bits()
+    );
+    assert_eq!(sol.newton_iterations, 1);
+    assert_eq!(sol.residual_ratio.to_bits(), 0x0000_0000_0000_0000);
+    assert_eq!(sol.tail_ratio.to_bits(), 0x0000_0000_0000_0000);
+    let rc_expected: [(&str, usize, u64); 12] = [
+        ("in", 0, 0x0000_0000_0000_0000),
+        ("in", 1, 0x3fc8_3962_80a0_ac90),
+        ("in", 5, 0x3fea_1101_9645_4196),
+        ("in", 17, 0xbfb8_5597_c547_53ea),
+        ("in", 32, 0xbfc8_3962_80a0_aca0),
+        ("in", 33, 0xbcb1_a626_3314_5c07),
+        ("out", 0, 0xbfdf_ffff_ff76_8fa1),
+        ("out", 1, 0xbfd9_5d9d_1a88_c976),
+        ("out", 5, 0x3fbe_04b8_521d_3e0c),
+        ("out", 17, 0x3fdc_d034_f5bf_78d3),
+        ("out", 32, 0xbfe2_bd27_2d6c_8fe0),
+        ("out", 33, 0xbfdf_ffff_ff76_8fa3),
+    ];
+    for (node, index, bits) in rc_expected {
+        let actual = sol.trace(node).unwrap()[index].to_bits();
+        println!("gate5 rc5 {node}[{index}] bits={actual:016x} expected={bits:016x}");
+        assert_eq!(actual, bits, "rc5 {node}[{index}] not bit-identical");
+    }
+
+    let (circuit, period) = diode_detector();
+    let sol = circuit
+        .harmonic_balance(&hb_options(period, 5), AccuracyMode::Liberal)
+        .unwrap();
+    println!(
+        "gate5 diode5: newton={} residual_bits={:016x} tail_bits={:016x}",
+        sol.newton_iterations,
+        sol.residual_ratio.to_bits(),
+        sol.tail_ratio.to_bits()
+    );
+    assert_eq!(sol.newton_iterations, 7);
+    assert_eq!(sol.residual_ratio.to_bits(), 0x3f43_1d61_489c_e64f);
+    assert_eq!(sol.tail_ratio.to_bits(), 0x3fea_a5d4_8a9d_9038);
+    let diode_expected: [(&str, usize, u64); 8] = [
+        ("in", 0, 0x3ff0_0000_0000_0000),
+        ("in", 10, 0x3ff4_8937_8db5_262a),
+        ("in", 31, 0x3fec_6e9a_338a_c366),
+        ("in", 33, 0x3fef_ffff_ffff_ffff),
+        ("out", 0, 0x3fdd_3b81_7c62_0b40),
+        ("out", 10, 0x3fe3_0ae3_110a_5f5c),
+        ("out", 31, 0x3fda_3588_de3b_0a83),
+        ("out", 33, 0x3fdd_3b81_7c62_0b3f),
+    ];
+    for (node, index, bits) in diode_expected {
+        let actual = sol.trace(node).unwrap()[index].to_bits();
+        println!("gate5 diode5 {node}[{index}] bits={actual:016x} expected={bits:016x}");
+        assert_eq!(actual, bits, "diode5 {node}[{index}] not bit-identical");
+    }
+}
+
+/// Two-tone linear RC fixture (gate 1): `fc = 1 kHz` is the HB
+/// fundamental (`period = 1 ms`); a 1.0 V voltage sine at `2*fc`
+/// drives the input node and a 1 mA current sine at `3*fc` (delay
+/// `period/4`, which exercises the `k_s * omega0 * delay` phase)
+/// injects into the output node of the usual `R = 1 k`, `C = 1 uF`
+/// low-pass (`tau = R*C = 1 ms`, so `omega0 * tau = 2*pi` and at
+/// harmonic `k`, `k*omega0*tau = 2*pi*k`... see the analytic
+/// derivation in the test).
+fn two_tone_rc() -> (Circuit, f64) {
+    let period = 1.0e-3;
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_waveform(
+        "V1",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 1.0,
+            frequency: 2.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("R1", input, output, 1_000.0);
+    circuit.capacitor("C1", output, ground, 1.0e-6);
+    circuit.current_waveform(
+        "I1",
+        output,
+        ground,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 1.0e-3,
+            frequency: 3.0e3,
+            delay: period / 4.0,
+            damping: 0.0,
+        },
+    );
+    (circuit, period)
+}
+
+#[test]
+fn analytic_two_tone_rc_matches_harmonic_balance() {
+    // Gate 1 (linear analytic, AC superposition): at harmonic `k`
+    // the RC equations `tau*vdot + v = u` (voltage drive, `u` the
+    // input coefficients) and `C*vdot + v/R = i` (current drive into
+    // the output, with the input node an AC short through the ideal
+    // voltage source so the load is the same `R || C`) both solve,
+    // with `m = k*omega0*tau`, as
+    //   a = (drive_cos - m*drive_sin) / (1 + m^2),
+    //   b = (m*drive_cos + drive_sin) / (1 + m^2)
+    // for output coefficients `(a, b)` (cos, sin); for the current
+    // drive the drive coefficients are `R * (Ic, Is)`. The voltage
+    // tone at k=2 (delay 0) has `(0, 1)`; the current tone at k=3
+    // (delay period/4, phase `3*omega0*period/4 = 3*pi/2`) has
+    // `(Ic, Is) = (+1 mA, 0)`. All other harmonics are zero. The
+    // asserted band is the existing `ANALYTIC_BAND` (GMIN shunt +
+    // Conservative Newton stopping, derived at the top of this
+    // file): at k=2,3 the branch admittance is larger than at k=1,
+    // so both error terms are no larger than in the k=1 fixture.
+    let (circuit, period) = two_tone_rc();
+    let omega0 = 2.0 * std::f64::consts::PI / period;
+    let tau = 1.0e-3;
+    let solution = circuit
+        .harmonic_balance(&hb_options(period, 5), AccuracyMode::Conservative)
+        .unwrap();
+    println!(
+        "two-tone rc H=5: newton={} residual={:e} tail={:e} samples={}",
+        solution.newton_iterations,
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.samples_per_period
+    );
+    assert!(solution.residual_ratio <= 1.0, "{solution:?}");
+    assert!(solution.tail_ratio <= 1.0, "{solution:?}");
+    let coeffs = trace_coefficients(&solution, "out");
+    let in_coeffs = trace_coefficients(&solution, "in");
+    let solve = |k: usize, drive_cos: f64, drive_sin: f64| -> (f64, f64) {
+        let m = k as f64 * omega0 * tau;
+        (
+            (drive_cos - m * drive_sin) / (1.0 + m * m),
+            (m * drive_cos + drive_sin) / (1.0 + m * m),
+        )
+    };
+    let phase3 = 3.0 * omega0 * (period / 4.0);
+    let (ic3, is3) = (-1.0e-3 * phase3.sin(), 1.0e-3 * phase3.cos());
+    for k in 1..=5usize {
+        let (exp_cos, exp_sin) = match k {
+            2 => solve(k, 0.0, 1.0),
+            3 => solve(k, 1_000.0 * ic3, 1_000.0 * is3),
+            _ => (0.0, 0.0),
+        };
+        let (act_cos, act_sin) = (coeffs[2 * k - 1], coeffs[2 * k]);
+        let err_cos = (act_cos - exp_cos).abs();
+        let err_sin = (act_sin - exp_sin).abs();
+        println!(
+            "two-tone rc k={k}: expected=({exp_cos:e}, {exp_sin:e}) \
+             actual=({act_cos:e}, {act_sin:e}) err=({err_cos:e}, {err_sin:e})"
+        );
+        assert!(
+            err_cos <= ANALYTIC_BAND && err_sin <= ANALYTIC_BAND,
+            "k={k} phasor errors {err_cos:e} / {err_sin:e} over band {ANALYTIC_BAND:e}"
+        );
+        let (exp_in_cos, exp_in_sin) = if k == 2 { (0.0, 1.0) } else { (0.0, 0.0) };
+        let err_in_cos = (in_coeffs[2 * k - 1] - exp_in_cos).abs();
+        let err_in_sin = (in_coeffs[2 * k] - exp_in_sin).abs();
+        println!(
+            "two-tone rc in k={k}: actual=({:e}, {:e}) err=({err_in_cos:e}, {err_in_sin:e})",
+            in_coeffs[2 * k - 1],
+            in_coeffs[2 * k]
+        );
+        assert!(
+            err_in_cos <= ANALYTIC_BAND && err_in_sin <= ANALYTIC_BAND,
+            "input k={k} errors {err_in_cos:e} / {err_in_sin:e}"
+        );
+    }
+    println!(
+        "two-tone rc: dc={:e} (OP-seeded linear cold start; stages pop the k=2/k=3 drives)",
+        coeffs[0]
+    );
+}
+
+/// Two-tone diode detector (gates 2 and 3): the `diode_detector`
+/// topology with the single 1 kHz sine replaced by two series
+/// voltage sines summing at the input node -- 1.0 V offset + 0.15 V
+/// at `2*fc` and 0.10 V at `3*fc` (`fc = 1 kHz`, common period
+/// 1 ms). With `probe`, a distinct DC probe current source sits at
+/// the output node for PAC (the `tests/pac_pss_trajectory.rs`
+/// pattern: the probe element itself is quiescent, PAC drives it
+/// with a unit phasor).
+fn two_tone_diode_detector(probe: bool) -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let a = circuit.node("a");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_waveform(
+        "V1",
+        a,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude: 0.15,
+            frequency: 2.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.voltage_waveform(
+        "V2",
+        input,
+        a,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 0.1,
+            frequency: 3.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("R1", input, output, 1_000.0);
+    circuit.diode("D1", output, ground, DiodeModel::default());
+    circuit.resistor("R2", output, ground, 1_000.0);
+    circuit.capacitor("C1", output, ground, 1.0e-7);
+    if probe {
+        circuit.current_source("IPROBE", output, ground, 0.0);
+    }
+    (circuit, 1.0e-3)
+}
+
+#[test]
+fn two_tone_diode_detector_matches_driven_pss() {
+    // Gate 2 (nonlinear vs driven PSS, G2 pattern). Band derivation
+    // (PSS backward Euler, N = 2000): h = T/2000 = 5e-7 s; the output
+    // linear time constant (R1||R2)*C = 5e-5 s gives h/tau = 1e-2
+    // exactly as in the single-tone G2 derivation above, so against
+    // a ~0.25 V output swing the BE error is ~2.5e-3 before the
+    // customary factor of a few for the diode shortening the
+    // effective tau near conduction peaks: the asserted band is the
+    // G2 `1e-2`. The commensurate tones do not change tau or h.
+    // CONTINUATION OBSERVED HERE: stages H=1,2 are undriven at the
+    // k=3 block (rhs_prefix staging), so the 3*fc drive pops in at
+    // stage 3 from a zero-harmonic seed; convergence within the
+    // default budget is asserted via newton_iterations and the
+    // printed residual/tail record it.
+    const BAND: f64 = 1.0e-2;
+    let (circuit, period) = two_tone_diode_detector(false);
+    let hb10 = circuit
+        .harmonic_balance(&hb_options(period, 10), AccuracyMode::Liberal)
+        .unwrap();
+    println!(
+        "two-tone diode HB10: newton={} residual={:e} tail={:e}",
+        hb10.newton_iterations, hb10.residual_ratio, hb10.tail_ratio
+    );
+    assert!(hb10.residual_ratio <= 1.0, "{hb10:?}");
+    assert!(hb10.tail_ratio <= 1.0, "{hb10:?}");
+    assert!(
+        (1..=25).contains(&hb10.newton_iterations),
+        "newton {} outside the cold-start budget",
+        hb10.newton_iterations
+    );
+    let coeffs10 = trace_coefficients(&hb10, "out");
+    for k in 1..=10usize {
+        println!(
+            "two-tone diode HB10 out k={k}: cos={:e} sin={:e} mag={:e}",
+            coeffs10[2 * k - 1],
+            coeffs10[2 * k],
+            coeffs10[2 * k - 1].hypot(coeffs10[2 * k])
+        );
+    }
+    // Both impressed tones must be present well above the solver
+    // noise (measured k=2/k=3 magnitudes ~5.9e-2/3.4e-2 on the
+    // recorded run, printed above): a fixture exercising only one
+    // tone would fail here. Their second-order difference product
+    // at k=1 is weaker (amplitude product 0.15*0.10 through the
+    // diode curvature, ~2.7e-3 measured), asserted at 1e-3.
+    for (k, floor) in [(1usize, 1.0e-3), (2, 0.01), (3, 0.01)] {
+        let mag = coeffs10[2 * k - 1].hypot(coeffs10[2 * k]);
+        assert!(
+            mag > floor,
+            "k={k} output magnitude {mag:e} below {floor:e}"
+        );
+    }
+    // The input node is exactly the stamped two-tone sum.
+    let omega0 = 2.0 * std::f64::consts::PI / period;
+    let mut worst_in = 0.0f64;
+    for (index, &t) in hb10.times.iter().enumerate() {
+        let exact_in = 1.0 + 0.15 * (2.0 * omega0 * t).sin() + 0.1 * (3.0 * omega0 * t).sin();
+        let input = hb10.trace("in").unwrap()[index];
+        worst_in = worst_in.max((input - exact_in).abs());
+    }
+    println!("two-tone diode: HB input-node worst err vs analytic sum = {worst_in:e}");
+    assert!(worst_in <= 1e-9, "input node err {worst_in:e}");
+
+    let pss_options = PssOptions {
+        period,
+        time_step: period / 2000.0,
+        ..PssOptions::default()
+    };
+    let pss = circuit
+        .periodic_steady_state(&pss_options, AccuracyMode::Moderate)
+        .unwrap();
+    println!(
+        "two-tone diode PSS: shooting={} evals={} residual={:e}",
+        pss.shooting_iterations, pss.period_evaluations, pss.residual_ratio
+    );
+    assert!(pss.residual_ratio <= 1.0, "{pss:?}");
+    let pss_out = pss.trace("out").unwrap();
+    let mut worst = 0.0f64;
+    let mut worst_t = 0.0f64;
+    for (index, &t) in pss.times.iter().enumerate() {
+        let diff = (eval_coefficients(&coeffs10, period, t) - pss_out[index]).abs();
+        if diff > worst {
+            worst = diff;
+            worst_t = t;
+        }
+    }
+    println!("two-tone diode: HB10 vs PSS sup diff = {worst:e} at t={worst_t:e} (band {BAND:e})");
+    assert!(
+        worst <= BAND,
+        "HB vs PSS sup diff {worst:e} at t={worst_t:e}"
+    );
+}
+
+#[test]
+fn pac_on_two_tone_hb_trajectory_matches_pss_trajectory() {
+    // Gate 3 (PAC-on-HB vs PAC-on-PSS, `pac_pss_trajectory` pattern,
+    // magnitude-only because the two trajectories' phase origins
+    // need not coincide). Derived band per sideband k:
+    //   B_k = step_k + trunc_k + tol_k
+    // step_k = | |PAC_PSS10(N=4000)| - |PAC_PSS10(N=2000)| | is the
+    // first-order backward-Euler trajectory error at N=4000
+    // (error_N ~ C/N, so the doubling difference equals the N=4000
+    // error); trunc_k = | |PAC_PSS10(N=4000)| - |PAC_PSS5(N=4000)| |
+    // is the H=5->10 tape-truncation allowance on the same PSS
+    // trajectory (the S6c pattern for a trajectory HB cannot use at
+    // H=5 here); tol_k = 2e-3 * max(|HB|, |PSS|) allows the Liberal
+    // (reltol 1e-3) HB-trajectory tolerance propagated into the
+    // linearized sidebands at twice the relative order. The gate
+    // compares PAC_HB(H=10, Liberal) against PAC_PSS(H=10, N=4000,
+    // Moderate) at k=-2..=2; every k=-5..=5 component is printed.
+    let (circuit, period) = two_tone_diode_detector(true);
+    let input_frequency = 1_125.0f64;
+    let pac_options = |harmonics: usize| PacOptions {
+        period,
+        harmonics,
+        input_source: "IPROBE".to_string(),
+        input_frequencies: vec![input_frequency],
+    };
+    let hb = circuit
+        .periodic_ac(&pac_options(10), AccuracyMode::Liberal)
+        .unwrap();
+    println!(
+        "two-tone PAC HB10: samples={} residual={:e} hb_newton={} traj={:?} phase={:e}",
+        hb.samples_per_period,
+        hb.residual_ratio,
+        hb.hb_newton_iterations,
+        hb.trajectory,
+        hb.trajectory_phase_time
+    );
+    assert!(hb.residual_ratio <= 1.0, "{hb:?}");
+    assert_eq!(hb.trajectory, PacTrajectory::Hb);
+    let run_pss = |harmonics: usize, steps: usize| {
+        let sol = circuit
+            .periodic_ac_with_trajectory(
+                &pac_options(harmonics),
+                PacTrajectory::Pss {
+                    steps_per_period: steps,
+                },
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+        println!(
+            "two-tone PAC PSS H={harmonics} N={steps}: samples={} residual={:e} \
+             shooting={} pss_evals={} pss_residual={:e} phase={:e}",
+            sol.samples_per_period,
+            sol.residual_ratio,
+            sol.hb_newton_iterations,
+            sol.pss_period_evaluations,
+            sol.hb_residual_ratio,
+            sol.trajectory_phase_time
+        );
+        assert!(sol.residual_ratio <= 1.0, "{sol:?}");
+        sol
+    };
+    let pss10_4000 = run_pss(10, 4_000);
+    let pss10_2000 = run_pss(10, 2_000);
+    let pss5_4000 = run_pss(5, 4_000);
+    for k in -5i32..=5 {
+        let hb_v = hb.value_at(0, k, "out").unwrap();
+        let pss_v = pss10_4000.value_at(0, k, "out").unwrap();
+        let pss_lo = pss10_2000.value_at(0, k, "out").unwrap();
+        let pss_h5 = pss5_4000.value_at(0, k, "out").unwrap();
+        let step = (pss_v.magnitude() - pss_lo.magnitude()).abs();
+        let trunc = (pss_v.magnitude() - pss_h5.magnitude()).abs();
+        let tol = 2.0e-3 * hb_v.magnitude().max(pss_v.magnitude());
+        let band = step + trunc + tol;
+        let diff = (hb_v.magnitude() - pss_v.magnitude()).abs();
+        println!(
+            "two-tone PAC k={k}: |HB|={:e} |PSS4000|={:e} magdiff={diff:e} \
+             step={step:e} trunc={trunc:e} tol={tol:e} band={band:e} diff/band={:e}",
+            hb_v.magnitude(),
+            pss_v.magnitude(),
+            diff / band
+        );
+        assert!(hb_v.re.is_finite() && hb_v.im.is_finite(), "k={k} finite");
+        if (-2..=2).contains(&k) {
+            assert!(
+                diff <= band,
+                "k={k}: |PAC_HB| vs |PAC_PSS| magdiff {diff:e} over derived band {band:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn commensurate_named_rejections_are_named() {
+    // Gate 4: non-integer ratio (1.5*fc and irrational-ish 1.3*fc),
+    // k_s > H, and the unchanged caps. Exact refusal strings are
+    // printed by `expect_hb_rejection` (verbatim in the test log).
+    let valid = hb_options(1.0e-3, 5);
+    let make = |name: &str, frequency: f64| {
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            name,
+            input,
+            ground,
+            Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("R1", input, ground, 1_000.0);
+        circuit
+    };
+    expect_hb_rejection(
+        &make("VSX", 1.5e3),
+        &valid,
+        &[
+            "not commensurate",
+            "non-commensurate",
+            "QPSS deferred",
+            "integer multiple",
+            "VSX",
+            "1.5e3",
+        ],
+    );
+    expect_hb_rejection(
+        &make("VSY", 1.3e3),
+        &valid,
+        &["not commensurate", "VSY", "1.3e3", "QPSS deferred"],
+    );
+    // k_s = 6 > H = 5, and k_s = 11 > H = 10 at the cap.
+    expect_hb_rejection(
+        &make("VSZ", 6.0e3),
+        &valid,
+        &["harmonic 6", "H = 5", "increase harmonics", "VSZ", "6e3"],
+    );
+    expect_hb_rejection(
+        &make("VSW", 11.0e3),
+        &hb_options(1.0e-3, 10),
+        &["harmonic 11", "H = 10", "increase harmonics", "VSW"],
+    );
+    // Unchanged harmonic caps.
+    let circuit = make("VOK", 1.0e3);
+    let period = 1.0e-3;
+    expect_hb_rejection(
+        &circuit,
+        &hb_options(period, 0),
+        &["harmonics must be between 1 and 10", "got 0"],
+    );
+    expect_hb_rejection(
+        &circuit,
+        &hb_options(period, 11),
+        &["harmonics must be between 1 and 10", "got 11"],
+    );
+    // Unchanged block cap (2H+1)*n <= 900: a 50-node chain at H=10
+    // has n = 51 unknowns, block 21*51 = 1071 > 900.
+    let mut big = Circuit::new();
+    let nodes: Vec<usize> = (0..50).map(|i| big.node(&format!("n{i}"))).collect();
+    let ground = big.ground();
+    big.voltage_waveform(
+        "VBB",
+        nodes[0],
+        ground,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 1.0,
+            frequency: 1.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    for i in 0..49 {
+        big.resistor(&format!("R{i}"), nodes[i], nodes[i + 1], 1_000.0);
+    }
+    big.resistor("RLAST", nodes[49], ground, 1_000.0);
+    expect_hb_rejection(&big, &hb_options(1.0e-3, 10), &["block cap", "900"]);
 }
