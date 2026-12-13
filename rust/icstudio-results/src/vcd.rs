@@ -41,11 +41,13 @@
 //! to seconds.
 //!
 //! FST (Fast Signal Trace) import is a bounded subset, documented on
-//! [`read_fst`]: big-endian TLV blocks, zlib hierarchy/geometry/bits/waves/
-//! time tables, and `FST_BL_VCDATA` / `FST_BL_VCDATA_DYN_ALIAS` /
-//! `FST_BL_VCDATA_DYN_ALIAS2` value-change blocks. Unsupported block, pack,
-//! or variable types fail the whole read with a named error rather than
-//! dropping a signal.
+//! [`read_fst`]: big-endian TLV blocks, a gzip-or-zlib hierarchy stream
+//! (gzip when the payload starts `1f 8b`, as libfst writes it; zlib
+//! otherwise, as this crate's earlier synthetic fixtures do),
+//! zlib/raw geometry/bits/waves/time tables, and `FST_BL_VCDATA` /
+//! `FST_BL_VCDATA_DYN_ALIAS` / `FST_BL_VCDATA_DYN_ALIAS2` value-change
+//! blocks. Unsupported block, pack, or variable types fail the whole read
+//! with a named error rather than dropping a signal.
 //!
 //! FST export ([`write_fst`]) emits the scalar, integer-vector, and real
 //! subset that reader accepts: at most [`VCD_MAX_SIGNALS`] signals whose
@@ -66,10 +68,13 @@
 //! carries only `f64` values, so arbitrary strings and sparse multi-element
 //! arrays could not be represented without silent data loss. The writer
 //! declares timescale exponent 0 (1s units), so axis numbers are written
-//! verbatim as timescale units and are not converted.
-//! This round trip is verified only against this crate's own reader, which
-//! itself has not yet been validated against real GTKWave files; byte-level
-//! interop with external tools remains unverified.
+//! verbatim as timescale units and are not converted. The writer emits the
+//! hierarchy as a gzip stream (libfst reads the hierarchy via `gzread`;
+//! see [`write_fst`]), while the reader accepts both gzip and zlib
+//! hierarchy streams. Both directions are checked against real GTKWave
+//! files (`tests/fixtures/fst/`): the reader against `vcd2fst`-generated
+//! fixtures, and the writer by feeding `write_fst` output to the real
+//! `fst2vcd` (named-skip test when no such binary is available).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -742,11 +747,19 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// value *e* as its real-endianness test (the file's only magic), a
 /// timescale exponent (`i8`, 0 = 1s, -9 = 1ns, …), and variable counts. A
 /// zlib geometry block gives per-variable bit lengths (`0xFFFFFFFF` means
-/// zero length). A zlib hierarchy block holds scope/upscope/var/attribute
+/// zero length). A hierarchy block holds scope/upscope/var/attribute
 /// entries: scope name and component are null-terminated, a variable entry
 /// is direction, null-terminated name, bit-length varint, and an alias
 /// varint (0 = next distinct handle, otherwise alias to handle `alias - 1`).
-/// Blackout blocks are framed and skipped.
+/// Its stream is gzip when the payload starts with the `1f 8b` magic —
+/// libfst writes it that way with `gzwrite` (`gzdopen(..., "wb4")`) in
+/// non-fourpack mode, and real GTKWave files carry that form — and zlib
+/// otherwise, the form this crate's earlier synthetic fixtures use; the
+/// magic alone selects the decoder, so both decode to the same entries
+/// and pre-existing zlib-hierarchy files keep reading byte-identically.
+/// Hierarchy decode failures name the attempted form ("gzip-or-zlib stream
+/// (gzip decoding)" / "(zlib decoding)"); every other stream here is zlib
+/// and keeps its zlib wording. Blackout blocks are framed and skipped.
 ///
 /// Value-change blocks come in three supported layouts, `FST_BL_VCDATA`
 /// (1), `FST_BL_VCDATA_DYN_ALIAS` (5), and `FST_BL_VCDATA_DYN_ALIAS2` (8):
@@ -803,7 +816,9 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// types, fastlz/lz4 wave pack types, and string (`GEN_STRING`, 21) or
 /// sparse-array (`VCD_SPARRAY`, 19) variable types. Those two variable types
 /// are refused for two independent reasons, both verified against the public
-/// sources above rather than guessed from a sample (none exists locally):
+/// sources above rather than guessed from a sample (real GTKWave-generated
+/// samples for both now exist as fixtures in `tests/fixtures/fst/` and reach
+/// this refusal by name, but the representability reason below is unchanged):
 /// the geometry, bits-array, and waves sections of Tim Hutt's draft and
 /// `block_format.txt` pin the 1-bit, multi-bit vector, and real encodings
 /// used here but do not pin down a variable-length string's geometry marker
@@ -812,9 +827,9 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// model (`Signal.values` is `Vec<f64>`, with no string or array value kind
 /// anywhere in this crate) cannot hold arbitrary-length strings or sparse
 /// multi-element arrays without silent loss or invented packing. Decoding
-/// either would therefore require a real GTKWave-generated sample (or a
-/// fuller public specification) to unblock, plus a loss-aware string/array
-/// value kind in the model; neither is added here, and the writer never
+/// either would therefore require a loss-aware string/array value kind in
+/// the model (the real samples in `tests/fixtures/fst/` confirm the refusal
+/// path, not a decoding); neither is added here, and the writer never
 /// emits types 19 or 21. The same bounds as VCD
 /// apply ([`VCD_MAX_SIGNALS`] flattened names, [`VCD_MAX_SAMPLES`] changes
 /// and samples). Non-real values map
@@ -1029,8 +1044,8 @@ const FST_WRITE_MAX_VECTOR_VALUE: f64 = 9_007_199_254_740_992.0;
 /// Classifies one signal's samples for [`write_fst`], in order:
 ///
 /// * Scalar — every value is NaN or a finite integer in `[0, 1]` (`-0.0`
-///   counts as logic 0 and reads back as `0.0`). This keeps `{0, 1, NaN}`,
-///   all-zero, and all-NaN signals scalar byte-for-byte.
+///   counts as logic 0 and reads back as `0.0`). This covers `{0, 1, NaN}`,
+///   all-zero, and all-NaN signals.
 /// * Vector — every value is NaN or a finite, non-negative,
 ///   integer-valued `f64` at most 2^53, and some value exceeds 1; the
 ///   width is the bit count of the maximum (at least 2 by this rule).
@@ -1119,17 +1134,30 @@ fn fst_write_block(typ: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
+/// Compresses the hierarchy stream as gzip, matching libfst's writer
+/// framing in non-fourpack mode: `gzdopen(..., "wb4")` in `fstapi.c` is
+/// compression level 4, and the committed GTKWave fixtures carry a 10-byte
+/// header `1f 8b 08 00 00000000 00 13` — FLG 0 (no filename, comment, or
+/// extra field), mtime 0, XFL 0 (the level-4 value), OS 19 (the Darwin
+/// byte zlib stamps on macOS). `gzread` ignores mtime, XFL, and OS on
+/// read, but matching the observable framing keeps the stream identical in
+/// kind to a libfst-written one, and the zero mtime keeps `write_fst`
+/// output deterministic. The reader accepts this gzip form and the older
+/// zlib hierarchy form.
+fn fst_write_hierarchy_gzip(data: &[u8]) -> Result<Vec<u8>, ResultError> {
     use std::io::Write as _;
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .operating_system(19)
+        .write(Vec::new(), flate2::Compression::new(4));
     encoder.write_all(data).map_err(|error| {
         invalid(format!(
-            "cannot write FST: hierarchy compression failed: {error}"
+            "cannot write FST: hierarchy gzip compression failed: {error}"
         ))
     })?;
     encoder.finish().map_err(|error| {
         invalid(format!(
-            "cannot write FST: hierarchy compression failed: {error}"
+            "cannot write FST: hierarchy gzip compression failed: {error}"
         ))
     })
 }
@@ -1154,9 +1182,7 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 /// * Scalar — every value is NaN (written `x`) or a finite integer in
 ///   `[0, 1]`; `-0.0` is logic 0 here and reads back as `0.0`. This covers
 ///   `{0.0, 1.0, NaN}` signals, all-zero signals, and all-NaN signals; all
-///   are emitted with bit length 1 and the scalar wave codes, so a
-///   scalar-only set produces exactly the bytes the scalar-only writer
-///   produced.
+///   are emitted with bit length 1 and the scalar wave codes.
 /// * Vector — every value is NaN or a non-negative integer-valued `f64`
 ///   exactly representable, i.e. at most 2^53, and some finite value
 ///   exceeds 1. The width is the number of bits needed for the maximum
@@ -1187,8 +1213,15 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 ///   and 0 for a real (the spec's geometry marker for doubles). For logic
 ///   handles the reader lets geometry win over the hierarchy length, and
 ///   both are written with the same width here.
-/// * Hierarchy: zlib-compressed scope/var entries. The scope tree comes
-///   from the dotted signal names: all but the last component are scopes,
+/// * Hierarchy: gzip-compressed scope/var entries, matching libfst's
+///   writer framing in non-fourpack mode (`gzdopen(..., "wb4")` in
+///   `fstapi.c`: compression level 4; the fixture files carry FLG 0 — no
+///   filename, comment, or extra field — mtime 0, XFL 0, and OS byte 19,
+///   the byte zlib stamps on macOS, all of which `gzread` ignores on read
+///   except the deflate payload and trailer). This crate's reader accepts
+///   both this gzip form and the earlier zlib hierarchy form. The scope
+///   tree comes from the dotted signal names: all but the last component
+///   are scopes,
 ///   the last is the variable name (a single-component name has no scope).
 ///   Signals are visited in [`ResultSet`] BTreeMap (sorted-name) order and
 ///   handles are assigned `0..count` in that order, each with alias 0 (one
@@ -1207,8 +1240,13 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 ///   a real (big-endian here, matching the header endianness test written
 ///   above). The reader's bits snapshot already handles vectors that way
 ///   (it takes `lengths[handle]` ASCII bytes per handle and maps any
-///   non-binary bit to NaN), so vector and real initial values ride in
-///   the snapshot and need no first-frame wave. Later changes are
+///   non-binary bit to NaN). Every handle also carries a wave at index 0
+///   with that same initial value, as libfst's own writer does (its
+///   snapshot placeholders are unknowns and its initial values ride in
+///   first-frame waves; for a first block `fst2vcd` only prints the
+///   snapshot when the block begin differs from the first time-table
+///   entry, so snapshot-only initial values would be lost in its VCD
+///   output). Later changes are
 ///   per-handle wave chains against a raw time table of unsigned deltas of
 ///   the absolute axis times: scalars use the reader's one-bit packed
 ///   codes — `(index_delta << 2)` for 0, `(index_delta << 2) | 2` for 1,
@@ -1223,15 +1261,25 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 ///   ASCII, or real bytes, matching handle 0's kind): the reader builds
 ///   its union axis from change times, so without it a no-change axis time
 ///   (for example a constant signal's later samples) would vanish on
-///   re-import.
+///   re-import. The block's traversal-memory field is the sum of the
+///   uncompressed chain lengths (each raw segment excluding its zero-length
+///   prefix varint), exactly libfst's `unc_memreq` accounting, which its
+///   reader uses as its traversal allocation size.
 ///
 /// Output bytes are deterministic for equal inputs: signal order is the
 /// sorted result-map order, all ordering is insertion-ordered `Vec`s, and
-/// the only compression is the hierarchy zlib stream.
+/// the only compression is the hierarchy gzip stream (level 4, zero mtime,
+/// no filename — see `fst_write_hierarchy_gzip`).
 ///
-/// Note honestly: the round trip is verified against this crate's reader
-/// only. That reader has not yet been validated against real GTKWave
-/// files, so byte-level interop with external tools remains unverified.
+/// Interop evidence: this crate's reader now reads real `vcd2fst`-generated
+/// fixtures (see `tests/fixtures/fst/`), and `write_fst` output is verified
+/// against the real libfst `fst2vcd` by the named-skip external test
+/// `fst_write_output_accepted_by_real_fst2vcd` (skipped by name when no
+/// GTKWave binary is available, as in CI). The earlier zlib-hierarchy
+/// writer output was rejected by that binary (TALOS-2023-1791 abort on a
+/// three-signal set; no `$var` lines on a single-signal set); with the gzip
+/// hierarchy, the index-0 waves, and the exact traversal-memory field,
+/// `fst2vcd` accepts the output and reproduces every input value.
 pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     let signals: Vec<&Signal> = set.signals().values().collect();
     if signals.is_empty() {
@@ -1338,12 +1386,20 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     for (index, changed) in any_changed.iter_mut().enumerate().skip(1) {
         *changed = classified.iter().any(|values| values.changed_at(index));
     }
-    // Per-handle wave changes. Handle 0 also carries one redundant wave at
-    // each no-change time so that timestamp survives the reader's union axis.
+    // Per-handle wave changes. Every handle also carries a wave at index 0
+    // (axis[0]): libfst's own writer emits its initial values as waves at
+    // the first time-table index (see the `supported.fst` fixture census in
+    // PROVENANCE.md) and, for a first block, its `fst2vcd` iteration only
+    // prints the bits-array snapshot when the block begin differs from the
+    // first time-table entry, so initial values carried only in the
+    // snapshot would be lost in `fst2vcd` output. Handle 0 additionally
+    // carries one redundant wave
+    // at each later no-change time so that timestamp survives the reader's
+    // union axis.
     let mut waves_per_handle: Vec<Vec<(usize, FstWriteValue)>> =
         Vec::with_capacity(classified.len());
     for (handle, values) in classified.iter().enumerate() {
-        let mut waves = Vec::new();
+        let mut waves = vec![(0, values.at(0))];
         for (index, &any_change) in any_changed.iter().enumerate().skip(1) {
             if values.changed_at(index) || (handle == 0 && !any_change) {
                 waves.push((index, values.at(index)));
@@ -1351,10 +1407,6 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         }
         waves_per_handle.push(waves);
     }
-    let wave_count: u64 = waves_per_handle
-        .iter()
-        .map(|waves| waves.len() as u64)
-        .sum();
 
     // Hierarchy: scope stack driven by the dotted components, in the
     // result map's sorted-name order; handles are 0..count in that order.
@@ -1417,10 +1469,12 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     fst_write_u64(&mut geom_payload, signals.len() as u64);
     geom_payload.extend_from_slice(&geom_raw);
 
-    // Hierarchy block payload: declared length plus the zlib stream.
+    // Hierarchy block payload: declared length plus the gzip stream
+    // (libfst reads the hierarchy via `gzread`; see
+    // `fst_write_hierarchy_gzip`).
     let mut hier_payload: Vec<u8> = Vec::new();
     fst_write_u64(&mut hier_payload, hier_raw.len() as u64);
-    hier_payload.extend_from_slice(&fst_write_zlib(&hier_raw)?);
+    hier_payload.extend_from_slice(&fst_write_hierarchy_gzip(&hier_raw)?);
 
     // Value-change block: bits snapshot at axis[0], raw wave chains, the
     // plain unsigned position table, and a raw time table.
@@ -1507,10 +1561,22 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         fst_write_varint(&mut time_raw, time - previous_time);
         previous_time = *time;
     }
+    // The block's traversal-memory field is, in libfst's writer
+    // (`unc_memreq` in fstapi.c), the sum of the uncompressed chain lengths
+    // — for these raw chains, each segment excluding its 1-byte zero-length
+    // prefix varint. (Verified against `supported.fst`: 5 + 13 + 45 = 63.)
+    // libfst allocates exactly this (+66) for chain traversal and aborts if
+    // the chains overrun it, so an approximation based on the bits frame
+    // would reject larger files externally.
+    let chain_payload_len = chains.len() as u64
+        - chain_refs
+            .iter()
+            .filter(|chain_ref| chain_ref.is_some())
+            .count() as u64;
     let mut vc_payload: Vec<u8> = Vec::new();
     fst_write_u64(&mut vc_payload, axis_u64[0]);
     fst_write_u64(&mut vc_payload, axis_u64[axis_len - 1]);
-    fst_write_u64(&mut vc_payload, bits_raw.len() as u64 + wave_count);
+    fst_write_u64(&mut vc_payload, chain_payload_len);
     fst_write_varint(&mut vc_payload, bits_raw.len() as u64);
     fst_write_varint(&mut vc_payload, bits_raw.len() as u64);
     fst_write_varint(&mut vc_payload, signals.len() as u64);
@@ -1748,6 +1814,48 @@ fn fst_header(bytes: &[u8], block: &FstBlock) -> Result<(i8, bool), ResultError>
 }
 
 fn fst_zlib(data: &[u8], expected: u64, what: &str, offset: usize) -> Result<Vec<u8>, ResultError> {
+    fst_inflate(
+        flate2::read::ZlibDecoder::new(data),
+        expected,
+        what,
+        offset,
+        "zlib stream",
+    )
+}
+
+/// Decompresses the hierarchy block stream, which libfst writes as gzip
+/// (`gzwrite`/`gzdopen(..., "wb4")` in non-fourpack mode; payload starts
+/// `1f 8b`) while this crate's earlier synthetic fixtures and writer used
+/// zlib. The magic alone selects the decoder: gzip when the payload starts
+/// with `1f 8b`, zlib otherwise, so pre-existing zlib-hierarchy files keep
+/// decoding byte-identically and no other stream's framing changes.
+fn fst_hierarchy_stream(data: &[u8], expected: u64, offset: usize) -> Result<Vec<u8>, ResultError> {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        fst_inflate(
+            flate2::read::GzDecoder::new(data),
+            expected,
+            "hierarchy block",
+            offset,
+            "gzip-or-zlib stream (gzip decoding)",
+        )
+    } else {
+        fst_inflate(
+            flate2::read::ZlibDecoder::new(data),
+            expected,
+            "hierarchy block",
+            offset,
+            "gzip-or-zlib stream (zlib decoding)",
+        )
+    }
+}
+
+fn fst_inflate<R: std::io::Read>(
+    decoder: R,
+    expected: u64,
+    what: &str,
+    offset: usize,
+    stream_form: &str,
+) -> Result<Vec<u8>, ResultError> {
     use std::io::Read as _;
     if expected > u64::from(u32::MAX) {
         return Err(fst_err(
@@ -1759,18 +1867,18 @@ fn fst_zlib(data: &[u8], expected: u64, what: &str, offset: usize) -> Result<Vec
     }
     let limit = expected + 1;
     let mut out = Vec::new();
-    let mut decoder = flate2::read::ZlibDecoder::new(data).take(limit);
+    let mut decoder = decoder.take(limit);
     decoder.read_to_end(&mut out).map_err(|error| {
         fst_err(
             offset,
-            format!("corrupt FST {what} zlib stream at offset {offset}: {error}"),
+            format!("corrupt FST {what} {stream_form} at offset {offset}: {error}"),
         )
     })?;
     if out.len() as u64 != expected {
         return Err(fst_err(
             offset,
             format!(
-                "corrupt FST {what} zlib stream at offset {offset}: decompressed to {} bytes, header declares {expected}",
+                "corrupt FST {what} {stream_form} at offset {offset}: decompressed to {} bytes, header declares {expected}",
                 out.len()
             ),
         ));
@@ -2046,12 +2154,7 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
         ));
     }
     let uncompressed = be_u64(data, 0, "hierarchy block")?;
-    let raw = fst_zlib(
-        &data[8..],
-        uncompressed,
-        "hierarchy block",
-        block.data_start + 8,
-    )?;
+    let raw = fst_hierarchy_stream(&data[8..], uncompressed, block.data_start + 8)?;
     let mut cursor = FstCursor::new(&raw, block.data_start + 8);
     let mut scopes: Vec<String> = Vec::new();
     let mut decls: Vec<FstDecl> = Vec::new();
@@ -4835,8 +4938,9 @@ b1x10 !
 
     // --- FST writer tests ---------------------------------------------------
     //
-    // Round trips are against this crate's reader only; see `write_fst` for
-    // why that does not yet prove byte-level interop with external tools.
+    // Round trips below are against this crate's reader; external-interop
+    // evidence (real `fst2vcd` accepting the gzip-hierarchy output) is the
+    // named-skip test at the end of this module.
 
     fn fst_write_manifest() -> RunManifest {
         RunManifest {
@@ -4969,10 +5073,15 @@ b1x10 !
     }
 
     #[test]
-    fn fst_write_scalar_only_output_is_unchanged_from_the_scalar_writer() {
-        // Golden captured from the scalar-only writer before vector
-        // support: a scalar-only set must stay byte-identical (506 bytes,
-        // FNV-1a 6173e138dd19d806), not merely round-trip.
+    fn fst_write_scalar_only_output_golden() {
+        // Golden for the current writer (521 bytes, FNV-1a 09c550da0db86a4f).
+        // The previous golden
+        // (506 bytes, FNV-1a 6173e138dd19d806) captured the zlib-hierarchy
+        // scalar-only writer; the bytes changed intentionally when the
+        // hierarchy became gzip (libfst `gzread` framing), every handle
+        // gained its index-0 wave, and the traversal-memory field became
+        // the exact uncompressed chain total. This pins determinism, not
+        // mere round-tripping.
         let axis = [0.0, 5.0, 10.0, 15.0];
         let set = fst_write_set(vec![
             fst_write_signal("a.b.clk", &axis, &[0.0, 1.0, 0.0, 1.0]),
@@ -4980,10 +5089,10 @@ b1x10 !
             fst_write_signal("top.x", &axis, &[f64::NAN, 0.0, 0.0, 1.0]),
         ]);
         let bytes = write_fst(&set).unwrap();
-        assert_eq!(bytes.len(), 506, "scalar golden length");
+        assert_eq!(bytes.len(), 521, "scalar golden length");
         assert_eq!(
             format!("{:016x}", fnv1a_bytes(&bytes)),
-            "6173e138dd19d806",
+            "09c550da0db86a4f",
             "scalar golden bytes changed"
         );
     }
@@ -5411,18 +5520,15 @@ b1x10 !
 
     // --- Real GTKWave-generated FST fixtures ------------------------------
     //
-    // `supported.fst` / `string.fst` under `tests/fixtures/fst/` are
-    // verbatim `vcd2fst -Z` output (see `generate.sh` / `PROVENANCE.md`
-    // there for the tool commit, commands, and a python type-code census
-    // of the generated files). libfst writes the hierarchy stream with
-    // `gzwrite` (gzip) in non-fourpack mode, while `fst_zlib` above only
-    // accepts zlib, so both real files currently fail the whole read at
-    // the hierarchy block, before any variable type is examined. The
-    // tests below encode that current refusal; they must be flipped to
-    // exact-value assertions once the reader accepts the gzip hierarchy
-    // stream. The expected supported values (axis 0,5,10,15,20;
-    // top.clk 0,1,0,x,z; top.bus 0,10,15,1,x-bits; top.voltage
-    // 0.0,1.5,-2.25,3.0,0.5) are recorded in PROVENANCE.md and were
+    // `supported.fst` / `string.fst` / `sparray.fst` under
+    // `tests/fixtures/fst/` are verbatim `vcd2fst -Z` output (see
+    // `generate.sh` / `PROVENANCE.md` there for the tool commit, commands,
+    // and a python type-code census of the generated files). libfst writes
+    // the hierarchy stream with `gzwrite` (gzip) in non-fourpack mode; the
+    // reader accepts that gzip form (magic `1f 8b`) and the legacy zlib
+    // form used by the synthetic fixtures above, so the real files decode
+    // past the hierarchy block to the exact values (supported) or to the
+    // by-name type refusals (string/sparray) recorded in PROVENANCE.md and
     // confirmed through GTKWave's own `fst2vcd` on the committed bytes.
 
     fn gtkwave_fixture(name: &str) -> Vec<u8> {
@@ -5435,25 +5541,46 @@ b1x10 !
     }
 
     #[test]
-    fn fst_gtkwave_supported_fixture_blocked_at_gzip_hierarchy() {
+    fn fst_gtkwave_supported_fixture_reads_exact_values() {
         let bytes = gtkwave_fixture("supported.fst");
-        let error = read_fst(&bytes).unwrap_err();
-        assert!(error.0.contains("hierarchy block"), "{error}");
-        assert!(error.0.contains("zlib stream"), "{error}");
+        let set = read_fst(&bytes).unwrap();
+        let axis = [0.0, 5.0, 10.0, 15.0, 20.0];
+        assert_fst_signal(&set, "top.clk", &axis, &[0.0, 1.0, 0.0, f64::NAN, f64::NAN]);
+        assert_fst_signal(&set, "top.bus", &axis, &[0.0, 10.0, 15.0, 1.0, f64::NAN]);
+        assert_fst_signal(&set, "top.voltage", &axis, &[0.0, 1.5, -2.25, 3.0, 0.5]);
     }
 
     #[test]
-    fn fst_gtkwave_string_fixture_blocked_at_gzip_hierarchy() {
-        // The census in PROVENANCE.md shows the hierarchy carries a
-        // GEN_STRING (21) variable, `top.label`, but the whole-read
-        // type-21 refusal (covered synthetically by
-        // `fst_unsupported_block_and_var_types_error_by_name`) is
-        // unreachable on this real file until the gzip hierarchy stream
-        // is accepted: hierarchy decompression fails first.
+    fn fst_gtkwave_string_fixture_refused_by_name_at_gen_string_21() {
+        // The gzip hierarchy now decodes, so the whole-read type-21 refusal
+        // is reached on this real file and names the type id, the type name,
+        // and the signal.
         let bytes = gtkwave_fixture("string.fst");
         let error = read_fst(&bytes).unwrap_err();
-        assert!(error.0.contains("hierarchy block"), "{error}");
-        assert!(error.0.contains("zlib stream"), "{error}");
+        assert!(
+            error
+                .0
+                .contains("unsupported FST variable type 21 (GEN_STRING)"),
+            "{error}"
+        );
+        assert!(error.0.contains("top.label"), "{error}");
+    }
+
+    #[test]
+    fn fst_gtkwave_sparray_fixture_refused_by_name_at_vcd_sparray_19() {
+        // Real `vcd2fst` output for `$var sparray 8 A sparse`: history census
+        // in PROVENANCE.md is hierarchy type 19 (`0x13`), length 8, geometry
+        // [8, 1]. The gzip hierarchy decodes and the type-19 refusal names
+        // the type id, the type name, and the signal.
+        let bytes = gtkwave_fixture("sparray.fst");
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("unsupported FST variable type 19 (VCD_SPARRAY)"),
+            "{error}"
+        );
+        assert!(error.0.contains("top.sparse"), "{error}");
     }
 
     fn fst2vcd_binary() -> Option<std::path::PathBuf> {
@@ -5467,19 +5594,18 @@ b1x10 !
     }
 
     #[test]
-    fn fst_write_output_currently_rejected_by_real_fst2vcd() {
+    fn fst_write_output_accepted_by_real_fst2vcd() {
         // External-interop check against a real GTKWave `fst2vcd` binary:
         // named skip when none is available (CI has none) — set
         // ICSTUDIO_FST2VCD or put a GTKWave build's helpers directory on
-        // PATH to run it. With the binary present, the current writer
-        // output (zlib hierarchy stream; libfst reads the hierarchy via
-        // `gzread`, and its own files carry gzip) is rejected: this
-        // three-signal scalar/vector/real set aborts in libfst's
-        // TALOS-2023-1791 time-index check. Flip to success assertions
-        // once `write_fst` emits a hierarchy stream libfst accepts and
-        // the value-change trailer validates externally. Single-signal
-        // outputs are likewise not read with their hierarchy (fst2vcd
-        // exits 0 but emits no `$var` lines); see PROVENANCE.md.
+        // PATH to run it. With the binary present, `write_fst` output must
+        // be accepted: the hierarchy is now the gzip stream libfst reads via
+        // `gzread` (it was zlib, which made this three-signal
+        // scalar/vector/real set abort in libfst's TALOS-2023-1791
+        // time-index check and single-signal sets emit no `$var` lines; see
+        // PROVENANCE.md). The assertions below require exit 0 with `$var`
+        // lines for all three signals and every input value reproduced in
+        // the VCD output, initial values in `$dumpvars` included.
         let Some(binary) = fst2vcd_binary() else {
             eprintln!(
                 "skip: fst2vcd not found (set ICSTUDIO_FST2VCD or extend PATH); \
@@ -5494,6 +5620,8 @@ b1x10 !
             fst_write_signal("top.voltage", &axis, &[0.0, 1.5, -2.25]),
         ]);
         let bytes = write_fst(&set).unwrap();
+        // Our own reader reads the gzip hierarchy back to the exact inputs.
+        assert_fst_write_round_trip(&set);
         let path = std::env::temp_dir().join(format!(
             "icstudio-fst2vcd-fixture-{}.fst",
             std::process::id()
@@ -5507,14 +5635,52 @@ b1x10 !
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         eprintln!(
-            "fst2vcd on write_fst output: status={} stderr={stderr} stdout-head={}",
-            output.status,
-            stdout.chars().take(300).collect::<String>()
+            "fst2vcd on write_fst output: status={} stderr={stderr} stdout=\n{stdout}",
+            output.status
         );
         assert!(
-            !output.status.success(),
-            "expected current TALOS-2023-1791 rejection; fst2vcd succeeded with:\n{stdout}"
+            output.status.success(),
+            "fst2vcd rejected write_fst output: status={} stderr={stderr} stdout:\n{stdout}",
+            output.status
         );
-        assert!(stderr.contains("TALOS-2023-1791"), "{stderr}");
+        for expected in [
+            "$var wire 1 ",
+            "$var wire 4 ",
+            "$var real 64 ",
+            " clk $end",
+            " bus $end",
+            " voltage $end",
+            // t=0 initial values, in `$dumpvars`.
+            "b0000 ",
+            "r0 ",
+            // t=10 and t=20 changes.
+            "b1010 ",
+            "b1111 ",
+            "r1.5 ",
+            "r-2.25 ",
+            "#10\n",
+            "#20\n",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "missing {expected:?} in:\n{stdout}"
+            );
+        }
+        // Scalar clk values by identifier are order-dependent in the output;
+        // require its `1`/`0` changes adjacent to a `$var`-assigned id is
+        // brittle, so instead require the three timestamps' scalar lines
+        // exist as standalone `0<id>`/`1<id>` lines via the clk id taken
+        // from its $var line.
+        let clk_id = stdout
+            .lines()
+            .find(|line| line.contains(" clk $end"))
+            .and_then(|line| line.split_whitespace().nth(3))
+            .expect("clk $var line has an identifier");
+        for expected_line in [format!("1{clk_id}"), format!("0{clk_id}")] {
+            assert!(
+                stdout.lines().any(|line| line == expected_line),
+                "missing clk change {expected_line:?} in:\n{stdout}"
+            );
+        }
     }
 }
