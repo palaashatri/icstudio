@@ -129,6 +129,25 @@
 //! junction reports
 //! `missing_device` through the ordinary device counts.
 //!
+//! # Skeleton decks from Magic cifintech (`calma`)
+//!
+//! [`lvs_deck_text_from_calma`] generates a partial skeleton deck from
+//! the `calma NAME LAYER DATATYPE` lines of a Magic cifintech file
+//! (verified shape: `calma DIFF 65 20`, `calma POLY 66 20`,
+//! `calma CONT 66 44`, `calma LI 67 20`, `calma MET1 68 20` ...
+//! `calma RDL 74 20` in sky130A). It binds only the masks in its fixed
+//! table (conductors LI/MET1-5/RDL, contacts CONT/MCON/VIA1-4, gate
+//! POLY, diff DIFF) that are present in the input, and is partial by
+//! construction: cifintech derivations are not evaluated, so derived
+//! types (ndiff/pdiff/taps) are unsupported and no
+//! `pdiffusion`/`ndiffusion`/`label`/`resistor`/`capacitor` binding is
+//! emitted; polarity, bulk, and model names are unchecked (bulk is
+//! never extracted, see above); and W/L comparison keeps the
+//! extractor's existing axis convention. See the generator's own
+//! documentation for malformed-line, duplicate, and empty-input
+//! refusals. A generated deck compiles exactly like a hand-written
+//! one and hashes identically for run-id purposes.
+//!
 //! No proprietary rule decks or foundry material are used; the deck and the
 //! extraction are generic geometric operations over public GDSII concepts.
 
@@ -138,7 +157,7 @@ mod matcher;
 mod netlist;
 mod report;
 
-pub use deck::{HEADER, LayerSpec, Role, RuleDeck, VERSION};
+pub use deck::{HEADER, LayerSpec, Role, RuleDeck, VERSION, lvs_deck_text_from_calma};
 pub use extract::{ExtractedDevice, ExtractedNet, Extraction, TerminalRole, extract};
 pub use matcher::PARAMETER_TOLERANCE;
 pub use netlist::{ExpectedDevice, ExpectedGraph, parse_si};

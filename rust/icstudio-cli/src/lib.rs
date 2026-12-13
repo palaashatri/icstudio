@@ -114,7 +114,7 @@ Commands:\n\
 \x20 technology canonicalize --path PATH --name NAME [--force]\n\
 \x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
 \x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
-\x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
+\x20 lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
 \x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
@@ -21371,7 +21371,53 @@ fn drc_run_identity(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
     format!("{layout}-drc-{}", &digest[..8])
 }
 
-/// `lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]`.
+/// `lvs run --path PATH --layout NAME --schematic NAME
+/// (--rules FILE | --rules-from-cifintech FILE) [--persist]`.
+///
+/// Exactly one rules source is required (mirroring `drc run`'s
+/// `--rules-from-attached`): `--rules FILE` reads an explicit deck
+/// file (the only source before this flag existed), while
+/// `--rules-from-cifintech FILE` is an explicit opt-in that reads a
+/// Magic cifintech file and generates a skeleton deck from its
+/// `calma` lines via [`icstudio_lvs::lvs_deck_text_from_calma`]. Both
+/// together are a usage error naming both options; neither is the
+/// legacy usage error `lvs run requires --rules`, byte-identical to
+/// before. The flag is never implicit: an ordinary cifintech file in
+/// the project changes nothing, and an explicit `--rules` deck is
+/// used verbatim.
+///
+/// # Generated deck (`--rules-from-cifintech`)
+///
+/// The stored layout and schematic are loaded first (existing order),
+/// then the cifintech file is read with the same
+/// `cannot read cifintech '<file>': ...` naming as other inputs, and
+/// the generator runs. Generator refusals (malformed calma line with
+/// its line number, a layer/datatype role conflict, or no known
+/// masks) surface as `invalid cifintech '<file>': ...` Failures
+/// before anything is persisted. The generated deck is partial by
+/// construction and is never complete signoff (see
+/// [`icstudio_lvs::lvs_deck_text_from_calma`], which is
+/// authoritative): only present known masks are bound (conductors
+/// LI/MET1-MET5/RDL, contacts CONT/MCON/VIA1-VIA4, gate POLY, diff
+/// DIFF); cifintech derivations are not evaluated, so derived types
+/// (ndiff/pdiff/taps) are unsupported and no
+/// `pdiffusion`/`ndiffusion`/`label`/`resistor`/`capacitor` binding
+/// is emitted -- in particular labels are absent, so net
+/// correspondence rests on topology (and W/L where the schematic
+/// carries it) rather than label names. Polarity, bulk, and model
+/// names are unchecked by a generated deck, and W/L comparison keeps
+/// the extractor's existing axis convention (`L` = min extent,
+/// `W` = max extent for a rectangular channel); a W/L-axis mismatch
+/// on real geometry is reported as a parameter mismatch, never
+/// silently swapped here.
+///
+/// The generated text then flows through the existing
+/// compile/run/persist/run-id path untouched: it is compiled by the
+/// same deck grammar (a compile failure names
+/// `invalid generated rules: ...`), evaluated by the same engine,
+/// and `--persist` hashes the generated deck text exactly as an
+/// explicit deck (so a generated run and an explicit run over the
+/// identical deck text share a deterministic run id).
 fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(usage("lvs requires a subcommand"));
@@ -21386,8 +21432,16 @@ fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
                 take_option(args, "--layout")?.ok_or_else(|| usage("lvs run requires --layout"))?;
             let schematic_name = take_option(args, "--schematic")?
                 .ok_or_else(|| usage("lvs run requires --schematic"))?;
-            let rules =
-                take_option(args, "--rules")?.ok_or_else(|| usage("lvs run requires --rules"))?;
+            let rules = take_option(args, "--rules")?;
+            let rules_from_cifintech = take_option(args, "--rules-from-cifintech")?;
+            if rules.is_some() && rules_from_cifintech.is_some() {
+                return Err(usage(
+                    "lvs run requires exactly one of --rules or --rules-from-cifintech",
+                ));
+            }
+            if rules.is_none() && rules_from_cifintech.is_none() {
+                return Err(usage("lvs run requires --rules"));
+            }
             let persist = take_flag(args, "--persist");
             require_empty(args)?;
             let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
@@ -21397,10 +21451,25 @@ fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
                 .into_bytes();
             let library = icstudio_spice::schematic_library(&path)?;
             let netlist = icstudio_schematic::netlist(&schematic, &library)?;
-            let deck_text = read_input_text(root, &path, &rules, "rules")?;
-            let deck = icstudio_lvs::RuleDeck::compile(&deck_text).map_err(|error| {
-                CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
-            })?;
+            let deck_text = match &rules {
+                Some(rules) => read_input_text(root, &path, rules, "rules")?,
+                None => {
+                    let cifintech = rules_from_cifintech
+                        .as_deref()
+                        .expect("exactly-one check above guarantees a cifintech source here");
+                    let cifin_text = read_input_text(root, &path, cifintech, "cifintech")?;
+                    icstudio_lvs::lvs_deck_text_from_calma(&cifin_text).map_err(|error| {
+                        CliError::Failure(format!("invalid cifintech '{cifintech}': {}", error.0))
+                    })?
+                }
+            };
+            let deck =
+                icstudio_lvs::RuleDeck::compile(&deck_text).map_err(|error| match &rules {
+                    Some(rules) => {
+                        CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
+                    }
+                    None => CliError::Failure(format!("invalid generated rules: {}", error.0)),
+                })?;
             let report = icstudio_lvs::run(&layout, &netlist, &deck)?;
             let mut body = report.summary_json_with(icstudio_lvs::MAX_SUMMARY_MISMATCHES);
             if persist {
@@ -24378,7 +24447,7 @@ mod tests {
             "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]",
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]",
-            "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
+            "lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]",
             "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
             "schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
             "layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
@@ -63118,6 +63187,368 @@ END LIBRARY
             assert!(err.contains(known), "{err}");
         }
         assert!(!root.join(".icstudio/lvs").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Synthetic cifintech snippet (sky130-shaped calma numbers, NOT
+    /// the real file): comments and a derivation line are ignored,
+    /// unknown masks (NWELL, TAP) are absent, and the generated
+    /// skeleton binds DIFF/POLY/CONT/LI/MET1 in input order.
+    const LVS_SYNTHETIC_CIFINTECH: &str = "# synthetic cifintech excerpt\n\
+        layer ndiff DIFF and NSDM\n\
+        calma NWELL 64 20\n\
+        calma DIFF 65 20\n\
+        calma POLY 66 20\n\
+        calma CONT 66 44\n\
+        calma LI 67 20\n\
+        calma MET1 68 20\n\
+        calma TAP 65 44\n";
+
+    /// The exact deck text [`LVS_SYNTHETIC_CIFINTECH`] generates.
+    const LVS_SYNTHETIC_GENERATED_DECK: &str = "ICSTUDIO_LVS\t1\n\
+        diff\tDIFF\t65\t20\n\
+        gate\tPOLY\t66\t20\n\
+        contact\tCONT\t66\t44\n\
+        conductor\tLI\t67\t20\n\
+        conductor\tMET1\t68\t20\n";
+
+    /// Two-MOSFET inverter on sky130-shaped layer/datatype pairs
+    /// (DIFF 65/20, POLY 66/20, CONT 66/44, LI 67/20), mirroring
+    /// `lvs_inverter_project`'s geometry but with NO label shapes:
+    /// a skeleton deck binds no label layer, so correspondence must
+    /// come from topology alone. `swap_polarity_models` swaps the
+    /// schematic pmos/nmos model names relative to the layout.
+    fn lvs_cifintech_inverter_project(label: &str, swap_polarity_models: bool) -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        let root = new_commands_project(label);
+        let shapes = vec![
+            signoff_shape(66, 20, 50, -20, 60, 330),
+            signoff_shape(65, 20, 0, 0, 120, 100),
+            signoff_shape(65, 20, 0, 200, 120, 300),
+            signoff_shape(66, 44, 10, 10, 20, 20),
+            signoff_shape(66, 44, 100, 10, 110, 20),
+            signoff_shape(66, 44, 10, 210, 20, 220),
+            signoff_shape(66, 44, 100, 210, 110, 220),
+            signoff_shape(66, 44, 50, 310, 60, 320),
+            signoff_shape(67, 20, 0, 0, 20, 220),
+            signoff_shape(67, 20, 95, 0, 115, 30),
+            signoff_shape(67, 20, 95, 200, 115, 230),
+            signoff_shape(67, 20, 45, 305, 65, 330),
+        ];
+        icstudio_project::LayoutStore::save(&root, &signoff_layout("inv_layout", 1e-9, shapes))
+            .expect("save layout");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let (pmos_model, nmos_model) = if swap_polarity_models {
+            ("nmos", "pmos")
+        } else {
+            ("pmos", "nmos")
+        };
+        let inverter = Schematic::new("inv")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("vss")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    pmos_model,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vss", "vss"]),
+                    nmos_model,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &inverter).expect("save schematic");
+        root
+    }
+
+    #[test]
+    fn lvs_run_from_cifintech_skeleton_matches_and_shares_run_id_with_explicit_deck() {
+        let root = lvs_cifintech_inverter_project("lvscifin", false);
+        let path = root.to_string_lossy().to_string();
+        let cifintech = write_text_file(&root, "synthetic-cifin.tech", LVS_SYNTHETIC_CIFINTECH);
+        let arguments = [
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules-from-cifintech",
+            &cifintech,
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("matched"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "{out}"
+        );
+        assert_eq!(
+            parsed
+                .get("extractedDevices")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            parsed
+                .get("matchedDevices")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            parsed.get("mismatchCount").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert!(parsed.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/lvs").exists());
+
+        // Persisted generated run: the generated text flows through
+        // the existing run-id path, so an explicit deck with the
+        // identical text shares the byte-identical summary and id.
+        let mut persist_args: Vec<&str> = arguments.to_vec();
+        persist_args.push("--persist");
+        let (status, persisted_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let run = summary(&persisted_out)
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        assert!(run.starts_with("inv_layout-inv-lvs-"), "{run}");
+        let report_path = root.join(".icstudio/lvs").join(&run).join("report.json");
+        let full = summary(&std::fs::read_to_string(&report_path).expect("persisted report"));
+        assert_eq!(
+            full.get("matched"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true))
+        );
+
+        let deck = write_text_file(&root, "generated.deck", LVS_SYNTHETIC_GENERATED_DECK);
+        let (status, explicit_out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules",
+            &deck,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit_out, out);
+        let (status, explicit_persisted_out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules",
+            &deck,
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit_persisted_out, persisted_out);
+        assert_eq!(
+            summary(&explicit_persisted_out)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lvs_run_from_cifintech_skeleton_polarity_bulk_model_unchecked_still_passes_on_polarity_swap()
+    {
+        // Documented recusal, asserted by name: a skeleton deck binds
+        // no pdiffusion/ndiffusion and the extractor recognises a
+        // MOSFET from gate-over-diff only, so swapping the schematic
+        // pmos/nmos model names (polarity) -- like bulk or model
+        // disagreement generally -- is UNCHECKED and this still
+        // passes on topology. This test passing is the recusal made
+        // visible, not evidence of polarity signoff.
+        let root = lvs_cifintech_inverter_project("lvscifinswap", true);
+        let path = root.to_string_lossy().to_string();
+        let cifintech = write_text_file(&root, "synthetic-cifin.tech", LVS_SYNTHETIC_CIFINTECH);
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules-from-cifintech",
+            &cifintech,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("matched"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "polarity/model swap must still pass under the documented recusal: {out}"
+        );
+        assert_eq!(
+            parsed.get("mismatchCount").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lvs_run_from_cifintech_rejects_both_neither_missing_and_malformed() {
+        let root = lvs_cifintech_inverter_project("lvscifinerr", false);
+        let path = root.to_string_lossy().to_string();
+        let cifintech = write_text_file(&root, "synthetic-cifin.tech", LVS_SYNTHETIC_CIFINTECH);
+        let deck = write_text_file(&root, "ok.deck", LVS_SYNTHETIC_GENERATED_DECK);
+        let assert_nothing_persisted = |err: &str| {
+            assert!(
+                !root.join(".icstudio/lvs").exists(),
+                "lvs run persisted on failure: {err}"
+            );
+        };
+
+        // Neither source: the legacy usage error, byte-identical
+        // first line, followed by the (updated) usage text.
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: lvs run requires --rules\n\n"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]"
+            ),
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // Both sources: a usage error naming both options.
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules",
+            &deck,
+            "--rules-from-cifintech",
+            &cifintech,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        let first_line = err.lines().next().unwrap_or_default();
+        assert!(first_line.contains("--rules"), "{err}");
+        assert!(first_line.contains("--rules-from-cifintech"), "{err}");
+        assert_nothing_persisted(&err);
+
+        // A missing cifintech file is named as given.
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules-from-cifintech",
+            "missing.tech",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot read cifintech 'missing.tech'"),
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // A malformed calma line names the file and the line.
+        let bad = write_text_file(
+            &root,
+            "bad.tech",
+            "# heading\ncalma DIFF 65 20\ncalma POLY x 20\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules-from-cifintech",
+            &bad,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains(&format!("invalid cifintech '{bad}'")), "{err}");
+        assert!(err.contains("line 3"), "{err}");
+        assert!(err.contains("calma layer number 'x'"), "{err}");
+        assert_nothing_persisted(&err);
+
+        // No known masks at all: the generator's empty refusal.
+        let empty = write_text_file(&root, "empty.tech", "calma NWELL 64 20\n");
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules-from-cifintech",
+            &empty,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("no known calma masks"), "{err}");
+        assert_nothing_persisted(&err);
         let _ = std::fs::remove_dir_all(root);
     }
 
