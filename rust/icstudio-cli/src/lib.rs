@@ -25944,33 +25944,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&pxf_root);
     }
 
-    /// The MOSFET PNoise fixture deck: a saturation common-source
-    /// stage on a 1 kHz sine LO (gate `1.0 + 0.3 sin`, 3.3 V rail,
-    /// 1 k drain resistor, built-in `nmos` at `w=1u l=1u` so
-    /// `beta = kp * W/L` matches the `icstudio-spice` pnoise
-    /// spike's saturation stage, 1 pF load capacitor). At the
-    /// bias point the overdrive is 0.6 V and `Vds` stays above it
-    /// at every phase (saturation, smooth `gm(t)`), which keeps
-    /// the HB trajectory well conditioned. The capacitor is
-    /// present so the excluded-by-name metadata carries a class
-    /// beside the resistor/MOSFET thermal sources. A deck (not a
-    /// stored schematic) keeps the fixture on the same
-    /// netlist-arm threading the pac diode test exercises.
-    fn pnoise_mosfet_deck(root: &Path) -> PathBuf {
-        let file = root.join("mosfet_pnoise.spice");
-        std::fs::write(
-            &file,
-            "pnoise mosfet stage\n\
-             .subckt top in out vdd 0\n\
-             VDD vdd 0 3.3\n\
-             VIN in 0 0 waveform=sine:1.0,0.3,1k,0,0\n\
-             RD vdd out 1k\n\
-             M1 out in 0 0 nmos w=1u l=1u\n\
-             CL out 0 1p\n\
-             .ends top\n",
+    /// The MOSFET PNoise fixture as a stored schematic: a saturation
+    /// common-source stage on a 1 kHz sine LO (gate `1.0 + 0.3 sin`,
+    /// 3.3 V rail, 1 k drain resistor, built-in `nmos` at `w=1u l=1u`
+    /// so `beta = kp * W/L` matches the `icstudio-spice` pnoise
+    /// spike's saturation stage, 1 pF load capacitor). At the bias
+    /// point the overdrive is 0.6 V and `Vds` stays above it at every
+    /// phase (saturation, smooth `gm(t)`), which keeps the HB
+    /// trajectory well conditioned. The capacitor is present so the
+    /// excluded-by-name metadata carries a class beside the
+    /// resistor/MOSFET thermal sources.
+    ///
+    /// The explicit `w`/`l` instance parameters are load-bearing:
+    /// schematic flattening does not merge structural-package device
+    /// defaults, so an instance spelling neither reaches the binder
+    /// dimensionless and takes its historical `w = l = 1.0` m default.
+    /// `W/L = 1` keeps the conduction bias identical to this fixture,
+    /// but the demo card's terminal charges scale with `Cox * W * L`
+    /// (1.73e-2 F at 1 m x 1 m versus 1.73e-14 F at 1 um x 1 um), which
+    /// is what failed HB continuation for the original dimension-less
+    /// schematic attempt (best residual about 9.7e5 at harmonics = 1;
+    /// see `hb_schematic_dims` in `icstudio-spice` tests).
+    fn pnoise_mosfet_schematic_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pnoise-mosfet-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "mosfet-pnoise-demo",
+            icstudio_project::ObjectId::new(0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc),
         )
-        .expect("write mosfet pnoise deck");
-        file
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let stage = Schematic::new("mosfetpnoise")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "3.3")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:1.0,0.3,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("RD", DeviceKind::Resistor, nets(&["vdd", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "1u")
+                .unwrap()
+                .with_parameter("l", "1u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &stage).expect("save schematic");
+        directory
     }
 
     #[test]
@@ -26456,15 +26511,14 @@ mod tests {
         // only come from the MOSFET thermal term
         // (`4 k T gamma gm(t)`), which the summary metadata
         // confirms is included by class.
-        let root = inverter_project();
+        let root = pnoise_mosfet_schematic_project();
         let path = root.to_string_lossy().to_string();
-        let file = pnoise_mosfet_deck(&root);
         let (status, out, err) = run_capture(&[
             "simulate",
             "--path",
             &path,
-            "--netlist",
-            &file.to_string_lossy(),
+            "--schematic",
+            "mosfetpnoise",
             "--analysis",
             "pnoise",
             "--period",
