@@ -294,3 +294,63 @@ OVERLAP numbering invariance, the old-style byte-identical golden, and
 the remaining named refusals); `cargo clippy -p icstudio-project
 --all-targets` clean; `rustfmt --edition 2024 --check` clean on
 `lefdef.rs` and the new test file.
+
+## T1 tech-seeded merged import — Sky130 hd exercise (measured)
+
+Slice: design (b), a merge of *parsed* libraries (never text concatenation —
+the first file's `END LIBRARY` breaks that). Core API:
+`LefLibrary::merge_tech(self, tech: LefLibrary) -> Result<LefLibrary, LefDefError>`
+(the receiver is the macro library, parsed with the new
+`LefLibrary::parse_without_layer_validation` /
+`parse_lef_without_layer_validation`, because a macro-only LEF declares no
+layers and strict `parse_lef` refuses it at its first undeclared layer).
+Merged order: tech layers/vias first (tech file order), then any the macro
+file declared; macros are the macro file's; the `skipped` census is
+tech-then-macro. Named refusals: a layer/via name declared in both files
+(`duplicate layer '<name>' declared in both technology and macro libraries`,
+likewise `duplicate via …`), differing declared `DATABASE MICRONS` (and
+non-default `BUSBITCHARS`/`DIVIDERCHAR`) values, and a technology library
+declaring macros. The parser defaults (`1000`, `"[]"`, `"/"`) stand for
+“undeclared”, so a single declared side wins. `merge_tech` itself does not
+validate layer references: the store's `write_lef` serialization refuses a
+still-undeclared layer by name before anything is written, exactly as a
+single-file import refuses it today. CLI mirrors with
+`technology import/update --tech-input FILE` (requires `--input`, the macro
+LEF; a technology-only file is still passed as `--input` alone) and MCP with
+the optional `techInput` property on `technology.import`/`technology.update`
+(same project-relative validator as `path`). Import/update summaries gain no
+new keys: `layers`/`vias`/`macros`/`dbuPerMicron` are the merged counts.
+ONE tech + ONE macro file per import in this slice.
+
+Exercise (section 4 of `exercise.sh`, final full run, exit 0; scratch project
+deleted on exit; both files read in place, nothing vendored). The script
+verifies the premise first: `sky130_fd_sc_hd.lef` declares 0 `LAYER`s
+(`grep -c '^LAYER'`), so the merged 14 layers come entirely from the tech
+file (`sky130_fd_sc_hd__nom.tlef`, 18,167 bytes, SHA-256
+`5de46c6f7c2cf82599b93d30a6459465f770f63c85b36182c672782219938519` — the same
+file/hash as the S0 table above; 14 `LAYER` + 25 `VIA` declarations):
+
+```text
+import merged     {"name":"sky130-merged","layers":14,"vias":25,"macros":437,"dbuPerMicron":1000}
+canonicalize      {"name":"sky130-merged",…,"layers":12,"forced":false}   → sky130-merged.ictech (477 bytes)
+export            bytes=1692841, layers=14, vias=25, macros=437
+re-import export  {"name":"sky130-merged-reimport","layers":14,"vias":25,"macros":437,"dbuPerMicron":1000}
+update (rev 1→2)  {"name":"sky130-merged","revision":2,"layers":14,"vias":25,"macros":437,"dbuPerMicron":1000}
+attach            {"attached":"sky130-merged","exists":true}
+stored: sky130-merged.lef 1,692,841 B (= the export) · sky130-merged-reimport.lef 1,692,841 B
+merged export counts: PIN=3526 POLYGON=0 ANTENNA=1764 RECT=34681 FOREIGN=0
+```
+
+(canonicalize reports 12 because the 2 `MASTERSLICE` layers are excluded by
+the technology conversion; the stored/exported LEF keeps all 14. Export
+`RECT`=34,681 is the macro file's 34,606 plus the tech file's 75 via rects;
+`PIN`/`ANTENNA` match the original macro file exactly, and the single-file
+re-import of the export reports identical counts, proving the merged
+canonical bytes are self-contained.)
+
+This supersedes the S0 section's closing note (“merging tech + macro LEFs is
+the next slice”): the original macro LEFs still refuse single-file import at
+the undeclared-layer check (section 1 of the script, unchanged), but the
+same files now import merged with the real hd tech LEF — no synthetic
+wrapper needed for this pair. The section-2 wrappers remain as history for
+the pre-merge slices, and sections 1–3 of the script are unchanged.

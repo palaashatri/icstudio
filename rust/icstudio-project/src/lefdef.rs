@@ -76,6 +76,24 @@
 //! - Layer references in `VIA` rects and macro `OBS` rects are validated
 //!   after the whole file is read, so forward references are accepted;
 //!   unknown layers are line-numbered errors naming the layer and section.
+//!   The validation is deferred only by
+//!   [`LefLibrary::parse_without_layer_validation`] (and its free-function
+//!   twin [`parse_lef_without_layer_validation`]), which exists solely so a
+//!   macro-only LEF — declaring no layers of its own — can be parsed and then
+//!   tech-seeded by [`LefLibrary::merge_tech`]; a library parsed that way
+//!   must be validated by [`write_lef`] (as `TechnologyStore::save_new` /
+//!   `save_at` do) before it is trusted, and the writer refuses any layer
+//!   the merge did not supply by name.
+//! - Tech-seeded merge: [`LefLibrary::merge_tech`] merges an already-parsed
+//!   technology library (layers/vias) into an already-parsed macro library
+//!   (the receiver), yielding tech layers/vias first (in technology file
+//!   order) followed by any the macro file declared itself, plus the macro
+//!   file's macros. It is a merge of parsed libraries, never a text
+//!   concatenation (concatenating two LEF texts breaks at the first file's
+//!   `END LIBRARY`). A layer or via name declared in both files, differing
+//!   declared `DATABASE MICRONS` values, differing non-default
+//!   `BUSBITCHARS`/`DIVIDERCHAR` values, and a technology library that itself
+//!   declares macros are named refusals; see the method for the exact rules.
 //!
 //! # DEF subset accepted
 //!
@@ -2313,6 +2331,20 @@ pub fn parse_lef(text: &str) -> Result<LefLibrary, LefDefError> {
     LefLibrary::parse(text)
 }
 
+/// Parse LEF text like [`parse_lef`], but defer the end-of-parse
+/// layer-reference validation: layers referenced by `VIA`/macro geometry
+/// need not be declared in this file. This exists solely to parse a
+/// macro-only LEF (which declares no layers, so strict [`parse_lef`] refuses
+/// it at its first undeclared layer) for a subsequent
+/// [`LefLibrary::merge_tech`] with a technology library that supplies the
+/// declarations. A library parsed this way is not validated until it is
+/// written: callers must route it through [`write_lef`] (directly, or via
+/// `TechnologyStore::save_new`/`save_at`) after merging, which refuses any
+/// still-undeclared layer by name.
+pub fn parse_lef_without_layer_validation(text: &str) -> Result<LefLibrary, LefDefError> {
+    LefLibrary::parse_without_layer_validation(text)
+}
+
 impl std::str::FromStr for LefLibrary {
     type Err = LefDefError;
 
@@ -2321,9 +2353,65 @@ impl std::str::FromStr for LefLibrary {
     }
 }
 
+/// Merge one integer header field (`DATABASE MICRONS`) across a merge:
+/// `undeclared` is the parser default standing for "absent" (see
+/// [`LefLibrary::merge_tech`]); exactly one non-default side wins, two
+/// differing non-default sides are a named refusal.
+fn merge_declared_header_i64(
+    macro_value: i64,
+    tech_value: i64,
+    undeclared: i64,
+    field: &str,
+) -> Result<i64, LefDefError> {
+    if macro_value == undeclared {
+        Ok(tech_value)
+    } else if tech_value == undeclared || tech_value == macro_value {
+        Ok(macro_value)
+    } else {
+        Err(LefDefError::new(format!(
+            "conflicting {field} values in merged libraries: macro declares \
+             {macro_value}, technology declares {tech_value}"
+        )))
+    }
+}
+
+/// The string twin of [`merge_declared_header_i64`] (for `BUSBITCHARS` /
+/// `DIVIDERCHAR`).
+fn merge_declared_header_string(
+    macro_value: &str,
+    tech_value: &str,
+    undeclared: &str,
+    field: &str,
+) -> Result<String, LefDefError> {
+    if macro_value == undeclared {
+        Ok(tech_value.to_string())
+    } else if tech_value == undeclared || tech_value == macro_value {
+        Ok(macro_value.to_string())
+    } else {
+        Err(LefDefError::new(format!(
+            "conflicting {field} values in merged libraries: macro declares \
+             '{macro_value}', technology declares '{tech_value}'"
+        )))
+    }
+}
+
 impl LefLibrary {
     /// Parse LEF text in the bounded subset documented at the module level.
     pub fn parse(text: &str) -> Result<LefLibrary, LefDefError> {
+        Self::parse_impl(text, true)
+    }
+
+    /// Parse LEF text like [`Self::parse`], but defer the end-of-parse
+    /// layer-reference validation (see
+    /// [`parse_lef_without_layer_validation`]): the returned library may
+    /// reference layers it does not declare, for a later
+    /// [`Self::merge_tech`] to supply. Validate the merged result with
+    /// [`write_lef`] before trusting or storing it.
+    pub fn parse_without_layer_validation(text: &str) -> Result<LefLibrary, LefDefError> {
+        Self::parse_impl(text, false)
+    }
+
+    fn parse_impl(text: &str, validate_layer_refs: bool) -> Result<LefLibrary, LefDefError> {
         let mut parser = Parser::new(lex(text)?);
         let mut library = LefLibrary {
             version: None,
@@ -2471,23 +2559,129 @@ impl LefLibrary {
                 }
             }
         }
-        let layer_names: BTreeSet<&str> = library
+        if validate_layer_refs {
+            let layer_names: BTreeSet<&str> = library
+                .layers
+                .iter()
+                .map(|layer| layer.name.as_str())
+                .collect();
+            for reference in &refs {
+                if !layer_names.contains(reference.layer.as_str()) {
+                    return Err(err_line(
+                        reference.line,
+                        format!(
+                            "unknown layer '{}' in {}",
+                            reference.layer, reference.context
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(library)
+    }
+
+    /// Merge a parsed technology library into this (macro) library,
+    /// returning the merged library: layers are `tech.layers` followed by
+    /// this library's layers, vias likewise, and macros are this library's
+    /// macros (the technology argument supplies structure, the receiver
+    /// supplies cells — ONE tech + ONE macro library per merge). The
+    /// receiver is typically parsed with
+    /// [`Self::parse_without_layer_validation`], because a macro-only LEF
+    /// declares no layers and strict [`Self::parse`] would refuse it before
+    /// the technology could supply them; this method deliberately does not
+    /// validate layer references itself, so validate the result through
+    /// [`write_lef`] (as the technology store's save paths do), which
+    /// refuses any layer still undeclared after the merge by name.
+    ///
+    /// Header fields: `version` is the receiver's when declared, else the
+    /// technology's. For `dbu_per_micron`, `busbitchars` and `dividerchar`
+    /// the parsers' defaults ([`DEFAULT_DBU_PER_MICRON`], `"[]"`, `"/"`)
+    /// stand for "undeclared" (an explicit statement of the default value
+    /// is indistinguishable from absence after parsing, and merges to the
+    /// same value): if exactly one side differs from its default, that
+    /// side wins; if both differ from the default and disagree, the merge
+    /// is refused naming the field and both values.
+    ///
+    /// Named refusals (`LefDefError`, never a silent drop):
+    ///
+    /// - a layer name declared in both libraries:
+    ///   `duplicate layer '<name>' declared in both technology and macro libraries`;
+    /// - a via name declared in both libraries:
+    ///   `duplicate via '<name>' declared in both technology and macro libraries`;
+    /// - differing declared `DATABASE MICRONS` values:
+    ///   `conflicting DATABASE MICRONS values in merged libraries: macro
+    ///   declares <A>, technology declares <B>` (likewise `BUSBITCHARS` /
+    ///   `DIVIDERCHAR`, quoted);
+    /// - a technology library declaring macros (a tech file is layers/vias
+    ///   only in this merge): `technology library declares macro '<name>': ...`.
+    ///
+    /// The merged [`LefLibrary::skipped`] census is the technology's
+    /// entries followed by the receiver's, each in its own file order
+    /// (technology first, then macro — the order the merged library's
+    /// documentation is read in: structure before cells).
+    pub fn merge_tech(self, tech: LefLibrary) -> Result<LefLibrary, LefDefError> {
+        let tech_layer_names: BTreeSet<&str> = tech
             .layers
             .iter()
             .map(|layer| layer.name.as_str())
             .collect();
-        for reference in &refs {
-            if !layer_names.contains(reference.layer.as_str()) {
-                return Err(err_line(
-                    reference.line,
-                    format!(
-                        "unknown layer '{}' in {}",
-                        reference.layer, reference.context
-                    ),
-                ));
+        for layer in &self.layers {
+            if tech_layer_names.contains(layer.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate layer '{}' declared in both technology and macro libraries",
+                    layer.name
+                )));
             }
         }
-        Ok(library)
+        let tech_via_names: BTreeSet<&str> =
+            tech.vias.iter().map(|via| via.name.as_str()).collect();
+        for via in &self.vias {
+            if tech_via_names.contains(via.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate via '{}' declared in both technology and macro libraries",
+                    via.name
+                )));
+            }
+        }
+        if let Some(mac) = tech.macros.first() {
+            return Err(LefDefError::new(format!(
+                "technology library declares macro '{}': a technology library merged \
+                 with merge_tech supplies layers and vias only; pass the macro \
+                 definitions in the base (macro) library",
+                mac.name
+            )));
+        }
+        let dbu_per_micron = merge_declared_header_i64(
+            self.dbu_per_micron,
+            tech.dbu_per_micron,
+            DEFAULT_DBU_PER_MICRON,
+            "DATABASE MICRONS",
+        )?;
+        let busbitchars = merge_declared_header_string(
+            &self.busbitchars,
+            &tech.busbitchars,
+            "[]",
+            "BUSBITCHARS",
+        )?;
+        let dividerchar =
+            merge_declared_header_string(&self.dividerchar, &tech.dividerchar, "/", "DIVIDERCHAR")?;
+        let version = self.version.clone().or_else(|| tech.version.clone());
+        let mut layers = tech.layers;
+        layers.extend(self.layers);
+        let mut vias = tech.vias;
+        vias.extend(self.vias);
+        let mut skipped = tech.skipped;
+        skipped.extend(self.skipped);
+        Ok(LefLibrary {
+            version,
+            busbitchars,
+            dividerchar,
+            dbu_per_micron,
+            layers,
+            vias,
+            macros: self.macros,
+            skipped,
+        })
     }
 
     /// Build the local [`Technology`] view: routing/cut layers only, in LEF
@@ -6498,5 +6692,240 @@ END metal2
         };
         let error = write_def(&def).unwrap_err().to_string();
         assert!(error.contains("invalid DEF die area"), "{error}");
+    }
+
+    /// Technology fixture for `merge_tech`: structure only (layers/vias),
+    /// DBU 2000 declared, one censused singleton.
+    const MERGE_TECH_LEF: &str = r#"VERSION 5.8 ;
+MANUFACTURINGGRID 0.005 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal2
+LAYER via_cut
+  TYPE CUT ;
+END via_cut
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via_cut ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+    /// Macro fixture for `merge_tech`: declares no structure for the layers
+    /// its geometry uses (metal1/metal2 come from the tech file), declares
+    /// one layer/via of its own, and carries one censused statement
+    /// (`SYMMETRY`). No `UNITS`, so its DBU is the parser default.
+    const MERGE_MACRO_LEF: &str = r#"VERSION 5.8 ;
+LAYER extra
+  TYPE ROUTING ;
+END extra
+VIA VIA_EXTRA
+  LAYER extra ;
+  RECT 0.0 0.0 1.0 1.0 ;
+  LAYER metal1 ;
+  RECT 0.0 0.0 1.0 1.0 ;
+END VIA_EXTRA
+MACRO CELL1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY X Y ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+    LAYER extra ;
+    RECT 0.10 0.40 0.90 0.60 ;
+  END
+  PIN P1
+    PORT
+      LAYER metal2 ;
+      RECT 0.10 0.70 0.90 0.90 ;
+    END
+  END P1
+END CELL1
+END LIBRARY
+"#;
+
+    #[test]
+    fn merge_tech_orders_union_and_concatenates_census_tech_first() {
+        // Strict parse refuses the macro file at its first undeclared
+        // layer; the deferred-validation parse is what merge consumes.
+        let strict_error = parse_lef(MERGE_MACRO_LEF).unwrap_err().to_string();
+        assert!(
+            strict_error.contains("unknown layer 'metal1'"),
+            "{strict_error}"
+        );
+        let macro_library = LefLibrary::parse_without_layer_validation(MERGE_MACRO_LEF).unwrap();
+        let unmerged_error = write_lef(&macro_library).unwrap_err().to_string();
+        assert!(
+            unmerged_error.contains("unknown layer 'metal1'"),
+            "{unmerged_error}"
+        );
+        assert_eq!(
+            parse_lef_without_layer_validation(MERGE_MACRO_LEF).unwrap(),
+            macro_library
+        );
+
+        let tech_library = parse_lef(MERGE_TECH_LEF).unwrap();
+        let merged = macro_library.merge_tech(tech_library).unwrap();
+
+        // Layers/vias: technology first (file order), then the macro
+        // file's own declarations; macros are the macro file's.
+        let layer_names: Vec<&str> = merged
+            .layers
+            .iter()
+            .map(|layer| layer.name.as_str())
+            .collect();
+        assert_eq!(layer_names, ["metal1", "metal2", "via_cut", "extra"]);
+        let via_names: Vec<&str> = merged.vias.iter().map(|via| via.name.as_str()).collect();
+        assert_eq!(via_names, ["VIA12", "VIA_EXTRA"]);
+        let macro_names: Vec<&str> = merged.macros.iter().map(|mac| mac.name.as_str()).collect();
+        assert_eq!(macro_names, ["CELL1"]);
+        // Only the tech file declared DATABASE, so it wins over the
+        // macro file's parser-default (undeclared) value.
+        assert_eq!(merged.dbu_per_micron, 2000);
+        assert_eq!(merged.version.as_deref(), Some("5.8"));
+        // Census: technology entries first, then macro entries.
+        assert_eq!(merged.skipped, ["MANUFACTURINGGRID", "SYMMETRY"]);
+        // Post-merge the writer validation passes and the canonical bytes
+        // re-parse to the merged model.
+        let text = write_lef(&merged).unwrap();
+        assert_eq!(parse_lef(&text).unwrap(), merged);
+    }
+
+    #[test]
+    fn merge_tech_still_unknown_layer_is_caught_by_the_writer() {
+        // A tech file that does not declare metal2: the merge itself is
+        // structurally fine, and `write_lef` (the store save path) refuses
+        // the still-unknown PIN layer by name.
+        let tech_without_metal2 = r#"LAYER metal1
+  TYPE ROUTING ;
+END metal1
+LAYER via_cut
+  TYPE CUT ;
+END via_cut
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via_cut ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+        let macro_library = LefLibrary::parse_without_layer_validation(MERGE_MACRO_LEF).unwrap();
+        let merged = macro_library
+            .merge_tech(parse_lef(tech_without_metal2).unwrap())
+            .unwrap();
+        let error = write_lef(&merged).unwrap_err().to_string();
+        assert!(error.contains("unknown layer 'metal2'"), "{error}");
+        assert!(error.contains("PIN 'P1'"), "{error}");
+    }
+
+    #[test]
+    fn merge_tech_refuses_duplicate_layer_and_via_names() {
+        let tech = || parse_lef(MERGE_TECH_LEF).unwrap();
+        // Duplicate layer name across the two files.
+        let macro_duplicate_layer = r#"LAYER metal1
+  TYPE ROUTING ;
+END metal1
+MACRO CELL1
+  SIZE 1.0 BY 1.0 ;
+END CELL1
+END LIBRARY
+"#;
+        let error = LefLibrary::parse_without_layer_validation(macro_duplicate_layer)
+            .unwrap()
+            .merge_tech(tech())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "duplicate layer 'metal1' declared in both technology and macro libraries"
+            ),
+            "{error}"
+        );
+        // Duplicate via name across the two files.
+        let macro_duplicate_via = r#"LAYER extra
+  TYPE ROUTING ;
+END extra
+VIA VIA12
+  LAYER extra ;
+  RECT 0.0 0.0 1.0 1.0 ;
+END VIA12
+MACRO CELL1
+  SIZE 1.0 BY 1.0 ;
+END CELL1
+END LIBRARY
+"#;
+        let error = LefLibrary::parse_without_layer_validation(macro_duplicate_via)
+            .unwrap()
+            .merge_tech(tech())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("duplicate via 'VIA12' declared in both technology and macro libraries"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn merge_tech_refuses_conflicting_dbu_and_tech_macros() {
+        // Both sides declare DATABASE MICRONS and disagree: named refusal.
+        let macro_500 = r#"UNITS
+  DATABASE MICRONS 500 ;
+END UNITS
+MACRO CELL1
+  SIZE 1.0 BY 1.0 ;
+END CELL1
+END LIBRARY
+"#;
+        let error = LefLibrary::parse_without_layer_validation(macro_500)
+            .unwrap()
+            .merge_tech(parse_lef(MERGE_TECH_LEF).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("conflicting DATABASE MICRONS values"),
+            "{error}"
+        );
+        assert!(error.contains("macro declares 500"), "{error}");
+        assert!(error.contains("technology declares 2000"), "{error}");
+
+        // Only the macro side declares: its value wins over the tech
+        // file's parser-default (undeclared) value.
+        let macro_only = LefLibrary::parse_without_layer_validation(macro_500)
+            .unwrap()
+            .merge_tech(parse_lef("LAYER t1\n  TYPE ROUTING ;\nEND t1\n").unwrap())
+            .unwrap();
+        assert_eq!(macro_only.dbu_per_micron, 500);
+
+        // A technology library declaring macros is refused by name (the
+        // merge is layers/vias from tech, macros from the base library).
+        let tech_with_macro = r#"LAYER t1
+  TYPE ROUTING ;
+END t1
+MACRO TCELL
+  SIZE 1.0 BY 1.0 ;
+END TCELL
+END LIBRARY
+"#;
+        let error = LefLibrary::parse_without_layer_validation(macro_500)
+            .unwrap()
+            .merge_tech(parse_lef(tech_with_macro).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("technology library declares macro 'TCELL'"),
+            "{error}"
+        );
     }
 }

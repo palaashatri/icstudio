@@ -102,11 +102,11 @@ Commands:\n\
 \x20 lef inspect --input FILE\n\
 \x20 lef emit --input FILE --output FILE\n\
 \x20 lef technology --input FILE [--name NAME]\n\
-\x20 technology import --path PATH --name NAME --input FILE\n\
+\x20 technology import --path PATH --name NAME --input FILE [--tech-input FILE]\n\
 \x20 technology list --path PATH\n\
 \x20 technology show --path PATH --name NAME\n\
 \x20 technology export --path PATH --name NAME --output FILE\n\
-\x20 technology update --path PATH --name NAME --input FILE --expected-revision N\n\
+\x20 technology update --path PATH --name NAME --input FILE --expected-revision N [--tech-input FILE]\n\
 \x20 technology attached --path PATH\n\
 \x20 technology attach --path PATH --name NAME\n\
 \x20 technology attach --path PATH NAME\n\
@@ -20254,6 +20254,40 @@ fn load_lef_library(root: &Path, input: &str) -> Result<icstudio_project::LefLib
         .map_err(|error| CliError::Failure(format!("invalid lef library '{input}': {error}")))
 }
 
+/// Loads the library for `technology import`/`update`: with no
+/// `--tech-input`, the single `--input` file exactly as
+/// [`load_lef_library`] always has (strict parse, technology-only files
+/// included). With `--tech-input`, the `--input` file is the macro LEF —
+/// parsed with deferred layer validation, because a macro-only LEF
+/// declares no layers and strict parsing would refuse it at its first
+/// undeclared layer — and the `--tech-input` file is the technology LEF,
+/// parsed strictly; the two parsed libraries are merged with
+/// [`icstudio_project::LefLibrary::merge_tech`] (tech layers/vias first,
+/// macro macros, census tech-then-macro). A merge refusal is named
+/// (`cannot merge technology '<tech-input>' into lef library '<input>':
+/// ...`, carrying the core duplicate/conflicting-header wording), and a
+/// layer still undeclared after the merge is refused by name when the
+/// store serializes the merged library with `write_lef` — nothing is
+/// stored on any of these failures, exactly as for a malformed input.
+fn load_merged_lef_library(
+    root: &Path,
+    input: &str,
+    tech_input: Option<&str>,
+) -> Result<icstudio_project::LefLibrary, CliError> {
+    let Some(tech_input) = tech_input else {
+        return load_lef_library(root, input);
+    };
+    let text = read_input_text(root, root, input, "lef library")?;
+    let macro_library = icstudio_project::LefLibrary::parse_without_layer_validation(&text)
+        .map_err(|error| CliError::Failure(format!("invalid lef library '{input}': {error}")))?;
+    let tech_library = load_lef_library(root, tech_input)?;
+    macro_library.merge_tech(tech_library).map_err(|error| {
+        CliError::Failure(format!(
+            "cannot merge technology '{tech_input}' into lef library '{input}': {error}"
+        ))
+    })
+}
+
 /// Bounded LEF inspect JSON (one line):
 /// `{"version":string|null,"busbitchars":...,"dividerchar":...,
 /// "dbuPerMicron":int,"layerCount":int,
@@ -20388,6 +20422,24 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// `{"name":...,"layers":N,"vias":N,"macros":N,"dbuPerMicron":N}` with the
 /// exact counts of the stored library (the canonical stored bytes re-parse
 /// to the same library, so these are the stored counts).
+///
+/// `technology import`/`update` with `--tech-input FILE` (which REQUIRES
+/// `--input`, the macro LEF — `--tech-input` alone is a usage error naming
+/// `--input`, since a technology-only file is imported by passing it as
+/// `--input` as before) tech-seeds the merge: the macro file is parsed
+/// with deferred layer validation and the tech file strictly, the parsed
+/// libraries are merged with
+/// [`icstudio_project::LefLibrary::merge_tech`] (technology layers/vias
+/// first, then any the macro file declared; macros from the macro file;
+/// census technology-then-macro), and the merged library is stored. The
+/// summary counts are then the exact counts of the MERGED library (no new
+/// keys: `layers`/`vias`/`macros`/`dbuPerMicron` describe what was
+/// stored). Duplicate layer/via names across the files and conflicting
+/// declared `DATABASE MICRONS` values are named merge refusals (see
+/// [`load_merged_lef_library`]), and a layer neither file declares is
+/// refused by name by the store's `write_lef` validation; on any failure
+/// nothing is stored (for `update`, the stored technology and its
+/// revision are unchanged).
 ///
 /// `technology update` reads and parses the LEF file first (the same
 /// [`load_lef_library`] errors, before any store access), then saves
@@ -20544,12 +20596,23 @@ fn technology_command(
         "import" => {
             let name = take_option(args, "--name")?
                 .ok_or_else(|| usage("technology import requires --name"))?;
-            let input = take_option(args, "--input")?
-                .ok_or_else(|| usage("technology import requires --input"))?;
+            let input = take_option(args, "--input")?;
+            let tech_input = take_option(args, "--tech-input")?;
+            if tech_input.is_some() && input.is_none() {
+                return Err(usage(
+                    "technology import --tech-input requires --input (the macro LEF); \
+                     for a technology-only LEF, pass it as --input",
+                ));
+            }
+            let input = input.ok_or_else(|| usage("technology import requires --input"))?;
             require_empty(args)?;
             // Read and parse first, so a missing or malformed input (and a
-            // duplicate name, refused by the store) stores nothing.
-            let library = load_lef_library(root, &input)?;
+            // duplicate name, refused by the store) stores nothing. With
+            // `--tech-input` the parsed macro library is merged with the
+            // parsed technology library first (see
+            // `load_merged_lef_library`); the summary counts below are
+            // then the merged library's exact counts.
+            let library = load_merged_lef_library(root, &input, tech_input.as_deref())?;
             icstudio_project::TechnologyStore::save_new(&path, &name, &library)?;
             writeln!(
                 out,
@@ -20624,13 +20687,22 @@ fn technology_command(
         "update" => {
             let name = take_option(args, "--name")?
                 .ok_or_else(|| usage("technology update requires --name"))?;
-            let input = take_option(args, "--input")?
-                .ok_or_else(|| usage("technology update requires --input"))?;
+            let input = take_option(args, "--input")?;
+            let tech_input = take_option(args, "--tech-input")?;
+            if tech_input.is_some() && input.is_none() {
+                return Err(usage(
+                    "technology update --tech-input requires --input (the macro LEF); \
+                     for a technology-only LEF, pass it as --input",
+                ));
+            }
+            let input = input.ok_or_else(|| usage("technology update requires --input"))?;
             let expected_revision = required_expected_revision(args, "technology update")?;
             require_empty(args)?;
             // Read and parse first, before any store access, so a missing
             // or malformed input leaves the stored technology unchanged.
-            let library = load_lef_library(root, &input)?;
+            // With `--tech-input` the merge happens here too, so the
+            // counts below are the merged library's (see `import`).
+            let library = load_merged_lef_library(root, &input, tech_input.as_deref())?;
             let revision = icstudio_project::TechnologyStore::save_at(
                 &path,
                 &name,
@@ -66596,6 +66668,252 @@ END LIBRARY
             icstudio_project::TechnologyStore::revision(&project, "tech1").unwrap(),
             2
         );
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// Synthetic technology LEF for the `--tech-input` merge tests:
+    /// structure only (two layers, one via), DBU 2000 declared.
+    const TECH_INPUT_FIXTURE: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER via_cut
+  TYPE CUT ;
+END via_cut
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via_cut ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+    /// Synthetic macro-only LEF: declares no layers (strict parse refuses
+    /// it), so only a tech-seeded merged import can store it.
+    const MACRO_INPUT_FIXTURE: &str = r#"VERSION 5.8 ;
+MACRO CELL1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+  END
+END CELL1
+END LIBRARY
+"#;
+
+    const MACRO_INPUT_FIXTURE_2: &str = r#"VERSION 5.8 ;
+MACRO CELL2
+  CLASS CORE ;
+  SIZE 2.0 BY 2.0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 1.90 0.30 ;
+  END
+END CELL2
+END LIBRARY
+"#;
+
+    #[test]
+    fn technology_import_and_update_with_tech_input_merge_counts() {
+        let project = new_commands_project("technologymerge");
+        let path = project.to_string_lossy().to_string();
+        let tech_input = write_text_file(&project, "tech.lef", TECH_INPUT_FIXTURE);
+        let macro_input = write_text_file(&project, "macros.lef", MACRO_INPUT_FIXTURE);
+        let macro_input_2 = write_text_file(&project, "macros2.lef", MACRO_INPUT_FIXTURE_2);
+
+        // The macro file alone is refused (undeclared layer), as before.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "merged",
+            "--input",
+            &macro_input,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layer 'metal1'"), "{err}");
+
+        // Merged import: summary counts are the merged library's exact
+        // counts (tech layers/vias + macro macros, tech DBU).
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "merged",
+            "--input",
+            &macro_input,
+            "--tech-input",
+            &tech_input,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        let imported = summary(&out);
+        assert_eq!(
+            imported.get("name").and_then(|v| v.as_str()),
+            Some("merged")
+        );
+        assert_eq!(imported.get("layers").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(imported.get("vias").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(imported.get("macros").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            imported.get("dbuPerMicron").and_then(|v| v.as_i64()),
+            Some(2000)
+        );
+        let stored = icstudio_project::TechnologyStore::open(&project, "merged").unwrap();
+        let layer_names: Vec<&str> = stored
+            .layers
+            .iter()
+            .map(|layer| layer.name.as_str())
+            .collect();
+        assert_eq!(layer_names, ["metal1", "via_cut"]);
+        assert_eq!(stored.macros[0].name, "CELL1");
+        assert_eq!(
+            icstudio_project::TechnologyStore::revision(&project, "merged").unwrap(),
+            1
+        );
+
+        // Merged update replaces the macros at the expected revision.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "merged",
+            "--input",
+            &macro_input_2,
+            "--tech-input",
+            &tech_input,
+            "--expected-revision",
+            "1",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let updated = summary(&out);
+        assert_eq!(updated.get("revision").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(updated.get("layers").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(updated.get("vias").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(updated.get("macros").and_then(|v| v.as_i64()), Some(1));
+        let stored = icstudio_project::TechnologyStore::open(&project, "merged").unwrap();
+        assert_eq!(stored.macros[0].name, "CELL2");
+
+        // A layer neither file declares is refused by name (store
+        // serialization) and stores nothing.
+        let ghost = write_text_file(
+            &project,
+            "ghost.lef",
+            "MACRO GHOST\n  SIZE 1.0 BY 1.0 ;\n  OBS\n    LAYER ghostlayer ;\n    RECT 0.0 0.0 1.0 1.0 ;\n  END\nEND GHOST\nEND LIBRARY\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "ghosttech",
+            "--input",
+            &ghost,
+            "--tech-input",
+            &tech_input,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layer 'ghostlayer'"), "{err}");
+        assert!(
+            !icstudio_project::TechnologyStore::list(&project)
+                .unwrap()
+                .iter()
+                .any(|name| name == "ghosttech")
+        );
+
+        // A duplicate layer name across the two files is a named merge
+        // refusal and stores nothing.
+        let duplicate = write_text_file(
+            &project,
+            "duplicate.lef",
+            "LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nMACRO DUP\n  SIZE 1.0 BY 1.0 ;\nEND DUP\nEND LIBRARY\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "duptech",
+            "--input",
+            &duplicate,
+            "--tech-input",
+            &tech_input,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(
+                "duplicate layer 'metal1' declared in both technology and macro libraries"
+            ),
+            "{err}"
+        );
+        assert!(
+            !icstudio_project::TechnologyStore::list(&project)
+                .unwrap()
+                .iter()
+                .any(|name| name == "duptech")
+        );
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_tech_input_without_input_is_a_usage_error() {
+        let project = new_commands_project("technologytechinputusage");
+        let path = project.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "merged",
+            "--tech-input",
+            "tech.lef",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: technology import --tech-input requires --input"),
+            "{err}"
+        );
+        assert!(err.contains("pass it as --input"), "{err}");
+
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "merged",
+            "--tech-input",
+            "tech.lef",
+            "--expected-revision",
+            "1",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: technology update --tech-input requires --input"),
+            "{err}"
+        );
+        assert!(err.contains("pass it as --input"), "{err}");
         let _ = std::fs::remove_dir_all(project);
     }
 

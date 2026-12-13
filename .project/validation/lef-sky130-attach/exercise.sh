@@ -23,6 +23,11 @@
 #      only to supply the missing declarations; its numbers are NOT a claim
 #      that a real tech LEF attaches, but PIN/POLYGON/ANTENNA/RECT counts in
 #      the export must match the originals exactly (printed below).
+#   3. T1: the ORIGINAL fd_sc_hd macro LEF merged tech-seeded with the real
+#      hd __nom.tlef via `technology import --tech-input` (no wrapper):
+#      merged import -> canonicalize -> export -> single-file re-import of
+#      the export (equal counts) -> revision-checked merged update ->
+#      attach. Expected merged counts: layers=14, vias=25, macros=437.
 set -u
 
 export PATH="/opt/homebrew/bin:$PATH"
@@ -34,8 +39,9 @@ CLI="$REPO_ROOT/rust/target/debug/icstudio-cli"
 SKY130_ROOT="${SKY130_ROOT:-$HOME/.ciel/ciel/sky130/versions/354ca965b3ea7bc881dc849e27f00d1e1d7a2376/sky130A}"
 FD_SC_HD="$SKY130_ROOT/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef"
 FD_PR="$SKY130_ROOT/libs.ref/sky130_fd_pr/lef/sky130_fd_pr.lef"
+HD_TLEF="$SKY130_ROOT/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef"
 
-for f in "$FD_SC_HD" "$FD_PR"; do
+for f in "$FD_SC_HD" "$FD_PR" "$HD_TLEF"; do
   if [ ! -f "$f" ]; then
     echo "MISSING external PDK file: $f" >&2
     echo "Set SKY130_ROOT to the extracted sky130A tree (never vendor it)." >&2
@@ -100,6 +106,27 @@ for spec in "sky130-fdsc:$SCRATCH/fd_sc_hd_wrapper.lef" "sky130-fdpr:$SCRATCH/fd
   run "$CLI" technology attach --path "$PROJECT" --name "$name"
   run "$CLI" technology attached --path "$PROJECT"
 done
+run "$CLI" technology list --path "$PROJECT"
+
+echo "== 4. T1 tech-seeded merged import: sky130_fd_sc_hd macro + hd __nom.tlef =="
+echo "Tech LEF provenance (read in place; nothing vendored):"
+echo "$HD_TLEF"
+wc -c "$HD_TLEF"
+shasum -a 256 "$HD_TLEF"
+echo "  LAYER declarations: $(grep -cE '^LAYER[[:space:]]' "$HD_TLEF")"
+echo "  VIA declarations:   $(grep -cE '^VIA[[:space:]]' "$HD_TLEF")"
+echo "  macro LEF LAYER declarations (expect 0; merged layers come from the tech file): $(grep -cE '^LAYER[[:space:]]' "$FD_SC_HD" || true)"
+# Expected merged counts: layers=14 (tech), vias=25 (tech), macros=437 (macro);
+# canonicalize layers=12 (14 - 2 MASTERSLICE).
+run "$CLI" technology import --path "$PROJECT" --name sky130-merged --input "$FD_SC_HD" --tech-input "$HD_TLEF"
+run "$CLI" technology canonicalize --path "$PROJECT" --name sky130-merged
+run "$CLI" technology export --path "$PROJECT" --name sky130-merged --output "$SCRATCH/sky130-merged_exported.lef"
+echo "-- re-import the exported (self-contained) LEF as a single file; counts must match:"
+run "$CLI" technology import --path "$PROJECT" --name sky130-merged-reimport --input "$SCRATCH/sky130-merged_exported.lef"
+echo "-- revision-checked merged update smoke (same inputs, expected-revision 1 -> 2):"
+run "$CLI" technology update --path "$PROJECT" --name sky130-merged --input "$FD_SC_HD" --tech-input "$HD_TLEF" --expected-revision 1
+run "$CLI" technology attach --path "$PROJECT" --name sky130-merged
+run "$CLI" technology attached --path "$PROJECT"
 run "$CLI" technology list --path "$PROJECT"
 
 echo "== stored + canonical sizes =="

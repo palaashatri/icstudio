@@ -27,18 +27,24 @@
 //! inconsistent -- the new library with the old revision. The stored
 //! bytes are the canonical [`icstudio_project::write_lef`] re-emission of
 //! the parsed library, not the original file text the library was parsed
-//! from.
+//! from. With the optional `techInput`, `path` is the macro LEF and
+//! `techInput` the technology LEF: the two parsed libraries are merged
+//! tech-first through [`LefLibrary::merge_tech`] before storing, and the
+//! reported counts are the merged library's (see the import/update
+//! handlers).
 
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_platform::json::{JsonValue, parse, parse_top_level_members};
-use icstudio_project::{TechnologyStore, write_lef};
+use icstudio_project::{LefLibrary, TechnologyStore, write_lef};
 
 use crate::layout::CANONICAL_TECHNOLOGY_EXTENSION;
 use crate::lef::{lef_summary_json, load_lef_library, validate_lef_path};
-use crate::tools::{json_string, optional_bool, required_string, required_u64, tool_result};
+use crate::tools::{
+    json_string, optional_bool, optional_string, required_string, required_u64, tool_result,
+};
 use crate::{McpServer, error_response};
 
 /// The stored-technology name recorded as attached in the workspace
@@ -216,6 +222,54 @@ fn set_attached_technology(active: &Path, attached: Option<&str>) -> Result<(), 
     }
     let rendered = format!("{{\n  {}\n}}\n", lines.join(",\n  "));
     write_workspace_session_file(&path, &rendered)
+}
+
+/// The optional `techInput` argument of `technology.import` /
+/// `technology.update`: absent or null-absent is `None`; a wrong-typed
+/// value is an invalid parameter naming `techInput`; a present string is
+/// validated with the same project-relative discipline as `path`
+/// ([`validate_lef_path`]). The `-32602` message is returned complete for
+/// the caller to report. `techInput` requires `path` (the macro LEF),
+/// which both handlers already require, so a tech-only file is imported
+/// by passing it as `path` alone — mirroring the CLI `--tech-input`
+/// requires `--input` usage rule.
+fn tech_input_argument(arguments: &JsonValue) -> Result<Option<String>, String> {
+    let tech_input = optional_string(arguments, "techInput")
+        .map_err(|message| format!("invalid 'techInput': {message}; expected a string"))?;
+    if let Some(value) = &tech_input {
+        validate_lef_path(value)?;
+    }
+    Ok(tech_input)
+}
+
+/// Loads the library for `technology.import` / `technology.update`: with
+/// no `tech_input`, `path` exactly as [`load_lef_library`] always has;
+/// with one, `path` (the macro LEF) parsed with deferred layer
+/// validation, `tech_input` (the technology LEF) parsed strictly, merged
+/// through [`LefLibrary::merge_tech`]. Errors carry the full named
+/// message for a `-32001` report (`cannot read lef library '<path>': ...`
+/// / `invalid lef library '<path>': ...` for either file, and
+/// `cannot merge technology '<techInput>' into lef library '<path>':
+/// ...` for a merge refusal); a layer still undeclared after the merge
+/// is refused by name when the store serializes with `write_lef`, so a
+/// failed import/update stores nothing, as for a malformed input.
+fn load_merged_lef_library(
+    active: &Path,
+    path: &str,
+    tech_input: Option<&str>,
+) -> Result<LefLibrary, String> {
+    let Some(tech_input) = tech_input else {
+        return load_lef_library(active, path);
+    };
+    let file = active.join(Path::new(path));
+    let text = std::fs::read_to_string(&file)
+        .map_err(|error| format!("cannot read lef library '{path}': {error}"))?;
+    let macro_library = LefLibrary::parse_without_layer_validation(&text)
+        .map_err(|error| format!("invalid lef library '{path}': {error}"))?;
+    let tech_library = load_lef_library(active, tech_input)?;
+    macro_library.merge_tech(tech_library).map_err(|error| {
+        format!("cannot merge technology '{tech_input}' into lef library '{path}': {error}")
+    })
 }
 
 impl McpServer {
@@ -474,6 +528,21 @@ impl McpServer {
     /// structured result is the CLI import summary
     /// `{name, layers, vias, macros, dbuPerMicron}` with the exact counts
     /// of the stored library.
+    ///
+    /// Optional `techInput` (a wrong-typed value, or an absolute /
+    /// `..`-escaping / empty string, is likewise `-32602`) tech-seeds a
+    /// merged import, mirroring the CLI `--tech-input`: `path` is the
+    /// macro LEF (parsed with deferred layer validation, since a
+    /// macro-only LEF declares no layers) and `techInput` the technology
+    /// LEF; the parsed libraries are merged tech-first through
+    /// [`LefLibrary::merge_tech`] before storing, so the counts above are
+    /// the MERGED library's. `techInput` requires `path` (already
+    /// required, so omitting it is the `-32602` missing-`path` error; a
+    /// technology-only file is imported by passing it as `path` alone).
+    /// Duplicate layer/via names and conflicting declared
+    /// `DATABASE MICRONS` values are named `-32001` merge refusals, and a
+    /// layer neither file declares is refused by name at store
+    /// serialization; again nothing is stored on failure.
     pub(crate) fn technology_import_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -486,12 +555,19 @@ impl McpServer {
         if let Err(message) = validate_lef_path(&path) {
             return error_response(id, -32602, &message);
         }
+        let tech_input = match tech_input_argument(arguments) {
+            Ok(tech_input) => tech_input,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
         // Read and parse first, so a missing or malformed input (and a
-        // duplicate name, refused by the store) stores nothing.
-        let library = match load_lef_library(active, &path) {
+        // duplicate name, refused by the store) stores nothing. With
+        // `techInput` the parsed macro library is merged with the parsed
+        // technology library first (see `load_merged_lef_library`); the
+        // summary counts below are then the merged library's.
+        let library = match load_merged_lef_library(active, &path, tech_input.as_deref()) {
             Ok(library) => library,
             Err(message) => return error_response(id, -32001, &message),
         };
@@ -545,6 +621,14 @@ impl McpServer {
     /// `{name, revision, layers, vias, macros, dbuPerMicron}`: `revision`
     /// is the new revision (`expectedRevision + 1`) and the counts are
     /// the exact counts of the stored library.
+    ///
+    /// Optional `techInput` mirrors the CLI `--tech-input` exactly as in
+    /// `technology.import` (same `-32602` discipline, requires `path`
+    /// the macro LEF): the parsed macro and technology libraries are
+    /// merged tech-first before the revision-checked save, the counts
+    /// are the MERGED library's, and a merge or serialization refusal
+    /// (`-32001`) leaves the stored technology and its revision
+    /// unchanged, as a malformed input does.
     pub(crate) fn technology_update_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -561,12 +645,18 @@ impl McpServer {
         if let Err(message) = validate_lef_path(&path) {
             return error_response(id, -32602, &message);
         }
+        let tech_input = match tech_input_argument(arguments) {
+            Ok(tech_input) => tech_input,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
         // Read and parse first, before any store access, so a missing or
-        // malformed input leaves the stored technology unchanged.
-        let library = match load_lef_library(active, &path) {
+        // malformed input leaves the stored technology unchanged. With
+        // `techInput` the merge happens here too (see
+        // `load_merged_lef_library`), so the counts below are merged.
+        let library = match load_merged_lef_library(active, &path, tech_input.as_deref()) {
             Ok(library) => library,
             Err(message) => return error_response(id, -32001, &message),
         };
@@ -871,4 +961,231 @@ fn write_canonical_technology_file(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_platform::json::{JsonValue, parse};
+    use icstudio_project::{ProjectStore, TechnologyStore};
+
+    use super::*;
+
+    static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_project() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-mcp-techinput-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        ProjectStore::create(
+            &root,
+            "techinput-demo",
+            icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .unwrap();
+        root
+    }
+
+    fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
+        let input = format!("{}\n", requests.join("\n"));
+        let mut output = Vec::new();
+        server
+            .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+            .unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| parse(line).expect("response is JSON"))
+            .collect()
+    }
+
+    fn tool_call(id: u64, name: &str, arguments: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}"
+        )
+    }
+
+    fn structured(response: &JsonValue) -> &JsonValue {
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("successful result: {response:?}"))
+            .get("structuredContent")
+            .expect("structured content")
+    }
+
+    fn error_code(response: &JsonValue) -> i64 {
+        response
+            .get("error")
+            .expect("error response")
+            .get("code")
+            .expect("error code")
+            .as_i64()
+            .expect("integer code")
+    }
+
+    fn error_message(response: &JsonValue) -> &str {
+        response
+            .get("error")
+            .expect("error response")
+            .get("message")
+            .expect("error message")
+            .as_str()
+            .expect("string message")
+    }
+
+    /// Synthetic technology fixture: structure only, DBU 2000 declared.
+    const TECH_INPUT_LEF: &str = r#"VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER via_cut
+  TYPE CUT ;
+END via_cut
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via_cut ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+END LIBRARY
+"#;
+
+    /// Synthetic macro-only fixture: declares no layers, so only a
+    /// tech-seeded merged import can store it.
+    const MACRO_INPUT_LEF: &str = r#"VERSION 5.8 ;
+MACRO CELL1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+  END
+END CELL1
+END LIBRARY
+"#;
+
+    const MACRO_INPUT_LEF_2: &str = r#"VERSION 5.8 ;
+MACRO CELL2
+  CLASS CORE ;
+  SIZE 2.0 BY 2.0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 1.90 0.30 ;
+  END
+END CELL2
+END LIBRARY
+"#;
+
+    #[test]
+    fn technology_import_and_update_with_tech_input_report_merged_counts() {
+        let root = temp_project();
+        std::fs::write(root.join("tech.lef"), TECH_INPUT_LEF).unwrap();
+        std::fs::write(root.join("macros.lef"), MACRO_INPUT_LEF).unwrap();
+        std::fs::write(root.join("macros2.lef"), MACRO_INPUT_LEF_2).unwrap();
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Merged import: exact counts of the merged (stored) library.
+        let responses = serve(
+            &server,
+            &[tool_call(
+                1,
+                "technology.import",
+                "{\"name\":\"merged\",\"path\":\"macros.lef\",\"techInput\":\"tech.lef\"}",
+            )],
+        );
+        let imported = structured(&responses[0]);
+        assert_eq!(
+            imported.get("name").and_then(|v| v.as_str()),
+            Some("merged")
+        );
+        assert_eq!(imported.get("layers").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(imported.get("vias").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(imported.get("macros").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            imported.get("dbuPerMicron").and_then(|v| v.as_i64()),
+            Some(2000)
+        );
+        let stored = TechnologyStore::open(&root, "merged").unwrap();
+        assert_eq!(stored.macros[0].name, "CELL1");
+        assert_eq!(TechnologyStore::revision(&root, "merged").unwrap(), 1);
+
+        // Merged update at the expected revision replaces the macros.
+        let responses = serve(
+            &server,
+            &[tool_call(
+                2,
+                "technology.update",
+                "{\"name\":\"merged\",\"path\":\"macros2.lef\",\"techInput\":\"tech.lef\",\"expectedRevision\":1}",
+            )],
+        );
+        let updated = structured(&responses[0]);
+        assert_eq!(updated.get("revision").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(updated.get("layers").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(updated.get("vias").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(updated.get("macros").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            updated.get("dbuPerMicron").and_then(|v| v.as_i64()),
+            Some(2000)
+        );
+        let stored = TechnologyStore::open(&root, "merged").unwrap();
+        assert_eq!(stored.macros[0].name, "CELL2");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn technology_tech_input_is_validated_like_path() {
+        let root = temp_project();
+        std::fs::write(root.join("tech.lef"), TECH_INPUT_LEF).unwrap();
+        std::fs::write(root.join("macros.lef"), MACRO_INPUT_LEF).unwrap();
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        for (id, arguments, needle) in [
+            // Wrong-typed techInput.
+            (
+                1,
+                "{\"name\":\"x\",\"path\":\"macros.lef\",\"techInput\":42}",
+                "techInput",
+            ),
+            // Traversal techInput: the same validator as `path`.
+            (
+                2,
+                "{\"name\":\"x\",\"path\":\"macros.lef\",\"techInput\":\"../tech.lef\"}",
+                "must not contain '..'",
+            ),
+            // Empty techInput.
+            (
+                3,
+                "{\"name\":\"x\",\"path\":\"macros.lef\",\"techInput\":\"\"}",
+                "must not be empty",
+            ),
+            // techInput without the required macro `path`.
+            (
+                4,
+                "{\"name\":\"x\",\"techInput\":\"tech.lef\"}",
+                "missing JSON string field 'path'",
+            ),
+        ] {
+            let responses = serve(&server, &[tool_call(id, "technology.import", arguments)]);
+            assert_eq!(error_code(&responses[0]), -32602, "{arguments}");
+            assert!(
+                error_message(&responses[0]).contains(needle),
+                "{}: {}",
+                arguments,
+                error_message(&responses[0])
+            );
+        }
+        // Nothing was stored by any rejected call.
+        assert!(TechnologyStore::list(&root).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
