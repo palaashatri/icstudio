@@ -58,7 +58,10 @@ portdir<TAB>PORT<TAB>TOKEN                                                 (v2+ 
 - Ports are stored in file order.
 - MASTER is `primitive:<device>` with device one of `resistor`, `capacitor`,
   `voltage_source`, `mosfet`, or `subckt:<name>`.
-- TERM1,TERM2,... is comma separated; an empty field means no terminals.
+- TERM1,TERM2,... is comma separated; each segment is one terminal and
+  an empty segment is an empty (wire-connected) terminal, so an empty
+  field is exactly one empty terminal. Zero terminals is not
+  representable (an instance carries at least one terminal).
 - The parameter field is `;` separated `key=value` assignments; an empty
   field means no parameters. The serialized empty map is the empty final
   field, so an instance line ends with a TAB.
@@ -147,3 +150,7 @@ rust/icstudio-schematic/src/codec.rs, ir.rs, and store.rs.
 History: v2/v3, 2026-12-12 - graphical records (v2, previously
 undocumented here) and parameter definitions (v3) documented from
 rust/icstudio-schematic/src/codec.rs and ir.rs.
+History: v1, 2026-12-13 - empty terminal field corrected: exactly one
+empty (wire-connected) terminal; zero terminals unrepresentable (the
+IR requires at least one terminal per instance). Codec decode aligned;
+writer bytes unchanged.

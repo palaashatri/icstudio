@@ -16,7 +16,13 @@
 //! is the empty final field. Serialization orders ports as stored, then
 //! parameters and instances by name, so the same schematic always produces the
 //! same bytes. An empty instance terminal (connected only by wires) is
-//! the empty segment between commas in the terminal field.
+//! the empty segment between commas in the terminal field, so a sole
+//! empty terminal is the empty field itself: an empty field decodes as
+//! exactly one empty terminal, never as zero terminals (the IR forbids
+//! zero-terminal instances everywhere, so no legal value is lost). The
+//! frozen schematic schema's "an empty field means no terminals" line
+//! predates this reading and is owed a correction by its integrator;
+//! the schema file is unchanged here.
 //!
 //! # Version rule
 //!
@@ -387,14 +393,15 @@ impl SchematicCodec {
                     expect_fields(line_number, &fields, 6)?;
                     let name = unescape(fields[1])?;
                     let master = Master::parse(&unescape(fields[2])?)?;
-                    let terminals = if fields[3].is_empty() {
-                        Vec::new()
-                    } else {
-                        fields[3]
-                            .split(',')
-                            .map(unescape)
-                            .collect::<Result<Vec<_>, _>>()?
-                    };
+                    // An empty field splits to exactly one empty
+                    // segment: one empty (wire-connected) terminal.
+                    // Zero terminals is unrepresentable -- IR forbids
+                    // it in every constructor and in `validate`, so
+                    // `serialize` rejects it before joining.
+                    let terminals = fields[3]
+                        .split(',')
+                        .map(unescape)
+                        .collect::<Result<Vec<_>, _>>()?;
                     let model_or_value = unescape(fields[4])?;
                     let mut parameters = BTreeMap::new();
                     if !fields[5].is_empty() {
@@ -779,6 +786,74 @@ mod tests {
     fn malformed_escapes_are_rejected() {
         assert!(unescape("a\\qb").is_err());
         assert!(unescape("trailing\\").is_err());
+    }
+
+    fn schematic_with_subcircuit_terminals(terminals: &[&str]) -> Schematic {
+        let instance = Instance::subcircuit(
+            "X1",
+            "oneport",
+            terminals
+                .iter()
+                .map(|terminal| terminal.to_string())
+                .collect(),
+        )
+        .unwrap();
+        Schematic::new("top")
+            .unwrap()
+            .with_instance(instance)
+            .unwrap()
+    }
+
+    #[test]
+    fn sole_empty_terminal_round_trips() {
+        let schematic = schematic_with_subcircuit_terminals(&[""]);
+        let text = SchematicCodec::serialize(&schematic).unwrap();
+        assert!(
+            text.contains("instance\tX1\tsubckt:oneport\t\t\t\n"),
+            "{text}"
+        );
+        let decoded = SchematicCodec::deserialize(&text).unwrap();
+        assert_eq!(decoded, schematic);
+        assert_eq!(decoded.instances()["X1"].terminals(), [""]);
+    }
+
+    #[test]
+    fn terminal_lists_round_trip() {
+        for terminals in [
+            vec!["", "a"],
+            vec!["a", ""],
+            vec!["a", "b"],
+            vec!["", ""],
+            vec!["-"],
+            vec!["-", ""],
+        ] {
+            let schematic = schematic_with_subcircuit_terminals(&terminals);
+            let text = SchematicCodec::serialize(&schematic).unwrap();
+            let decoded = SchematicCodec::deserialize(&text).unwrap();
+            assert_eq!(decoded, schematic, "terminals {terminals:?} in {text:?}");
+            assert_eq!(decoded.instances()["X1"].terminals(), terminals.as_slice());
+        }
+    }
+
+    #[test]
+    fn zero_terminals_are_illegal_and_empty_field_is_one_terminal() {
+        let error = Instance::subcircuit("X1", "oneport", Vec::new()).unwrap_err();
+        assert!(
+            error.0.contains("instance 'X1' has no terminals"),
+            "{error}"
+        );
+
+        // An empty terminal field is exactly one empty terminal, so a
+        // primitive (which needs two) reports finding one, not zero.
+        let text = "ICSTUDIO_SCHEMATIC\t1\nschematic\ttop\t0\n\
+                    instance\tR1\tprimitive:resistor\t\t1k\t\n";
+        let error = SchematicCodec::deserialize(text).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("instance 'R1' of kind 'resistor' requires 2 terminals, found 1"),
+            "{error}"
+        );
     }
 
     #[test]
