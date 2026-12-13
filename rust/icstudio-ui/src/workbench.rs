@@ -2024,11 +2024,36 @@ fn tran_step_default_text() -> String {
 /// [`parse_simulate_pnoise_output_node`]). The shared
 /// trajectory-steps field (see the `Pac` paragraph above) also
 /// renders under this chip (blank/0 HB, `n > 0` PSS shooting,
-/// parsed LAST after the output node), exactly as under `Pac`/`Pxf`.
-/// The readout's PNoise row prints the summary's `PnoiseSummary`
+/// parsed after the output node), exactly as under `Pac`/`Pxf`.
+/// The chip's own referral fields render on their own micro-row
+/// under the output row: the pnoise-specific input-source (probe)
+/// field (`inspector-simulate-pnoise-input-source-input`; the PAC
+/// input-source field is chip-specific -- it renders only in
+/// `pac_fields_row` under the `Pac` chip / PAC measure toggle, so
+/// this chip owns a separate probe field like the Noise chip's,
+/// with BLANK meaning referral OFF here, never the PAC first-source
+/// default -- see [`parse_simulate_pnoise_referral`]) and the
+/// conversion-sideband field
+/// (`inspector-simulate-pnoise-conversion-sideband-input`, label
+/// "conversion sideband": a trimmed signed decimal `κ`; blank is
+/// the carrier default `0` when a probe is typed, and `|κ| > H` is
+/// left to the core validator at run time, named there -- the GUI
+/// parses the integer shape only). A typed probe turns input
+/// referral on (`input_source = Some(bound probe)`, carrier `κ`
+/// when the sideband field is blank); a blank probe with a
+/// non-blank/non-`0` sideband is the named requires-a-probe error;
+/// both blank is referral off, byte-identical legacy runs. Probe
+/// and sideband parse LAST in the handler (after the trajectory
+/// steps -- the new sub-stage after `sweep -> output -> steps`),
+/// and the typed probe resolves session-first exactly like the
+/// PAC input source. The readout's PNoise row prints the summary's
+/// `PnoiseSummary`
 /// counters (output node, points, residual/tail, trajectory segment
 /// when PSS, included/excluded counts, cross fraction max,
-/// integrated variance -- see the readout in `simulation_section`).
+/// integrated variance, plus the referral segment -- resolved
+/// input source, conversion sideband, integrated input variance --
+/// ONLY when the summary carries referral, so HB/off readouts stay
+/// byte-identical -- see the readout in `simulation_section`).
 /// The density includes MOSFET flicker under the core POST
 /// stipulated convention at the `NoiseParameters` defaults
 /// (KF = 1e-25, a representative reference value, not process
@@ -2038,7 +2063,11 @@ fn tran_step_default_text() -> String {
 /// superseded by the circuit-effective temperature in the core.
 /// Like Op/PSS/HB/DC/AC/Noise/Pac/Pxf, `Pnoise` clears adaptive step
 /// control (see [`SimulationControls::set_analysis`]) and reuses the
-/// same `--param` override path. Experiments gain a PNoise
+/// same `--param` override path. Experiments gain NO referral
+/// toggles/args in this slice (deferred, documented here and in
+/// the core phase-2 surface note): no experiment arm parses this
+/// chip's probe/sideband fields, and experiment PNoise analyses
+/// always run referral off. Experiments gain a PNoise
 /// measure toggle (experiment reads carry the same
 /// flicker-inclusive defaults; the shared trajectory-steps field
 /// selects its trajectory there too, `pnoiseSteps`): experiment
@@ -2110,9 +2139,12 @@ enum SimulationAnalysisChoice {
     /// positive), retained sidebands from the shared harmonics
     /// field, output density at the typed output node (blank per
     /// the landed core `resolve` contract) over the shared AC sweep
-    /// fields: the readout prints the `PnoiseSummary` counters (see
-    /// the type docs). Like Op/PSS/HB, `Pnoise` clears adaptive
-    /// step control.
+    /// fields, with optional input referral from the chip's own
+    /// typed probe + conversion-sideband fields (blank probe =
+    /// referral off; experiments gain NO referral toggles/args in
+    /// this slice -- deferred, see the type docs): the readout
+    /// prints the `PnoiseSummary` counters (see the type docs).
+    /// Like Op/PSS/HB, `Pnoise` clears adaptive step control.
     Pnoise,
 }
 
@@ -2679,9 +2711,10 @@ impl SimulationControls {
     /// harmonics/points, and an empty input-source list the spice
     /// PXF validator rejects by name; the handler never runs a Pxf
     /// request built here. The Pnoise placeholder likewise carries
-    /// a non-finite period/bounds, zero harmonics/points, and an
-    /// empty output node the spice PNoise validator rejects by
-    /// name; the handler never runs a Pnoise request built here.
+    /// a non-finite period/bounds, zero harmonics/points, an empty
+    /// output node, and referral off (`None`/`0`) the spice PNoise
+    /// validator rejects by name; the handler never runs a Pnoise
+    /// request built here.
     /// Tran is likewise not built here: its
     /// stop/step are the shared tran fields' click-time texts threaded
     /// through [`Self::tran_request`] after parsing (the fields are
@@ -2731,9 +2764,18 @@ impl SimulationControls {
                 0,
                 0,
             ),
-            SimulationAnalysisChoice::Pnoise => {
-                SimulationRequest::pnoise(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0, 0)
-            }
+            SimulationAnalysisChoice::Pnoise => SimulationRequest::pnoise(
+                schematic_name,
+                f64::NAN,
+                0,
+                "",
+                f64::NAN,
+                f64::NAN,
+                0,
+                0,
+                None,
+                0,
+            ),
         };
         self.with_shared_choices(request)
     }
@@ -2949,8 +2991,14 @@ impl SimulationControls {
     /// and `trajectory_steps` (the already-parsed shared
     /// trajectory-steps field -- the PAC arm's contract verbatim:
     /// `0` = HB, `n > 0` = PSS shooting with `n` steps per period,
-    /// parsed last in the handler after the output node -- see
-    /// [`parse_simulate_trajectory_steps`]), through the same
+    /// parsed after the output node in the handler -- see
+    /// [`parse_simulate_trajectory_steps`]), and the referral pair
+    /// (`input_source`: the already-*bound* probe name when a probe
+    /// is typed and resolved by the handler, `None` = referral off;
+    /// `conversion_sideband`: the parsed `κ`, `0` the carrier --
+    /// both parsed LAST in the handler after the trajectory steps,
+    /// see [`parse_simulate_pnoise_referral`]; `None`/`0` is
+    /// byte-identical legacy), through the same
     /// `with_*` setters as the Op/Tran/PSS/HB/PAC/PXF arms
     /// ([`Self::with_shared_choices`]): the selected model package and
     /// solver apply, adaptive stays cleared (PNoise is not Tran). The
@@ -2960,7 +3008,7 @@ impl SimulationControls {
     /// which re-runs the overridden netlist with the passed request's
     /// analysis verbatim, so a PNoise run with parameter overrides
     /// re-runs the PNoise analysis it names (trajectory selection
-    /// included -- the steps ride the request verbatim).
+    /// and referral included -- both ride the request verbatim).
     #[allow(clippy::too_many_arguments)]
     fn pnoise_request(
         &self,
@@ -2972,6 +3020,8 @@ impl SimulationControls {
         stop_frequency: f64,
         points: usize,
         trajectory_steps: usize,
+        input_source: Option<String>,
+        conversion_sideband: i32,
     ) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pnoise(
             schematic_name,
@@ -2982,6 +3032,8 @@ impl SimulationControls {
             stop_frequency,
             points,
             trajectory_steps,
+            input_source,
+            conversion_sideband,
         ))
     }
 
@@ -4342,6 +4394,10 @@ impl ExperimentPssMeasure {
                 // The shared trajectory-steps selection, exactly
                 // like the PAC/PXF arms above.
                 trajectory_steps: *trajectory_steps,
+                // Experiments gain NO referral args in this slice
+                // (deferred, documented): always referral off.
+                input_source: None,
+                conversion_sideband: 0,
             },
         }
     }
@@ -5487,6 +5543,96 @@ fn parse_simulate_pnoise_sweep(
         parse_simulate_sweep_bounds("PNoise", start_text, stop_text, points_text)?;
     let output_node = parse_simulate_pnoise_output_node(output_text);
     Ok((start, stop, points, output_node))
+}
+
+/// Parses the Simulate PNoise chip's referral probe field
+/// (`inspector-simulate-pnoise-input-source-input`): the typed
+/// independent-source name, trimmed -- the PAC input-source
+/// parser's shape ([`parse_simulate_pac_input_source`]) with the
+/// PNoise blank semantics instead.
+///
+/// Blank here is referral OFF, never the PAC/noise first-source
+/// default: the landed core contract is `input_source = None`
+/// (requiring `conversion_sideband = 0`) for the legacy densities,
+/// bit-identical. A blank GUI field therefore yields the empty
+/// string here and `None` in [`parse_simulate_pnoise_referral`];
+/// a non-blank field is the caller's typed name (a schematic
+/// instance name or the bound name directly), which the Simulate
+/// handler resolves to the bound element name exactly like the
+/// PAC input source (`resolve_simulate_independent_source`,
+/// session-first -- an unknown name is named before any run).
+/// The returned string is the typed (or empty) name, not yet the
+/// bound element name. This chip owns its own probe field (the
+/// Noise chip's precedent): the PAC input-source field renders
+/// only in `pac_fields_row` under the `Pac` chip / PAC measure
+/// toggle, so it is chip-specific and not shared into this chip.
+fn parse_simulate_pnoise_input_source(text: &str) -> String {
+    text.trim().to_string()
+}
+
+/// Parses the Simulate PNoise chip's conversion-sideband field
+/// (`inspector-simulate-pnoise-conversion-sideband-input`, label
+/// "conversion sideband"): a trimmed signed decimal integer `κ`.
+///
+/// Blank/whitespace is `0`, the carrier sideband (the documented
+/// default when a probe is typed; with a blank probe it is the
+/// referral-off `0` -- see [`parse_simulate_pnoise_referral`]).
+/// Any other text must parse as a signed decimal `i32`; a
+/// non-integer text (`abc`, `2.5`) is the named error echoing the
+/// found text, in the trajectory-steps parser's shape.
+/// `|κ| > H` is deliberately NOT refused here: the harmonics count
+/// is known at parse time, but the core owns the cap
+/// (`|conversion_sideband| <= harmonics` in `PnoiseOptions::
+/// validate`), so an over-cap `κ` surfaces by name at run time --
+/// the PAC points philosophy (GUI shape-only, kinetics in the
+/// core), documented here so the split is intentional.
+fn parse_simulate_pnoise_sideband(text: &str) -> Result<i32, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed.parse::<i32>().map_err(|_| {
+        format!(
+            "simulate PNoise conversion sideband must be a signed integer \
+             (blank or 0 selects the carrier sideband), found '{trimmed}'"
+        )
+    })
+}
+
+/// Parses the Simulate PNoise chip's referral pair (the probe
+/// field through [`parse_simulate_pnoise_input_source`] and the
+/// sideband field through [`parse_simulate_pnoise_sideband`], in
+/// that order) for one Simulate-button run -- the handler's LAST
+/// sub-stage (after sweep -> output -> trajectory steps).
+///
+/// Semantics (the landed core pair contract, in GUI wording):
+/// a trimmed non-empty probe yields `Some(typed probe)` -- the
+/// caller's typed name, not yet the bound element name (the
+/// handler resolves it session-first afterwards) -- with the
+/// parsed sideband (blank sideband = the `0` carrier default); a
+/// blank probe with a blank/`0` sideband yields
+/// `(None, 0)`, referral off, byte-identical legacy runs; a blank
+/// probe with a non-blank/non-`0` sideband is the named error
+/// (a sideband requires a probe -- mirroring the core rule
+/// `conversion_sideband requires input_source`).
+fn parse_simulate_pnoise_referral(
+    probe_text: &str,
+    sideband_text: &str,
+) -> Result<(Option<String>, i32), String> {
+    let probe = parse_simulate_pnoise_input_source(probe_text);
+    let conversion_sideband = parse_simulate_pnoise_sideband(sideband_text)?;
+    if probe.is_empty() {
+        if conversion_sideband != 0 {
+            return Err(format!(
+                "simulate PNoise conversion sideband {conversion_sideband} requires \
+                 an input source: name the probe independent source in the pnoise \
+                 input source field, or clear the conversion sideband to blank/0 \
+                 with a blank input source for no referral"
+            ));
+        }
+        return Ok((None, 0));
+    }
+    Ok((Some(probe), conversion_sideband))
 }
 
 /// Parses the shared Simulate trajectory-steps field
@@ -9170,6 +9316,11 @@ fn simulate_replay_argv_with_pss_and_hb(
         // builder's parameter list with the PNoise slice): never
         // taken here, exactly like the production blank field.
         "",
+        // Blank PNoise referral probe/sideband (appended at the
+        // end of the builder's parameter list with the referral
+        // slice): referral off, never taken here.
+        "",
+        "",
     )
 }
 
@@ -9238,9 +9389,18 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// PSS-period / HB-harmonics fields', the sweep texts the shared AC
 /// sweep fields'), then `--start-frequency <t> --stop-frequency <t>
 /// --points <t>`, plus `--pnoise-steps <t>` under the PAC arm's
-/// omission rule verbatim. The pnoise output text is appended at
+/// omission rule verbatim, plus the referral tokens at the END of
+/// the arm's emission: `--input-source <t>` only when the referral
+/// probe text is non-blank and `--conversion-sideband <t>` only
+/// when the probe is present and the sideband text is non-blank
+/// (the landed CLI arm's omission defaults: absent probe =
+/// referral off, absent sideband = the carrier `0`, so a blank
+/// sideband with a typed probe replays exactly by omission; the
+/// probe text is the typed instance name verbatim, which the CLI
+/// arm resolves exactly like the handler does). The pnoise output
+/// text is appended at
 /// the END of this builder's parameter list (like the tran slice's
-/// texts).
+/// texts), and the referral texts after it.
 /// The trajectory-steps text is appended at the END of this
 /// builder's parameter list (like the tran slice's texts).
 /// All texts are the validated trimmed field texts, verbatim like
@@ -9282,6 +9442,8 @@ fn simulate_replay_argv_with_dc_ac_noise(
     pxf_inputs_text: &str,
     trajectory_steps_text: &str,
     pnoise_output_text: &str,
+    pnoise_input_source_text: &str,
+    pnoise_conversion_sideband_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -9442,6 +9604,26 @@ fn simulate_replay_argv_with_dc_ac_noise(
             if !trajectory_steps.is_empty() && trajectory_steps != "0" {
                 argv.push("--pnoise-steps".to_string());
                 argv.push(trajectory_steps.to_string());
+            }
+            // Referral tokens at the END of the PNoise arm's
+            // emission: `--input-source <t>` only when the typed
+            // probe text is non-blank (blank is referral off --
+            // the CLI omission default, the PAC precedent), and
+            // `--conversion-sideband <t>` only when a probe is
+            // present and the sideband text is non-blank (a blank
+            // sideband replays as the CLI arm's carrier-`0`
+            // default, run-id-identical, so legacy referral-off
+            // and carrier referral argv stay byte-identical by
+            // omission).
+            let referral_probe = pnoise_input_source_text.trim();
+            if !referral_probe.is_empty() {
+                argv.push("--input-source".to_string());
+                argv.push(referral_probe.to_string());
+                let conversion_sideband = pnoise_conversion_sideband_text.trim();
+                if !conversion_sideband.is_empty() {
+                    argv.push("--conversion-sideband".to_string());
+                    argv.push(conversion_sideband.to_string());
+                }
             }
         }
     }
@@ -10684,6 +10866,10 @@ fn measure_op_with_overrides_persisted(
                 // The shared trajectory-steps selection, exactly
                 // like the PAC/PXF arms above.
                 trajectory_steps: *trajectory_steps,
+                // Experiments gain NO referral args in this slice
+                // (deferred, documented): always referral off.
+                input_source: None,
+                conversion_sideband: 0,
             }
         }
         Some(mode) => mode.analysis(),
@@ -14331,6 +14517,38 @@ struct SchematicForm {
     /// the landed core `resolve` contract for `Analysis::Pnoise`
     /// (see [`parse_simulate_pnoise_output_node`]).
     simulate_pnoise_output_node: Entity<InputState>,
+    /// Run-only PNoise referral probe
+    /// (`inspector-simulate-pnoise-input-source-input`, label
+    /// "pnoise input source"): rendered only while the Simulate
+    /// `Pnoise` chip is selected (on the referral micro-row under
+    /// the output row, beside the sideband field -- see
+    /// `pnoise_fields_row`), parsed LAST by the Simulate button
+    /// only under that chip (after the trajectory steps, see
+    /// [`parse_simulate_pnoise_referral`]), never applied to the
+    /// schematic and never read by any experiment arm (experiments
+    /// gain NO referral toggles/args in this slice -- deferred,
+    /// documented). This chip owns its own probe field: the PAC
+    /// input-source field ([`Self::simulate_pac_input_source`])
+    /// renders only under the `Pac` chip / PAC measure toggle
+    /// (chip-specific, with first-source blank semantics that must
+    /// not leak here), so the Noise chip's own-field precedent
+    /// applies. Prefilled blank: a blank field is referral OFF
+    /// (`input_source = None`, byte-identical legacy runs), never
+    /// a silent default probe.
+    simulate_pnoise_input_source: Entity<InputState>,
+    /// Run-only PNoise conversion sideband
+    /// (`inspector-simulate-pnoise-conversion-sideband-input`,
+    /// label "conversion sideband"): rendered only while the
+    /// Simulate `Pnoise` chip is selected (the referral micro-row,
+    /// beside the probe field), parsed LAST by the Simulate
+    /// button only under that chip (after the trajectory steps,
+    /// see [`parse_simulate_pnoise_referral`]), never applied to
+    /// the schematic and never read by any experiment arm.
+    /// Prefilled blank: blank is the `0` carrier default with a
+    /// typed probe (and referral off with a blank probe); a
+    /// non-blank/non-`0` sideband with a blank probe is the named
+    /// requires-a-probe error before any run.
+    simulate_pnoise_sideband: Entity<InputState>,
     /// Run-only experiment PNoise freq in hertz
     /// (`inspector-simulate-pnoise-freq-input`, label
     /// "pnoise freq (Hz)"): rendered only while the PNoise measure
@@ -24033,6 +24251,8 @@ impl Workbench {
             pxf_inputs_text,
             trajectory_steps_text,
             pnoise_output_text,
+            pnoise_input_text,
+            pnoise_sideband_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -24170,6 +24390,21 @@ impl Workbench {
                         .to_string()
                 })
                 .unwrap_or_default();
+            let pnoise_input_text = session
+                .form
+                .as_ref()
+                .map(|form| {
+                    form.simulate_pnoise_input_source
+                        .read(cx)
+                        .value()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let pnoise_sideband_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_pnoise_sideband.read(cx).value().to_string())
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -24200,6 +24435,8 @@ impl Workbench {
                 pxf_inputs_text,
                 trajectory_steps_text,
                 pnoise_output_text,
+                pnoise_input_text,
+                pnoise_sideband_text,
             ))
         })
         else {
@@ -24321,6 +24558,20 @@ impl Workbench {
             // non-blank, so a legacy entry stays byte-identical).
             if !trajectory_steps_text.trim().is_empty() {
                 console_param_pairs.push(("pnoiseSteps", &trajectory_steps_text));
+            }
+            // Referral params only when referral is on (a typed
+            // probe -- the PAC params site's `pacInputSource`
+            // precedent, narrowed so a referral-off entry stays
+            // byte-identical legacy): `pnoiseInputSource` is the
+            // chip's own probe field's text, and
+            // `pnoiseConversionSideband` rides only a non-blank
+            // sideband text (a blank sideband is the carrier `0`
+            // default, recorded by omission like `pnoiseSteps`).
+            if !pnoise_input_text.trim().is_empty() {
+                console_param_pairs.push(("pnoiseInputSource", &pnoise_input_text));
+                if !pnoise_sideband_text.trim().is_empty() {
+                    console_param_pairs.push(("pnoiseConversionSideband", &pnoise_sideband_text));
+                }
             }
         }
         let console_params = console_params_json(&console_param_pairs);
@@ -24560,7 +24811,8 @@ impl Workbench {
         // PNoise period/harmonics/sweep/output parse after the PXF
         // fields (the handler's parse order: params -> temperature
         // -> period -> harmonics -> sweep -> output -> trajectory
-        // steps, parsed last) and only under the PNoise chip, period
+        // steps -> referral probe/sideband, parsed last -- the new
+        // sub-stage after the steps) and only under the PNoise chip, period
         // first through the shared PSS period parser, then the
         // harmonics count, then the shared AC sweep fields and the
         // output-node field through `parse_simulate_pnoise_sweep`
@@ -24570,7 +24822,7 @@ impl Workbench {
         // construction below, so its console entry records the plain
         // params like every other parse failure. Under every other
         // chip the PNoise fields are not parsed at all.
-        let pnoise_fields = if controls.analysis.is_pnoise() {
+        let mut pnoise_fields = if controls.analysis.is_pnoise() {
             let period = match parse_simulate_pss_period(&pss_period_text) {
                 Ok(period) => period,
                 Err(error) => {
@@ -24617,6 +24869,25 @@ impl Workbench {
                     return;
                 }
             };
+            // Referral probe/sideband parse LAST in the PNoise
+            // branch (the new sub-stage after the trajectory
+            // steps -- sweep -> output -> steps -> probe/sideband):
+            // a blank probe with a non-blank/non-0 sideband is the
+            // named requires-a-probe error; a blank sideband with
+            // a typed probe is the carrier `0`; both blank is
+            // referral off. `|κ| > H` is left to the core validator
+            // at run time (see `parse_simulate_pnoise_sideband`).
+            // The returned probe is the typed name; the bound-name
+            // resolution below rewrites it session-first.
+            let (input_source, conversion_sideband) =
+                match parse_simulate_pnoise_referral(&pnoise_input_text, &pnoise_sideband_text) {
+                    Ok(referral) => referral,
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                };
             Some((
                 period,
                 harmonics,
@@ -24625,6 +24896,8 @@ impl Workbench {
                 points,
                 output_node,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             ))
         } else {
             None
@@ -24750,7 +25023,7 @@ impl Workbench {
             }
         };
         // DC source / noise input-source / PAC input-source / PXF
-        // input-sources resolution after the
+        // input-sources / PNoise referral-probe resolution after the
         // structural selection (its validation package threads into
         // the loads) and before argv construction: the typed instance
         // names resolve session-first against the session-flattened
@@ -24770,7 +25043,8 @@ impl Workbench {
         let needs_source_resolution = dc_sweep.is_some()
             || matches!(&noise_sweep, Some((_, _, _, _, Some(_))))
             || matches!(&pac_fields, Some((_, _, _, _, _, source, _)) if !source.is_empty())
-            || pxf_fields.is_some();
+            || pxf_fields.is_some()
+            || matches!(&pnoise_fields, Some((_, _, _, _, _, _, _, Some(_), _)));
         // Set when the session bound name is the resolved one and
         // differs from the stored circuit's (or the stored circuit
         // cannot be loaded): the plain no-override branch below
@@ -24797,6 +25071,14 @@ impl Workbench {
                 .as_ref()
                 .map(|fields| fields.5.clone())
                 .unwrap_or_default();
+            // A typed PNoise referral probe resolves exactly like
+            // the single PAC input above (session-first, stored
+            // fallback); a blank probe is referral off and needs
+            // no resolution at all.
+            let pnoise_typed_input = pnoise_fields
+                .as_ref()
+                .and_then(|fields| fields.7.clone())
+                .filter(|source| !source.is_empty());
             let dc_session_bound = match dc_typed_source.as_deref().map(|typed| {
                 resolve_simulate_independent_source_against_session(
                     &root,
@@ -24864,6 +25146,22 @@ impl Workbench {
                     }
                 }
             }
+            let pnoise_session_bound = match pnoise_typed_input.as_deref().map(|typed| {
+                resolve_simulate_independent_source_against_session(
+                    &root,
+                    &session_schematic,
+                    &structural_devices,
+                    typed,
+                )
+            }) {
+                Some(Ok(bound)) => bound,
+                Some(Err(error)) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+                None => None,
+            };
             // The stored circuit serves the fallback resolution and
             // the routing comparison. Its load failure is named
             // exactly as before when a session miss needs it; a
@@ -24880,6 +25178,7 @@ impl Workbench {
                     if (dc_typed_source.is_some() && dc_session_bound.is_none())
                         || (noise_typed_input.is_some() && noise_session_bound.is_none())
                         || (pac_typed_input.is_some() && pac_session_bound.is_none())
+                        || (pnoise_typed_input.is_some() && pnoise_session_bound.is_none())
                         || (!pxf_typed_inputs.is_empty()
                             && pxf_session_bound.iter().any(Option::is_none))
                     {
@@ -25046,6 +25345,42 @@ impl Workbench {
                     fields.5 = bound_sources;
                 }
             }
+            if let Some(typed_input) = &pnoise_typed_input {
+                match &pnoise_session_bound {
+                    Some(bound_input) => {
+                        if let Some(fields) = pnoise_fields.as_mut() {
+                            fields.7 = Some(bound_input.clone());
+                        }
+                        let stored_bound = stored_circuit.as_ref().and_then(|circuit| {
+                            resolve_simulate_independent_source(circuit, typed_input).ok()
+                        });
+                        if stored_bound.as_deref() != Some(bound_input.as_str()) {
+                            run_session_for_resolved_source = true;
+                        }
+                    }
+                    None => {
+                        if let Some(circuit) = stored_circuit.as_ref() {
+                            match resolve_simulate_independent_source(circuit, typed_input) {
+                                Ok(bound_input) => {
+                                    if let Some(fields) = pnoise_fields.as_mut() {
+                                        fields.7 = Some(bound_input);
+                                    }
+                                }
+                                Err(error) => {
+                                    self.last_error = Some(error.clone());
+                                    self.record_console_action(
+                                        "simulate",
+                                        &console_params,
+                                        "error",
+                                        &error,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Console phase 2: from here on every input is parsed, so
         // the CLI argv is honestly constructible from values this
@@ -25088,6 +25423,8 @@ impl Workbench {
                 &pxf_inputs_text,
                 &trajectory_steps_text,
                 &pnoise_output_text,
+                &pnoise_input_text,
+                &pnoise_sideband_text,
             ),
         );
         let request = if let Some((stop, step)) = tran_stop_step {
@@ -25153,6 +25490,8 @@ impl Workbench {
             points,
             output_node,
             trajectory_steps,
+            input_source,
+            conversion_sideband,
         )) = pnoise_fields
         {
             controls.pnoise_request(
@@ -25164,6 +25503,8 @@ impl Workbench {
                 stop,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             )
         } else if let Some((period, harmonics)) = hb_period_harmonics {
             controls.hb_request(&name, period, harmonics)
@@ -29072,6 +29413,16 @@ impl Workbench {
             // node), so the field is Simulate-chip form
             // state alone.
             simulate_pnoise_output_node: cx.new(|cx| InputState::new(window, cx)),
+            // The PNoise referral probe/sideband fields likewise
+            // start blank (the output-node precedent above): a
+            // blank probe is referral off (legacy byte-identical
+            // runs) and a blank sideband is the carrier `0` when a
+            // probe is typed. No queued saved-experiment load ever
+            // seeds them -- experiments gain NO referral
+            // toggles/args in this slice (deferred, documented),
+            // so both fields are Simulate-chip form state alone.
+            simulate_pnoise_input_source: cx.new(|cx| InputState::new(window, cx)),
+            simulate_pnoise_sideband: cx.new(|cx| InputState::new(window, cx)),
             // The experiment PNoise freq field likewise starts
             // blank (no sane experiment default; see the form-field
             // docs). A queued saved-experiment load naming
@@ -56782,7 +57133,17 @@ fn pxf_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
 /// output`) on its own micro-row (the PAC input-source placement
 /// precedent -- the measured-in-view shape at the 288 px inspector;
 /// the shared trajectory-steps row renders directly below this row
-/// under the chip -- see `trajectory_fields_row`). The output sweep
+/// under the chip -- see `trajectory_fields_row`). Below the output
+/// row, the referral micro-row carries the chip's own probe field
+/// (`inspector-simulate-pnoise-input-source-input`, label "pnoise
+/// input source") beside the conversion-sideband field
+/// (`inspector-simulate-pnoise-conversion-sideband-input`, label
+/// "conversion sideband"): two labelled fields on one row at the
+/// period/harmonics row's measured widths (the two-field row is the
+/// minimum readable placement -- a third field on the output row
+/// was the measured overflow mode of the first-field-row joins),
+/// blank probe = referral off (see
+/// [`parse_simulate_pnoise_referral`]). The output sweep
 /// is the shared AC sweep fields row (rendered by the caller under
 /// `Ac`, `Pac`, `Pxf`, or `Pnoise`); there is deliberately no
 /// time-step field under PNoise (harmonic balance has no integration
@@ -56818,6 +57179,18 @@ fn pnoise_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -
             "pnoise output",
             &form.simulate_pnoise_output_node,
         )]))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-pnoise-input-source-input",
+                "pnoise input source",
+                &form.simulate_pnoise_input_source,
+            ),
+            text_field(
+                "inspector-simulate-pnoise-conversion-sideband-input",
+                "conversion sideband",
+                &form.simulate_pnoise_sideband,
+            ),
+        ]))
 }
 
 /// The experiment PNoise measure's shared period/harmonics fields,
@@ -57574,13 +57947,34 @@ fn pxf_summary_row(pxf: &icstudio_spice::PxfSummary) -> impl IntoElement {
     )
 }
 
+/// The referral segment of a PNoise readout row, appended ONLY
+/// when the summary carries referral (the summary's
+/// `input_source` is `Some(..)`): the resolved probe name, the
+/// conversion sideband `κ`, and the integrated input variance.
+/// Empty when referral is off (the core leaves the referral
+/// fields `None`/`0`), so every legacy PNoise readout stays
+/// byte-identical (mirroring the summary JSON rule: referral keys
+/// only when on).
+fn pnoise_referral_segment(pnoise: &icstudio_spice::PnoiseSummary) -> String {
+    match &pnoise.input_source {
+        Some(input_source) => format!(
+            ", input {input_source}, conversion sideband {}, integrated input variance {:e}",
+            pnoise.conversion_sideband,
+            pnoise.integrated_input_variance.unwrap_or(0.0)
+        ),
+        None => String::new(),
+    }
+}
+
 /// The PNoise readout row: the `PnoiseSummary` counters verbatim
 /// (period, harmonics, samples, resolved output node, points, the
 /// adjoint block residual/tail, included/excluded source counts,
 /// the maximum cross-term fraction, the integrated output variance,
 /// and the underlying trajectory counters, plus the trajectory
 /// segment on the PSS path only -- see
-/// [`trajectory_summary_segment`]). Absent on every non-PNoise
+/// [`trajectory_summary_segment`], and the referral segment on
+/// referral-on summaries only -- see [`pnoise_referral_segment`]).
+/// Absent on every non-PNoise
 /// summary (the caller gates on `summary.pnoise()`), so those
 /// readouts stay byte-identical; the full-mode densities ride the
 /// sweep summary (`outputDensity` signal).
@@ -57594,7 +57988,7 @@ fn pnoise_summary_row(pnoise: &icstudio_spice::PnoiseSummary) -> impl IntoElemen
     info_row(
         "inspector-simulate-pnoise",
         format!(
-            "pnoise: period {:e} s, harmonics {}, samples {}, output {}, points {}, residual {:e}, tail {:e}, included {}, excluded {}, cross fraction max {:e}, integrated variance {:e} V^2, hb newton {}, hb residual {:e}, hb tail {:e}{}",
+            "pnoise: period {:e} s, harmonics {}, samples {}, output {}, points {}, residual {:e}, tail {:e}, included {}, excluded {}, cross fraction max {:e}, integrated variance {:e} V^2, hb newton {}, hb residual {:e}, hb tail {:e}{}{}",
             pnoise.period,
             pnoise.harmonics,
             pnoise.samples_per_period,
@@ -57613,7 +58007,8 @@ fn pnoise_summary_row(pnoise: &icstudio_spice::PnoiseSummary) -> impl IntoElemen
                 pnoise.trajectory,
                 pnoise.trajectory_phase_time,
                 pnoise.pss_period_evaluations
-            )
+            ),
+            pnoise_referral_segment(pnoise)
         ),
     )
 }
@@ -66943,6 +67338,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -66998,6 +67395,8 @@ mod tests {
                 "",
                 &stop_text,
                 &step_text,
+                "",
+                "",
                 "",
                 "",
                 "",
@@ -69643,6 +70042,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -69711,6 +70112,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -69773,6 +70176,8 @@ mod tests {
             "",
             "",
             "VPROBE",
+            "",
+            "",
             "",
             "",
             "",
@@ -70122,6 +70527,8 @@ mod tests {
                 "",
                 steps_text,
                 "",
+                "",
+                "",
             );
             match expected_steps {
                 Some(steps) => {
@@ -70182,6 +70589,8 @@ mod tests {
                 "",
                 "VPROBE",
                 steps_text,
+                "",
+                "",
                 "",
             );
             match expected_steps {
@@ -70262,6 +70671,8 @@ mod tests {
             " VPROBE , IPROBE ",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -70333,6 +70744,8 @@ mod tests {
             "  ",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -70367,6 +70780,8 @@ mod tests {
             &op_controls,
             &BTreeMap::new(),
             None,
+            "",
+            "",
             "",
             "",
             "",
@@ -70886,6 +71301,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -70957,6 +71374,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -71005,6 +71424,8 @@ mod tests {
             "100",
             "10000",
             "3",
+            "",
+            "",
             "",
             "",
             "",
@@ -71083,6 +71504,8 @@ mod tests {
             "",
             "",
             "",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -71133,6 +71556,8 @@ mod tests {
             "3",
             "out",
             " V1 ",
+            "",
+            "",
             "",
             "",
             "",
@@ -72796,7 +73221,8 @@ mod tests {
         // The output node threaded here is the typed node name
         // verbatim; the empty string is the core resolve default
         // (the first non-ground node -- the landed contract).
-        let request = controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0);
+        let request =
+            controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0);
         assert_eq!(
             request.analysis,
             icstudio_spice::Analysis::Pnoise {
@@ -72807,14 +73233,40 @@ mod tests {
                 stop_frequency: 20_000.0,
                 points: 3,
                 trajectory_steps: 0,
+                input_source: None,
+                conversion_sideband: 0,
             }
         );
+
+        // The referral pair threads verbatim as the trailing
+        // selection (the bound probe name when referral is on,
+        // the parsed sideband `κ`).
+        let request = controls.pnoise_request(
+            "rcpac",
+            1e-3,
+            5,
+            "out",
+            200.0,
+            20_000.0,
+            3,
+            0,
+            Some("V_VPROBE".to_string()),
+            -1,
+        );
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pnoise {
+                ref input_source,
+                conversion_sideband,
+                ..
+            } if input_source.as_deref() == Some("V_VPROBE") && conversion_sideband == -1
+        ));
         assert_eq!(request.solver, SolverKind::Dense);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
 
-        let request = controls.pnoise_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0);
+        let request = controls.pnoise_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0, None, 0);
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pnoise {
@@ -72826,7 +73278,8 @@ mod tests {
         // A positive trajectory-steps count threads verbatim as the
         // trailing selection (the PSS trajectory; the handler parses
         // and pre-checks it -- see `parse_simulate_trajectory_steps`).
-        let request = controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 1000);
+        let request =
+            controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 1000, None, 0);
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pnoise {
@@ -72838,7 +73291,8 @@ mod tests {
         // Solver/package choices thread identically on the PNoise arm.
         controls.set_solver(SimulationControls::SOLVERS[1]);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
-        let request = controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0);
+        let request =
+            controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0);
         assert_eq!(request.solver, SolverKind::Sparse);
         assert_eq!(request.model_package, "open_demo_bsim4");
 
@@ -72860,6 +73314,8 @@ mod tests {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                ref input_source,
+                conversion_sideband,
             } if period.is_nan()
                 && harmonics == 0
                 && output_node.is_empty()
@@ -72867,6 +73323,8 @@ mod tests {
                 && stop_frequency.is_nan()
                 && points == 0
                 && trajectory_steps == 0
+                && input_source.is_none()
+                && conversion_sideband == 0
         ));
     }
 
@@ -72965,6 +73423,91 @@ mod tests {
     }
 
     #[test]
+    fn simulate_pnoise_referral_fields_parse_blank_carrier_and_named_errors() {
+        // The probe parser mirrors the PAC input-source shape
+        // (trimmed typed name) with the PNoise blank semantics:
+        // blank is referral off (`None` in the composed parse),
+        // never the PAC first-source default.
+        assert_eq!(parse_simulate_pnoise_input_source(" VPROBE "), "VPROBE");
+        assert_eq!(parse_simulate_pnoise_input_source("   "), "");
+        // The sideband parser: blank is the carrier `0`, trimmed
+        // signed decimals pass (including negatives and an
+        // explicit `+`), non-integers name themselves.
+        assert_eq!(
+            parse_simulate_pnoise_sideband("").expect("blank sideband"),
+            0
+        );
+        assert_eq!(
+            parse_simulate_pnoise_sideband("  ").expect("blank sideband"),
+            0
+        );
+        assert_eq!(parse_simulate_pnoise_sideband("0").expect("carrier"), 0);
+        assert_eq!(
+            parse_simulate_pnoise_sideband(" -1 ").expect("negative"),
+            -1
+        );
+        assert_eq!(
+            parse_simulate_pnoise_sideband("+2").expect("explicit sign"),
+            2
+        );
+        for bad in ["abc", "2.5", "1e3"] {
+            let error = parse_simulate_pnoise_sideband(bad).expect_err("bad sideband");
+            assert!(
+                error.contains("simulate PNoise conversion sideband")
+                    && error.contains("signed integer")
+                    && error.contains(&format!("'{bad}'")),
+                "{bad:?}: {error}"
+            );
+        }
+        // `|κ| > H` passes the GUI shape parse (the core owns the
+        // cap at run time -- the PAC points philosophy; the parser
+        // takes no harmonics count at all).
+        assert_eq!(parse_simulate_pnoise_sideband("99").expect("over cap"), 99);
+        assert_eq!(
+            parse_simulate_pnoise_referral("VPROBE", "99").expect("over cap with probe"),
+            (Some("VPROBE".to_string()), 99)
+        );
+        // Composed referral parse: both blank is referral off; a
+        // typed probe with a blank sideband is the carrier
+        // referral; a typed probe with a sideband carries it.
+        assert_eq!(
+            parse_simulate_pnoise_referral("", "").expect("both blank"),
+            (None, 0)
+        );
+        assert_eq!(
+            parse_simulate_pnoise_referral("  ", "0").expect("blank probe, carrier"),
+            (None, 0)
+        );
+        assert_eq!(
+            parse_simulate_pnoise_referral(" VPROBE ", "").expect("carrier default"),
+            (Some("VPROBE".to_string()), 0)
+        );
+        assert_eq!(
+            parse_simulate_pnoise_referral("VPROBE", "-2").expect("sideband referral"),
+            (Some("VPROBE".to_string()), -2)
+        );
+        // A non-blank/non-0 sideband with a blank probe is the
+        // named requires-a-probe error (the core pair rule in GUI
+        // wording), echoing the sideband value.
+        let error = parse_simulate_pnoise_referral("", "1").expect_err("sideband without probe");
+        assert!(
+            error.contains("simulate PNoise conversion sideband 1 requires an input source"),
+            "{error}"
+        );
+        let error = parse_simulate_pnoise_referral("  ", "-1").expect_err("sideband without probe");
+        assert!(
+            error.contains("conversion sideband -1 requires an input source"),
+            "{error}"
+        );
+        // A bad sideband text names itself before the pair rule.
+        let error = parse_simulate_pnoise_referral("VPROBE", "abc").expect_err("bad sideband");
+        assert!(
+            error.contains("simulate PNoise conversion sideband") && error.contains("'abc'"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn simulate_pnoise_replay_argv_carries_exact_tokens() {
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Pnoise);
@@ -73007,6 +73550,8 @@ mod tests {
             "",
             " 1000 ",
             " out ",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -73078,6 +73623,8 @@ mod tests {
             "",
             "0",
             "  ",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -73099,6 +73646,152 @@ mod tests {
                 "20000",
                 "--points",
                 "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // Referral on: the typed probe/sideband texts ride at the
+        // END of the PNoise arm's emission (after `--pnoise-steps`,
+        // before the shared `--package` tail), trimmed verbatim --
+        // the probe text is the typed instance name, which the CLI
+        // arm resolves exactly like the handler does.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "1000",
+            " out ",
+            " VPROBE ",
+            " -1 ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pnoise",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--output-node",
+                "out",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--pnoise-steps",
+                "1000",
+                "--input-source",
+                "VPROBE",
+                "--conversion-sideband",
+                "-1",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // A typed probe with a blank sideband replays the carrier
+        // referral by omission (the CLI arm's absent-sideband
+        // default `0`, run-id-identical): `--input-source` only.
+        // A blank probe omits both referral tokens entirely (the
+        // legacy referral-off argv above, byte-identical).
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "out",
+            " VPROBE ",
+            "  ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pnoise",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--output-node",
+                "out",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--input-source",
+                "VPROBE",
                 "--package",
                 "open_demo_level1",
                 "--solver",
@@ -73143,6 +73836,8 @@ mod tests {
             "",
             "1000",
             "out",
+            "",
+            "",
         );
         assert_eq!(
             argv,
@@ -73184,7 +73879,8 @@ mod tests {
 
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Pnoise);
-        let request = controls.pnoise_request("rcpac", 1e-3, 1, "out", 200.0, 20_000.0, 3, 0);
+        let request =
+            controls.pnoise_request("rcpac", 1e-3, 1, "out", 200.0, 20_000.0, 3, 0, None, 0);
         let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
             .into_iter()
             .collect();
@@ -73885,6 +74581,509 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// PNoise input referral e2e on the resistive (LTI) RC fixture
+    /// (the analytic derivation from
+    /// `simulate_pnoise_on_rc_matches_resistor_psd_closed_form`):
+    /// with the voltage probe `VPROBE` typed and the sideband blank
+    /// (the carrier `κ = 0` default), the pair-referred density is
+    /// `S_out(f) / |G_{VPROBE,0}(f)|^2` where the output density is
+    /// `4kTR / (1 + (2*pi*f*tau)^2)` and the probe gain to `out` is
+    /// the RC lowpass itself, `|G|^2 = 1 / (1 + (2*pi*f*tau)^2)` --
+    /// so the referred density is the constant `4kTR` at every
+    /// point, asserted at the legacy 1e-3 relative band. (A
+    /// nonzero `κ` on this LTI fixture has zero conversion gain
+    /// by definition -- an LTI circuit converts no frequency --
+    /// so that run is the core's named zero-gain refusal, also
+    /// asserted.) Also pins: the referral fields
+    /// render only under the Pnoise chip (visible/clickable at the
+    /// 288 px inspector -- the row-fit measurement), the typed
+    /// instance name and the flattened bound name run identically,
+    /// referral-off (blank probe, blank or explicit `0` sideband)
+    /// is byte-identical legacy (same run id, no referral segment),
+    /// and the run id differs referral on vs off.
+    #[gpui_kit::test]
+    fn simulate_pnoise_referral_on_rc_matches_analytic_referred_density(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "simulate-pnoise-referral-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No referral fields under the default Op selection,
+            // and none under PAC either (the probe field is this
+            // chip's own -- the PAC input field is chip-specific).
+            for field in [
+                "inspector-simulate-pnoise-input-source-input",
+                "inspector-simulate-pnoise-conversion-sideband-input",
+            ] {
+                assert!(window.try_find(field).is_none(), "{field} under Op");
+            }
+            window.click("inspector-simulate-analysis-pac", cx);
+            assert!(window.find("inspector-simulate-pac-input-source-input").visible());
+            for field in [
+                "inspector-simulate-pnoise-input-source-input",
+                "inspector-simulate-pnoise-conversion-sideband-input",
+            ] {
+                assert!(window.try_find(field).is_none(), "{field} under PAC");
+            }
+
+            // Under Pnoise both referral fields render (visible at
+            // their centres in the 288 px inspector -- the harness
+            // click probe below is the fit measurement for the
+            // two-field referral row), the PAC input field is gone,
+            // and the labels read per chip.
+            window.click("inspector-simulate-analysis-pnoise", cx);
+            assert!(
+                window.try_find("inspector-simulate-pac-input-source-input").is_none(),
+                "no pac input field under PNoise (chip-specific probe fields)"
+            );
+            for field in [
+                "inspector-simulate-pnoise-input-source-input",
+                "inspector-simulate-pnoise-conversion-sideband-input",
+                "inspector-simulate-pnoise-output-node-input",
+            ] {
+                assert!(window.find(field).visible(), "{field} under PNoise");
+            }
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pnoise-input-source-input-label")
+                    .value(),
+                Some("pnoise input source")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pnoise-conversion-sideband-input-label")
+                    .value(),
+                Some("conversion sideband")
+            );
+
+            macro_rules! form_field {
+                ($field:ident, $what:expr) => {
+                    content
+                        .read(cx)
+                        .schematic
+                        .as_ref()
+                        .and_then(|canvas| canvas.session.as_ref())
+                        .and_then(|session| session.form.as_ref())
+                        .map(|form| form.$field.clone())
+                        .expect($what)
+                };
+            }
+            macro_rules! stored_pnoise_summary {
+                () => {
+                    content
+                        .read(cx)
+                        .schematic
+                        .as_ref()
+                        .and_then(|canvas| canvas.simulation.clone())
+                        .expect("stored pnoise summary")
+                };
+            }
+
+            // Valid fields, typed probe `VPROBE`, blank sideband.
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-output-node-input",
+                "out",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-input-source-input",
+                "VPROBE",
+            );
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let referral_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("referral run label")
+                .to_string();
+            assert!(referral_run.starts_with("run: rcpac-pnoise-"), "{referral_run}");
+            let row = window
+                .find("inspector-simulate-pnoise")
+                .value()
+                .expect("referral readout row")
+                .to_string();
+            assert!(
+                row.contains(", input V_VPROBE, conversion sideband 0, integrated input variance "),
+                "referral segment rides the readout only when on: {row}"
+            );
+            assert!(
+                !row.contains("trajectory pss"),
+                "HB readout carries no trajectory segment: {row}"
+            );
+
+            const BAND: f64 = 1.0e-3;
+            let referred_constant = 4.0 * 1.380_649e-23 * 300.15 * 1_000.0;
+            let summary = stored_pnoise_summary!();
+            let counters = summary.pnoise().expect("pnoise counters");
+            assert_eq!(counters.input_source.as_deref(), Some("V_VPROBE"));
+            assert_eq!(counters.conversion_sideband, 0);
+            // The integrated input variance is the log-trapezoid
+            // of the constant referred density over the derived
+            // axis (the κ = 0 axis is the output axis): recomputed
+            // in-test over the three sweep points.
+            let mut integrated_expected = 0.0;
+            for pair in [(200.0_f64, 2_000.0_f64), (2_000.0_f64, 20_000.0_f64)] {
+                integrated_expected +=
+                    0.5 * referred_constant * (pair.0 + pair.1) * (pair.1 / pair.0).ln();
+            }
+            let integrated = counters
+                .integrated_input_variance
+                .expect("integrated input variance when referral on");
+            let rel = (integrated - integrated_expected).abs() / integrated_expected;
+            assert!(
+                rel <= BAND,
+                "integrated input variance {integrated:e} vs analytic {integrated_expected:e} (rel {rel:e})"
+            );
+            // The referred preview signal carries the constant
+            // `4kTR` density at every point (index-aligned on the
+            // output axis in the summary sweep).
+            let referred = summary
+                .sweep()
+                .expect("pnoise sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "inputReferred")
+                .expect("inputReferred signal");
+            assert_eq!(referred.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &referred.preview {
+                let rel = (value - referred_constant).abs() / referred_constant;
+                println!("gui pnoise-referral k0: f={freq:e} S={value:e} vs analytic {referred_constant:e}");
+                assert!(
+                    rel <= BAND,
+                    "f={freq}: referred {value:e} vs analytic {referred_constant:e} (rel {rel:e})"
+                );
+            }
+
+            // Typed instance name == flattened bound name: typing
+            // the bound name runs the identical analysis.
+            let probe_state = form_field!(simulate_pnoise_input_source, "pnoise probe field");
+            set_input_value(window, cx, &probe_state, "V_VPROBE");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(referral_run.clone()),
+                "typed instance and flattened bound probe must run identically"
+            );
+
+            // Referral off (blank probe): a different run id, no
+            // referral segment, referral counters absent -- the
+            // legacy byte-identical readout.
+            set_input_value(window, cx, &probe_state, "");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let off_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("referral-off run label")
+                .to_string();
+            assert_ne!(off_run, referral_run, "referral on/off identities must differ");
+            let row = window
+                .find("inspector-simulate-pnoise")
+                .value()
+                .expect("referral-off readout row")
+                .to_string();
+            assert!(
+                !row.contains("conversion sideband") && !row.contains("integrated input variance"),
+                "referral-off readout carries no referral segment: {row}"
+            );
+            let summary = stored_pnoise_summary!();
+            let counters = summary.pnoise().expect("pnoise counters");
+            assert_eq!(counters.input_source, None);
+            assert_eq!(counters.conversion_sideband, 0);
+            assert_eq!(counters.integrated_input_variance, None);
+            assert!(
+                summary
+                    .sweep()
+                    .expect("pnoise sweep")
+                    .signals
+                    .iter()
+                    .all(|signal| signal.name != "inputReferred"),
+                "referral-off sweep carries no inputReferred signal"
+            );
+
+            // Blank == off byte-identical: an explicit carrier `0`
+            // sideband with a blank probe is the same (None, 0)
+            // analysis and the same run id.
+            let sideband_state = form_field!(simulate_pnoise_sideband, "pnoise sideband field");
+            set_input_value(window, cx, &sideband_state, "0");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(off_run.clone()),
+                "blank probe with explicit 0 sideband must equal referral off"
+            );
+
+            // κ = -1 wires through to the core: on this LTI
+            // fixture the conversion gain `G_{p,-1}` is zero (an
+            // LTI circuit converts no frequency), so the core
+            // refuses by name and the referral-off readout stays.
+            set_input_value(window, cx, &probe_state, "VPROBE");
+            set_input_value(window, cx, &sideband_state, "-1");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("zero-gain referral error")
+                .to_string();
+            assert!(
+                error.contains("PNoise input referral has zero gain")
+                    && error.contains("conversion_sideband")
+                    && error.contains("κ = -1"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(off_run),
+                "the zero-gain refusal must keep the previous readout"
+            );
+        })
+        .unwrap();
+    }
+
+    /// PNoise referral field failures name themselves before any
+    /// run and keep the previous readout: a non-integer sideband
+    /// (`abc`), a non-blank sideband with a blank probe (the named
+    /// requires-a-probe error), and an unknown typed probe (the
+    /// stored resolver's verbatim unknown-source error). An
+    /// over-cap sideband (`|κ| > H`) passes the GUI shape parse
+    /// and is refused by name by the core validator at run time
+    /// (the documented split), also keeping the readout.
+    #[gpui_kit::test]
+    fn simulate_pnoise_referral_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pac_rc_workbench(cx, "simulate-pnoise-referral-errors");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpac-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pnoise", cx);
+            macro_rules! assert_readout_kept {
+                () => {
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-run")
+                            .value()
+                            .map(|value| value.to_string()),
+                        Some(kept_run.clone()),
+                        "pnoise referral field failure must keep the previous readout"
+                    )
+                };
+            }
+            macro_rules! form_field {
+                ($field:ident, $what:expr) => {
+                    content
+                        .read(cx)
+                        .schematic
+                        .as_ref()
+                        .and_then(|canvas| canvas.session.as_ref())
+                        .and_then(|session| session.form.as_ref())
+                        .map(|form| form.$field.clone())
+                        .expect($what)
+                };
+            }
+            let probe_state = form_field!(simulate_pnoise_input_source, "pnoise probe field");
+            let sideband_state = form_field!(simulate_pnoise_sideband, "pnoise sideband field");
+
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-output-node-input",
+                "out",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            // Non-integer sideband text: named, echoing the text.
+            set_input_value(window, cx, &sideband_state, "abc");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("bad sideband error")
+                .to_string();
+            assert!(
+                error.contains("simulate PNoise conversion sideband")
+                    && error.contains("signed integer")
+                    && error.contains("'abc'"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Sideband without a probe: the named requires-a-probe
+            // error (the core pair rule in GUI wording).
+            set_input_value(window, cx, &sideband_state, "1");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("sideband without probe error")
+                .to_string();
+            assert!(
+                error.contains("simulate PNoise conversion sideband 1 requires an input source"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Unknown typed probe: named before any run (the stored
+            // resolver's verbatim unknown-source error, listing the
+            // available sources).
+            set_input_value(window, cx, &sideband_state, "");
+            set_input_value(window, cx, &probe_state, "NOPE");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unknown probe error")
+                .to_string();
+            assert!(
+                error.contains("unknown independent source 'NOPE'"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Over-cap sideband (|κ| = 5 > H = 1): passes the GUI
+            // shape parse, refused by name by the core validator
+            // at run time (the documented core-at-run split).
+            set_input_value(window, cx, &probe_state, "VPROBE");
+            set_input_value(window, cx, &sideband_state, "5");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("over-cap sideband error")
+                .to_string();
+            assert!(
+                error.contains("conversion_sideband") && error.contains("harmonics"),
+                "core must refuse the over-cap sideband by name: {error}"
+            );
+            assert_readout_kept!();
+        })
+        .unwrap();
+    }
+
+    /// Referral through the `--param` override runner (the spot
+    /// check next to
+    /// `simulate_pnoise_with_parameter_overrides_runs_pnoise_analysis`):
+    /// at `rval=2k` the referred density at `κ = 0` is still the
+    /// constant `4kTR` (now R = 2 kOhm -- the override circuit's
+    /// pole cancels in the ratio), proving the override runner
+    /// re-runs the overridden netlist with the request's referral
+    /// pair verbatim, and its run id differs from referral off.
+    #[test]
+    fn simulate_pnoise_referral_with_parameter_overrides_runs_referred_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-pnoise-referral-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pac_rc_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save rcpac");
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pnoise);
+        let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
+            .into_iter()
+            .collect();
+        let run_with = |input_source: Option<String>, conversion_sideband: i32| {
+            let request = controls.pnoise_request(
+                "rcpac",
+                1e-3,
+                1,
+                "out",
+                200.0,
+                20_000.0,
+                3,
+                0,
+                input_source,
+                conversion_sideband,
+            );
+            run_simulation_with_parameter_overrides(
+                root.path(),
+                "rcpac",
+                &fixture,
+                &overrides,
+                &request,
+                &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                    .expect("default structural package"),
+            )
+            .expect("pnoise referral override run")
+        };
+
+        let summary = run_with(Some("V_VPROBE".to_string()), 0);
+        assert_eq!(summary.analysis(), "pnoise");
+        let counters = summary.pnoise().expect("pnoise counters");
+        assert_eq!(counters.input_source.as_deref(), Some("V_VPROBE"));
+        assert_eq!(counters.conversion_sideband, 0);
+        const BAND: f64 = 1.0e-3;
+        let referred_constant = 4.0 * 1.380_649e-23 * 300.15 * 2_000.0;
+        let referred = summary
+            .sweep()
+            .expect("pnoise sweep")
+            .signals
+            .iter()
+            .find(|signal| signal.name == "inputReferred")
+            .expect("inputReferred signal");
+        assert_eq!(referred.preview.len(), 3, "all three points previewed");
+        for (freq, value) in &referred.preview {
+            let rel = (value - referred_constant).abs() / referred_constant;
+            println!(
+                "gui pnoise-referral-override: f={freq:e} S={value:e} vs analytic {referred_constant:e}"
+            );
+            assert!(
+                rel <= BAND,
+                "f={freq}: referred {value:e} vs analytic {referred_constant:e} (rel {rel:e})"
+            );
+        }
+
+        // Referral off over the same overrides: a different run id.
+        let off_summary = run_with(None, 0);
+        assert_ne!(
+            summary.run_id(),
+            off_summary.run_id(),
+            "referral pair must fold into the run identity"
+        );
+        assert_eq!(
+            off_summary.pnoise().expect("off counters").input_source,
+            None
+        );
     }
 
     #[gpui_kit::test]
@@ -84960,6 +86159,9 @@ mod tests {
                 // HB-trajectory only, exactly like the PXF mapping
                 // above (deferred PSS-trajectory experiments).
                 trajectory_steps: 0,
+                // Experiments gain NO referral args (deferred).
+                input_source: None,
+                conversion_sideband: 0,
             }
         );
         // Descriptor append: absent byte-identical; present appends
@@ -85142,6 +86344,9 @@ mod tests {
                 stop_frequency: 200.0,
                 points: 1,
                 trajectory_steps: 1000,
+                // Experiments gain NO referral args (deferred).
+                input_source: None,
+                conversion_sideband: 0,
             }
         );
         let pnoise_desc = append_pnoise_to_descriptor(legacy.to_string(), pnoise.pnoise_group());
