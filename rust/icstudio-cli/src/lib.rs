@@ -115,7 +115,7 @@ Commands:\n\
 \x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
 \x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]\n\
-\x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
+\x20 pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist]\n\
 \x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME\n\
@@ -21582,7 +21582,52 @@ fn lvs_run_identity(
     format!("{layout}-{schematic}-lvs-{}", &digest[..8])
 }
 
-/// `pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]`.
+/// `pex run --path PATH --layout NAME
+/// (--rules FILE | --rules-from-extracttech FILE --calma-file FILE)
+/// [--schematic NAME] [--persist]`.
+///
+/// Exactly one rules source is required (mirroring
+/// `lvs run --rules-from-cifintech`): `--rules FILE` reads an explicit
+/// deck file (the only source before this flag existed), while
+/// `--rules-from-extracttech FILE --calma-file FILE` is an explicit
+/// opt-in pair that reads a Magic extract.tech file and a Magic
+/// cifintech file and generates a skeleton deck from the extract
+/// file's default-variant `resist`/`defaultareacap`/`defaultoverlap`
+/// tables plus the cifintech `calma` layer numbers via
+/// [`icstudio_pex::pex_deck_text_from_extract`]. Both alternatives
+/// together, or only one half of the generated pair, are usage errors
+/// naming the options; neither source is the legacy usage error
+/// `pex run requires --rules`. The flags are never implicit: ordinary
+/// tech files in the project change nothing, and an explicit
+/// `--rules` deck is used verbatim.
+///
+/// # Generated deck (`--rules-from-extracttech` + `--calma-file`)
+///
+/// The stored layout (and schematic, when given) are loaded first
+/// (existing order), then both tech files are read (`cannot read
+/// extracttech '<file>': ...` / `cannot read calma '<file>': ...`),
+/// and the generator runs. Generator refusals (a malformed
+/// resist/areacap/overlap/contact or calma line with its line number,
+/// a conductor/contact pair conflict, or no conductor with both
+/// resist and areacap) surface as
+/// `invalid extracttech '<file>' with calma '<file>': ...` before
+/// anything is persisted. The generated deck is partial by
+/// construction and is never complete signoff (see
+/// [`icstudio_pex::pex_deck_text_from_extract`], which is
+/// authoritative): only the fixed conductor masks having both values,
+/// the fixed contact masks, and mappable default overlaps are bound;
+/// perimeter/sidewall/side-overlap, substrate and shielding terms,
+/// contact resistance, labels, corner variants, and derived types
+/// with no raw mask are dropped, so ground capacitance is an
+/// area-to-ground approximation and coupling is area-overlap only.
+///
+/// The generated text then flows through the existing
+/// compile/run/persist/run-id path untouched: it is compiled by the
+/// same deck grammar (a compile failure names
+/// `invalid generated rules: ...`), evaluated by the same engine,
+/// and `--persist` hashes the generated deck text exactly as an
+/// explicit deck (so a generated run and an explicit run over the
+/// identical deck text share a deterministic run id).
 fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(usage("pex requires a subcommand"));
@@ -21595,8 +21640,22 @@ fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
         "run" => {
             let layout_name =
                 take_option(args, "--layout")?.ok_or_else(|| usage("pex run requires --layout"))?;
-            let rules =
-                take_option(args, "--rules")?.ok_or_else(|| usage("pex run requires --rules"))?;
+            let rules = take_option(args, "--rules")?;
+            let rules_from_extracttech = take_option(args, "--rules-from-extracttech")?;
+            let calma_file = take_option(args, "--calma-file")?;
+            if rules.is_some() && (rules_from_extracttech.is_some() || calma_file.is_some()) {
+                return Err(usage(
+                    "pex run requires exactly one of --rules or --rules-from-extracttech --calma-file",
+                ));
+            }
+            if rules.is_none() && rules_from_extracttech.is_none() && calma_file.is_none() {
+                return Err(usage("pex run requires --rules"));
+            }
+            if rules_from_extracttech.is_none() != calma_file.is_none() {
+                return Err(usage(
+                    "pex run requires --rules-from-extracttech and --calma-file together",
+                ));
+            }
             let schematic_name = take_option(args, "--schematic")?;
             let persist = take_flag(args, "--persist");
             require_empty(args)?;
@@ -21613,10 +21672,34 @@ fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
                 schematic_bytes = Some(bytes);
                 netlist = Some(flattened);
             }
-            let deck_text = read_input_text(root, &path, &rules, "rules")?;
-            let deck = icstudio_pex::PexRuleDeck::compile(&deck_text).map_err(|error| {
-                CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
-            })?;
+            let deck_text = match &rules {
+                Some(rules) => read_input_text(root, &path, rules, "rules")?,
+                None => {
+                    let extracttech = rules_from_extracttech
+                        .as_deref()
+                        .expect("together check above guarantees an extracttech source here");
+                    let calma = calma_file
+                        .as_deref()
+                        .expect("together check above guarantees a calma source here");
+                    let extract_text = read_input_text(root, &path, extracttech, "extracttech")?;
+                    let calma_text = read_input_text(root, &path, calma, "calma")?;
+                    icstudio_pex::pex_deck_text_from_extract(&extract_text, &calma_text).map_err(
+                        |error| {
+                            CliError::Failure(format!(
+                                "invalid extracttech '{extracttech}' with calma '{calma}': {}",
+                                error.0
+                            ))
+                        },
+                    )?
+                }
+            };
+            let deck =
+                icstudio_pex::PexRuleDeck::compile(&deck_text).map_err(|error| match &rules {
+                    Some(rules) => {
+                        CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
+                    }
+                    None => CliError::Failure(format!("invalid generated rules: {}", error.0)),
+                })?;
             let result = icstudio_pex::extract(&layout, &deck)?;
             let mut body = result.summary_json_with(icstudio_pex::MAX_SUMMARY_NETS);
             if persist {
@@ -24524,7 +24607,7 @@ mod tests {
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]",
-            "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
+            "pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist]",
             "schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
             "layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
             "project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME",
@@ -63850,6 +63933,374 @@ END LIBRARY
         assert!(out.is_empty());
         assert!(err.contains("unknown schematic 'missing'"), "{err}");
         assert!(!root.join(".icstudio/pex").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Synthetic cifintech snippet for the PEX skeleton CLI tests
+    /// (sky130-shaped calma numbers, NOT the real file): the same
+    /// snippet the `icstudio-pex` generator unit tests use.
+    const PEX_SYNTHETIC_CALMA: &str = "# synthetic cifintech excerpt\n\
+        layer mrdl RDL\n\
+        calma NWELL 64 20\n\
+        calma POLY 66 20\n\
+        calma CONT 66 44\n\
+        calma LI 67 20\n\
+        calma MET1 68 20\n\
+        calma MET2 69 20\n\
+        calma MCON 67 44\n\
+        calma VIA1 68 44\n\
+        calma RDL 74 20\n\
+        calma MET1 68 99\n";
+
+    /// Synthetic extract.tech snippet paired with
+    /// [`PEX_SYNTHETIC_CALMA`]: default variant section only counts;
+    /// MET2 and RDL have resist but no areacap and are omitted.
+    const PEX_SYNTHETIC_EXTRACT: &str = "# synthetic extract excerpt\n\
+        variants (),(orig),(si)\n\
+        resist (allpolynonres)/active 48200\n\
+        resist (allli)/locali 12800\n\
+        resist (allm1)/metal1 125\n\
+        resist (allm2)/metal2 125\n\
+        resist mrdl/metali 5\n\
+        contact pc,xpc 152000\n\
+        contact mcon 9300\n\
+        defaultareacap *poly active 105.860\n\
+        defaultareacap allli locali 36.888\n\
+        defaultareacap allm1 metal1 26.009\n\
+        defaultoverlap allm1 metal1 allli locali 116.950\n\
+        variants (hrhc),(hrlc)\n\
+        resist (allm1)/metal1 145\n\
+        defaultareacap allm1 metal1 99\n";
+
+    /// The exact deck text the synthetic pair above generates
+    /// (milliohms/sq and aF/um^2 divided by 1000).
+    const PEX_SYNTHETIC_GENERATED_DECK: &str = "ICSTUDIO_PEX\t1\n\
+        conductor\tPOLY\t66\t20\t48.2\t0.10586\n\
+        conductor\tLI\t67\t20\t12.8\t0.036888\n\
+        conductor\tMET1\t68\t20\t0.125\t0.026009\n\
+        contact\tCONT\t66\t44\n\
+        contact\tMCON\t67\t44\n\
+        contact\tVIA1\t68\t44\n\
+        coupling\tMET1\tLI\t0.11695\n";
+
+    /// Project with a stored layout shaped for analytic checks at
+    /// dbu 1e-9 (nanometres): a MET1 rect 10x1 um (R = 0.125*10/1 =
+    /// 1.25 ohm, area 10 um^2) overlapping a LI rect 2x2 um
+    /// (R = 12.8*2/2 = 12.8 ohm, area 4 um^2) over a 2x1 um overlap
+    /// (coupling = 0.11695*2 = 0.2339 fF).
+    fn pex_extracttech_project(label: &str) -> PathBuf {
+        let root = new_commands_project(label);
+        let layout = signoff_layout(
+            "pex_skel_demo",
+            1e-9,
+            vec![
+                signoff_shape(68, 20, 0, 0, 10_000, 1_000),
+                signoff_shape(67, 20, 2_000, 0, 4_000, 2_000),
+            ],
+        );
+        icstudio_project::LayoutStore::save(&root, &layout).expect("save layout");
+        root
+    }
+
+    #[test]
+    fn pex_run_from_extracttech_skeleton_matches_analytic_and_shares_run_id_with_explicit_deck() {
+        let root = pex_extracttech_project("pexskel");
+        let path = root.to_string_lossy().to_string();
+        let extracttech = write_text_file(&root, "synthetic-extract.tech", PEX_SYNTHETIC_EXTRACT);
+        let calma = write_text_file(&root, "synthetic-cifintech.tech", PEX_SYNTHETIC_CALMA);
+        let arguments = [
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules-from-extracttech",
+            &extracttech,
+            "--calma-file",
+            &calma,
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("layout").and_then(|value| value.as_str()),
+            Some("pex_skel_demo")
+        );
+        assert_eq!(parsed.get("nets").and_then(|value| value.as_i64()), Some(2));
+        // Analytic totals: R = 1.25 + 12.8 = 14.05 ohm;
+        // ground C = 0.026009*10 + 0.036888*4 = 0.407642 fF;
+        // coupling (once) = 0.11695*2 = 0.2339 fF.
+        let approx = |key: &str, expected: f64| {
+            let actual = parsed
+                .get(key)
+                .and_then(|value| value.as_f64())
+                .unwrap_or(f64::NAN);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{key}: expected {expected}, got {actual}; full output {out}"
+            );
+        };
+        approx("totalResistance", 14.05);
+        approx("totalGroundCapacitance", 0.407642);
+        approx("totalCoupling", 0.2339);
+        assert!(
+            parsed
+                .get("totalResistance")
+                .unwrap()
+                .as_f64()
+                .unwrap()
+                .is_finite()
+        );
+        assert!(parsed.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/pex").exists());
+
+        // Persisted generated run: identical deck text hashes to the
+        // identical run id as an explicit deck.
+        let mut persist_args: Vec<&str> = arguments.to_vec();
+        persist_args.push("--persist");
+        let (status, persisted_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let run = summary(&persisted_out)
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        assert_eq!(run.len(), 16, "{run}");
+        assert!(run.bytes().all(|byte| byte.is_ascii_hexdigit()), "{run}");
+        let report_path = root.join(".icstudio/pex").join(&run).join("report.json");
+        let full = summary(&std::fs::read_to_string(&report_path).expect("persisted report"));
+        assert_eq!(full.get("nets").and_then(|value| value.as_i64()), Some(2));
+
+        let deck = write_text_file(&root, "generated.deck", PEX_SYNTHETIC_GENERATED_DECK);
+        let (status, explicit_out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules",
+            &deck,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit_out, out);
+        let (status, explicit_persisted_out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules",
+            &deck,
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(explicit_persisted_out, persisted_out);
+        assert_eq!(
+            summary(&explicit_persisted_out)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pex_run_from_extracttech_rejects_both_neither_half_missing_and_malformed() {
+        let root = pex_extracttech_project("pexskelerr");
+        let path = root.to_string_lossy().to_string();
+        let extracttech = write_text_file(&root, "synthetic-extract.tech", PEX_SYNTHETIC_EXTRACT);
+        let calma = write_text_file(&root, "synthetic-cifintech.tech", PEX_SYNTHETIC_CALMA);
+        let deck = write_text_file(&root, "ok.deck", PEX_SYNTHETIC_GENERATED_DECK);
+        let assert_nothing_persisted = |err: &str| {
+            assert!(
+                !root.join(".icstudio/pex").exists(),
+                "pex run persisted on failure: {err}"
+            );
+        };
+
+        // Neither source: the legacy usage error, byte-identical
+        // first line, followed by the (updated) usage text.
+        let (status, out, err) =
+            run_capture(&["pex", "run", "--path", &path, "--layout", "pex_skel_demo"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: pex run requires --rules\n\n"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist]"
+            ),
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // Both sources: a usage error naming both alternatives.
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules",
+            &deck,
+            "--rules-from-extracttech",
+            &extracttech,
+            "--calma-file",
+            &calma,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        let first_line = err.lines().next().unwrap_or_default();
+        assert!(first_line.contains("--rules"), "{err}");
+        assert!(first_line.contains("--rules-from-extracttech"), "{err}");
+        assert_nothing_persisted(&err);
+
+        // Only one half of the generated pair, either way round: a
+        // usage error naming both options that must appear together.
+        for extra in [
+            vec!["--rules-from-extracttech", &extracttech],
+            vec!["--calma-file", &calma],
+        ] {
+            let mut args = vec!["pex", "run", "--path", &path, "--layout", "pex_skel_demo"];
+            args.extend(extra);
+            args.push("--persist");
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1);
+            assert!(out.is_empty());
+            let first_line = err.lines().next().unwrap_or_default();
+            assert!(first_line.contains("--rules-from-extracttech"), "{err}");
+            assert!(first_line.contains("--calma-file"), "{err}");
+            assert!(first_line.contains("together"), "{err}");
+            assert_nothing_persisted(&err);
+        }
+
+        // A missing extracttech file is named as given.
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules-from-extracttech",
+            "missing.tech",
+            "--calma-file",
+            &calma,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot read extracttech 'missing.tech'"),
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // A missing calma file is named as given.
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules-from-extracttech",
+            &extracttech,
+            "--calma-file",
+            "missing-calma.tech",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot read calma 'missing-calma.tech'"),
+            "{err}"
+        );
+        assert_nothing_persisted(&err);
+
+        // A malformed extract line names both files and the line.
+        let bad = write_text_file(
+            &root,
+            "bad-extract.tech",
+            "variants (),(orig),(si)\nresist (allm1)/metal1 many\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules-from-extracttech",
+            &bad,
+            "--calma-file",
+            &calma,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid extracttech '{bad}' with calma '{calma}'")),
+            "{err}"
+        );
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("resist value"), "{err}");
+        assert_nothing_persisted(&err);
+
+        // A malformed calma line names both files and the line.
+        let bad_calma = write_text_file(
+            &root,
+            "bad-cifintech.tech",
+            "calma MET1 68 20\ncalma LI x 20\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules-from-extracttech",
+            &extracttech,
+            "--calma-file",
+            &bad_calma,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("calma layer number 'x'"), "{err}");
+        assert_nothing_persisted(&err);
+
+        // No conductor with both values: the generator's refusal.
+        let empty_extract = write_text_file(
+            &root,
+            "empty-extract.tech",
+            "variants ()\nresist (allm1)/metal1 125\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "pex_skel_demo",
+            "--rules-from-extracttech",
+            &empty_extract,
+            "--calma-file",
+            &calma,
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("no conductors"), "{err}");
+        assert_nothing_persisted(&err);
         let _ = std::fs::remove_dir_all(root);
     }
 

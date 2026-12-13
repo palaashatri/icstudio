@@ -141,7 +141,10 @@ mod report;
 mod thermal;
 
 pub use annotate::back_annotate;
-pub use deck::{ConductorProperties, CouplingSpec, HEADER, LayerSpec, PexRuleDeck, Role, VERSION};
+pub use deck::{
+    ConductorProperties, CouplingSpec, HEADER, LayerSpec, PexRuleDeck, Role, VERSION,
+    pex_deck_text_from_extract,
+};
 pub use electrostatic::{
     CapacitanceMatrix, Conductor, DEFAULT_MAX_ITERATIONS, DEFAULT_TOLERANCE, DielectricLayer, EPS0,
     ElectrostaticExtraction, ElectrostaticOptions, extract_electrostatic,
