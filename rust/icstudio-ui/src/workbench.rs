@@ -1988,7 +1988,19 @@ fn tran_step_default_text() -> String {
 /// verbatim through both Simulate paths. The same field also
 /// renders under the experiment PAC measure toggle and is parsed
 /// last by the experiment arms there (`pacSteps` -- see
-/// [`parse_experiment_pss_choice_with_trajectory`]).
+/// [`parse_experiment_pss_choice_with_trajectory`]). The shared
+/// autonomous field (`inspector-simulate-autonomous-input`, label
+/// "autonomous", beside the trajectory-steps field under this chip
+/// and the PXF/PNoise chips only -- never under an experiment
+/// toggle) selects the autonomous PSS shooting trajectory when
+/// `true` (see [`parse_simulate_autonomous`]): blank/`false` is
+/// the legacy trajectory byte-identically, parsed LAST in the
+/// handler (after the steps), and `true` with a blank/`0` steps
+/// count passes `0` through to the core steps floor at run time;
+/// the typed period is then only the initial-period guess and the
+/// solved period echoes in the readout (`trajectory
+/// pss-autonomous` segment) and summary. Autonomous experiments
+/// are deferred (no toggle/arg).
 ///
 /// The tenth chip, `Pxf`, is the bounded multi-probe periodic-AC
 /// analysis: like `Pac`, but driven in turn by each named input
@@ -2007,9 +2019,11 @@ fn tran_step_default_text() -> String {
 /// field, and the measure toggles are unchanged. The shared
 /// trajectory-steps field (see the `Pac` paragraph above) selects
 /// the trajectory here exactly as under `Pac` -- blank/0 HB, `n > 0`
-/// PSS shooting shared by every probe column, parsed LAST (after
-/// sweep/sources) -- and, on the experiment surface, under the
-/// PXF measure toggle (`pxfSteps`, the PAC arm's rule verbatim).
+/// PSS shooting shared by every probe column, parsed after
+/// sweep/sources (the autonomous field after it, the PAC arm's
+/// rule verbatim) -- and, on the experiment surface, under the
+/// PXF measure toggle (`pxfSteps`, the PAC arm's rule verbatim;
+/// autonomous experiments deferred, no arg).
 ///
 /// The eleventh chip, `Pnoise`, is the bounded periodic-noise
 /// analysis (adjoint formulation, full cross-term mode): the output
@@ -2022,7 +2036,11 @@ fn tran_step_default_text() -> String {
 /// [`parse_simulate_pnoise_output_node`]). The shared
 /// trajectory-steps field (see the `Pac` paragraph above) also
 /// renders under this chip (blank/0 HB, `n > 0` PSS shooting,
-/// parsed after the output node), exactly as under `Pac`/`Pxf`.
+/// parsed after the output node), exactly as under `Pac`/`Pxf`,
+/// and the shared autonomous field beside it selects the
+/// autonomous trajectory under this chip exactly as under `Pac`
+/// (parsed LAST, after the referral pair below; autonomous
+/// experiments deferred, no arg).
 /// The chip's own referral fields render on their own micro-row
 /// under the output row: the pnoise-specific input-source (probe)
 /// field (`inspector-simulate-pnoise-input-source-input`; the PAC
@@ -2115,7 +2133,9 @@ enum SimulationAnalysisChoice {
     Noise,
     /// Bounded periodic AC about the trajectory at the typed
     /// (shared) period (HB by default; PSS shooting when the shared
-    /// trajectory-steps field is positive), retained sidebands from
+    /// trajectory-steps field is positive; autonomous PSS shooting
+    /// when the shared autonomous field is `true`, the typed period
+    /// then only the initial guess), retained sidebands from
     /// the shared harmonics field, driven by the typed input source
     /// (blank = the core resolve default, the first independent
     /// source) over the shared AC sweep fields: the readout prints
@@ -2124,7 +2144,9 @@ enum SimulationAnalysisChoice {
     Pac,
     /// Bounded multi-probe periodic AC about the trajectory at
     /// the typed (shared) period (HB by default; PSS shooting when
-    /// the shared trajectory-steps field is positive), retained
+    /// the shared trajectory-steps field is positive; autonomous
+    /// PSS shooting when the shared autonomous field is `true`),
+    /// retained
     /// sidebands from the shared harmonics field, driven in turn
     /// by each typed input source (comma-separated; at least one
     /// required, no core default) over the shared AC sweep fields:
@@ -2134,7 +2156,8 @@ enum SimulationAnalysisChoice {
     /// Bounded periodic noise (adjoint, full cross-term mode) about
     /// the trajectory at the typed (shared) period (HB by default;
     /// PSS shooting when the shared trajectory-steps field is
-    /// positive), retained sidebands from the shared harmonics
+    /// positive; autonomous PSS shooting when the shared
+    /// autonomous field is `true`), retained sidebands from the shared harmonics
     /// field, output density at the typed output node (blank per
     /// the landed core `resolve` contract) over the shared AC sweep
     /// fields, with optional input referral from the chip's own
@@ -2750,9 +2773,17 @@ impl SimulationControls {
             SimulationAnalysisChoice::Noise => {
                 SimulationRequest::noise(schematic_name, f64::NAN, f64::NAN, 0)
             }
-            SimulationAnalysisChoice::Pac => {
-                SimulationRequest::pac(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0, 0)
-            }
+            SimulationAnalysisChoice::Pac => SimulationRequest::pac(
+                schematic_name,
+                f64::NAN,
+                0,
+                "",
+                f64::NAN,
+                f64::NAN,
+                0,
+                0,
+                false,
+            ),
             SimulationAnalysisChoice::Pxf => SimulationRequest::pxf(
                 schematic_name,
                 f64::NAN,
@@ -2762,6 +2793,7 @@ impl SimulationControls {
                 f64::NAN,
                 0,
                 0,
+                false,
             ),
             SimulationAnalysisChoice::Pnoise => SimulationRequest::pnoise(
                 schematic_name,
@@ -2774,6 +2806,7 @@ impl SimulationControls {
                 0,
                 None,
                 0,
+                false,
             ),
         };
         self.with_shared_choices(request)
@@ -2888,7 +2921,12 @@ impl SimulationControls {
     /// trajectory-steps field: `0` = the HB trajectory, the
     /// historical default; `n > 0` = the PSS shooting trajectory
     /// with `n` steps per period, parsed last in the handler --
-    /// see [`parse_simulate_trajectory_steps`]),
+    /// see [`parse_simulate_trajectory_steps`]), and `autonomous`
+    /// (the already-parsed shared autonomous field: `false` = the
+    /// legacy HB/driven-PSS trajectory, `true` = the autonomous PSS
+    /// shooting trajectory at `trajectory_steps` steps, parsed
+    /// after the steps in the handler -- see
+    /// [`parse_simulate_autonomous`]),
     /// through the same `with_*` setters as the Op/Tran/PSS/HB arms
     /// ([`Self::with_shared_choices`]): the selected model package and
     /// solver apply, adaptive stays cleared (PAC is not Tran). The
@@ -2898,7 +2936,8 @@ impl SimulationControls {
     /// which re-runs the overridden netlist with the passed request's
     /// analysis verbatim, so a PAC run with parameter overrides
     /// re-runs the PAC analysis it names (trajectory selection
-    /// included -- the steps ride the request verbatim).
+    /// included -- the steps and the autonomous selection ride the
+    /// request verbatim).
     #[allow(clippy::too_many_arguments)]
     fn pac_request(
         &self,
@@ -2910,6 +2949,7 @@ impl SimulationControls {
         stop_frequency: f64,
         points: usize,
         trajectory_steps: usize,
+        autonomous: bool,
     ) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pac(
             schematic_name,
@@ -2920,6 +2960,7 @@ impl SimulationControls {
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         ))
     }
 
@@ -2940,7 +2981,10 @@ impl SimulationControls {
     /// trajectory-steps field -- the PAC arm's contract verbatim:
     /// `0` = HB, `n > 0` = PSS shooting with `n` steps per period,
     /// parsed last in the handler after the sources -- see
-    /// [`parse_simulate_trajectory_steps`]), through the
+    /// [`parse_simulate_trajectory_steps`]), and `autonomous`
+    /// (the already-parsed shared autonomous field -- the PAC arm's
+    /// contract verbatim: parsed after the steps in the handler,
+    /// see [`parse_simulate_autonomous`]), through the
     /// same `with_*` setters as the Op/Tran/PSS/HB/PAC arms
     /// ([`Self::with_shared_choices`]): the selected model package and
     /// solver apply, adaptive stays cleared (PXF is not Tran). The
@@ -2950,7 +2994,8 @@ impl SimulationControls {
     /// which re-runs the overridden netlist with the passed request's
     /// analysis verbatim, so a PXF run with parameter overrides
     /// re-runs the PXF analysis it names (trajectory selection
-    /// included -- the steps ride the request verbatim).
+    /// included -- the steps and the autonomous selection ride the
+    /// request verbatim).
     #[allow(clippy::too_many_arguments)]
     fn pxf_request(
         &self,
@@ -2962,6 +3007,7 @@ impl SimulationControls {
         stop_frequency: f64,
         points: usize,
         trajectory_steps: usize,
+        autonomous: bool,
     ) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pxf(
             schematic_name,
@@ -2972,6 +3018,7 @@ impl SimulationControls {
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         ))
     }
 
@@ -2997,7 +3044,11 @@ impl SimulationControls {
     /// `conversion_sideband`: the parsed `κ`, `0` the carrier --
     /// both parsed LAST in the handler after the trajectory steps,
     /// see [`parse_simulate_pnoise_referral`]; `None`/`0` is
-    /// byte-identical legacy), through the same
+    /// byte-identical legacy), and `autonomous` (the
+    /// already-parsed shared autonomous field -- the PAC arm's
+    /// contract verbatim: parsed LAST in the handler after the
+    /// referral pair, see [`parse_simulate_autonomous`]), through
+    /// the same
     /// `with_*` setters as the Op/Tran/PSS/HB/PAC/PXF arms
     /// ([`Self::with_shared_choices`]): the selected model package and
     /// solver apply, adaptive stays cleared (PNoise is not Tran). The
@@ -3006,8 +3057,9 @@ impl SimulationControls {
     /// plain `run_simulation` path and the `--param` override runner,
     /// which re-runs the overridden netlist with the passed request's
     /// analysis verbatim, so a PNoise run with parameter overrides
-    /// re-runs the PNoise analysis it names (trajectory selection
-    /// and referral included -- both ride the request verbatim).
+    /// re-runs the PNoise analysis it names (trajectory selection,
+    /// referral, and the autonomous selection included -- all ride
+    /// the request verbatim).
     #[allow(clippy::too_many_arguments)]
     fn pnoise_request(
         &self,
@@ -3021,6 +3073,7 @@ impl SimulationControls {
         trajectory_steps: usize,
         input_source: Option<String>,
         conversion_sideband: i32,
+        autonomous: bool,
     ) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pnoise(
             schematic_name,
@@ -3033,6 +3086,7 @@ impl SimulationControls {
             trajectory_steps,
             input_source,
             conversion_sideband,
+            autonomous,
         ))
     }
 
@@ -3912,7 +3966,11 @@ enum ExperimentPssMeasure {
     /// `0` is the HB trajectory (the legacy behaviour, folded
     /// nowhere), `n > 0` is the PSS shooting trajectory folded as
     /// the trailing `pacSteps` descriptor/store member only when
-    /// positive on the descriptor.
+    /// positive on the descriptor. The autonomous trajectory
+    /// selection is deferred for experiments (no autonomous
+    /// toggle/arg in this mode -- the Simulate chip's autonomous
+    /// field is never parsed here; `autonomous` is always `false`
+    /// in [`Self::analysis`]).
     Pac {
         /// LO period in seconds (finite positive; `pacPeriod`).
         period: f64,
@@ -3973,7 +4031,8 @@ enum ExperimentPssMeasure {
     /// selected by the shared trajectory-steps field exactly as in
     /// the PAC mode above (`pxfSteps`, last in the PXF branch):
     /// `0` is the HB trajectory, `n > 0` the PSS shooting
-    /// trajectory.
+    /// trajectory. Autonomous experiments are deferred exactly as
+    /// in the PAC mode above (no autonomous toggle/arg).
     Pxf {
         /// LO period in seconds (finite positive; `pxfPeriod`).
         period: f64,
@@ -4051,7 +4110,9 @@ enum ExperimentPssMeasure {
     /// parser's documented split), so over-cap/derived-axis and
     /// work-cap refusals surface at run time by name through each
     /// arm's usual routing, exactly like the output-axis
-    /// DC-crossing above.
+    /// DC-crossing above. Autonomous experiments are deferred
+    /// exactly as in the PAC mode above (no autonomous toggle/arg;
+    /// the Simulate chip's autonomous field is never parsed here).
     Pnoise {
         /// LO period in seconds (finite positive; `pnoisePeriod`).
         period: f64,
@@ -4389,6 +4450,10 @@ impl ExperimentPssMeasure {
                 // this mode (`0` = HB trajectory, the legacy run):
                 // see the variant docs.
                 trajectory_steps: *trajectory_steps,
+                // Autonomous experiments are deferred (no autonomous
+                // toggle/arg in this mode): always the legacy
+                // driven trajectory here.
+                autonomous: false,
             },
             // Each typed probe passes verbatim here; the measure
             // stage resolves every name to its bound element name
@@ -4412,6 +4477,8 @@ impl ExperimentPssMeasure {
                 // The shared trajectory-steps selection, exactly
                 // like the PAC arm above.
                 trajectory_steps: *trajectory_steps,
+                // Autonomous experiments deferred, like the PAC arm.
+                autonomous: false,
             },
             // The empty output node (`""`): the core `resolve` step
             // fills it (first non-ground node). The measure stage
@@ -4443,6 +4510,9 @@ impl ExperimentPssMeasure {
                 // `measure_op_with_overrides_persisted`).
                 input_source: input_source.clone(),
                 conversion_sideband: *conversion_sideband,
+                // Autonomous experiments deferred, like the PAC/PXF
+                // arms above.
+                autonomous: false,
             },
         }
     }
@@ -5812,6 +5882,53 @@ fn parse_simulate_trajectory_steps(
         ));
     }
     Ok(steps)
+}
+
+/// Parses the shared Simulate autonomous field
+/// (`inspector-simulate-autonomous-input`, shown under the PAC, PXF,
+/// and PNoise chips only): blank/whitespace or `false` is `false`
+/// (the legacy HB/driven-PSS trajectory selection -- a blank field
+/// keeps every legacy PAC/PXF/PNoise run byte-identical); `true`
+/// selects the autonomous PSS shooting trajectory at the already
+/// parsed trajectory-steps count. The tokens are matched
+/// case-insensitively after trimming; any other text is the named
+/// error echoing the found text, in the conversion-sideband
+/// parser's shape ([`parse_simulate_pnoise_sideband`]). `analysis`
+/// is the chip name the errors name (`PAC` / `PXF` / `PNoise`, like
+/// the trajectory-steps parser).
+///
+/// Parsed LAST in each chip branch (after the trajectory steps,
+/// and after the referral pair for PNoise). Shape-only, mirroring
+/// the sideband parser's split: `true` with `trajectory_steps == 0`
+/// is deliberately NOT refused here -- the core steps floor
+/// (`4 * harmonics + 1 <= steps <= 20_000` on the autonomous
+/// trajectory) is core-at-run, so an autonomous run with a
+/// blank/`0` steps field passes `0` through and the core names the
+/// refusal at run time (documented in the core `Analysis` docs).
+fn parse_simulate_autonomous(analysis: &str, text: &str) -> Result<bool, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("false") {
+        return Ok(false);
+    }
+    if trimmed.eq_ignore_ascii_case("true") {
+        return Ok(true);
+    }
+    Err(format!(
+        "simulate {analysis} autonomous must be true or false \
+         (blank or false selects the driven/HB trajectory), found '{trimmed}'"
+    ))
+}
+
+/// Whether the shared autonomous field's raw text selects `true`
+/// (the parser's on-token, trimmed and case-insensitive; see
+/// [`parse_simulate_autonomous`]). The Simulate handler's console
+/// params are recorded from the raw texts before the branch parse,
+/// so the `pacAutonomous`/`pxfAutonomous`/`pnoiseAutonomous` keys
+/// ride this verbatim-text check (recorded only when on, so a
+/// legacy entry stays byte-identical); the branch parse itself is
+/// the authority that names any other text.
+fn simulate_autonomous_text_on(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("true")
 }
 
 /// Parses one noise sweep bound field of the Simulate Noise chip
@@ -9610,6 +9727,17 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// texts), and the referral texts after it.
 /// The trajectory-steps text is appended at the END of this
 /// builder's parameter list (like the tran slice's texts).
+/// The autonomous selection is appended at the END of the
+/// parameter list with the autonomous slice (after the referral
+/// texts): `--autonomous` is emitted at the END of the
+/// PAC/PXF/PNoise arm's emission (after its steps token, and
+/// after the referral tokens for PNoise) ONLY when it is on --
+/// the landed CLI arm's omission default (absent = the legacy
+/// driven/HB trajectory, run-id-identical), so every legacy argv
+/// stays byte-identical. The wrapper
+/// [`simulate_replay_argv_with_dc_ac_noise`] keeps the
+/// pre-autonomous call shape (autonomous off) for the legacy
+/// replay tests.
 /// All texts are the validated trimmed field texts, verbatim like
 /// the PSS/temperature elements; Op/PSS/HB arms are byte-identical to
 /// [`simulate_replay_argv_with_pss_and_hb`], and the Tran arm carries
@@ -9619,7 +9747,7 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// after the corresponding sweep parse (and, for DC/noise input,
 /// source resolution) accepted the fields.
 #[allow(clippy::too_many_arguments)]
-fn simulate_replay_argv_with_dc_ac_noise(
+fn simulate_replay_argv_with_dc_ac_noise_and_autonomous(
     root: &Path,
     schematic: &str,
     controls: &SimulationControls,
@@ -9651,6 +9779,7 @@ fn simulate_replay_argv_with_dc_ac_noise(
     pnoise_output_text: &str,
     pnoise_input_source_text: &str,
     pnoise_conversion_sideband_text: &str,
+    autonomous: bool,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -9756,6 +9885,12 @@ fn simulate_replay_argv_with_dc_ac_noise(
                 argv.push("--pac-steps".to_string());
                 argv.push(trajectory_steps.to_string());
             }
+            // `--autonomous` at the END of the PAC arm's emission,
+            // only when on (the CLI omission default when off, so
+            // every legacy argv stays byte-identical).
+            if autonomous {
+                argv.push("--autonomous".to_string());
+            }
         }
         SimulationAnalysisChoice::Pxf => {
             argv.push("pxf".to_string());
@@ -9786,6 +9921,11 @@ fn simulate_replay_argv_with_dc_ac_noise(
             if !trajectory_steps.is_empty() && trajectory_steps != "0" {
                 argv.push("--pxf-steps".to_string());
                 argv.push(trajectory_steps.to_string());
+            }
+            // `--autonomous`: the PAC arm's rule verbatim (end of
+            // the PXF arm's emission, only when on).
+            if autonomous {
+                argv.push("--autonomous".to_string());
             }
         }
         SimulationAnalysisChoice::Pnoise => {
@@ -9832,6 +9972,12 @@ fn simulate_replay_argv_with_dc_ac_noise(
                     argv.push(conversion_sideband.to_string());
                 }
             }
+            // `--autonomous` at the END of the PNoise arm's
+            // emission (after the referral tokens), only when on
+            // (the PAC arm's omission rule verbatim).
+            if autonomous {
+                argv.push("--autonomous".to_string());
+            }
         }
     }
     argv.push("--package".to_string());
@@ -9863,6 +10009,82 @@ fn simulate_replay_argv_with_dc_ac_noise(
         argv.push(format!("{name}={value}"));
     }
     argv
+}
+
+/// [`simulate_replay_argv_with_dc_ac_noise_and_autonomous`] with
+/// the autonomous selection off: the pre-autonomous call shape the
+/// legacy replay tests pin (their argv stay byte-identical by the
+/// omission rule). Test-only: production goes through the
+/// `_and_autonomous` form directly.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn simulate_replay_argv_with_dc_ac_noise(
+    root: &Path,
+    schematic: &str,
+    controls: &SimulationControls,
+    overrides: &BTreeMap<String, String>,
+    temperature_k: Option<f64>,
+    temperature_text: &str,
+    pss_period_text: &str,
+    pss_time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    ac_start_text: &str,
+    ac_stop_text: &str,
+    ac_points_text: &str,
+    noise_start_text: &str,
+    noise_stop_text: &str,
+    noise_points_text: &str,
+    noise_output_text: &str,
+    noise_input_text: &str,
+    structural_registry_text: &str,
+    structural_pack_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    pac_input_text: &str,
+    pxf_inputs_text: &str,
+    trajectory_steps_text: &str,
+    pnoise_output_text: &str,
+    pnoise_input_source_text: &str,
+    pnoise_conversion_sideband_text: &str,
+) -> Vec<String> {
+    simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+        root,
+        schematic,
+        controls,
+        overrides,
+        temperature_k,
+        temperature_text,
+        pss_period_text,
+        pss_time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        ac_start_text,
+        ac_stop_text,
+        ac_points_text,
+        noise_start_text,
+        noise_stop_text,
+        noise_points_text,
+        noise_output_text,
+        noise_input_text,
+        structural_registry_text,
+        structural_pack_text,
+        tran_stop_text,
+        tran_step_text,
+        pac_input_text,
+        pxf_inputs_text,
+        trajectory_steps_text,
+        pnoise_output_text,
+        pnoise_input_source_text,
+        pnoise_conversion_sideband_text,
+        false,
+    )
 }
 
 /// The saved-setup `experiment run` argv for a completed experiment
@@ -11057,6 +11279,8 @@ fn measure_op_with_overrides_persisted(
                 // this mode (`0` = HB trajectory, the legacy run --
                 // see `ExperimentPssMeasure::analysis`).
                 trajectory_steps: *trajectory_steps,
+                // Autonomous experiments deferred (always off here).
+                autonomous: false,
             }
         }
         Some(ExperimentPssMeasure::Pxf {
@@ -11099,6 +11323,8 @@ fn measure_op_with_overrides_persisted(
                 // The shared trajectory-steps selection, exactly
                 // like the PAC arm above.
                 trajectory_steps: *trajectory_steps,
+                // Autonomous experiments deferred, like the PAC arm.
+                autonomous: false,
             }
         }
         Some(ExperimentPssMeasure::Pnoise {
@@ -11145,6 +11371,8 @@ fn measure_op_with_overrides_persisted(
                 trajectory_steps: *trajectory_steps,
                 input_source: bound_referral_source,
                 conversion_sideband: *conversion_sideband,
+                // Autonomous experiments deferred, like the PAC arm.
+                autonomous: false,
             }
         }
         Some(mode) => mode.analysis(),
@@ -14789,6 +15017,27 @@ struct SchematicForm {
     /// [`ExperimentSaveTexts::simulate_trajectory_steps`]).
     /// Prefilled blank: never applied to the schematic.
     simulate_trajectory_steps: Entity<InputState>,
+    /// Run-only shared PAC/PXF/PNoise autonomous selection
+    /// (`inspector-simulate-autonomous-input`, label "autonomous"):
+    /// ONE field shared by the Simulate `Pac`, `Pxf`, and `Pnoise`
+    /// chips only (beside the trajectory-steps field in
+    /// `trajectory_fields_row`, rendered exactly once per chip --
+    /// never under an experiment measure toggle, whose autonomous
+    /// surface is deferred: no experiment toggle, descriptor/store
+    /// key, or runner parses this field), parsed by the Simulate
+    /// button under those chips LAST in each branch (after the
+    /// trajectory steps, and after the referral pair for PNoise --
+    /// see [`parse_simulate_autonomous`]). Blank or `false` is off
+    /// (the legacy HB/driven-PSS behaviour, byte-identical runs);
+    /// `true` selects the autonomous PSS shooting trajectory with
+    /// `trajectory_steps` steps (required `> 0` by the core steps
+    /// floor at run time -- the GUI passes `0` through and the core
+    /// names the refusal, never a GUI pre-check), where the shared
+    /// period field is only the initial-period guess and the solved
+    /// period echoes in the readout/summary. Prefilled blank: never
+    /// applied to the schematic and never saved/loaded with an
+    /// experiment spec (deferred, above).
+    simulate_autonomous: Entity<InputState>,
     /// Run-only PNoise output node
     /// (`inspector-simulate-pnoise-output-node-input`): rendered
     /// only while the Simulate `Pnoise` chip is selected (on its own
@@ -24551,6 +24800,7 @@ impl Workbench {
             pnoise_output_text,
             pnoise_input_text,
             pnoise_sideband_text,
+            autonomous_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -24703,6 +24953,11 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_pnoise_sideband.read(cx).value().to_string())
                 .unwrap_or_default();
+            let autonomous_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_autonomous.read(cx).value().to_string())
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -24735,6 +24990,7 @@ impl Workbench {
                 pnoise_output_text,
                 pnoise_input_text,
                 pnoise_sideband_text,
+                autonomous_text,
             ))
         })
         else {
@@ -24816,6 +25072,13 @@ impl Workbench {
             if !trajectory_steps_text.trim().is_empty() {
                 console_param_pairs.push(("pacSteps", &trajectory_steps_text));
             }
+            // `pacAutonomous` rides only an on (`true`) autonomous
+            // text (the referral params narrowing below: recorded
+            // only when on, so a legacy PAC entry -- blank or
+            // `false` -- stays byte-identical).
+            if simulate_autonomous_text_on(&autonomous_text) {
+                console_param_pairs.push(("pacAutonomous", &autonomous_text));
+            }
         }
         if controls.analysis.is_pxf() {
             // The PXF entry's keys (mirroring the PAC site above):
@@ -24836,6 +25099,11 @@ impl Workbench {
             // non-blank, so a legacy PXF entry stays byte-identical).
             if !trajectory_steps_text.trim().is_empty() {
                 console_param_pairs.push(("pxfSteps", &trajectory_steps_text));
+            }
+            // `pxfAutonomous`: the PAC arm's rule verbatim (recorded
+            // only when the shared autonomous text is on).
+            if simulate_autonomous_text_on(&autonomous_text) {
+                console_param_pairs.push(("pxfAutonomous", &autonomous_text));
             }
         }
         if controls.analysis.is_pnoise() {
@@ -24870,6 +25138,12 @@ impl Workbench {
                 if !pnoise_sideband_text.trim().is_empty() {
                     console_param_pairs.push(("pnoiseConversionSideband", &pnoise_sideband_text));
                 }
+            }
+            // `pnoiseAutonomous`: the PAC arm's rule verbatim,
+            // recorded after the referral params (the autonomous
+            // parse is last in the PNoise branch, after referral).
+            if simulate_autonomous_text_on(&autonomous_text) {
+                console_param_pairs.push(("pnoiseAutonomous", &autonomous_text));
             }
         }
         let console_params = console_params_json(&console_param_pairs);
@@ -25010,8 +25284,9 @@ impl Workbench {
                     return;
                 }
             };
-            // Trajectory steps parse LAST in the PAC branch (after
-            // the sweep/source, the AC/noise sweep-parse position):
+            // Trajectory steps parse after the sweep/source (the
+            // AC/noise sweep-parse position, before the autonomous
+            // field below):
             // blank/0 is the HB trajectory; a positive count is
             // pre-checked against the pure-value floor/cap (see
             // `parse_simulate_trajectory_steps`).
@@ -25024,6 +25299,20 @@ impl Workbench {
                         return;
                     }
                 };
+            // Autonomous parses LAST in the PAC branch (after the
+            // trajectory steps -- the new sub-stage): blank/`false`
+            // is the legacy trajectory; `true` with a blank/`0`
+            // steps count passes `0` through and the core steps
+            // floor names it at run time (see
+            // `parse_simulate_autonomous`).
+            let autonomous = match parse_simulate_autonomous("PAC", &autonomous_text) {
+                Ok(autonomous) => autonomous,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
             Some((
                 period,
                 harmonics,
@@ -25032,6 +25321,7 @@ impl Workbench {
                 points,
                 input_source,
                 trajectory_steps,
+                autonomous,
             ))
         } else {
             None
@@ -25080,9 +25370,9 @@ impl Workbench {
                     return;
                 }
             };
-            // Trajectory steps parse LAST in the PXF branch (after
-            // the sweep and the sources -- the PAC arm's position
-            // verbatim): blank/0 is the HB trajectory; a positive
+            // Trajectory steps parse after the sweep and the
+            // sources, before the autonomous field below (the PAC
+            // arm's position verbatim): blank/0 is the HB trajectory; a positive
             // count is pre-checked against the pure-value floor/cap
             // (see `parse_simulate_trajectory_steps`).
             let trajectory_steps =
@@ -25094,6 +25384,16 @@ impl Workbench {
                         return;
                     }
                 };
+            // Autonomous parses LAST in the PXF branch (after the
+            // trajectory steps -- the PAC arm's position verbatim).
+            let autonomous = match parse_simulate_autonomous("PXF", &autonomous_text) {
+                Ok(autonomous) => autonomous,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
             Some((
                 period,
                 harmonics,
@@ -25102,6 +25402,7 @@ impl Workbench {
                 points,
                 input_sources,
                 trajectory_steps,
+                autonomous,
             ))
         } else {
             None
@@ -25109,8 +25410,9 @@ impl Workbench {
         // PNoise period/harmonics/sweep/output parse after the PXF
         // fields (the handler's parse order: params -> temperature
         // -> period -> harmonics -> sweep -> output -> trajectory
-        // steps -> referral probe/sideband, parsed last -- the new
-        // sub-stage after the steps) and only under the PNoise chip, period
+        // steps -> referral probe/sideband -> autonomous, parsed
+        // last -- the new sub-stage after the referral pair) and
+        // only under the PNoise chip, period
         // first through the shared PSS period parser, then the
         // harmonics count, then the shared AC sweep fields and the
         // output-node field through `parse_simulate_pnoise_sweep`
@@ -25150,8 +25452,9 @@ impl Workbench {
                     return;
                 }
             };
-            // Trajectory steps parse LAST in the PNoise branch (after
-            // the sweep and the output node -- the PAC arm's position
+            // Trajectory steps parse after the sweep and the
+            // output node, before the referral pair and the
+            // autonomous field below (the PAC arm's position
             // verbatim): blank/0 is the HB trajectory; a positive
             // count is pre-checked against the pure-value floor/cap
             // (see `parse_simulate_trajectory_steps`).
@@ -25167,9 +25470,10 @@ impl Workbench {
                     return;
                 }
             };
-            // Referral probe/sideband parse LAST in the PNoise
-            // branch (the new sub-stage after the trajectory
-            // steps -- sweep -> output -> steps -> probe/sideband):
+            // Referral probe/sideband parse after the trajectory
+            // steps, before the autonomous field below (the
+            // sub-stage after the steps -- sweep -> output ->
+            // steps -> probe/sideband):
             // a blank probe with a non-blank/non-0 sideband is the
             // named requires-a-probe error; a blank sideband with
             // a typed probe is the carrier `0`; both blank is
@@ -25186,6 +25490,21 @@ impl Workbench {
                         return;
                     }
                 };
+            // Autonomous parses LAST in the PNoise branch (after
+            // the referral pair -- the new sub-stage after
+            // sweep -> output -> steps -> probe/sideband): blank/
+            // `false` is the legacy trajectory; `true` with a
+            // blank/`0` steps count passes `0` through and the
+            // core steps floor names it at run time (see
+            // `parse_simulate_autonomous`).
+            let autonomous = match parse_simulate_autonomous("PNoise", &autonomous_text) {
+                Ok(autonomous) => autonomous,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
             Some((
                 period,
                 harmonics,
@@ -25196,6 +25515,7 @@ impl Workbench {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             ))
         } else {
             None
@@ -25340,9 +25660,9 @@ impl Workbench {
         // replay).
         let needs_source_resolution = dc_sweep.is_some()
             || matches!(&noise_sweep, Some((_, _, _, _, Some(_))))
-            || matches!(&pac_fields, Some((_, _, _, _, _, source, _)) if !source.is_empty())
+            || matches!(&pac_fields, Some((_, _, _, _, _, source, _, _)) if !source.is_empty())
             || pxf_fields.is_some()
-            || matches!(&pnoise_fields, Some((_, _, _, _, _, _, _, Some(_), _)));
+            || matches!(&pnoise_fields, Some((_, _, _, _, _, _, _, Some(_), _, _)));
         // Set when the session bound name is the resolved one and
         // differs from the stored circuit's (or the stored circuit
         // cannot be loaded): the plain no-override branch below
@@ -25689,9 +26009,19 @@ impl Workbench {
         // (omitting the bad field would replay a different run
         // than the one attempted). The no-session exit above
         // records `{}` -- ephemeral sessions are never replayable.
+        // The parsed autonomous selection from whichever chip
+        // branch ran (exactly one of the three field tuples is
+        // `Some` -- the last element of each; `false` under every
+        // other chip, where the replay arms never emit it).
+        let replay_autonomous = pac_fields
+            .as_ref()
+            .map(|fields| fields.7)
+            .or_else(|| pxf_fields.as_ref().map(|fields| fields.7))
+            .or_else(|| pnoise_fields.as_ref().map(|fields| fields.9))
+            .unwrap_or(false);
         let console_params = console_params_with_argv(
             &console_params,
-            &simulate_replay_argv_with_dc_ac_noise(
+            &simulate_replay_argv_with_dc_ac_noise_and_autonomous(
                 &root,
                 &name,
                 &controls,
@@ -25723,6 +26053,7 @@ impl Workbench {
                 &pnoise_output_text,
                 &pnoise_input_text,
                 &pnoise_sideband_text,
+                replay_autonomous,
             ),
         );
         let request = if let Some((stop, step)) = tran_stop_step {
@@ -25748,6 +26079,7 @@ impl Workbench {
             points,
             input_source,
             trajectory_steps,
+            autonomous,
         )) = pac_fields
         {
             controls.pac_request(
@@ -25759,6 +26091,7 @@ impl Workbench {
                 stop,
                 points,
                 trajectory_steps,
+                autonomous,
             )
         } else if let Some((
             period,
@@ -25768,6 +26101,7 @@ impl Workbench {
             points,
             input_sources,
             trajectory_steps,
+            autonomous,
         )) = pxf_fields
         {
             controls.pxf_request(
@@ -25779,6 +26113,7 @@ impl Workbench {
                 stop,
                 points,
                 trajectory_steps,
+                autonomous,
             )
         } else if let Some((
             period,
@@ -25790,6 +26125,7 @@ impl Workbench {
             trajectory_steps,
             input_source,
             conversion_sideband,
+            autonomous,
         )) = pnoise_fields
         {
             controls.pnoise_request(
@@ -25803,6 +26139,7 @@ impl Workbench {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             )
         } else if let Some((period, harmonics)) = hb_period_harmonics {
             controls.hb_request(&name, period, harmonics)
@@ -29767,6 +30104,12 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The shared autonomous field likewise starts blank:
+            // blank is off (the legacy trajectory selection; see the
+            // form-field docs). No saved-experiment load ever seeds
+            // it -- autonomous experiments are deferred, so the
+            // field is Simulate-chip form state alone.
+            simulate_autonomous: cx.new(|cx| InputState::new(window, cx)),
             // The PNoise output-node field likewise starts blank:
             // its blank semantics are the landed core `resolve`
             // contract (see the form-field docs). No queued
@@ -58020,7 +58363,15 @@ fn pnoise_measure_fields_row(
 /// toggles (the shared AC sweep fields' chip||toggle placement
 /// precedent -- one field, two surfaces) on its own micro-row
 /// directly under the chip fields (the PAC input-source row's
-/// placement).
+/// placement). The shared autonomous field
+/// (`inspector-simulate-autonomous-input`, label "autonomous")
+/// joins it on the same micro-row ONLY under a Simulate
+/// `Pac`/`Pxf`/`Pnoise` chip (`show_autonomous`): autonomous
+/// experiments are deferred (no experiment toggle/arg), so under
+/// an experiment toggle alone the row carries the steps field
+/// alone exactly as before. Two equal-share fields fit the 288 px
+/// inspector (the period+harmonics rows' measurement), so the
+/// row gains no height under the chips.
 /// Placement measurement at the 288 px inspector: the field takes
 /// this row alone rather than joining the period+harmonics row
 /// above it -- that row already carries two labelled fields at
@@ -58040,16 +58391,24 @@ fn pnoise_measure_fields_row(
 /// row's construction must not grow either caller's stack frame (the
 /// chop test at the default stack is the regressor that pins it).
 #[inline(never)]
-fn trajectory_fields_row(form: &SchematicForm) -> impl IntoElement {
+fn trajectory_fields_row(form: &SchematicForm, show_autonomous: bool) -> impl IntoElement {
+    let mut fields = vec![text_field(
+        "inspector-simulate-trajectory-steps-input",
+        "trajectory steps",
+        &form.simulate_trajectory_steps,
+    )];
+    if show_autonomous {
+        fields.push(text_field(
+            "inspector-simulate-autonomous-input",
+            "autonomous",
+            &form.simulate_autonomous,
+        ));
+    }
     div()
         .flex()
         .flex_col()
         .gap(gpui_kit::px(space.hairline))
-        .child(field_row([text_field(
-            "inspector-simulate-trajectory-steps-input",
-            "trajectory steps",
-            &form.simulate_trajectory_steps,
-        )]))
+        .child(field_row(fields))
 }
 
 /// The corners Persist chip and the shared experiment "PSS measure"
@@ -59263,7 +59622,12 @@ fn simulation_section(
             // `trajectory_fields_row` (`#[inline(never)]`, outside
             // `inspector`); the row carries no period/harmonics
             // field, so the one-period-field suppression above is
-            // untouched.
+            // untouched. The autonomous field beside the steps
+            // field renders only under a Simulate Pac/Pxf/Pnoise
+            // chip (never under an experiment toggle alone --
+            // autonomous experiments are deferred), so it appears
+            // exactly once per chip even when a same-mode measure
+            // toggle is also on.
             if controls.analysis.is_pac()
                 || controls.analysis.is_pxf()
                 || controls.analysis.is_pnoise()
@@ -59271,7 +59635,12 @@ fn simulation_section(
                 || form.experiment_pxf_measure
                 || form.experiment_pnoise_measure
             {
-                simulation = simulation.child(trajectory_fields_row(form));
+                simulation = simulation.child(trajectory_fields_row(
+                    form,
+                    controls.analysis.is_pac()
+                        || controls.analysis.is_pxf()
+                        || controls.analysis.is_pnoise(),
+                ));
             }
             // AC sweep fields (under the AC chip -- the chip's own
             // start/stop/points fields, distinct from the experiment
@@ -69564,6 +69933,46 @@ mod tests {
             .expect("add KICK")
     }
 
+    /// The stored ring plus a zero-DC `IPROBE` current source at
+    /// `n1` as the PAC/PXF/PNoise probe (the `icstudio-spice`
+    /// `pac_autonomous` fixture shape: a voltage probe would pin a
+    /// ring node; the current probe's stored value is zero, so it
+    /// does not participate in the trajectory beyond the seed, and
+    /// the crossing estimate is unchanged). Named `ring` like
+    /// [`pss_ring_fixture`] so [`pss_ring_crossing_estimate`] loads
+    /// it by the same name.
+    fn autonomous_ring_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        pss_ring_fixture()
+            .with_instance(
+                Instance::primitive("IPROBE", DeviceKind::CurrentSource, nets(&["n1", "0"]), "0")
+                    .expect("IPROBE"),
+            )
+            .expect("add IPROBE")
+    }
+
+    /// Temp project holding the stored ring+probe schematic, opened
+    /// in a tall workbench (the [`pss_ring_workbench`] rationale),
+    /// plus the crossing-estimated period derived in-test.
+    fn autonomous_ring_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>, f64) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &autonomous_ring_fixture()).expect("save ring");
+        let estimated = pss_ring_crossing_estimate(root.path());
+        let workbench = Workbench::open_schematic(root.path(), "ring").expect("open ring");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content, estimated)
+    }
+
     /// Settled period of the stored ring from a long fine-step transient
     /// on the loaded circuit (derivation, the `icstudio-spice`
     /// autonomous-PSS test's way): linearly interpolated rising
@@ -70624,7 +71033,8 @@ mod tests {
         // The input source threaded here is the bound (flattened)
         // name, exactly as the handler resolves it before building;
         // the empty string is the core resolve default.
-        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0);
+        let request =
+            controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0, false);
         assert_eq!(
             request.analysis,
             icstudio_spice::Analysis::Pac {
@@ -70635,6 +71045,7 @@ mod tests {
                 stop_frequency: 20_000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             }
         );
         assert_eq!(request.solver, SolverKind::Dense);
@@ -70642,7 +71053,7 @@ mod tests {
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
 
-        let request = controls.pac_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0);
+        let request = controls.pac_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0, false);
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pac {
@@ -70654,7 +71065,9 @@ mod tests {
         // A positive trajectory-steps count threads verbatim as the
         // trailing selection (the PSS trajectory; the handler parses
         // and pre-checks it -- see `parse_simulate_trajectory_steps`).
-        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 1000);
+        let request = controls.pac_request(
+            "rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 1000, false,
+        );
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pac {
@@ -70666,7 +71079,8 @@ mod tests {
         // Solver/package choices thread identically on the PAC arm.
         controls.set_solver(SimulationControls::SOLVERS[1]);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
-        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0);
+        let request =
+            controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0, false);
         assert_eq!(request.solver, SolverKind::Sparse);
         assert_eq!(request.model_package, "open_demo_bsim4");
 
@@ -70688,6 +71102,7 @@ mod tests {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } if period.is_nan()
                 && harmonics == 0
                 && input_source.is_empty()
@@ -70695,6 +71110,7 @@ mod tests {
                 && stop_frequency.is_nan()
                 && points == 0
                 && trajectory_steps == 0
+                && !autonomous
         ));
     }
 
@@ -70834,6 +71250,51 @@ mod tests {
                 && error.contains("'20001'"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn simulate_autonomous_parse_blank_false_true_and_named_errors() {
+        // Blank/whitespace and `false` (any case, trimmed) are off:
+        // the legacy trajectory selection, byte-identical runs.
+        for text in ["", "  ", "false", " false ", "FALSE", "False"] {
+            for analysis in ["PAC", "PXF", "PNoise"] {
+                assert!(
+                    !parse_simulate_autonomous(analysis, text).expect("off selection"),
+                    "{analysis} {text:?}"
+                );
+            }
+        }
+        // `true` (any case, trimmed) is on, for every chip label.
+        for text in ["true", " true ", "TRUE", "True"] {
+            for analysis in ["PAC", "PXF", "PNoise"] {
+                assert!(
+                    parse_simulate_autonomous(analysis, text).expect("on selection"),
+                    "{analysis} {text:?}"
+                );
+                assert!(simulate_autonomous_text_on(text), "{text:?}");
+            }
+        }
+        assert!(!simulate_autonomous_text_on(""));
+        assert!(!simulate_autonomous_text_on("false"));
+        assert!(!simulate_autonomous_text_on("yes"));
+        // Any other text names the chip's field and echoes the found
+        // text (the conversion-sideband parser's shape).
+        for (analysis, text) in [
+            ("PAC", "yes"),
+            ("PXF", "1"),
+            ("PNoise", "tru"),
+            ("PAC", "on"),
+            ("PXF", "2.5"),
+            ("PNoise", "-1"),
+        ] {
+            let error = parse_simulate_autonomous(analysis, text).expect_err("bad autonomous text");
+            assert!(
+                error.contains(&format!(
+                    "simulate {analysis} autonomous must be true or false"
+                )) && error.contains(&format!("'{text}'")),
+                "{analysis} {text}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -71045,6 +71506,295 @@ mod tests {
         );
     }
 
+    #[test]
+    fn simulate_autonomous_replay_argv_exact_tokens_and_legacy_identical() {
+        let overrides: BTreeMap<String, String> = BTreeMap::new();
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pac);
+        // PAC: `--autonomous` at the END of the arm's emission,
+        // after `--pac-steps 1000`, only when on.
+        let argv = simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "2",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "VPROBE",
+            "",
+            "1000",
+            "",
+            "",
+            "",
+            true,
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pac",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "2",
+                "--input-source",
+                "VPROBE",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--pac-steps",
+                "1000",
+                "--autonomous",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+        // Off: the `_and_autonomous(false)` argv is byte-identical
+        // to the legacy wrapper's argv for the same texts (no
+        // `--autonomous` token anywhere).
+        let legacy = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "2",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "VPROBE",
+            "",
+            "1000",
+            "",
+            "",
+            "",
+        );
+        let off = simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "2",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "VPROBE",
+            "",
+            "1000",
+            "",
+            "",
+            "",
+            false,
+        );
+        assert_eq!(off, legacy);
+        assert!(!off.iter().any(|token| token == "--autonomous"), "{off:?}");
+
+        // PXF: `--autonomous` after `--pxf-steps`, only when on.
+        controls.set_analysis(SimulationAnalysisChoice::Pxf);
+        let argv = simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+            Path::new("/tmp/proj"),
+            "rcpxf",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "2",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "VPROBE, IPROBE",
+            "1000",
+            "",
+            "",
+            "",
+            true,
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpxf",
+                "--analysis",
+                "pxf",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "2",
+                "--input-source",
+                "VPROBE",
+                "--input-source",
+                "IPROBE",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--pxf-steps",
+                "1000",
+                "--autonomous",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+
+        // PNoise: `--autonomous` after the referral tokens, at the
+        // very end of the arm's emission, only when on.
+        controls.set_analysis(SimulationAnalysisChoice::Pnoise);
+        let argv = simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "2",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "1000",
+            "out",
+            "VPROBE",
+            "-1",
+            true,
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pnoise",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "2",
+                "--output-node",
+                "out",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--pnoise-steps",
+                "1000",
+                "--input-source",
+                "VPROBE",
+                "--conversion-sideband",
+                "-1",
+                "--autonomous",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+            ]
+        );
+    }
+
     /// PAC through the `--param` override runner (the HB override
     /// test's harness): at `rval=2k` the RC tau doubles to 2 ms, so
     /// the overridden PAC run's `k = 0` `out|mag|` follows the 2 ms
@@ -71067,7 +71817,8 @@ mod tests {
         controls.set_analysis(SimulationAnalysisChoice::Pac);
         // The bound probe name, exactly as the handler resolves the
         // typed `VPROBE` before building.
-        let request = controls.pac_request("rcpac", 1e-3, 1, "V_VPROBE", 200.0, 20_000.0, 3, 0);
+        let request =
+            controls.pac_request("rcpac", 1e-3, 1, "V_VPROBE", 200.0, 20_000.0, 3, 0, false);
         let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
             .into_iter()
             .collect();
@@ -71143,6 +71894,7 @@ mod tests {
             20_000.0,
             3,
             0,
+            false,
         );
         assert_eq!(
             request.analysis,
@@ -71154,6 +71906,7 @@ mod tests {
                 stop_frequency: 20_000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             }
         );
         assert_eq!(request.solver, SolverKind::Dense);
@@ -71173,6 +71926,7 @@ mod tests {
             20_000.0,
             3,
             1000,
+            false,
         );
         // A positive trajectory-steps count threads verbatim as the
         // trailing selection (the PSS trajectory, shared by every
@@ -71205,6 +71959,7 @@ mod tests {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } if period.is_nan()
                 && harmonics == 0
                 && input_sources.is_empty()
@@ -71212,6 +71967,7 @@ mod tests {
                 && stop_frequency.is_nan()
                 && points == 0
                 && trajectory_steps == 0
+                && !autonomous
         ));
     }
 
@@ -71696,6 +72452,7 @@ mod tests {
             20_000.0,
             3,
             0,
+            false,
         );
         let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
             .into_iter()
@@ -73812,6 +74569,534 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn simulate_autonomous_field_renders_only_under_pac_pxf_pnoise_chips(cx: &mut TestAppContext) {
+        let (_root, window, _content) =
+            pac_rc_workbench(cx, "simulate-autonomous-field-placement-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Absent under the default Op selection (with the
+            // trajectory-steps field).
+            assert!(
+                window
+                    .try_find("inspector-simulate-autonomous-input")
+                    .is_none(),
+                "no autonomous field under Op"
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-trajectory-steps-input")
+                    .is_none(),
+                "no trajectory-steps field under Op"
+            );
+
+            // Visible (and clickable) under each of Pac/Pxf/Pnoise,
+            // beside the trajectory-steps field, label "autonomous".
+            for chip in [
+                "inspector-simulate-analysis-pac",
+                "inspector-simulate-analysis-pxf",
+                "inspector-simulate-analysis-pnoise",
+            ] {
+                window.click(chip, cx);
+                assert!(
+                    window.find("inspector-simulate-autonomous-input").visible(),
+                    "autonomous field visible under {chip}"
+                );
+                assert!(
+                    window
+                        .find("inspector-simulate-trajectory-steps-input")
+                        .visible(),
+                    "trajectory-steps field visible under {chip}"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-autonomous-input-label")
+                        .value(),
+                    Some("autonomous"),
+                    "{chip}"
+                );
+            }
+
+            // Absent under Ac.
+            window.click("inspector-simulate-analysis-ac", cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-autonomous-input")
+                    .is_none(),
+                "no autonomous field under AC"
+            );
+
+            // Absent under an experiment measure toggle alone
+            // (autonomous experiments deferred): the steps field
+            // renders under the toggle, the autonomous field does
+            // not.
+            window.click("inspector-experiment-pac-toggle", cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "trajectory-steps field visible under the experiment PAC toggle"
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-autonomous-input")
+                    .is_none(),
+                "no autonomous field under the experiment PAC toggle (deferred)"
+            );
+            window.click("inspector-experiment-pac-toggle", cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_autonomous_invalid_text_and_steps_zero_name_errors_and_blank_equals_false(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "simulate-autonomous-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpac-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pac", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "VPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            let autonomous_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_autonomous.clone())
+                .expect("autonomous field");
+
+            // Invalid bool text: the named parser error echoes the
+            // text, nothing is simulated, previous readout kept.
+            set_input_value(window, cx, &autonomous_state, "yes");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("bad autonomous error")
+                .to_string();
+            assert!(
+                error.contains("simulate PAC autonomous must be true or false")
+                    && error.contains("'yes'"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "invalid autonomous text must keep the previous readout"
+            );
+
+            // `true` with a blank steps field: the GUI passes 0
+            // through (blank steps = HB legacy selection) and the
+            // core steps floor names the refusal at run time.
+            set_input_value(window, cx, &autonomous_state, "true");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("autonomous steps-0 floor error")
+                .to_string();
+            assert!(
+                error.contains("autonomous PSS trajectory steps_per_period 0")
+                    && error.contains("below the minimum"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "the core floor refusal must keep the previous readout"
+            );
+
+            // Blank == off: a blank autonomous run and an explicit
+            // `false` run are byte-identical (run id and readout
+            // row, no autonomous/trajectory segment).
+            set_input_value(window, cx, &autonomous_state, "");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("blank autonomous run label")
+                .to_string();
+            assert!(blank_run.starts_with("run: rcpac-pac-"), "{blank_run}");
+            let blank_row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("blank autonomous readout row")
+                .to_string();
+            assert!(
+                !blank_row.contains("autonomous") && !blank_row.contains("trajectory pss"),
+                "blank autonomous keeps the byte-identical HB readout: {blank_row}"
+            );
+
+            set_input_value(window, cx, &autonomous_state, "false");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let false_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("false autonomous run label")
+                .to_string();
+            assert_eq!(
+                false_run, blank_run,
+                "blank and false autonomous runs must be run-id identical"
+            );
+            let false_row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("false autonomous readout row")
+                .to_string();
+            assert_eq!(false_row, blank_row, "blank/false readouts are identical");
+
+            // Console: the `false` entry records no pacAutonomous
+            // key and no --autonomous argv token (legacy-identical).
+            let entries = console_entries(root.path());
+            let last = entries.last().expect("false autonomous console entry");
+            assert!(
+                last.params.get("pacAutonomous").is_none(),
+                "autonomous off records no pacAutonomous key: {:?}",
+                last.params
+            );
+            let argv = crate::console_log::entry_argv(last).expect("false autonomous argv");
+            assert!(
+                !argv.iter().any(|token| token == "--autonomous"),
+                "autonomous off argv carries no --autonomous token: {argv:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pac_autonomous_on_ring_solves_period_and_matches_flattened_run_id(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "simulate-pac-autonomous-ring-demo");
+        println!("gui pac-autonomous ring: crossing-estimated period {estimated:e}");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("inspector-simulate-analysis-pac", cx);
+            assert!(
+                window
+                    .find("inspector-simulate-autonomous-input")
+                    .visible(),
+                "autonomous field visible under PAC on the ring"
+            );
+
+            // Deliberately off guess (estimated * 1.15), H = 2, the
+            // zero-DC current probe, frequencies far above the
+            // solved harmonics (the core rho guard clears them),
+            // 200 autonomous steps.
+            let guess = estimated * 1.15;
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pss-period-input",
+                &format!("{guess:e}"),
+            );
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "2");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "IPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "1000000000");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "2000000000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "2");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "200",
+            );
+            type_into(window, cx, "inspector-simulate-autonomous-input", "true");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("autonomous pac run label")
+                .to_string();
+            assert!(run.starts_with("run: ring-pac-"), "{run}");
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "autonomous pac ring run must succeed"
+            );
+
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored autonomous pac summary");
+            assert_eq!(summary.analysis(), "pac");
+            let counters = summary.pac().expect("autonomous pac counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::PssAutonomous {
+                    steps_per_period: 200
+                }
+            );
+            assert_eq!(counters.samples_per_period, 200);
+            assert_eq!(counters.harmonics, 2);
+            println!(
+                "gui pac-autonomous ring: solved period {:e} vs guess {guess:e} estimate {estimated:e}",
+                counters.period
+            );
+            assert!(
+                ((counters.period - estimated) / estimated).abs() < 0.2,
+                "solved period {} vs crossing estimate {estimated}",
+                counters.period
+            );
+            assert!(
+                (counters.period - guess).abs() > 0.05 * guess,
+                "solved period {} must echo the solve, not the {guess} guess",
+                counters.period
+            );
+
+            // Readout: the solved period echoes first, and the
+            // autonomous trajectory segment follows.
+            let row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("autonomous pac readout row")
+                .to_string();
+            assert!(
+                row.starts_with(&format!("pac: period {:e} s,", counters.period)),
+                "{row}"
+            );
+            assert!(
+                row.contains(", trajectory pss-autonomous steps 200, phase "),
+                "{row}"
+            );
+
+            // Typed instance name == flattened bound name: retyping
+            // the bound name the summary resolved to (`I_IPROBE`)
+            // reproduces the identical run id.
+            let bound_source = counters.input_source.clone();
+            assert!(!bound_source.is_empty(), "{counters:?}");
+            let input_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_pac_input_source.clone())
+                .expect("pac input source field");
+            set_input_value(window, cx, &input_state, &bound_source);
+            window.click("simulate-schematic", cx);
+            let flattened_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("flattened autonomous pac run label")
+                .to_string();
+            assert_eq!(
+                flattened_run, run,
+                "typed instance and flattened bound names must run identically"
+            );
+
+            // Console: `pacAutonomous` recorded only when on, and
+            // the replay argv carries `--pac-steps 200 --autonomous`
+            // at the end of the pac arm (before `--package`).
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            for entry in &entries {
+                assert_eq!(
+                    entry.params.get("pacAutonomous").and_then(JsonValue::as_str),
+                    Some("true"),
+                    "{:?}",
+                    entry.params
+                );
+                let argv = crate::console_log::entry_argv(entry).expect("autonomous pac argv");
+                let auto_at = argv
+                    .iter()
+                    .position(|token| token == "--autonomous")
+                    .expect("recorded argv carries --autonomous");
+                assert_eq!(argv[auto_at - 2], "--pac-steps", "{argv:?}");
+                assert_eq!(argv[auto_at - 1], "200", "{argv:?}");
+                assert_eq!(argv[auto_at + 1], "--package", "{argv:?}");
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pnoise_autonomous_with_referral_on_ring(cx: &mut TestAppContext) {
+        let (root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "simulate-pnoise-autonomous-ring-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("inspector-simulate-analysis-pnoise", cx);
+            assert!(
+                window.find("inspector-simulate-autonomous-input").visible(),
+                "autonomous field visible under PNoise on the ring"
+            );
+
+            let guess = estimated * 1.15;
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pss-period-input",
+                &format!("{guess:e}"),
+            );
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "2");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-output-node-input",
+                "n1",
+            );
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-start-input",
+                "1000000000",
+            );
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "2000000000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "2");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "200",
+            );
+            // Referral probe typed, sideband blank (carrier 0);
+            // autonomous parsed after the referral pair.
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-input-source-input",
+                "IPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-autonomous-input", "true");
+            window.click("simulate-schematic", cx);
+
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "autonomous+referral pnoise ring run must succeed"
+            );
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("autonomous pnoise run label")
+                .to_string();
+            assert!(run.starts_with("run: ring-pnoise-"), "{run}");
+
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored autonomous pnoise summary");
+            assert_eq!(summary.analysis(), "pnoise");
+            let counters = summary.pnoise().expect("autonomous pnoise counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::PssAutonomous {
+                    steps_per_period: 200
+                }
+            );
+            assert_eq!(counters.output_node, "n1");
+            assert_eq!(counters.conversion_sideband, 0);
+            let bound_probe = counters
+                .input_source
+                .clone()
+                .expect("referral probe resolved");
+            assert!(
+                ((counters.period - estimated) / estimated).abs() < 0.2,
+                "solved period {} vs crossing estimate {estimated}",
+                counters.period
+            );
+
+            let row = window
+                .find("inspector-simulate-pnoise")
+                .value()
+                .expect("autonomous pnoise readout row")
+                .to_string();
+            assert!(
+                row.contains(", trajectory pss-autonomous steps 200, phase "),
+                "{row}"
+            );
+            assert!(
+                row.contains(&format!(
+                    ", input {bound_probe}, conversion sideband 0, integrated input variance "
+                )),
+                "{row}"
+            );
+
+            // Console: `pnoiseAutonomous` + referral params recorded,
+            // `--autonomous` last in the pnoise arm (before
+            // `--package`; the blank sideband omits its token).
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let entry = &entries[0];
+            assert_eq!(
+                entry
+                    .params
+                    .get("pnoiseAutonomous")
+                    .and_then(JsonValue::as_str),
+                Some("true"),
+                "{:?}",
+                entry.params
+            );
+            assert_eq!(
+                entry
+                    .params
+                    .get("pnoiseInputSource")
+                    .and_then(JsonValue::as_str),
+                Some("IPROBE"),
+                "{:?}",
+                entry.params
+            );
+            let argv = crate::console_log::entry_argv(entry).expect("autonomous pnoise argv");
+            let auto_at = argv
+                .iter()
+                .position(|token| token == "--autonomous")
+                .expect("recorded argv carries --autonomous");
+            assert_eq!(argv[auto_at + 1], "--package", "{argv:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn simulate_pac_blank_and_invalid_fields_name_errors_and_keep_the_readout(
         cx: &mut TestAppContext,
     ) {
@@ -74060,8 +75345,9 @@ mod tests {
         // The output node threaded here is the typed node name
         // verbatim; the empty string is the core resolve default
         // (the first non-ground node -- the landed contract).
-        let request =
-            controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0);
+        let request = controls.pnoise_request(
+            "rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0, false,
+        );
         assert_eq!(
             request.analysis,
             icstudio_spice::Analysis::Pnoise {
@@ -74074,6 +75360,7 @@ mod tests {
                 trajectory_steps: 0,
                 input_source: None,
                 conversion_sideband: 0,
+                autonomous: false,
             }
         );
 
@@ -74091,6 +75378,7 @@ mod tests {
             0,
             Some("V_VPROBE".to_string()),
             -1,
+            false,
         );
         assert!(matches!(
             request.analysis,
@@ -74105,7 +75393,8 @@ mod tests {
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
 
-        let request = controls.pnoise_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0, None, 0);
+        let request =
+            controls.pnoise_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0, None, 0, false);
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pnoise {
@@ -74117,8 +75406,9 @@ mod tests {
         // A positive trajectory-steps count threads verbatim as the
         // trailing selection (the PSS trajectory; the handler parses
         // and pre-checks it -- see `parse_simulate_trajectory_steps`).
-        let request =
-            controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 1000, None, 0);
+        let request = controls.pnoise_request(
+            "rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 1000, None, 0, false,
+        );
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pnoise {
@@ -74130,8 +75420,9 @@ mod tests {
         // Solver/package choices thread identically on the PNoise arm.
         controls.set_solver(SimulationControls::SOLVERS[1]);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
-        let request =
-            controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0);
+        let request = controls.pnoise_request(
+            "rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0, None, 0, false,
+        );
         assert_eq!(request.solver, SolverKind::Sparse);
         assert_eq!(request.model_package, "open_demo_bsim4");
 
@@ -74155,6 +75446,7 @@ mod tests {
                 trajectory_steps,
                 ref input_source,
                 conversion_sideband,
+                autonomous,
             } if period.is_nan()
                 && harmonics == 0
                 && output_node.is_empty()
@@ -74164,6 +75456,90 @@ mod tests {
                 && trajectory_steps == 0
                 && input_source.is_none()
                 && conversion_sideband == 0
+                && !autonomous
+        ));
+    }
+
+    #[test]
+    fn simulate_autonomous_requests_thread_selection_and_compose_with_referral() {
+        let controls = SimulationControls::default();
+        // PAC: the autonomous selection threads verbatim as the
+        // trailing field, with the steps count it rides on.
+        let request = controls.pac_request("rcpac", 8e-9, 2, "I_IPROBE", 1e9, 2e9, 2, 1000, true);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Pac {
+                period: 8e-9,
+                harmonics: 2,
+                input_source: "I_IPROBE".to_string(),
+                start_frequency: 1e9,
+                stop_frequency: 2e9,
+                points: 2,
+                trajectory_steps: 1000,
+                autonomous: true,
+            }
+        );
+        // PXF: same trailing selection, shared by every probe.
+        let request = controls.pxf_request(
+            "rcpxf",
+            8e-9,
+            2,
+            vec!["I_IPROBE".to_string()],
+            1e9,
+            2e9,
+            2,
+            1000,
+            true,
+        );
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pxf {
+                trajectory_steps: 1000,
+                autonomous: true,
+                ..
+            }
+        ));
+        // PNoise: autonomous composes with the referral pair (the
+        // referral probe/sideband parsed before it in the handler).
+        let request = controls.pnoise_request(
+            "ring",
+            8e-9,
+            2,
+            "n1",
+            1e9,
+            2e9,
+            2,
+            1000,
+            Some("I_IPROBE".to_string()),
+            -1,
+            true,
+        );
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Pnoise {
+                period: 8e-9,
+                harmonics: 2,
+                output_node: "n1".to_string(),
+                start_frequency: 1e9,
+                stop_frequency: 2e9,
+                points: 2,
+                trajectory_steps: 1000,
+                input_source: Some("I_IPROBE".to_string()),
+                conversion_sideband: -1,
+                autonomous: true,
+            }
+        );
+        // Off is the legacy analysis byte-identically (the mirror
+        // tests above pin the full off literals).
+        let request =
+            controls.pac_request("rcpac", 1e-3, 1, "V_VPROBE", 200.0, 20_000.0, 3, 0, false);
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pac {
+                autonomous: false,
+                trajectory_steps: 0,
+                ..
+            }
         ));
     }
 
@@ -74718,8 +76094,9 @@ mod tests {
 
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Pnoise);
-        let request =
-            controls.pnoise_request("rcpac", 1e-3, 1, "out", 200.0, 20_000.0, 3, 0, None, 0);
+        let request = controls.pnoise_request(
+            "rcpac", 1e-3, 1, "out", 200.0, 20_000.0, 3, 0, None, 0, false,
+        );
         let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
             .into_iter()
             .collect();
@@ -75873,6 +77250,7 @@ mod tests {
                 0,
                 input_source,
                 conversion_sideband,
+                false,
             );
             run_simulation_with_parameter_overrides(
                 root.path(),
@@ -86327,6 +87705,7 @@ mod tests {
                 // Experiments are HB-trajectory only: the analysis
                 // mapping carries the HB selection verbatim.
                 trajectory_steps: 0,
+                autonomous: false,
             }
         );
         // Descriptor append: absent byte-identical; present appends
@@ -86638,6 +88017,7 @@ mod tests {
                 // HB-trajectory only, exactly like the PAC mapping
                 // above.
                 trajectory_steps: 0,
+                autonomous: false,
             }
         );
         // Descriptor append: absent byte-identical; present appends
@@ -87059,6 +88439,7 @@ mod tests {
                 // This legacy construction carries no referral.
                 input_source: None,
                 conversion_sideband: 0,
+                autonomous: false,
             }
         );
         // Descriptor append: absent byte-identical; present appends
@@ -87142,6 +88523,7 @@ mod tests {
                 trajectory_steps: 0,
                 input_source: Some("VPROBE".to_string()),
                 conversion_sideband: 0,
+                autonomous: false,
             },
             "typed referral passes verbatim into the analysis mapping"
         );
@@ -87569,6 +88951,7 @@ mod tests {
                 stop_frequency: 20000.0,
                 points: 3,
                 trajectory_steps: 1000,
+                autonomous: false,
             }
         );
         let pac_desc = append_pac_to_descriptor(legacy.to_string(), pac.pac_group());
@@ -87645,6 +89028,7 @@ mod tests {
                 stop_frequency: 20000.0,
                 points: 3,
                 trajectory_steps: 1000,
+                autonomous: false,
             }
         );
         let pxf_desc = append_pxf_to_descriptor(legacy.to_string(), pxf.pxf_group());
@@ -87673,6 +89057,7 @@ mod tests {
                 // This legacy-steps construction carries no referral.
                 input_source: None,
                 conversion_sideband: 0,
+                autonomous: false,
             }
         );
         let pnoise_desc = append_pnoise_to_descriptor(legacy.to_string(), pnoise.pnoise_group());
