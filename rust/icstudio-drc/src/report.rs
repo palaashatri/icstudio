@@ -145,6 +145,8 @@ fn parse_kind(text: &str) -> Result<RuleKind, DrcError> {
         "min_width" => Ok(RuleKind::MinWidth),
         "min_spacing" => Ok(RuleKind::MinSpacing),
         "enclosure" => Ok(RuleKind::Enclosure),
+        "spacing_table" => Ok(RuleKind::SpacingTable),
+        "min_area" => Ok(RuleKind::MinArea),
         other => Err(DrcError(format!("unknown DRC rule kind '{other}'"))),
     }
 }

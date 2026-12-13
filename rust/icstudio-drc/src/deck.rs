@@ -7,6 +7,9 @@
 //! - `rule<TAB>NAME<TAB>min_width<TAB>LAYER<TAB>DBU`
 //! - `rule<TAB>NAME<TAB>min_spacing<TAB>LAYER_A<TAB>LAYER_B<TAB>DBU`
 //! - `rule<TAB>NAME<TAB>enclosure<TAB>ENCLOSING<TAB>ENCLOSED<TAB>DBU`
+//! - `rule<TAB>NAME<TAB>spacing_table<TAB>LAYER_A<TAB>LAYER_B<TAB>RUN_DBU<TAB>WIDTH_DBU<TAB>SPACING_DBU`
+//!   (one rule per spacing-table cell; see [`Rule::params`])
+//! - `rule<TAB>NAME<TAB>min_area<TAB>LAYER<TAB>DBU2`
 //!
 //! Blank lines are ignored. Layer and rule names must be unique, every layer
 //! reference must name a declared layer, and DBU values are non-negative.
@@ -34,6 +37,8 @@ pub enum RuleKind {
     MinWidth,
     MinSpacing,
     Enclosure,
+    SpacingTable,
+    MinArea,
 }
 
 impl RuleKind {
@@ -43,20 +48,30 @@ impl RuleKind {
             RuleKind::MinWidth => "min_width",
             RuleKind::MinSpacing => "min_spacing",
             RuleKind::Enclosure => "enclosure",
+            RuleKind::SpacingTable => "spacing_table",
+            RuleKind::MinArea => "min_area",
         }
     }
 }
 
 /// One compiled rule.
 ///
-/// `layers` holds the referenced layers in deck order: one for `min_width`,
-/// two for `min_spacing` (A, B) and `enclosure` (enclosing, enclosed).
+/// `layers` holds the referenced layers in deck order: one for `min_width`
+/// and `min_area`, two for `min_spacing` and `spacing_table` (A, B) and
+/// `enclosure` (enclosing, enclosed).
+///
+/// `value` is the rule's single threshold in DBU (DBU² for `min_area`): the
+/// width, spacing, enclosure margin, or one spacing-table cell's required
+/// spacing. `params` carries the extra threshold pair of a `spacing_table`
+/// cell — `[run_length_dbu, width_dbu]` — and is `[0, 0]` for every other
+/// kind, so those kinds keep their pre-existing semantics unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub name: String,
     pub kind: RuleKind,
     pub layers: Vec<LayerSpec>,
     pub value: i64,
+    pub params: [i64; 2],
 }
 
 /// Compiled deck: named layers plus rules in source order.
@@ -170,18 +185,22 @@ impl RuleDeck {
             "min_width" => RuleKind::MinWidth,
             "min_spacing" => RuleKind::MinSpacing,
             "enclosure" => RuleKind::Enclosure,
+            "spacing_table" => RuleKind::SpacingTable,
+            "min_area" => RuleKind::MinArea,
             other => {
                 return Err(DrcError::line(
                     line,
                     format!(
-                        "unknown rule kind '{other}'; expected min_width, min_spacing, or enclosure"
+                        "unknown rule kind '{other}'; expected min_width, min_spacing, \
+                         enclosure, spacing_table, or min_area"
                     ),
                 ));
             }
         };
         let expected = match kind {
-            RuleKind::MinWidth => 5,
+            RuleKind::MinWidth | RuleKind::MinArea => 5,
             RuleKind::MinSpacing | RuleKind::Enclosure => 6,
+            RuleKind::SpacingTable => 8,
         };
         if fields.len() != expected {
             return Err(DrcError::line(
@@ -194,8 +213,8 @@ impl RuleDeck {
             ));
         }
         let layers = match kind {
-            RuleKind::MinWidth => vec![self.reference(fields[3], line)?],
-            RuleKind::MinSpacing | RuleKind::Enclosure => {
+            RuleKind::MinWidth | RuleKind::MinArea => vec![self.reference(fields[3], line)?],
+            RuleKind::MinSpacing | RuleKind::Enclosure | RuleKind::SpacingTable => {
                 vec![
                     self.reference(fields[3], line)?,
                     self.reference(fields[4], line)?,
@@ -203,11 +222,16 @@ impl RuleDeck {
             }
         };
         let value = parse_dbu(fields[expected - 1], line)?;
+        let params = match kind {
+            RuleKind::SpacingTable => [parse_dbu(fields[5], line)?, parse_dbu(fields[6], line)?],
+            _ => [0, 0],
+        };
         self.rules.push(Rule {
             name: name.to_string(),
             kind,
             layers,
             value,
+            params,
         });
         Ok(())
     }
@@ -279,6 +303,43 @@ rule\tENC\tenclosure\tM2\tM1\t5\n"
         assert_eq!(deck.rules[0].layers.len(), 1);
         assert_eq!(deck.rules[1].layers.len(), 2);
         assert_eq!(deck.rules[2].value, 5);
+    }
+
+    #[test]
+    fn compiles_spacing_table_and_min_area_rules() {
+        let text = format!(
+            "{HEADER_LINE}\nlayer\tM1\t1\t0\n\
+             rule\tT\tspacing_table\tM1\tM1\t2500\t3000\t280\n\
+             rule\tA\tmin_area\tM1\t14400\n"
+        );
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.rules.len(), 2);
+        let table = &deck.rules[0];
+        assert_eq!(table.kind, RuleKind::SpacingTable);
+        assert_eq!(table.kind.as_str(), "spacing_table");
+        assert_eq!(table.layers.len(), 2);
+        assert_eq!(table.params, [2500, 3000]);
+        assert_eq!(table.value, 280);
+        let area = &deck.rules[1];
+        assert_eq!(area.kind, RuleKind::MinArea);
+        assert_eq!(area.kind.as_str(), "min_area");
+        assert_eq!(area.layers.len(), 1);
+        assert_eq!(area.params, [0, 0]);
+        assert_eq!(area.value, 14400);
+        // Pre-existing kinds keep params [0, 0].
+        let legacy = RuleDeck::compile(&format!(
+            "{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t10\n"
+        ))
+        .unwrap();
+        assert_eq!(legacy.rules[0].params, [0, 0]);
+        // A spacing_table cell with a missing field is a field-count error.
+        let short =
+            format!("{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tT\tspacing_table\tM1\tM1\t0\t0\n");
+        let error = RuleDeck::compile(&short).unwrap_err();
+        assert_eq!(
+            error.0,
+            "line 3: spacing_table rule must have 8 fields, found 7"
+        );
     }
 
     #[test]

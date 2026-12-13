@@ -8,6 +8,8 @@
 //! rule<TAB>M1.WIDTH<TAB>min_width<TAB>M1<TAB>10
 //! rule<TAB>M1.SPACE<TAB>min_spacing<TAB>M1<TAB>M1<TAB>10
 //! rule<TAB>M1.ENCLOSE<TAB>enclosure<TAB>M2<TAB>M1<TAB>10
+//! rule<TAB>M1.SPACE_TABLE.0.1<TAB>spacing_table<TAB>M1<TAB>M1<TAB>0<TAB>3000<TAB>280
+//! rule<TAB>M1.MINAREA<TAB>min_area<TAB>M1<TAB>14400
 //! ```
 //!
 //! The engine flattens the hierarchy into absolute shapes, applying every

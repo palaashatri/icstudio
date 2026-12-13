@@ -382,10 +382,13 @@
 //! and `SPACING` are treated as minima (public LEF semantics) for
 //! GENERATED BASE rules only — `ROUTING` and `CUT` layers, `min_width`
 //! from `MINWIDTH` when present else `WIDTH` (one `min_width` per layer;
-//! see the generator documentation) and same-layer `min_spacing` from
-//! `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`. CUT layers emit
+//! see the generator documentation), same-layer `min_spacing` from
+//! `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`, and `min_area`
+//! from `MINENCLOSEDAREA`, named `<layer>.MINAREA`. CUT layers emit
 //! the same width/spacing conventions, plus enclosure rules (below).
-//! `MINENCLOSEDAREA` is still not generated into any rule. Layer numbers
+//! A `ROUTING` layer with a `SPACINGTABLE` but no plain `SPACING`
+//! instead emits one `spacing_table` rule per table cell, named
+//! `<layer>.SPACE_TABLE.<row>.<col>` (see below). Layer numbers
 //! reuse the [`LefLibrary::to_technology`] included order (MASTERSLICE
 //! and OVERLAP layers excluded before indexing; CUT layers counted in
 //! the index and emitting like routing layers): a routing or cut layer
@@ -433,19 +436,26 @@
 //! there is no cross-layer spacing beyond enclosure, and no
 //! conditional/contextual spacing (for example end-of-line or
 //! parallel-run conditions). A `ROUTING` layer with a `SPACINGTABLE` but
-//! no plain `SPACING` emits one interim base-cell rule — same-layer
-//! `min_spacing` equal to the minimum spacing cell over all table rows
-//! and columns — which is a sound lower bound only if the table means
-//! spacing >= cell for the corresponding width, and is explicitly
-//! partial: it misses the width-dependent widening beyond the threshold
-//! width (a full `spacing_table` engine rule kind is a later slice). A
-//! layer with a plain `SPACING` keeps the scalar and the generator
-//! ignores its table (scalar precedence). For a `CUT` layer the
-//! same-layer spacing precedence is scalar `SPACING` > a present
-//! `SPACINGTABLE` > the `VIARULE` envelope: only when a cut layer has
-//! neither a scalar nor a table (presence of a table blocks the
-//! `VIARULE` tier even though a `CUT` table itself emits no interim
-//! rule — the table tier remains routing-only as before) does the
+//! no plain `SPACING` emits the full table as one `spacing_table` rule
+//! per cell — `<layer>.SPACE_TABLE.<row>.<col>` in file order of rows
+//! and of each row's `(width, spacing)` pairs, fields
+//! `(layer, layer, run_length, width, spacing)` with each field scaled
+//! linearly to DBU like a plain `SPACING`. Every cell is emitted, even
+//! one whose spacing scales to `0`: cells are lookup entries, not
+//! standalone rules, and omitting one would change the cell selected
+//! for narrower pairs. The engine looks the cells of a
+//! layer pair up together (largest row/column thresholds not above the
+//! actual parallel run and the wider wire's width; see the engine
+//! documentation in `icstudio-drc`), so the width-dependent widening
+//! beyond a threshold width is now flagged instead of only the base
+//! cell being enforced. A layer with a plain `SPACING` keeps the scalar
+//! and the generator ignores its table (scalar precedence). For a
+//! `CUT` layer the same-layer spacing precedence is scalar `SPACING` >
+//! a present `SPACINGTABLE` > the `VIARULE` envelope: only when a cut
+//! layer has neither a scalar nor a table (presence of a table blocks
+//! the `VIARULE` tier even though a `CUT` table itself emits no
+//! `spacing_table` rules — the table tier remains routing-only as
+//! before) does the
 //! generator emit one `min_spacing` for the cut layer equal to the
 //! minimum, over every `GENERATE` viarule naming that cut layer and
 //! both axes of its `SPACING <x> BY <y>`, scaled once — the same
@@ -475,11 +485,15 @@
 //!
 //! Scaling: the caller supplies `dbu_per_micron` explicitly (for a
 //! [`Layout`], [`layout_dbu_per_micron`] derives the exact integer or
-//! errors), and `WIDTH`/`MINWIDTH`/`SPACING` micrometres (a
-//! spacing-table base cell and a collapsed enclosure/`VIARULE`-spacing
-//! envelope each scale as one field) scale
-//! with the same rounding
-//! as the rest of this module (nearest DBU). A positive value below half a
+//! errors), and `WIDTH`/`MINWIDTH`/`SPACING` micrometres (each
+//! spacing-table field — run length, width and spacing — and a
+//! collapsed enclosure/`VIARULE`-spacing envelope each scale as one
+//! field) scale linearly with the same rounding
+//! as the rest of this module (nearest DBU). `MINENCLOSEDAREA` is in
+//! square micrometres and scales squared —
+//! `value * dbu_per_micron^2`, rounded to the nearest DBU² — so doubling
+//! the target DBU-per-micron quadruples the emitted `min_area` value.
+//! A positive value below half a
 //! DBU therefore rounds to `0` and its rule is omitted as vacuous (the
 //! layer is omitted too when no rule survives); other values may shift by
 //! under half a DBU, so a generated minimum can differ from the LEF
@@ -3259,15 +3273,21 @@ impl LefLibrary {
     /// (`<layer>.WIDTH`) when a width source is present and scales to a
     /// positive DBU value — `MINWIDTH` when present, else `WIDTH` (one
     /// `min_width` per layer, never both; the named field in a scaling
-    /// error is the source actually scaled) — and its same-layer
+    /// error is the source actually scaled) — its same-layer
     /// `min_spacing` rule (`<layer>.SPACE`) when `SPACING` is present
-    /// and scales likewise. A `ROUTING` layer with no `SPACING` but a
-    /// `SPACINGTABLE` instead emits the interim base-cell rule: the
-    /// minimum spacing cell over all rows and columns, scaled as a
-    /// `SPACINGTABLE` field (an empty table yields no rule — see the
-    /// module documentation); a present `SPACING` takes precedence and
-    /// the table is then ignored. A `CUT` layer with neither a scalar
-    /// `SPACING` nor a `SPACINGTABLE` falls back to the `VIARULE`
+    /// and scales likewise, and a `min_area` rule (`<layer>.MINAREA`)
+    /// when `MINENCLOSEDAREA` is present and scales (squared) likewise.
+    /// A `ROUTING` layer with no `SPACING` but a `SPACINGTABLE` instead
+    /// emits one `spacing_table` rule per cell
+    /// (`<layer>.SPACE_TABLE.<row>.<col>`, row/column in file order,
+    /// run/width/spacing each scaled as a `SPACINGTABLE` field, every
+    /// cell emitted even when its spacing scales to `0` — cells are
+    /// lookup entries, so omitting one would change the selected cell;
+    /// an empty table yields no rule — see the module documentation);
+    /// a present
+    /// `SPACING` takes precedence and the table is then ignored. A
+    /// `CUT` layer with neither a scalar `SPACING` nor a
+    /// `SPACINGTABLE` falls back to the `VIARULE`
     /// envelope (minimum over variants and axes of `SPACING <x> BY
     /// <y>`, scaled once) — see the module documentation for the full
     /// precedence and its soundness limit.
@@ -3282,8 +3302,8 @@ impl LefLibrary {
     /// `ENCLOSURE BELOW`/`ABOVE` candidates named by included-order
     /// adjacency (previous/next included layer, routing only). A layer
     /// participating in a surviving enclosure rule emits its `layer`
-    /// line even when it has no width/spacing rule. `MINENCLOSEDAREA`
-    /// still generates nothing. With no surviving enclosure rule and
+    /// line even when it has no width/spacing rule. With no surviving
+    /// enclosure rule and
     /// no `VIARULE`-sourced cut spacing, the output is byte-identical
     /// to the deck generated before enclosure generation existed.
     ///
@@ -3462,44 +3482,89 @@ impl LefLibrary {
                 None => None,
             };
             // Same-layer spacing precedence: the plain SPACING scalar
-            // wins; a ROUTING layer with only a SPACINGTABLE falls back
-            // to the interim base cell (minimum cell over all
-            // rows/columns); a CUT layer with neither scalar nor table
-            // falls back to the VIARULE spacing envelope (module docs).
-            let spacing_source: Option<(f64, &'static str)> = match layer.spacing {
-                Some(value) => Some((value, "SPACING")),
-                None if layer.layer_type == LefLayerType::Routing => layer
-                    .spacing_table
-                    .as_ref()
-                    .and_then(|table| {
-                        table
-                            .rows
-                            .iter()
-                            .flat_map(|(_, pairs)| pairs.iter().map(|(_, spacing)| *spacing))
-                            .fold(None::<f64>, |best, spacing| {
-                                Some(best.map_or(spacing, |current| current.min(spacing)))
-                            })
-                    })
-                    .map(|value| (value, "SPACINGTABLE")),
-                // CUT tier: a present SPACINGTABLE blocks this tier
-                // (the table tier itself remains routing-only above).
-                None if layer.layer_type == LefLayerType::Cut && layer.spacing_table.is_none() => {
-                    viarule_spacing_min_um
-                        .get(layer.name.as_str())
-                        .map(|value| (*value, "VIARULE SPACING"))
+            // wins; a ROUTING layer with only a SPACINGTABLE emits the
+            // full table as one spacing_table rule per cell (run/width/
+            // spacing each scaled linearly, every cell emitted); a CUT layer
+            // with neither scalar nor table falls back to the VIARULE
+            // spacing envelope (module docs).
+            let spacing_rule = match layer.spacing {
+                Some(value) => {
+                    let scaled =
+                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, "SPACING")?;
+                    (scaled > 0).then_some(scaled)
                 }
                 None => None,
             };
-            let spacing_rule = match spacing_source {
-                Some((value, field)) => {
-                    let scaled =
-                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, field)?;
+            let mut spacing_table_rules: Vec<(usize, usize, i64, i64, i64)> = Vec::new();
+            if layer.spacing.is_none()
+                && layer.layer_type == LefLayerType::Routing
+                && let Some(table) = &layer.spacing_table
+            {
+                for (row_index, (run_um, pairs)) in table.rows.iter().enumerate() {
+                    for (column_index, (width_um, spacing_um)) in pairs.iter().enumerate() {
+                        let run = scale_generated_drc_field(
+                            *run_um,
+                            dbu_per_micron,
+                            &layer.name,
+                            "SPACINGTABLE",
+                        )?;
+                        let width = scale_generated_drc_field(
+                            *width_um,
+                            dbu_per_micron,
+                            &layer.name,
+                            "SPACINGTABLE",
+                        )?;
+                        let spacing = scale_generated_drc_field(
+                            *spacing_um,
+                            dbu_per_micron,
+                            &layer.name,
+                            "SPACINGTABLE",
+                        )?;
+                        // Every cell is emitted, even one whose
+                        // spacing scales to 0: cells are lookup
+                        // entries, so omitting one would change the
+                        // cell selected for narrower pairs.
+                        spacing_table_rules.push((row_index, column_index, run, width, spacing));
+                    }
+                }
+            }
+            // CUT tier: a present SPACINGTABLE blocks this tier
+            // (the table tier itself remains routing-only above).
+            let viarule_spacing_rule = match layer.spacing {
+                None if layer.layer_type == LefLayerType::Cut && layer.spacing_table.is_none() => {
+                    match viarule_spacing_min_um.get(layer.name.as_str()) {
+                        Some(value) => {
+                            let scaled = scale_generated_drc_field(
+                                *value,
+                                dbu_per_micron,
+                                &layer.name,
+                                "VIARULE SPACING",
+                            )?;
+                            (scaled > 0).then_some(scaled)
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            // MINENCLOSEDAREA (square micrometres) scales squared.
+            let min_area_rule = match layer.min_enclosed_area {
+                Some(value) => {
+                    let scaled = scale_generated_drc_area_field(
+                        value,
+                        dbu_per_micron,
+                        &layer.name,
+                        "MINENCLOSEDAREA",
+                    )?;
                     (scaled > 0).then_some(scaled)
                 }
                 None => None,
             };
             if width_rule.is_none()
                 && spacing_rule.is_none()
+                && spacing_table_rules.is_empty()
+                && viarule_spacing_rule.is_none()
+                && min_area_rule.is_none()
                 && !enclosure_participants.contains(layer.name.as_str())
             {
                 continue;
@@ -3531,10 +3596,24 @@ impl LefLibrary {
                 ));
                 rule_count += 1;
             }
-            if let Some(value) = spacing_rule {
+            if let Some(value) = spacing_rule.or(viarule_spacing_rule) {
                 out.push_str(&format!(
                     "rule\t{}.SPACE\tmin_spacing\t{}\t{}\t{value}\n",
                     layer.name, layer.name, layer.name
+                ));
+                rule_count += 1;
+            }
+            for (row_index, column_index, run, width, spacing) in &spacing_table_rules {
+                out.push_str(&format!(
+                    "rule\t{}.SPACE_TABLE.{row_index}.{column_index}\tspacing_table\t{}\t{}\t{run}\t{width}\t{spacing}\n",
+                    layer.name, layer.name, layer.name
+                ));
+                rule_count += 1;
+            }
+            if let Some(value) = min_area_rule {
+                out.push_str(&format!(
+                    "rule\t{}.MINAREA\tmin_area\t{}\t{value}\n",
+                    layer.name, layer.name
                 ));
                 rule_count += 1;
             }
@@ -3551,7 +3630,7 @@ impl LefLibrary {
         }
         if rule_count == 0 {
             return Err(LefDefError::new(
-                "generated DRC deck would contain no rules: no ROUTING or CUT layer has a WIDTH/MINWIDTH/SPACING (or, for ROUTING, a SPACINGTABLE base cell; or, for CUT, a VIARULE spacing envelope) scaling to a positive DBU value, and no enclosure pair survives",
+                "generated DRC deck would contain no rules: no ROUTING or CUT layer has a WIDTH/MINWIDTH/SPACING/MINENCLOSEDAREA (or, for ROUTING, a SPACINGTABLE cell; or, for CUT, a VIARULE spacing envelope) scaling to a positive DBU value, and no enclosure pair survives",
             ));
         }
         Ok(out)
@@ -5033,6 +5112,36 @@ fn scale_generated_drc_field(
         dbu_per_micron,
         &format!("{field} of LEF layer '{layer_name}'"),
     )
+}
+
+/// Scale one square-micrometre field (`MINENCLOSEDAREA`) for
+/// [`LefLibrary::drc_deck_text`]: `value * dbu_per_micron^2` — the
+/// linear factor squared, since the target is DBU² per µm² — rounded to
+/// the nearest DBU² (`f64::round`, the same policy as
+/// [`scale_generated_drc_field`]), so doubling the target
+/// DBU-per-micron quadruples the result. Negative fields are named
+/// errors; a positive sub-half-DBU² value scales to `0` (the caller
+/// omits that rule as vacuous); a non-finite or out-of-`i64` result is a
+/// named error, not an omission.
+fn scale_generated_drc_area_field(
+    value: f64,
+    dbu_per_micron: i64,
+    layer_name: &str,
+    field: &str,
+) -> Result<i64, LefDefError> {
+    if value < 0.0 {
+        return Err(LefDefError::new(format!(
+            "{field} of LEF layer '{layer_name}' must be non-negative for generated DRC deck, found {value}"
+        )));
+    }
+    let factor = dbu_per_micron as f64;
+    let scaled = value * factor * factor;
+    if !scaled.is_finite() || scaled.abs() > i64::MAX as f64 {
+        return Err(LefDefError::new(format!(
+            "scaled value for {field} of LEF layer '{layer_name}' is out of range: {value} square microns at {dbu_per_micron} DBU/micron (squared scaling)"
+        )));
+    }
+    Ok(scaled.round() as i64)
 }
 
 fn microns_rect_to_dbu(

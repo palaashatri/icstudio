@@ -35,6 +35,24 @@
 //!   and the exact footprint boundary distance; a path as the enclosing shape
 //!   is checked at the enclosed shape's vertices against the half-width
 //!   clearance (a bounded check, documented at [`encloses_shape`]).
+//! - `spacing_table`: one compiled rule per table cell; all cells naming the
+//!   same unordered layer pair are looked up together. Only rectangle pairs
+//!   in different connected components with a positive facing run are
+//!   checked (horizontal wires stacked in y: gap = y-gap, run = x-overlap,
+//!   widths = rectangle heights; symmetric vertical). The row is the
+//!   largest run threshold not above the actual run, the column the largest
+//!   width threshold not above `max(w1, w2)`; below the first threshold on
+//!   either axis the first row/column applies (documented lower-bound
+//!   choice). A pair violates when its gap is below the selected cell's
+//!   spacing. Diagonal/corner pairs (no positive parallel run) and
+//!   polygon/path shapes are skipped (documented first-slice bound).
+//! - `min_area`: exact area in DBU². Rectangle-only connected components use
+//!   their union area (mirroring `min_width`); other shapes are checked
+//!   per-shape like `check_shape_width`: rectangles exactly, polygons via
+//!   the shoelace `abs_area2` compared as `2*area < 2*min` (staying exact
+//!   when the polygon area is a half-unit), and paths via their exact
+//!   footprint area only when that area is rational (every axis-aligned
+//!   path); a path whose exact footprint area is irrational is skipped.
 //!
 //! Violation markers are the offending geometry's bounding box: the exact
 //! integer footprint bounds for a path. The polygon and path kernels compute
@@ -44,7 +62,8 @@
 use std::collections::BTreeMap;
 
 use icstudio_geometry::{
-    PathGeometry, Polygon, Rect as ExactRect, SquaredDistance, edge_rect_min_squared_distance,
+    Fraction, PathGeometry, Polygon, Rect as ExactRect, SquaredDistance,
+    edge_rect_min_squared_distance,
 };
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
@@ -127,11 +146,32 @@ pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
     layout.validate()?;
     let shapes = flatten(layout)?;
     let mut violations = Vec::new();
+    // Spacing-table cells are looked up together per unordered layer pair,
+    // so the group is checked once (at its first cell) rather than once
+    // per cell; the violation names the cell the lookup selected.
+    let mut spacing_table_groups_done: std::collections::BTreeSet<(LayerSpec, LayerSpec)> =
+        std::collections::BTreeSet::new();
     for rule in &deck.rules {
         match rule.kind {
             RuleKind::MinWidth => check_min_width(rule, &shapes, &mut violations)?,
             RuleKind::MinSpacing => check_min_spacing(rule, &shapes, &mut violations)?,
             RuleKind::Enclosure => check_enclosure(rule, &shapes, &mut violations)?,
+            RuleKind::MinArea => check_min_area(rule, &shapes, &mut violations)?,
+            RuleKind::SpacingTable => {
+                let group = spacing_table_group_key(rule);
+                if !spacing_table_groups_done.insert(group.clone()) {
+                    continue;
+                }
+                let cells: Vec<&Rule> = deck
+                    .rules
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.kind == RuleKind::SpacingTable
+                            && spacing_table_group_key(candidate) == group
+                    })
+                    .collect();
+                check_spacing_table(&cells, &shapes, &mut violations)?;
+            }
         }
     }
     sort_violations(&mut violations);
@@ -1062,6 +1102,329 @@ fn check_min_spacing(
                     )
                 },
             });
+        }
+    }
+    Ok(())
+}
+
+/// Unordered layer-pair key of a `spacing_table` cell, for grouping the
+/// cells of one table even when a deck spells a pair (A, B) and (B, A).
+fn spacing_table_group_key(rule: &Rule) -> (LayerSpec, LayerSpec) {
+    let (first, second) = (rule.layers[0].clone(), rule.layers[1].clone());
+    if first <= second {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+/// Stepwise spacing-table lookup over the cells of one layer pair.
+///
+/// The row is the largest run threshold (`params[0]`) not above the actual
+/// parallel run; when the run is below the smallest row threshold, the
+/// first (smallest-threshold) row applies — the documented lower-bound
+/// choice, matching tables whose first row starts at run 0. The column is
+/// the largest width threshold (`params[1]`) not above the wider wire's
+/// width; below the smallest column width in that row, the first column
+/// applies likewise. Duplicate (row, column) cells resolve to the largest
+/// required spacing, then the smallest rule name, deterministically.
+fn select_spacing_table_cell<'a>(cells: &[&'a Rule], run: i128, width: i128) -> &'a Rule {
+    let mut rows: Vec<i64> = cells.iter().map(|cell| cell.params[0]).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let row = rows
+        .iter()
+        .copied()
+        .rfind(|threshold| i128::from(*threshold) <= run)
+        .unwrap_or(rows[0]);
+    let row_cells: Vec<&Rule> = cells
+        .iter()
+        .copied()
+        .filter(|cell| cell.params[0] == row)
+        .collect();
+    let mut columns: Vec<i64> = row_cells.iter().map(|cell| cell.params[1]).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let column = columns
+        .iter()
+        .copied()
+        .rfind(|threshold| i128::from(*threshold) <= width)
+        .unwrap_or(columns[0]);
+    row_cells
+        .into_iter()
+        .filter(|cell| cell.params[1] == column)
+        .max_by(|left, right| {
+            left.value
+                .cmp(&right.value)
+                .then_with(|| right.name.cmp(&left.name))
+        })
+        .expect("the selected row and column name at least one cell")
+}
+
+/// `spacing_table` check over one layer pair's cells (documented in the
+/// module docs): rectangle pairs only, in different connected components,
+/// with a positive facing run. Pairs within one connected same-layer wire
+/// are skipped (the run is measured per rectangle pair, not over the
+/// union extent of a multi-rectangle wire — the documented first-slice
+/// bound), as are diagonal/corner pairs with no parallel run.
+fn check_spacing_table(
+    cells: &[&Rule],
+    shapes: &[FlatShape],
+    out: &mut Vec<Violation>,
+) -> Result<(), DrcError> {
+    let first = &cells[0].layers[0];
+    let second = &cells[0].layers[1];
+    let members: Vec<usize> = shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| on(shape, first) || on(shape, second))
+        .map(|(index, _)| index)
+        .collect();
+    let components = connected_components(shapes, &members)?;
+    let mut component_of: BTreeMap<usize, usize> = BTreeMap::new();
+    for (id, component) in components.iter().enumerate() {
+        for &index in component {
+            component_of.insert(index, id);
+        }
+    }
+    for (index, a) in shapes.iter().enumerate() {
+        for (offset, b) in shapes[index + 1..].iter().enumerate() {
+            let other = index + 1 + offset;
+            let matches = (on(a, first) && on(b, second)) || (on(a, second) && on(b, first));
+            if !matches {
+                continue;
+            }
+            if component_of.contains_key(&index)
+                && component_of.get(&index) == component_of.get(&other)
+            {
+                continue;
+            }
+            let (ShapeGeometry::Rect(rect_a), ShapeGeometry::Rect(rect_b)) =
+                (&a.geometry, &b.geometry)
+            else {
+                continue;
+            };
+            // Facing runs only: stacked in y (gap = y-gap, run = x-overlap,
+            // widths = heights) or side by side in x (symmetric). The two
+            // orientations are mutually exclusive, and a diagonal pair has
+            // positive gaps on both axes with no overlap, so it is skipped.
+            let y_gap = axis_gap(rect_a.min_y, rect_a.max_y, rect_b.min_y, rect_b.max_y);
+            let x_overlap =
+                interval_overlap(rect_a.min_x, rect_a.max_x, rect_b.min_x, rect_b.max_x);
+            let height_a = i128::from(rect_a.max_y) - i128::from(rect_a.min_y);
+            let height_b = i128::from(rect_b.max_y) - i128::from(rect_b.min_y);
+            let x_gap = axis_gap(rect_a.min_x, rect_a.max_x, rect_b.min_x, rect_b.max_x);
+            let y_overlap =
+                interval_overlap(rect_a.min_y, rect_a.max_y, rect_b.min_y, rect_b.max_y);
+            let width_a = i128::from(rect_a.max_x) - i128::from(rect_a.min_x);
+            let width_b = i128::from(rect_b.max_x) - i128::from(rect_b.min_x);
+            // Column width is max(w1, w2): the wider wire governs
+            // (conservative; documented module-level decision).
+            let facing = if y_gap > 0 && x_overlap > 0 {
+                Some((y_gap, x_overlap, height_a.max(height_b)))
+            } else if x_gap > 0 && y_overlap > 0 {
+                Some((x_gap, y_overlap, width_a.max(width_b)))
+            } else {
+                None
+            };
+            let Some((gap, run, width)) = facing else {
+                continue;
+            };
+            let cell = select_spacing_table_cell(cells, run, width);
+            if gap >= i128::from(cell.value) {
+                continue;
+            }
+            let marker = spacing_marker(*rect_a, *rect_b, cell.value);
+            out.push(Violation {
+                rule: cell.name.clone(),
+                kind: cell.kind,
+                layers: cell.layers.clone(),
+                marker,
+                cell: a.cell.clone(),
+                message: format!(
+                    "spacing_table: gap {gap} DBU is below required {} DBU (cell {}: \
+                     run {run} DBU at row threshold {} DBU, width {width} DBU at column \
+                     threshold {} DBU) on layers {} and {}",
+                    cell.value, cell.name, cell.params[0], cell.params[1], first.name, second.name
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Twice the union area of axis-aligned rectangles, by an x-slab sweep
+/// (the same slab construction as [`rectangle_union_edges`]).
+fn rect_union_area2(rects: &[Rect]) -> Result<i128, DrcError> {
+    let mut xs: Vec<i64> = rects
+        .iter()
+        .flat_map(|rect| [rect.min_x, rect.max_x])
+        .collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let mut area2: i128 = 0;
+    for pair in xs.windows(2) {
+        let (x0, x1) = (pair[0], pair[1]);
+        if x1 <= x0 {
+            continue;
+        }
+        let intervals = rects
+            .iter()
+            .filter(|rect| rect.min_x <= x0 && rect.max_x >= x1)
+            .map(|rect| (rect.min_y, rect.max_y))
+            .collect();
+        let mut slab_height: i128 = 0;
+        for (low, high) in merged_intervals(intervals) {
+            slab_height = slab_height
+                .checked_add(i128::from(high) - i128::from(low))
+                .ok_or_else(geometry_overflow)?;
+        }
+        let slab_area2 = (i128::from(x1) - i128::from(x0))
+            .checked_mul(slab_height)
+            .and_then(|area| area.checked_mul(2))
+            .ok_or_else(geometry_overflow)?;
+        area2 = area2
+            .checked_add(slab_area2)
+            .ok_or_else(geometry_overflow)?;
+    }
+    Ok(area2)
+}
+
+/// Exact area display from a doubled area: an integer when even, else
+/// the `{area2}/2` fraction (a polygon area may be a half DBU²).
+fn format_area2(area2: i128) -> String {
+    if area2 % 2 == 0 {
+        (area2 / 2).to_string()
+    } else {
+        format!("{area2}/2")
+    }
+}
+
+/// Exact area display for a rational path footprint area.
+fn format_fraction(value: Fraction) -> String {
+    if value.denominator() == 1 {
+        value.numerator().to_string()
+    } else {
+        format!("{}/{}", value.numerator(), value.denominator())
+    }
+}
+
+/// `min_area` check: rectangle-only connected components by union area
+/// (mirroring `check_min_width`), other components per shape exactly.
+fn check_min_area(
+    rule: &Rule,
+    shapes: &[FlatShape],
+    out: &mut Vec<Violation>,
+) -> Result<(), DrcError> {
+    let spec = &rule.layers[0];
+    let limit2 = 2 * i128::from(rule.value);
+    let members: Vec<usize> = shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| on(shape, spec))
+        .map(|(index, _)| index)
+        .collect();
+    for component in connected_components(shapes, &members)? {
+        let rects: Option<Vec<Rect>> = component
+            .iter()
+            .map(|&index| match shapes[index].geometry {
+                ShapeGeometry::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        match rects {
+            Some(rects) => {
+                let area2 = rect_union_area2(&rects)?;
+                if area2 < limit2 {
+                    out.push(Violation {
+                        rule: rule.name.clone(),
+                        kind: rule.kind,
+                        layers: vec![spec.clone()],
+                        marker: union_bounds(&rects),
+                        cell: shapes[component[0]].cell.clone(),
+                        message: format!(
+                            "min_area: merged region of {} shape(s) has area {} DBU^2, \
+                             below {} DBU^2",
+                            rects.len(),
+                            format_area2(area2),
+                            rule.value
+                        ),
+                    });
+                }
+            }
+            None => {
+                for &index in &component {
+                    check_shape_area(rule, &shapes[index], out)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Area of one shape, for components containing non-rectangle geometry:
+/// rectangles and polygons exactly (`2*area` against `2*min`, so a .5
+/// DBU² polygon area compares exactly), paths by their exact footprint
+/// area when rational and skipped when irrational (module docs).
+fn check_shape_area(
+    rule: &Rule,
+    shape: &FlatShape,
+    out: &mut Vec<Violation>,
+) -> Result<(), DrcError> {
+    let spec = &rule.layers[0];
+    let limit2 = 2 * i128::from(rule.value);
+    let marker = shape.geometry.bounds()?;
+    let below = |area: String, what: String| Violation {
+        rule: rule.name.clone(),
+        kind: rule.kind,
+        layers: vec![spec.clone()],
+        marker,
+        cell: shape.cell.clone(),
+        message: format!(
+            "min_area: {what} has area {area} DBU^2, below {} DBU^2",
+            rule.value
+        ),
+    };
+    match &shape.geometry {
+        ShapeGeometry::Rect(rect) => {
+            let width = i128::from(rect.max_x) - i128::from(rect.min_x);
+            let height = i128::from(rect.max_y) - i128::from(rect.min_y);
+            let area2 = width
+                .checked_mul(height)
+                .and_then(|area| area.checked_mul(2))
+                .ok_or_else(geometry_overflow)?;
+            if area2 < limit2 {
+                out.push(below(
+                    format_area2(area2),
+                    format!("rectangle {width} x {height} DBU"),
+                ));
+            }
+        }
+        ShapeGeometry::Polygon(polygon) => {
+            let area2 = polygon.abs_area2()?;
+            if area2 < limit2 {
+                out.push(below(
+                    format_area2(area2),
+                    format!("polygon with {} vertices", polygon.vertex_count()),
+                ));
+            }
+        }
+        ShapeGeometry::Path(path) => {
+            let Some(area) = path.area()?.as_fraction() else {
+                // Irrational exact footprint area (a diagonal segment):
+                // no exact integer comparison is made; skipped (documented).
+                return Ok(());
+            };
+            if area < Fraction::from_i128(i128::from(rule.value)) {
+                out.push(below(
+                    format_fraction(area),
+                    format!(
+                        "path of width {} DBU over {} segment(s)",
+                        path.width(),
+                        path.segments().len()
+                    ),
+                ));
+            }
         }
     }
     Ok(())
