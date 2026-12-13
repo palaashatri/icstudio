@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 # Real Sky130 macro-LEF attach/canonicalize exercise for the bounded LEF
-# parser widening (default-form macro FOREIGN).
+# parser widening (default-form macro FOREIGN; PIN/PORT/POLYGON/ANTENNA*).
 #
 # Provenance: Sky130 (Apache-2.0) under the external PDK root
 # ~/.ciel/ciel/sky130/versions/354ca965b3ea7bc881dc849e27f00d1e1d7a2376/sky130A
 # Nothing from that tree is copied into this repository. All scratch files
-# (including the PIN-stripped wrapper inputs described below) are created
-# in a temporary directory and deleted on exit.
+# (including the layer-decl-prepended wrapper inputs described below) are
+# created in a temporary directory and deleted on exit.
 #
 # What this measures, in order:
 #   1. The ORIGINAL macro LEFs through `technology import` (parse + store).
-#      Expected today: named refusal at PIN (FOREIGN is widened; PIN,
-#      POLYGON-in-OBS and the undeclared-layer references of a macro-only
-#      LEF are not — see README.md census).
-#   2. A clearly-labelled scratch wrapper per file (PIN blocks removed;
-#      for fd_pr also POLYGON lines removed; synthetic ROUTING LAYER
-#      declarations prepended for the layers its OBS references) through
-#      the full flow: import -> list/show -> attach -> canonicalize ->
-#      export. The wrapper exists only to exercise attach/canonicalize
-#      mechanics; its numbers are NOT a claim that the originals attach.
+#      Expected today: the whole file parses (PIN/POLYGON retained) and the
+#      import is refused only by the named undeclared-layer check — the
+#      macro-only LEFs declare no layers and the ciel tree carries no tech
+#      LEF (24 *.lef files, all macro LEFs; content-searched for
+#      'LAYER <name>'/'TYPE ROUTING', none). See README.md census.
+#   2. A clearly-labelled scratch wrapper per file (synthetic ROUTING LAYER
+#      declarations prepended for every layer its OBS/PIN PORTs reference;
+#      nothing stripped — `technology import` is one file per technology,
+#      so the declarations must live in the same file) through the full
+#      flow: import -> canonicalize -> export -> attach. The wrapper exists
+#      only to supply the missing declarations; its numbers are NOT a claim
+#      that a real tech LEF attaches, but PIN/POLYGON/ANTENNA/RECT counts in
+#      the export must match the originals exactly (printed below).
 set -u
 
 export PATH="/opt/homebrew/bin:$PATH"
@@ -46,7 +50,9 @@ for f in "$FD_SC_HD" "$FD_PR"; do
   shasum -a 256 "$f"
   echo "  FOREIGN statements: $(grep -cE '^[[:space:]]*FOREIGN[[:space:]]' "$f")"
   echo "  PIN blocks:         $(grep -cE '^[[:space:]]*PIN[[:space:]]' "$f")"
+  echo "  ANTENNA lines:      $(grep -cE '^[[:space:]]*ANTENNA' "$f")"
   echo "  POLYGON lines:      $(grep -cE '^[[:space:]]*POLYGON[[:space:]]' "$f")"
+  echo "  RECT lines:         $(grep -cE '^[[:space:]]*RECT[[:space:]]' "$f")"
   echo "  SYMMETRY lines:     $(grep -cE '^[[:space:]]*SYMMETRY[[:space:]]' "$f")"
 done
 
@@ -71,56 +77,17 @@ run "$CLI" technology import --path "$PROJECT" --name sky130-fdsc-orig --input "
 run "$CLI" technology import --path "$PROJECT" --name sky130-fdpr-orig --input "$FD_PR"
 run "$CLI" technology list --path "$PROJECT"
 
-echo "== 2. scratch wrappers (PIN stripped; fd_pr also POLYGON stripped; synthetic layer decls) =="
-python3 - "$FD_SC_HD" "$SCRATCH/fd_sc_hd_wrapper.lef" <<'PY'
+echo "== 2. scratch wrappers (synthetic layer decls prepended; nothing stripped) =="
+python3 - "$FD_SC_HD" "$SCRATCH/fd_sc_hd_wrapper.lef" "$FD_PR" "$SCRATCH/fd_pr_wrapper.lef" <<'PY'
 import re, sys
-src, dst = sys.argv[1], sys.argv[2]
-out, skip, depth = [], False, 0
-for line in open(src):
-    s = line.strip()
-    if not skip:
-        if re.match(r'PIN\b', s):
-            skip, depth = True, 1
-            continue
-        out.append(line)
-    else:
-        if re.match(r'PORT\b', s):
-            depth += 1
-        elif s == 'END' and depth > 1:
-            depth -= 1
-        elif re.match(r'END\s+\S+', s) and depth == 1:
-            skip = False
-text = ''.join(out)
-layers = sorted(set(re.findall(r'^\s*LAYER\s+(\S+)\s*;', text, re.M)))
-header = ''.join(f"LAYER {name}\n  TYPE ROUTING ;\nEND {name}\n" for name in layers)
-open(dst, 'w').write(header + text)
-print(f"wrapper layers prepended ({len(layers)}): {layers}")
-PY
-python3 - "$FD_PR" "$SCRATCH/fd_pr_wrapper.lef" <<'PY'
-import re, sys
-src, dst = sys.argv[1], sys.argv[2]
-out, skip, depth = [], False, 0
-for line in open(src):
-    s = line.strip()
-    if not skip:
-        if re.match(r'PIN\b', s):
-            skip, depth = True, 1
-            continue
-        if re.match(r'POLYGON\b', s):
-            continue
-        out.append(line)
-    else:
-        if re.match(r'PORT\b', s):
-            depth += 1
-        elif s == 'END' and depth > 1:
-            depth -= 1
-        elif re.match(r'END\s+\S+', s) and depth == 1:
-            skip = False
-text = ''.join(out)
-layers = sorted(set(re.findall(r'^\s*LAYER\s+(\S+)\s*;', text, re.M)))
-header = ''.join(f"LAYER {name}\n  TYPE ROUTING ;\nEND {name}\n" for name in layers)
-open(dst, 'w').write(header + text)
-print(f"wrapper layers prepended ({len(layers)}): {layers}")
+# Scratch mechanics only: prepend synthetic ROUTING declarations for every
+# layer referenced by OBS/PIN PORTs. Nothing is stripped.
+for src, dst in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+    text = open(src).read()
+    layers = sorted(set(re.findall(r'^\s*LAYER\s+(\S+)\s*;', text, re.M)))
+    header = ''.join(f"LAYER {name}\n  TYPE ROUTING ;\nEND {name}\n" for name in layers)
+    open(dst, 'w').write(header + text)
+    print(f"{dst}: wrapper layers prepended ({len(layers)}): {layers}")
 PY
 
 echo "== 3. wrapper attach flow: import -> canonicalize -> export =="
@@ -139,5 +106,9 @@ echo "== stored + canonical sizes =="
 find "$PROJECT/.icstudio/technology" -type f -exec wc -c {} + | sort
 echo "FOREIGN count in each exported canonical LEF (skipped statements are dropped; expect 0):"
 grep -c "FOREIGN" "$SCRATCH"/sky130-*_exported.lef || true
+echo "PIN/POLYGON/ANTENNA/RECT counts in each exported canonical LEF (must match the originals printed at the top):"
+for f in "$SCRATCH"/sky130-*_exported.lef; do
+  echo "$f PIN=$(grep -cE '^[[:space:]]*PIN[[:space:]]' "$f") POLYGON=$(grep -cE '^[[:space:]]*POLYGON[[:space:]]' "$f") ANTENNA=$(grep -cE '^[[:space:]]*ANTENNA' "$f") RECT=$(grep -cE '^[[:space:]]*RECT[[:space:]]' "$f")"
+done
 
 echo "== done (scratch removed on exit) =="

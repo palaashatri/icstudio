@@ -1,8 +1,9 @@
 //! Synthetic macro-LEF widening tests: default-form `FOREIGN` is skipped
-//! and censused, non-default `FOREIGN` and geometry/connectivity constructs
-//! (`PIN`, `POLYGON` in `OBS`, macro `EEQ`) stay named refusals, and the
-//! canonical writer drops skipped statements. All inputs are small inline
-//! synthetic strings; no external PDK file is vendored or read.
+//! and censused, non-default `FOREIGN` and macro `EEQ` stay named refusals,
+//! and the canonical writer drops skipped statements. `PIN`/`POLYGON` are
+//! covered by `lef_pin_model.rs` (they are retained, not refused). All
+//! inputs are small inline synthetic strings; no external PDK file is
+//! vendored or read.
 
 use icstudio_project::{parse_lef, write_lef};
 
@@ -123,30 +124,34 @@ fn canonical_writer_drops_skipped_foreign_and_reparse_is_equal() {
 }
 
 #[test]
-fn pin_in_macro_stays_a_named_refusal() {
-    // LefMacro has no pin/port model: pin geometry is connectivity, so
-    // skipping PIN would silently lose it. The refusal names PIN.
+fn pin_in_macro_is_retained_not_refused() {
+    // The pin/port model lives in lef_pin_model.rs; this pins the basic
+    // shape here so the FOREIGN fixture stays meaningful end to end.
     let text = MACRO_WITH_FOREIGN.replace(
         "  OBS\n",
         "  PIN A\n    DIRECTION INPUT ;\n    PORT\n      LAYER metal1 ;\n        RECT 0 0 0.1 0.1 ;\n    END\n  END A\n  OBS\n",
     );
-    let error = parse_lef(&text).unwrap_err().to_string();
-    assert!(
-        error.contains("unsupported LEF statement 'PIN' in MACRO 'INVX1'"),
-        "{error}"
-    );
+    let library = parse_lef(&text).expect("PIN retained");
+    let pin = &library.macros[0].pins[0];
+    assert_eq!(pin.name, "A");
+    assert_eq!(pin.direction.as_deref(), Some("INPUT"));
+    assert_eq!(pin.ports.len(), 1);
+    assert_eq!(pin.ports[0].shapes.len(), 1);
 }
 
 #[test]
-fn polygon_in_obs_stays_a_named_refusal() {
+fn polygon_in_obs_is_retained_not_refused() {
     let text = MACRO_WITH_FOREIGN.replace(
         "      RECT 0.1 0.1 0.9 0.3 ;",
         "      POLYGON 0.1 0.1 0.9 0.1 0.9 0.3 ;",
     );
-    let error = parse_lef(&text).unwrap_err().to_string();
-    assert!(
-        error.contains("unsupported statement 'POLYGON' in OBS of MACRO 'INVX1'"),
-        "{error}"
+    let library = parse_lef(&text).expect("POLYGON in OBS retained");
+    assert!(library.macros[0].obs.is_empty());
+    assert_eq!(library.macros[0].obs_polygons.len(), 1);
+    assert_eq!(library.macros[0].obs_polygons[0].layer, "metal1");
+    assert_eq!(
+        library.macros[0].obs_polygons[0].points,
+        [(0.1, 0.1), (0.9, 0.1), (0.9, 0.3)]
     );
 }
 

@@ -20,11 +20,25 @@
 //! - `VIA name ... LAYER a ; RECT x1 y1 x2 y2 ; ... END name` plus an
 //!   optional `RESISTANCE x ;`. Rect coordinates are micrometres. `END VIA`
 //!   is also accepted as a terminator (a lenient alias for `END name`).
-//! - `MACRO name CLASS ... SIZE w BY h ; ORIGIN x y ; SITE name ; OBS ...
-//!   END END name`: a bare `END` closes `OBS`, then `END name` closes the
-//!   macro. `END MACRO` is also accepted as a terminator alias. `SYMMETRY ... ;`
-//!   inside a macro is skipped: it constrains placement flipping, not the
-//!   extracted OBS geometry.
+//! - `MACRO name CLASS ... SIZE w BY h ; ORIGIN x y ; SITE name ; PIN ...
+//!   END pin OBS ... END END name`: a bare `END` closes `OBS` (and a pin
+//!   `PORT`), then `END name` closes the macro. `END MACRO` is also accepted
+//!   as a terminator alias. `SYMMETRY ... ;` inside a macro is skipped: it
+//!   constrains placement flipping, not the extracted OBS geometry.
+//! - `PIN name DIRECTION ... ; USE ... ; SHAPE ... ;
+//!   ANTENNA<kind> area [ layer ] ; PORT LAYER name ; RECT|POLYGON ...
+//!   END END name` inside a macro is retained in [`LefPin`]: `DIRECTION`/
+//!   `USE`/`SHAPE` values as written, every `ANTENNA*` statement as a raw
+//!   `(kind, area, optional layer)` entry (no antenna rule is evaluated by
+//!   this subset), and each `PORT`'s shapes in file order. A pin with no
+//!   `PORT` is retained with empty ports. `RECT`/`POLYGON` shape coordinates
+//!   are micrometres as written; `POLYGON` must carry at least three points.
+//!   Duplicate pin names within one macro are refused.
+//! - `POLYGON x1 y1 x2 y2 ... ;` inside macro `OBS` (at least three points)
+//!   is retained alongside the `OBS` rectangles in
+//!   [`LefMacro::obs_polygons`]; rectangle and polygon order interleave only
+//!   within each kind (the writer emits an `OBS` block's rects first, then
+//!   its polygons, and both re-parse to the same model).
 //! - `FOREIGN name [ pt [ orient ] ] ;` inside a macro is accepted only in
 //!   its default form (no point/orientation, or point `(0, 0)` with
 //!   orientation `N` — the LEF defaults) and is then skipped and recorded
@@ -79,9 +93,11 @@
 //!
 //! Rejected LEF constructs therefore include (among others): `SITE` and
 //! `VIARULE`/`GENERATE`/`NONDEFAULTRULE` top-level sections,
-//! `PROPERTYDEFINITIONS`, extension blocks, `PIN` anywhere in a macro
-//! ([`LefMacro`] has no pin/port model, so pin geometry and connectivity
-//! would be lost), `POLYGON`/`VIA` inside a macro `OBS` or pin `PORT`,
+//! `PROPERTYDEFINITIONS`, extension blocks, `VIA` inside a macro `OBS` or
+//! pin `PORT`, non-`ANTENNA*` pin statements this subset does not model
+//! (for example `MUSTJOIN`, `TAPERRULE`, `PROPERTY`), malformed or
+//! fewer-than-three-point `POLYGON`s, and any other unknown statement in a
+//! pin `PORT`,
 //! non-default macro `FOREIGN` (a non-zero point or non-`N` orientation is
 //! the macro-to-foreign-cell placement correspondence — geometry-affecting
 //! for any consumer that resolves the foreign cell — and this subset does
@@ -130,8 +146,12 @@
 //! `LAYER` whenever the rect layer changes, plus `RESISTANCE` when present),
 //! each `MACRO` (`CLASS`/`SIZE`/`SITE` only when present, `ORIGIN` always —
 //! an undeclared origin defaults to `(0, 0)` when parsed, so it cannot be
-//! distinguished from a declared `(0, 0)` — and an `OBS` block only when the
-//! macro has rects), and `END LIBRARY`.
+//! distinguished from a declared `(0, 0)` — then each `PIN` when present
+//! (`DIRECTION`/`USE`/`SHAPE`/`ANTENNA*` only when present, each `PORT` with
+//! `LAYER` restated whenever the shape layer changes), and an `OBS` block
+//! only when the macro has rects or polygons), and `END LIBRARY`. A pins-less,
+//! polygons-less macro therefore serializes byte-identically to before the
+//! pin/polygon widening.
 //!
 //! [`write_def`] emits exactly the subset [`parse_def`] accepts: `DESIGN`,
 //! `UNITS DISTANCE MICRONS`, `DIEAREA ( min ) ( max )`, `COMPONENTS` (every
@@ -240,7 +260,11 @@
 //! numbering — see the method documentation.
 //!
 //! [`DefDesign::to_layout`] creates one [`LayoutCell`] per LEF macro holding
-//! its OBS rectangles, a top cell named after the DEF design holding the
+//! its OBS rectangles and OBS polygons (as [`Geometry::Polygon`]; pin port
+//! shapes are retained in the LEF model and re-emitted by [`write_lef`] but
+//! are not emitted here — the layout model has no pin tag, so emitting them
+//! as ordinary shapes would conflate connectivity geometry with obstacles),
+//! a top cell named after the DEF design holding the
 //! component instances and the routed-net [`Geometry::Path`] shapes, and
 //! validates the result with [`Layout::validate`]. Route widths come from
 //! the LEF layer `WIDTH` scaled to DBU, or [`DEFAULT_ROUTE_WIDTH_DBU`] when
@@ -415,6 +439,69 @@ pub struct LefObsRect {
     pub rect: (f64, f64, f64, f64),
 }
 
+/// One `POLYGON` inside a macro `OBS` section, in micrometres. Points are
+/// stored exactly as written (the closing point is implied); the parser
+/// requires at least three.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefObsPolygon {
+    pub layer: String,
+    pub points: Vec<(f64, f64)>,
+}
+
+/// One geometry shape inside a pin `PORT`, in micrometres: a `RECT` as
+/// `(x1, y1, x2, y2)` or a `POLYGON` as its point list exactly as written
+/// (at least three points; the closing point is implied).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LefShape {
+    Rect((f64, f64, f64, f64)),
+    Polygon(Vec<(f64, f64)>),
+}
+
+/// One shape inside a pin `PORT`: a [`LefShape`] on a named layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefPortShape {
+    pub layer: String,
+    pub shape: LefShape,
+}
+
+/// One `PORT` of a LEF pin: its shapes in file order. `PORT` grouping is
+/// retained because each `PORT` is a distinct connection region of the pin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefPort {
+    pub shapes: Vec<LefPortShape>,
+}
+
+/// One `ANTENNA*` statement inside a LEF pin, stored raw: the uppercased
+/// statement kind (for example `ANTENNAGATEAREA`), the area value in square
+/// micrometres as written, and the layer name when the statement carries one
+/// (for example `ANTENNAPARTIALMETALAREA`). No antenna rule is evaluated by
+/// this subset; the values are retained so they round-trip through
+/// [`write_lef`] instead of being silently dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefAntennaArea {
+    pub kind: String,
+    pub area: f64,
+    pub layer: Option<String>,
+}
+
+/// One LEF `PIN` definition inside a macro. `DIRECTION`/`USE`/`SHAPE` are the
+/// statement values as written (`None` when absent — many macro libraries
+/// declare pins with a bare `PORT` only). Coordinates are micrometres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefPin {
+    pub name: String,
+    /// `DIRECTION` value (for example `INPUT`) when declared.
+    pub direction: Option<String>,
+    /// `USE` value (for example `SIGNAL`, `POWER`, `GROUND`) when declared.
+    pub use_: Option<String>,
+    /// `SHAPE` value (for example `ABUTMENT`) when declared.
+    pub shape: Option<String>,
+    /// `ANTENNA*` statements in file order (see [`LefAntennaArea`]).
+    pub antenna: Vec<LefAntennaArea>,
+    /// `PORT` blocks in file order; empty for a pin declared without one.
+    pub ports: Vec<LefPort>,
+}
+
 /// One LEF `MACRO` definition. `SIZE`/`ORIGIN` are micrometres.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LefMacro {
@@ -427,8 +514,14 @@ pub struct LefMacro {
     pub origin: (f64, f64),
     /// `SITE` name when declared.
     pub site: Option<String>,
-    /// `OBS` rectangles.
+    /// `OBS` rectangles, in file order.
     pub obs: Vec<LefObsRect>,
+    /// `OBS` polygons, in file order. Kept separate from `obs` so the
+    /// pre-existing rectangle field/API is unchanged; the writer emits one
+    /// `OBS` block (rectangles first, then polygons).
+    pub obs_polygons: Vec<LefObsPolygon>,
+    /// `PIN` definitions, in file order.
+    pub pins: Vec<LefPin>,
 }
 
 /// A parsed LEF library (bounded subset; see module documentation).
@@ -865,6 +958,63 @@ fn parse_rect4(parser: &mut Parser, context: &str) -> Result<(f64, f64, f64, f64
     Ok((x1, y1, x2, y2))
 }
 
+/// Consume a `POLYGON` point list (the keyword is already consumed) up to
+/// its terminating `;` (left for the caller's `skip_to_statement_end`).
+/// Requires whole `(x, y)` pairs and at least three points; anything else
+/// is a named refusal, never a silently truncated shape.
+fn parse_polygon_points(
+    parser: &mut Parser,
+    context: &str,
+) -> Result<Vec<(f64, f64)>, LefDefError> {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    loop {
+        let Some(token) = parser.peek().cloned() else {
+            return Err(err_line(
+                parser.last_line(),
+                format!("unterminated POLYGON in {context}: missing ';'"),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            break;
+        }
+        if is_kw(&token, "END") {
+            return Err(err_line(
+                token.line,
+                format!("unterminated POLYGON in {context}: missing ';' before END"),
+            ));
+        }
+        let (x, _) = parser.value_f64(&format!("POLYGON in {context}"))?;
+        let Some(next) = parser.peek().cloned() else {
+            return Err(err_line(
+                parser.last_line(),
+                format!("unterminated POLYGON in {context}: odd coordinate count"),
+            ));
+        };
+        if next.text == ";" && !next.quoted {
+            return Err(err_line(
+                next.line,
+                format!(
+                    "POLYGON in {context} has an odd coordinate count: expected pairs of x y values"
+                ),
+            ));
+        }
+        let (y, _) = parser.value_f64(&format!("POLYGON in {context}"))?;
+        points.push((x, y));
+    }
+    if points.len() < 3 {
+        return Err(err_line(
+            parser
+                .peek()
+                .map_or_else(|| parser.last_line(), |token| token.line),
+            format!(
+                "POLYGON in {context} must contain at least 3 points, found {}",
+                points.len()
+            ),
+        ));
+    }
+    Ok(points)
+}
+
 fn orientation_from_token(token: &Token, context: &str) -> Result<Transform, LefDefError> {
     if token.quoted {
         return Err(err_line(
@@ -910,9 +1060,22 @@ const LAYER_STOPS: &[&str] = &[
 ];
 const VIA_STOPS: &[&str] = &["LAYER", "RECT", "RESISTANCE", "END"];
 const MACRO_STOPS: &[&str] = &[
-    "CLASS", "FOREIGN", "SIZE", "ORIGIN", "SITE", "OBS", "SYMMETRY", "END",
+    "CLASS", "FOREIGN", "SIZE", "ORIGIN", "SITE", "PIN", "OBS", "SYMMETRY", "END",
 ];
-const OBS_STOPS: &[&str] = &["LAYER", "RECT", "END"];
+const OBS_STOPS: &[&str] = &["LAYER", "RECT", "POLYGON", "END"];
+const PIN_STOPS: &[&str] = &[
+    "DIRECTION",
+    "USE",
+    "SHAPE",
+    "PORT",
+    "END",
+    "ANTENNAGATEAREA",
+    "ANTENNADIFFAREA",
+    "ANTENNAPARTIALMETALAREA",
+    "ANTENNACUTAREA",
+    "ANTENNADIFFCUTAREA",
+];
+const PORT_STOPS: &[&str] = &["LAYER", "RECT", "POLYGON", "END"];
 
 /// Header statements that carry no geometry this subset needs; skipped to
 /// their `;` at LEF top level (documented in the module docs).
@@ -1279,6 +1442,296 @@ fn accept_default_foreign(parser: &mut Parser, context: &str) -> Result<(), LefD
     Ok(())
 }
 
+/// Whether `token` begins a new pin-level statement (or ends the pin), used
+/// to tell a missing-`;` statement boundary from an unexpected extra token.
+fn is_pin_statement_boundary(token: &Token) -> bool {
+    !token.quoted
+        && (PIN_STOPS
+            .iter()
+            .any(|keyword| token.text.eq_ignore_ascii_case(keyword))
+            || token.text.len() > 7
+                && token
+                    .text
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ANTENNA")))
+}
+
+fn parse_lef_pin(
+    parser: &mut Parser,
+    macro_name: &str,
+    start_line: usize,
+    existing: &[LefPin],
+    refs: &mut Vec<LayerRef>,
+) -> Result<LefPin, LefDefError> {
+    let name_token = parser.value_token(&format!("PIN statement at line {start_line}"))?;
+    if name_token.text == ";" || is_kw(&name_token, "END") {
+        return Err(err_line(
+            name_token.line,
+            format!("expected pin name after PIN at line {start_line}"),
+        ));
+    }
+    let name = name_token.text.clone();
+    if existing.iter().any(|pin| pin.name == name) {
+        return Err(err_line(
+            start_line,
+            format!("duplicate PIN '{name}' in MACRO '{macro_name}'"),
+        ));
+    }
+    let context = format!("PIN '{name}' in MACRO '{macro_name}'");
+    let mut direction: Option<String> = None;
+    let mut pin_use: Option<String> = None;
+    let mut shape: Option<String> = None;
+    let mut antenna: Vec<LefAntennaArea> = Vec::new();
+    let mut ports: Vec<LefPort> = Vec::new();
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated PIN '{name}' in MACRO '{macro_name}' started at line {start_line}: missing END {name}"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            continue;
+        }
+        if is_kw(&token, "END") {
+            // `END <pin name>` (or the `END PIN` alias) closes the pin; a
+            // bare `END` followed by the next statement also closes it.
+            match parser.peek().cloned() {
+                Some(next) if next.text == name || is_kw(&next, "PIN") => {
+                    parser.next_token();
+                    parser.consume_optional_semicolon();
+                    return Ok(LefPin {
+                        name,
+                        direction,
+                        use_: pin_use,
+                        shape,
+                        antenna,
+                        ports,
+                    });
+                }
+                Some(next)
+                    if is_pin_statement_boundary(&next)
+                        || MACRO_STOPS
+                            .iter()
+                            .any(|keyword| next.text.eq_ignore_ascii_case(keyword)) =>
+                {
+                    return Ok(LefPin {
+                        name,
+                        direction,
+                        use_: pin_use,
+                        shape,
+                        antenna,
+                        ports,
+                    });
+                }
+                Some(next) => {
+                    return Err(err_line(
+                        next.line,
+                        format!(
+                            "mismatched END '{}' for PIN '{name}' in MACRO '{macro_name}' started at line {start_line}: expected END {name}",
+                            next.text
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(err_line(
+                        start_line,
+                        format!(
+                            "unterminated PIN '{name}' in MACRO '{macro_name}' started at line {start_line}: missing END {name}"
+                        ),
+                    ));
+                }
+            }
+        }
+        let upper = token.text.to_ascii_uppercase();
+        if upper.starts_with("ANTENNA") && upper.len() > 7 && !token.quoted {
+            let (area, _) =
+                parser.value_nonnegative_f64(&format!("{upper} in {context}"), &upper)?;
+            // Optional layer name (for example ANTENNAPARTIALMETALAREA).
+            // A further bare number is not a layer: that form (e.g. several
+            // area/layer pairs) is not retained by this subset.
+            let mut layer: Option<String> = None;
+            if let Some(next) = parser.peek().cloned()
+                && !(next.text == ";" && !next.quoted)
+                && !is_pin_statement_boundary(&next)
+            {
+                if next.text.parse::<f64>().is_ok() {
+                    return Err(err_line(
+                        next.line,
+                        format!(
+                            "unsupported {upper} statement in {context}: expected an area and at most one layer name, found '{}'",
+                            next.text
+                        ),
+                    ));
+                }
+                let layer_token = parser.next_token().expect("peeked above");
+                refs.push(LayerRef {
+                    layer: layer_token.text.clone(),
+                    line: token.line,
+                    context: format!("{upper} statement in {context}"),
+                });
+                layer = Some(layer_token.text.clone());
+            }
+            if let Some(next) = parser.peek().cloned()
+                && !(next.text == ";" && !next.quoted)
+                && !is_pin_statement_boundary(&next)
+            {
+                return Err(err_line(
+                    next.line,
+                    format!(
+                        "unsupported {upper} statement in {context}: unexpected token '{}' after the area{}
+                            ; only '<area> [layer]' is retained",
+                        next.text,
+                        layer.as_deref().map_or("", |_| " and layer"),
+                    ),
+                ));
+            }
+            antenna.push(LefAntennaArea {
+                kind: upper,
+                area,
+                layer,
+            });
+            parser.skip_to_statement_end(PIN_STOPS);
+            continue;
+        }
+        match upper.as_str() {
+            "DIRECTION" if !token.quoted => {
+                ensure_not_duplicate(&direction, &token, "DIRECTION")?;
+                let value = parser.value_token(&format!("DIRECTION in {context}"))?;
+                if value.text == ";" {
+                    return Err(err_line(
+                        value.line,
+                        format!("expected value after DIRECTION in {context}"),
+                    ));
+                }
+                direction = Some(value.text.clone());
+                parser.skip_to_statement_end(PIN_STOPS);
+            }
+            "USE" if !token.quoted => {
+                ensure_not_duplicate(&pin_use, &token, "USE")?;
+                let value = parser.value_token(&format!("USE in {context}"))?;
+                if value.text == ";" {
+                    return Err(err_line(
+                        value.line,
+                        format!("expected value after USE in {context}"),
+                    ));
+                }
+                pin_use = Some(value.text.clone());
+                parser.skip_to_statement_end(PIN_STOPS);
+            }
+            "SHAPE" if !token.quoted => {
+                ensure_not_duplicate(&shape, &token, "SHAPE")?;
+                let value = parser.value_token(&format!("SHAPE in {context}"))?;
+                if value.text == ";" {
+                    return Err(err_line(
+                        value.line,
+                        format!("expected value after SHAPE in {context}"),
+                    ));
+                }
+                shape = Some(value.text.clone());
+                parser.skip_to_statement_end(PIN_STOPS);
+            }
+            "PORT" if !token.quoted => {
+                let port_start = token.line;
+                let port_context = format!("PORT of PIN '{name}' in MACRO '{macro_name}'");
+                let mut shapes: Vec<LefPortShape> = Vec::new();
+                let mut current_layer: Option<String> = None;
+                loop {
+                    let Some(port_token) = parser.next_token() else {
+                        return Err(err_line(
+                            port_start,
+                            format!(
+                                "unterminated PORT of PIN '{name}' in MACRO '{macro_name}' started at line {port_start}: missing END"
+                            ),
+                        ));
+                    };
+                    if port_token.text == ";" && !port_token.quoted {
+                        continue;
+                    }
+                    if is_kw(&port_token, "END") {
+                        // Bare END closes the PORT. (Not `END PORT`: that
+                        // would be indistinguishable from a bare END that
+                        // closes one PORT before the next PORT statement.)
+                        break;
+                    }
+                    match port_token.text.to_ascii_uppercase().as_str() {
+                        "LAYER" if !port_token.quoted => {
+                            let layer_token =
+                                parser.value_token(&format!("LAYER in {port_context}"))?;
+                            if layer_token.text == ";" {
+                                return Err(err_line(
+                                    layer_token.line,
+                                    format!("expected layer name after LAYER in {port_context}"),
+                                ));
+                            }
+                            refs.push(LayerRef {
+                                layer: layer_token.text.clone(),
+                                line: port_token.line,
+                                context: port_context.clone(),
+                            });
+                            current_layer = Some(layer_token.text.clone());
+                            parser.skip_to_statement_end(PORT_STOPS);
+                        }
+                        "RECT" if !port_token.quoted => {
+                            let Some(layer) = current_layer.clone() else {
+                                return Err(err_line(
+                                    port_token.line,
+                                    format!(
+                                        "RECT in {port_context} appears before any LAYER statement"
+                                    ),
+                                ));
+                            };
+                            let rect = parse_rect4(parser, &format!("RECT in {port_context}"))?;
+                            shapes.push(LefPortShape {
+                                layer,
+                                shape: LefShape::Rect(rect),
+                            });
+                            parser.skip_to_statement_end(PORT_STOPS);
+                        }
+                        "POLYGON" if !port_token.quoted => {
+                            let Some(layer) = current_layer.clone() else {
+                                return Err(err_line(
+                                    port_token.line,
+                                    format!(
+                                        "POLYGON in {port_context} appears before any LAYER statement"
+                                    ),
+                                ));
+                            };
+                            let points = parse_polygon_points(
+                                parser,
+                                &format!("PORT of PIN '{name}' in MACRO '{macro_name}'"),
+                            )?;
+                            shapes.push(LefPortShape {
+                                layer,
+                                shape: LefShape::Polygon(points),
+                            });
+                            parser.skip_to_statement_end(PORT_STOPS);
+                        }
+                        _ => {
+                            return Err(err_line(
+                                port_token.line,
+                                format!(
+                                    "unsupported statement '{}' in {port_context}",
+                                    port_token.text
+                                ),
+                            ));
+                        }
+                    }
+                }
+                ports.push(LefPort { shapes });
+            }
+            _ => {
+                return Err(err_line(
+                    token.line,
+                    format!("unsupported LEF statement '{}' in {context}", token.text),
+                ));
+            }
+        }
+    }
+}
+
 fn parse_lef_macro(
     parser: &mut Parser,
     start_line: usize,
@@ -1306,6 +1759,8 @@ fn parse_lef_macro(
     let mut origin_seen = false;
     let mut site: Option<String> = None;
     let mut obs: Vec<LefObsRect> = Vec::new();
+    let mut obs_polygons: Vec<LefObsPolygon> = Vec::new();
+    let mut pins: Vec<LefPin> = Vec::new();
     loop {
         let Some(token) = parser.next_token() else {
             return Err(err_line(
@@ -1337,6 +1792,8 @@ fn parse_lef_macro(
                 origin,
                 site,
                 obs,
+                obs_polygons,
+                pins,
             });
         }
         let context = format!("MACRO '{name}'");
@@ -1393,6 +1850,10 @@ fn parse_lef_macro(
                 skipped.push("SYMMETRY".to_string());
                 parser.skip_to_statement_end(MACRO_STOPS);
             }
+            "PIN" if !token.quoted => {
+                let pin = parse_lef_pin(parser, &name, token.line, &pins, refs)?;
+                pins.push(pin);
+            }
             "OBS" if !token.quoted => {
                 let obs_start = token.line;
                 let mut current_layer: Option<String> = None;
@@ -1441,6 +1902,19 @@ fn parse_lef_macro(
                             };
                             let rect = parse_rect4(parser, &format!("RECT in {obs_context}"))?;
                             obs.push(LefObsRect { layer, rect });
+                            parser.skip_to_statement_end(OBS_STOPS);
+                        }
+                        "POLYGON" if !obs_token.quoted => {
+                            let Some(layer) = current_layer.clone() else {
+                                return Err(err_line(
+                                    obs_token.line,
+                                    format!(
+                                        "POLYGON in {obs_context} appears before any LAYER statement"
+                                    ),
+                                ));
+                            };
+                            let points = parse_polygon_points(parser, &obs_context)?;
+                            obs_polygons.push(LefObsPolygon { layer, points });
                             parser.skip_to_statement_end(OBS_STOPS);
                         }
                         _ => {
@@ -2768,6 +3242,99 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
                 )));
             }
         }
+        for polygon in &mac.obs_polygons {
+            validate_write_token(
+                &polygon.layer,
+                &format!("layer referenced by OBS of LEF MACRO '{}'", mac.name),
+            )?;
+            if !layer_names.contains(polygon.layer.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "unknown layer '{}' referenced by OBS of LEF MACRO '{}': not declared in the library and would not re-parse",
+                    polygon.layer, mac.name
+                )));
+            }
+            if polygon.points.len() < 3 {
+                return Err(LefDefError::new(format!(
+                    "POLYGON in OBS of LEF MACRO '{}' on layer '{}' has {} points: at least 3 are required and would not re-parse",
+                    mac.name,
+                    polygon.layer,
+                    polygon.points.len()
+                )));
+            }
+        }
+        let mut pin_names: BTreeSet<&str> = BTreeSet::new();
+        for pin in &mac.pins {
+            validate_write_section_name(
+                &pin.name,
+                &format!("LEF pin name in MACRO '{}'", mac.name),
+            )?;
+            if !pin_names.insert(pin.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate PIN '{}' in LEF MACRO '{}' would not re-parse",
+                    pin.name, mac.name
+                )));
+            }
+            let pin_context = format!("PIN '{}' in LEF MACRO '{}'", pin.name, mac.name);
+            if let Some(direction) = &pin.direction {
+                validate_write_token(direction, &format!("DIRECTION of {pin_context}"))?;
+            }
+            if let Some(pin_use) = &pin.use_ {
+                validate_write_token(pin_use, &format!("USE of {pin_context}"))?;
+            }
+            if let Some(shape) = &pin.shape {
+                validate_write_token(shape, &format!("SHAPE of {pin_context}"))?;
+            }
+            for antenna in &pin.antenna {
+                validate_write_token(&antenna.kind, &format!("ANTENNA kind of {pin_context}"))?;
+                if !antenna.kind.to_ascii_uppercase().starts_with("ANTENNA")
+                    || antenna.kind.len() <= 7
+                {
+                    return Err(LefDefError::new(format!(
+                        "ANTENNA kind '{}' of {pin_context} is not an ANTENNA* statement kind and would not re-parse as one",
+                        antenna.kind
+                    )));
+                }
+                format_write_nonnegative_f64(
+                    antenna.area,
+                    &format!("{} of {pin_context}", antenna.kind),
+                )?;
+                if let Some(layer) = &antenna.layer {
+                    validate_write_token(
+                        layer,
+                        &format!("layer of {} of {pin_context}", antenna.kind),
+                    )?;
+                    if !layer_names.contains(layer.as_str()) {
+                        return Err(LefDefError::new(format!(
+                            "unknown layer '{layer}' referenced by {} of {pin_context}: not declared in the library and would not re-parse",
+                            antenna.kind
+                        )));
+                    }
+                }
+            }
+            for port in &pin.ports {
+                for shape in &port.shapes {
+                    validate_write_token(
+                        &shape.layer,
+                        &format!("layer referenced by PORT of {pin_context}"),
+                    )?;
+                    if !layer_names.contains(shape.layer.as_str()) {
+                        return Err(LefDefError::new(format!(
+                            "unknown layer '{}' referenced by PORT of {pin_context}: not declared in the library and would not re-parse",
+                            shape.layer
+                        )));
+                    }
+                    if let LefShape::Polygon(points) = &shape.shape
+                        && points.len() < 3
+                    {
+                        return Err(LefDefError::new(format!(
+                            "POLYGON in PORT of {pin_context} on layer '{}' has {} points: at least 3 are required and would not re-parse",
+                            shape.layer,
+                            points.len()
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     let mut out = String::new();
@@ -2877,7 +3444,73 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
             validate_write_token(site, &format!("SITE of {context}"))?;
             out.push_str(&format!("  SITE {site} ;\n"));
         }
-        if !mac.obs.is_empty() {
+        for pin in &mac.pins {
+            let pin_context = format!("PIN '{}' in LEF MACRO '{}'", pin.name, mac.name);
+            out.push_str(&format!("  PIN {}\n", pin.name));
+            if let Some(direction) = &pin.direction {
+                out.push_str(&format!("    DIRECTION {direction} ;\n"));
+            }
+            if let Some(pin_use) = &pin.use_ {
+                out.push_str(&format!("    USE {pin_use} ;\n"));
+            }
+            if let Some(shape) = &pin.shape {
+                out.push_str(&format!("    SHAPE {shape} ;\n"));
+            }
+            for antenna in &pin.antenna {
+                let mut line = format!(
+                    "    {} {}",
+                    antenna.kind,
+                    format_write_nonnegative_f64(
+                        antenna.area,
+                        &format!("{} of {pin_context}", antenna.kind)
+                    )?
+                );
+                if let Some(layer) = &antenna.layer {
+                    line.push_str(&format!(" {layer}"));
+                }
+                line.push_str(" ;\n");
+                out.push_str(&line);
+            }
+            for port in &pin.ports {
+                out.push_str("    PORT\n");
+                let mut current_layer: Option<&str> = None;
+                for port_shape in &port.shapes {
+                    if current_layer != Some(port_shape.layer.as_str()) {
+                        out.push_str(&format!("      LAYER {} ;\n", port_shape.layer));
+                        current_layer = Some(port_shape.layer.as_str());
+                    }
+                    let shape_context = format!(
+                        "shape in PORT of {pin_context} on layer '{}'",
+                        port_shape.layer
+                    );
+                    match &port_shape.shape {
+                        LefShape::Rect(rect) => {
+                            out.push_str(&format!(
+                                "      RECT {} {} {} {} ;\n",
+                                format_write_f64(rect.0, &shape_context)?,
+                                format_write_f64(rect.1, &shape_context)?,
+                                format_write_f64(rect.2, &shape_context)?,
+                                format_write_f64(rect.3, &shape_context)?,
+                            ));
+                        }
+                        LefShape::Polygon(points) => {
+                            out.push_str("      POLYGON");
+                            for (x, y) in points {
+                                out.push_str(&format!(
+                                    " {} {}",
+                                    format_write_f64(*x, &shape_context)?,
+                                    format_write_f64(*y, &shape_context)?
+                                ));
+                            }
+                            out.push_str(" ;\n");
+                        }
+                    }
+                }
+                out.push_str("    END\n");
+            }
+            out.push_str(&format!("  END {}\n", pin.name));
+        }
+        if !mac.obs.is_empty() || !mac.obs_polygons.is_empty() {
             out.push_str("  OBS\n");
             let mut current_layer: Option<&str> = None;
             for rect in &mac.obs {
@@ -2896,6 +3529,25 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
                     format_write_f64(rect.rect.2, &rect_context)?,
                     format_write_f64(rect.rect.3, &rect_context)?,
                 ));
+            }
+            for polygon in &mac.obs_polygons {
+                if current_layer != Some(polygon.layer.as_str()) {
+                    out.push_str(&format!("    LAYER {} ;\n", polygon.layer));
+                    current_layer = Some(polygon.layer.as_str());
+                }
+                let polygon_context = format!(
+                    "POLYGON in OBS of LEF MACRO '{}' on layer '{}'",
+                    mac.name, polygon.layer
+                );
+                out.push_str("    POLYGON");
+                for (x, y) in &polygon.points {
+                    out.push_str(&format!(
+                        " {} {}",
+                        format_write_f64(*x, &polygon_context)?,
+                        format_write_f64(*y, &polygon_context)?
+                    ));
+                }
+                out.push_str(" ;\n");
             }
             out.push_str("  END\n");
         }
@@ -3329,6 +3981,36 @@ impl DefDesign {
                     layer: tech.gds_layer,
                     datatype: tech.gds_datatype,
                     geometry: Geometry::Rectangle(rect),
+                });
+            }
+            for polygon in &mac.obs_polygons {
+                let context = format!("OBS of MACRO '{}'", mac.name);
+                let tech = tech_for(&polygon.layer, &context)?;
+                let mut points: Vec<(i64, i64)> = Vec::with_capacity(polygon.points.len());
+                for (x, y) in &polygon.points {
+                    points.push((
+                        scale_microns(
+                            *x,
+                            dbu_per_micron,
+                            &format!(
+                                "OBS POLYGON on layer '{}' of MACRO '{}'",
+                                polygon.layer, mac.name
+                            ),
+                        )?,
+                        scale_microns(
+                            *y,
+                            dbu_per_micron,
+                            &format!(
+                                "OBS POLYGON on layer '{}' of MACRO '{}'",
+                                polygon.layer, mac.name
+                            ),
+                        )?,
+                    ));
+                }
+                shapes.push(LayoutShape {
+                    layer: tech.gds_layer,
+                    datatype: tech.gds_datatype,
+                    geometry: Geometry::Polygon(points),
                 });
             }
             cells.insert(
@@ -5007,6 +5689,8 @@ END metal2
                             rect: (0.2, 0.2, 0.4, 0.4),
                         },
                     ],
+                    obs_polygons: Vec::new(),
+                    pins: Vec::new(),
                 },
                 LefMacro {
                     name: "EMPTY".to_string(),
@@ -5015,6 +5699,8 @@ END metal2
                     origin: (0.0, 0.0),
                     site: None,
                     obs: Vec::new(),
+                    obs_polygons: Vec::new(),
+                    pins: Vec::new(),
                 },
             ],
             skipped: Vec::new(),
@@ -5155,6 +5841,8 @@ END metal2
                     origin: (value, value),
                     site: None,
                     obs: Vec::new(),
+                    obs_polygons: Vec::new(),
+                    pins: Vec::new(),
                 }],
                 skipped: Vec::new(),
             };
