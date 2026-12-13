@@ -1,8 +1,9 @@
 //! Bounded GDSII record-framing reader.
 //!
 //! M1 validates record framing and the HEADER prefix only. It does not
-//! interpret hierarchy, geometry, properties or units, and it does not write
-//! GDSII output. Rust port of `dev.icstudio.io.GdsRecordReader`.
+//! interpret hierarchy, geometry, properties or units. The GDSII writer and
+//! layout reader live in [`crate::layout`] (`write_gds` / `read_gds`).
+//! Rust port of `dev.icstudio.io.GdsRecordReader`.
 
 /// Maximum framed records accepted before the safety limit trips.
 pub const MAX_RECORDS: usize = 10_000_000;

@@ -1,18 +1,77 @@
-//! Hierarchical layout data model and GDSII round trip.
+//! Hierarchical layout data model and GDSII stream round trip.
 //!
 //! Integer-only geometry in GDSII database units (DBU): the model stores
 //! signed 64-bit coordinates and the writer constrains them to GDSII's signed
 //! 32-bit stream range instead of truncating. Hierarchy is a DAG of cells with
 //! named instances of the eight GDS `STRANS` transforms.
 //!
-//! The GDSII stream format is a public specification; this is a clean-room
-//! implementation of the subset ICStudio reads and writes: `HEADER`,
-//! `BGNLIB`, `LIBNAME`, `UNITS`, structures with `BOUNDARY`/`PATH`/`SREF`
-//! elements, and `ENDLIB`. GDSII has no instance-name record, so instance
-//! names are persisted as element properties (`PROPATTR`/`PROPVALUE`) and
-//! synthesized deterministically when absent. GDSII also has no explicit
-//! top-cell marker: the writer emits the top structure last and the reader
-//! takes the last structure as the top cell.
+//! Clean-room subset writer, written from the publicly published GDSII stream
+//! format: 16-bit big-endian words; a record is a `u16` length in bytes
+//! including the 4-byte header, a `u8` record type, a `u8` data type
+//! (0 none, 1 bit-array, 2 int16, 3 int32, 4 real32, 5 real64 IBM hexadecimal
+//! float, 6 ASCII), and a payload padded to an even length.
+//!
+//! # Supported subset (writer emits; reader accepts)
+//!
+//! - Library: `HEADER` (version 600), `BGNLIB`, `LIBNAME`, `UNITS`, `ENDLIB`.
+//!   `BGNLIB`/`BGNSTR` timestamps are zeroed, so output is deterministic.
+//! - Structures (`BGNSTR`/`STRNAME`/.../`ENDSTR`), top structure last: GDSII
+//!   has no explicit top-cell marker, so the reader takes the last structure
+//!   as the top cell.
+//! - `BOUNDARY` elements: `LAYER`, `DATATYPE`, `XY` terminated by `ENDEL`.
+//!   A rectangle becomes its 4 corners; a polygon gets its first point
+//!   repeated at the end, per spec (`XY` first point == last point).
+//! - `PATH` elements: `LAYER`, `DATATYPE`, `PATHTYPE` 4, `WIDTH` (int32 DBU),
+//!   `BGNEXTN`/`ENDEXTN` 0 (flush ends), `XY`, `ENDEL`.
+//! - `SREF` elements: `SNAME`, `STRANS` (mirror bit only), `MAG` 1.0,
+//!   `ANGLE`, `XY` origin, `ENDEL`. The model carries only the eight
+//!   `STRANS`/`ANGLE` transform combinations, so no arbitrary angle or
+//!   magnification is invented. GDSII has no instance-name record, so the
+//!   instance name is persisted as `PROPATTR` 1 / `PROPVALUE` (a crate
+//!   convention for this one property) and synthesized deterministically
+//!   (`SREF_<index>`) on read when absent.
+//!
+//! # Model mapping
+//!
+//! - `UNITS` carries two real64 values: user units per database unit, then
+//!   metres per user unit; their product is `dbu_in_meters`. The default
+//!   user unit is the micrometre ([`GDS_DEFAULT_USER_UNIT_METERS`], 1e-6 m),
+//!   mirroring the LEF `layout_dbu_per_micron` precedent in
+//!   [`crate::lefdef`] (1000 DBU/micron is 1e-3 user units per DBU at the
+//!   default). [`write_gds`] uses the default; [`write_gds_with_units`]
+//!   takes the user unit in metres explicitly. The reader recovers
+//!   `dbu_in_meters` as the product of the two decoded reals, which is
+//!   bit-exact for common database units (1e-9 m and friends) and the
+//!   nearest `f64` in general. Streams written by older crate versions
+//!   stored metres-per-DBU in the second field and decode differently.
+//! - Layers map directly: `LayoutShape.layer`/`datatype` (`u16`) are written
+//!   as the `LAYER`/`DATATYPE` int16 records and must fit `0..=32767`;
+//!   there is no layer-map file in this slice.
+//!
+//! # Not supported (never emitted; the reader rejects them by name)
+//!
+//! `AREF` (the model has no placement arrays), `NODE`, `TEXT`/`TEXTTYPE`,
+//! `BOX`, `FORMAT`/`MASK`/`ENDMASKS`, and any other record outside the
+//! supported list above. Shape properties are not emitted either (only the
+//! `SREF` name property described above).
+//!
+//! # Names and limits
+//!
+//! Per spec, ASCII payloads are padded with one trailing NUL byte when odd
+//! length. The writer never truncates: `LIBNAME` is at most 44 bytes,
+//! `STRNAME`/`SNAME` at most 32, `PROPVALUE` at most 128, printable ASCII
+//! only, and every violation is a named [`LayoutError`]. One `XY` record
+//! holds at most 8191 points (4 + 8*8191 = 65532 bytes fits the 16-bit
+//! length field); coordinates and path widths must fit signed 32-bit DBU.
+//! An empty library is never emitted: layout validation rejects an empty
+//! name, an empty top name, or a top cell that is not defined. An empty
+//! cell (no shapes or instances) is valid and emits an empty structure.
+//!
+//! External cross-validation against KLayout or gdstk is pending: no
+//! external GDSII reader is available in this environment, so this writer
+//! is backed by golden-byte, real64-vector, structural-walker, and self
+//! round-trip tests only. It is structurally self-verified, not externally
+//! validated.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,8 +79,12 @@ use crate::gds;
 
 /// GDSII version written into `HEADER` (version 6, the current stream format).
 const GDS_VERSION: i16 = 600;
-/// User unit assumed by the writer when emitting `UNITS`: one micrometre.
-const USER_UNIT_METERS: f64 = 1e-6;
+/// Default GDSII user unit, in metres: one micrometre.
+///
+/// [`write_gds`] emits `UNITS` with this user unit; [`write_gds_with_units`]
+/// takes the user unit explicitly. Mirrors the LEF/DEF precedent
+/// (`layout_dbu_per_micron`, default 1000 DBU per micrometre).
+pub const GDS_DEFAULT_USER_UNIT_METERS: f64 = 1e-6;
 /// One record holds at most 65535 bytes: 4 framing bytes + 8 per XY point.
 const MAX_XY_POINTS: usize = 8191;
 /// GDSII `LIBNAME` limit.
@@ -382,20 +445,41 @@ impl Layout {
     }
 }
 
-/// Serialize a layout as a GDSII stream.
+/// Serialize a layout as a GDSII stream, with the micrometre as user unit.
 ///
 /// Structures are written in cell-name order with the top cell last; the
 /// stream is deterministic (zeroed timestamps). Coordinates must fit GDSII's
 /// signed 32-bit range and layer/datatype must fit a signed 16-bit record.
+/// See [`write_gds_with_units`] for the explicit-units form and the module
+/// documentation for the supported subset and limits.
 pub fn write_gds(layout: &Layout) -> Result<Vec<u8>, LayoutError> {
+    write_gds_with_units(layout, GDS_DEFAULT_USER_UNIT_METERS)
+}
+
+/// Serialize a layout as a GDSII stream with an explicit user unit.
+///
+/// The `UNITS` record carries user units per database unit
+/// (`layout.dbu_in_meters / user_unit_in_meters`) followed by metres per
+/// user unit (`user_unit_in_meters`), per the GDSII stream format. The user
+/// unit must be finite and positive; the conventional default is the
+/// micrometre ([`GDS_DEFAULT_USER_UNIT_METERS`], 1e-6 m).
+pub fn write_gds_with_units(
+    layout: &Layout,
+    user_unit_in_meters: f64,
+) -> Result<Vec<u8>, LayoutError> {
     layout.validate()?;
     check_gds_name(&layout.name, "library", LIBNAME_MAX_BYTES)?;
+    if !user_unit_in_meters.is_finite() || user_unit_in_meters <= 0.0 {
+        return Err(LayoutError::new(format!(
+            "GDSII user unit must be finite and positive, found {user_unit_in_meters}"
+        )));
+    }
 
     let mut out = Vec::new();
     push_int2(&mut out, record::HEADER, GDS_VERSION);
     push_int2s(&mut out, record::BGNLIB, &[0; 12]);
     push_ascii(&mut out, record::LIBNAME, &layout.name);
-    push_units(&mut out, layout.dbu_in_meters)?;
+    push_units(&mut out, layout.dbu_in_meters, user_unit_in_meters)?;
 
     for (name, cell) in &layout.cells {
         if name == &layout.top {
@@ -504,9 +588,9 @@ fn check_gds_name(value: &str, kind: &str, limit: usize) -> Result<(), LayoutErr
             "{kind} name '{value}' exceeds the GDSII limit of {limit} bytes"
         )));
     }
-    if !value.is_ascii() {
+    if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
         return Err(LayoutError::new(format!(
-            "{kind} name '{value}' must be ASCII"
+            "{kind} name '{value}' must be printable ASCII"
         )));
     }
     Ok(())
@@ -567,7 +651,20 @@ pub fn read_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
             "GDSII LIBNAME must be followed by UNITS with two 8-byte reals",
         ));
     }
-    let dbu_in_meters = decode_real(&units.payload[8..])?;
+    // Per spec, UNITS is (user units per database unit, metres per user
+    // unit); one database unit in metres is their product.
+    let user_units_per_dbu = decode_real(&units.payload[..8])?;
+    let meters_per_user_unit = decode_real(&units.payload[8..])?;
+    if !user_units_per_dbu.is_finite()
+        || user_units_per_dbu <= 0.0
+        || !meters_per_user_unit.is_finite()
+        || meters_per_user_unit <= 0.0
+    {
+        return Err(LayoutError::new(format!(
+            "GDSII UNITS user units per database unit ({user_units_per_dbu}) and metres per user unit ({meters_per_user_unit}) must be finite and positive"
+        )));
+    }
+    let dbu_in_meters = user_units_per_dbu * meters_per_user_unit;
     if !dbu_in_meters.is_finite() || dbu_in_meters <= 0.0 {
         return Err(LayoutError::new(format!(
             "GDSII database unit must be finite and positive, found {dbu_in_meters}"
@@ -1058,10 +1155,23 @@ fn push_real8(out: &mut Vec<u8>, record_type: u8, value: f64) -> Result<(), Layo
     Ok(())
 }
 
-fn push_units(out: &mut Vec<u8>, dbu_in_meters: f64) -> Result<(), LayoutError> {
+fn push_units(
+    out: &mut Vec<u8>,
+    dbu_in_meters: f64,
+    user_unit_in_meters: f64,
+) -> Result<(), LayoutError> {
+    // UNITS payload: user units per database unit, then metres per user
+    // unit. layout.validate() and the caller check both inputs are finite
+    // and positive; the quotient can still overflow or underflow to zero.
+    let user_units_per_dbu = dbu_in_meters / user_unit_in_meters;
+    if !user_units_per_dbu.is_finite() || user_units_per_dbu <= 0.0 {
+        return Err(LayoutError::new(format!(
+            "GDSII UNITS user units per database unit must be finite and positive, found {user_units_per_dbu} (database unit {dbu_in_meters} metres, user unit {user_unit_in_meters} metres)"
+        )));
+    }
     let mut payload = [0u8; 16];
-    payload[..8].copy_from_slice(&encode_real(dbu_in_meters / USER_UNIT_METERS)?);
-    payload[8..].copy_from_slice(&encode_real(dbu_in_meters)?);
+    payload[..8].copy_from_slice(&encode_real(user_units_per_dbu)?);
+    payload[8..].copy_from_slice(&encode_real(user_unit_in_meters)?);
     push_record(out, record::UNITS, DATA_REAL8, &payload);
     Ok(())
 }
@@ -1239,7 +1349,7 @@ mod tests {
         push_int2(&mut out, record::HEADER, GDS_VERSION);
         push_int2s(&mut out, record::BGNLIB, &[0; 12]);
         push_ascii(&mut out, record::LIBNAME, "MALFORMED");
-        push_units(&mut out, 1e-9).unwrap();
+        push_units(&mut out, 1e-9, GDS_DEFAULT_USER_UNIT_METERS).unwrap();
         out.extend_from_slice(body);
         push_empty(&mut out, record::ENDLIB);
         out
@@ -1399,5 +1509,337 @@ mod tests {
         layout.cells.get_mut("LEAF").unwrap().shapes[0].layer = 40_000;
         let error = write_gds(&layout).unwrap_err();
         assert!(error.0.contains("signed 16-bit"), "{error}");
+    }
+
+    /// One-cell fixture: library `LIB`, 1 nm DBU, top `TOP` holding one
+    /// triangle polygon on layer 1 / datatype 0.
+    fn tiny_layout() -> Layout {
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![LayoutShape {
+                    layer: 1,
+                    datatype: 0,
+                    geometry: Geometry::Polygon(vec![(0, 0), (10, 0), (0, 10)]),
+                }],
+                instances: Vec::new(),
+            },
+        );
+        Layout {
+            name: "LIB".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[test]
+    fn golden_bytes_tiny_one_cell_one_polygon() {
+        // Expected stream derived record-by-record from the spec framing
+        // (u16 length incl. header, record type, data type, even-padded
+        // payload), not from the production writer helpers.
+        let mut expected = Vec::new();
+        // HEADER: version 600 = 0x0258 as int16.
+        expected.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]);
+        // BGNLIB: 12 zeroed int16 timestamps (24 bytes); length 4 + 24 = 28.
+        expected.extend_from_slice(&[0x00, 0x1C, 0x01, 0x02]);
+        expected.extend_from_slice(&[0u8; 24]);
+        // LIBNAME "LIB": odd length 3, one trailing NUL pad; length 8.
+        expected.extend_from_slice(&[0x00, 0x08, 0x02, 0x06, b'L', b'I', b'B', 0x00]);
+        // UNITS: real64(1e-3) user units per DBU, then real64(1e-6) metres
+        // per micron (see the real64 vector test for the arithmetic).
+        expected.extend_from_slice(&[0x00, 0x14, 0x03, 0x05]);
+        expected.extend_from_slice(&[0x3E, 0x41, 0x89, 0x37, 0x4B, 0xC6, 0xA7, 0xF0]);
+        expected.extend_from_slice(&[0x3C, 0x10, 0xC6, 0xF7, 0xA0, 0xB5, 0xED, 0x8D]);
+        // BGNSTR: 12 zeroed int16 timestamps again.
+        expected.extend_from_slice(&[0x00, 0x1C, 0x05, 0x02]);
+        expected.extend_from_slice(&[0u8; 24]);
+        // STRNAME "TOP" (odd length, NUL-padded).
+        expected.extend_from_slice(&[0x00, 0x08, 0x06, 0x06, b'T', b'O', b'P', 0x00]);
+        // BOUNDARY element opener, no data; then LAYER 1 and DATATYPE 0.
+        expected.extend_from_slice(&[0x00, 0x04, 0x08, 0x00]);
+        expected.extend_from_slice(&[0x00, 0x06, 0x0D, 0x02, 0x00, 0x01]);
+        expected.extend_from_slice(&[0x00, 0x06, 0x0E, 0x02, 0x00, 0x00]);
+        // XY: closed ring (0,0) (10,0) (0,10) (0,0), int32 pairs;
+        // length 4 + 4*8 = 36 = 0x24.
+        expected.extend_from_slice(&[0x00, 0x24, 0x10, 0x03]);
+        for point in [(0i32, 0i32), (10, 0), (0, 10), (0, 0)] {
+            expected.extend_from_slice(&point.0.to_be_bytes());
+            expected.extend_from_slice(&point.1.to_be_bytes());
+        }
+        // ENDEL, ENDSTR, ENDLIB: no-data records.
+        expected.extend_from_slice(&[0x00, 0x04, 0x11, 0x00]);
+        expected.extend_from_slice(&[0x00, 0x04, 0x07, 0x00]);
+        expected.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]);
+
+        let layout = tiny_layout();
+        assert_eq!(write_gds(&layout).unwrap(), expected);
+        assert_eq!(read_gds(&expected).unwrap(), layout);
+    }
+
+    #[test]
+    fn gds_real64_encoder_matches_spec_vectors() {
+        // IBM hexadecimal float: byte 0 is sign<<7 | (exponent + 64); the
+        // remaining 7 bytes are a 56-bit fraction in [1/16, 1), and the
+        // value is fraction * 16^exponent (sign applied).
+        assert_eq!(encode_real(0.0).unwrap(), [0u8; 8]);
+        // 1.0 = (1/16) * 16^1: exponent field 65 = 0x41, fraction 0x10...
+        assert_eq!(
+            encode_real(1.0).unwrap(),
+            [0x41, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        // -2.5 = -(0.15625 * 16^1): sign|65 = 0xC1, and
+        // 0.15625 * 256 = 40 = 0x28 with zero remainder.
+        assert_eq!(
+            encode_real(-2.5).unwrap(),
+            [0xC1, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        // 1e-3 (user units per DBU at the default): 1e-3 * 16^2 = 0.256,
+        // in [1/16, 1), so exponent field 64 - 2 = 62 = 0x3E; truncating
+        // 0.256 * 2^56 gives the fraction bytes 41 89 37 4b c6 a7 f0.
+        assert_eq!(
+            encode_real(1e-3).unwrap(),
+            [0x3E, 0x41, 0x89, 0x37, 0x4B, 0xC6, 0xA7, 0xF0]
+        );
+        // 1e-6 (metres per micron): 1e-6 * 16^4 = 0.065536, exponent
+        // field 64 - 4 = 60 = 0x3C; truncating 0.065536 * 2^56 gives
+        // fraction bytes 10 c6 f7 a0 b5 ed 8d.
+        assert_eq!(
+            encode_real(1e-6).unwrap(),
+            [0x3C, 0x10, 0xC6, 0xF7, 0xA0, 0xB5, 0xED, 0x8D]
+        );
+        // 1e-9 (1 nm in metres): 1e-9 * 16^7 = 0.268435456, exponent
+        // field 64 - 7 = 57 = 0x39; truncating 0.268435456 * 2^56 gives
+        // fraction bytes 44 b8 2f a0 9b 5a 54.
+        assert_eq!(
+            encode_real(1e-9).unwrap(),
+            [0x39, 0x44, 0xB8, 0x2F, 0xA0, 0x9B, 0x5A, 0x54]
+        );
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let error = encode_real(bad).unwrap_err();
+            assert!(error.0.contains("finite"), "{error}");
+        }
+    }
+
+    #[test]
+    fn units_record_uses_explicit_user_unit_parameters() {
+        let layout = tiny_layout();
+        // The default wrapper is the explicit micrometre user unit.
+        assert_eq!(
+            write_gds(&layout).unwrap(),
+            write_gds_with_units(&layout, GDS_DEFAULT_USER_UNIT_METERS).unwrap()
+        );
+        // With a 1-metre user unit: first real64 is user units per DBU
+        // (1e-9 / 1.0 = 1e-9), second is metres per user unit (1.0).
+        let bytes = write_gds_with_units(&layout, 1.0).unwrap();
+        let records = gds::parse(&bytes).unwrap();
+        let units = records
+            .iter()
+            .find(|record_| record_.record_type == record::UNITS)
+            .expect("UNITS record");
+        assert_eq!(
+            units.payload,
+            [
+                0x39, 0x44, 0xB8, 0x2F, 0xA0, 0x9B, 0x5A, 0x54, // real64(1e-9)
+                0x41, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // real64(1.0)
+            ]
+        );
+        assert_eq!(read_gds(&bytes).unwrap(), layout);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error = write_gds_with_units(&layout, bad).unwrap_err();
+            assert!(error.0.contains("user unit"), "{error}");
+        }
+    }
+
+    #[test]
+    fn written_stream_passes_the_independent_structural_walk() {
+        // Structural self-check only: a test-only walker re-reads the spec
+        // framing and nesting from the raw bytes. It is NOT validation by an
+        // external reader (KLayout/gdstk are unavailable here); the module
+        // docs state that bound.
+        fn walk(bytes: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+            let mut records = Vec::new();
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let remaining = bytes.len() - offset;
+                assert!(remaining >= 4, "truncated header at byte {offset}");
+                let length = usize::from(u16::from_be_bytes([bytes[offset], bytes[offset + 1]]));
+                assert!(
+                    length >= 4 && length.is_multiple_of(2) && length <= remaining,
+                    "record at byte {offset} has invalid length {length}"
+                );
+                records.push((
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                    bytes[offset + 4..offset + length].to_vec(),
+                ));
+                offset += length;
+            }
+            assert_eq!(offset, bytes.len());
+            records
+        }
+
+        let layout = sample_layout();
+        let bytes = write_gds(&layout).unwrap();
+        let records = walk(&bytes);
+        // HEADER..ENDLIB envelope with the library prefix in spec order.
+        assert_eq!(records[0].0, record::HEADER);
+        assert_eq!(records[1].0, record::BGNLIB);
+        assert_eq!(records[2].0, record::LIBNAME);
+        assert_eq!(records[3].0, record::UNITS);
+        assert_eq!(records[3].1, DATA_REAL8);
+        assert_eq!(records[3].2.len(), 16);
+        assert_eq!(records.last().unwrap().0, record::ENDLIB);
+
+        let mut structures = 0usize;
+        let mut in_structure = false;
+        let mut element: Option<u8> = None;
+        let mut path_width_seen = false;
+        for (record_type, data_type, payload) in &records {
+            match *record_type {
+                record::BGNSTR => {
+                    assert!(!in_structure && element.is_none(), "nested BGNSTR");
+                    in_structure = true;
+                    structures += 1;
+                }
+                record::ENDSTR => {
+                    assert!(in_structure && element.is_none(), "ENDSTR inside element");
+                    in_structure = false;
+                }
+                record::BOUNDARY | record::PATH | record::SREF => {
+                    assert!(
+                        in_structure && element.is_none(),
+                        "element outside structure"
+                    );
+                    element = Some(*record_type);
+                    path_width_seen = false;
+                }
+                record::ENDEL => {
+                    assert!(element.is_some(), "ENDEL without element");
+                    element = None;
+                }
+                record::XY => {
+                    assert_eq!(*data_type, DATA_INT4);
+                    assert!(
+                        !payload.is_empty() && payload.len().is_multiple_of(8),
+                        "XY payload must hold whole coordinate pairs"
+                    );
+                    match element {
+                        Some(e) if e == record::BOUNDARY => {
+                            // Closed ring: first point == last point.
+                            assert_eq!(&payload[..8], &payload[payload.len() - 8..]);
+                        }
+                        Some(e) if e == record::PATH => {
+                            assert!(path_width_seen, "PATH XY before WIDTH");
+                            assert!(payload.len() >= 16, "PATH XY needs >= 2 points");
+                        }
+                        Some(e) if e == record::SREF => {
+                            assert_eq!(payload.len(), 8, "SREF XY is one origin point");
+                        }
+                        _ => panic!("XY outside an element"),
+                    }
+                }
+                record::WIDTH => {
+                    path_width_seen = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(structures, layout.cells.len());
+        assert!(!in_structure && element.is_none());
+    }
+
+    #[test]
+    fn empty_cell_writes_an_empty_structure_but_an_empty_library_is_rejected() {
+        // Decided semantics: no empty stream is ever emitted (validation
+        // requires a defined top cell); an empty cell is a valid structure
+        // with no elements.
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: Vec::new(),
+                instances: Vec::new(),
+            },
+        );
+        let layout = Layout {
+            name: "LIB".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+        let bytes = write_gds(&layout).unwrap();
+        assert_eq!(read_gds(&bytes).unwrap(), layout);
+        let records = gds::parse(&bytes).unwrap();
+        let strname = records
+            .iter()
+            .position(|record_| record_.record_type == record::STRNAME)
+            .expect("STRNAME");
+        assert_eq!(records[strname + 1].record_type, record::ENDSTR);
+
+        let mut layout = tiny_layout();
+        layout.cells.clear();
+        let error = write_gds(&layout).unwrap_err();
+        assert!(error.0.contains("top cell 'TOP' is not defined"), "{error}");
+    }
+
+    #[test]
+    fn writer_names_name_point_and_datatype_limits() {
+        // LIBNAME over 44 bytes: named, never truncated.
+        let mut layout = tiny_layout();
+        layout.name = "A".repeat(45);
+        let error = write_gds(&layout).unwrap_err();
+        assert!(
+            error.0.contains("exceeds the GDSII limit of 44 bytes"),
+            "{error}"
+        );
+
+        // STRNAME over 32 bytes.
+        let mut layout = tiny_layout();
+        let long = "C".repeat(33);
+        layout.top = long.clone();
+        let cell = layout.cells.remove("TOP").unwrap();
+        layout
+            .cells
+            .insert(long.clone(), LayoutCell { name: long, ..cell });
+        let error = write_gds(&layout).unwrap_err();
+        assert!(
+            error.0.contains("exceeds the GDSII limit of 32 bytes"),
+            "{error}"
+        );
+
+        // Non-printable library name.
+        let mut layout = tiny_layout();
+        layout.name = "LI\nB".to_string();
+        let error = write_gds(&layout).unwrap_err();
+        assert!(error.0.contains("printable ASCII"), "{error}");
+
+        // Instance name over the 128-byte PROPVALUE limit.
+        let mut layout = sample_layout();
+        layout.cells.get_mut("TOP").unwrap().instances[0].name = "x".repeat(129);
+        let error = write_gds(&layout).unwrap_err();
+        assert!(
+            error.0.contains("exceeds the GDSII limit of 128 bytes"),
+            "{error}"
+        );
+
+        // More than 8191 XY points after polygon closure (8191 + 1).
+        let mut layout = tiny_layout();
+        layout.cells.get_mut("TOP").unwrap().shapes[0].geometry =
+            Geometry::Polygon((0..8191).map(|x| (x, 0)).collect());
+        let error = write_gds(&layout).unwrap_err();
+        assert!(error.0.contains("supports at most 8191 points"), "{error}");
+
+        // DATATYPE beyond the signed 16-bit record field.
+        let mut layout = tiny_layout();
+        layout.cells.get_mut("TOP").unwrap().shapes[0].datatype = 40_000;
+        let error = write_gds(&layout).unwrap_err();
+        assert!(
+            error.0.contains("DATATYPE") && error.0.contains("signed 16-bit"),
+            "{error}"
+        );
     }
 }

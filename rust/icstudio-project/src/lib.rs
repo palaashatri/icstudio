@@ -31,8 +31,8 @@ pub mod oasis;
 pub mod router;
 pub mod tapeout;
 pub use layout::{
-    Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape, Rect, Transform, read_gds,
-    write_gds,
+    GDS_DEFAULT_USER_UNIT_METERS, Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape,
+    Rect, Transform, read_gds, write_gds, write_gds_with_units,
 };
 pub use lefdef::{
     DEFAULT_DBU_PER_MICRON, DEFAULT_ROUTE_WIDTH_DBU, DefComponent, DefConnection, DefDesign,
