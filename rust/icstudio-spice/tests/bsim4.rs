@@ -175,8 +175,11 @@ fn netlist_binds_bsim4_cards_from_a_model_package() {
     let point = circuit.operating_point().unwrap();
     assert!(point.voltage("out").unwrap() < 0.2);
 
-    // An unknown model name is an error, never a default.
-    let unknown = SpiceParser::parse(&DRIVER.replace("nmos", "pmos")).unwrap();
+    // An unknown model name is an error, never a default. (The demo
+    // package now declares a `pmos` card as well -- see
+    // `open_demo_bsim4` -- so the unknown-name check uses a name that
+    // is in neither polarity.)
+    let unknown = SpiceParser::parse(&DRIVER.replace("nmos", "nosuchmodel")).unwrap();
     let error = from_netlist_with_model_package(&unknown, &package).unwrap_err();
-    assert!(error.0.contains("pmos"), "{}", error.0);
+    assert!(error.0.contains("nosuchmodel"), "{}", error.0);
 }

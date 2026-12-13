@@ -1101,7 +1101,7 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
 }
 
 /// Parses one BSIM4-subset `.model` line,
-/// `.model <name> NMOS (LEVEL=54 VTH0=.. U0=.. ...)`, into its name and
+/// `.model <name> NMOS|PMOS (LEVEL=54 VTH0=.. U0=.. ...)`, into its name and
 /// [`Bsim4Subset`] card, mirroring [`parse_level1_model_card`]'s strictness:
 /// every parameter is either mapped to a subset field by name, handled by
 /// an explicit rule below, or a named error -- nothing is silently dropped.
@@ -1120,9 +1120,16 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
 ///
 /// Bounds, each a named refusal rather than a silent drop:
 ///
-/// - Only the `NMOS` type is accepted. The subset card is n-channel only
-///   and its evaluator has no PMOS polarity mirror, so a `PMOS` card
-///   cannot be bound honestly; it is refused by name.
+/// - The `NMOS` and `PMOS` types are accepted and set the card's
+///   `kind` (`MosfetKind::Nmos`/`Pmos`, exactly as
+///   [`parse_level1_model_card`] routes on the type token); any other
+///   type is refused by name. A PMOS `VTH0` is stored as the positive
+///   threshold *magnitude* the subset card uses, so the conventional
+///   negative BSIM spelling (`VTH0=-0.9`) and the magnitude spelling
+///   (`VTH0=0.9`) parse to the same card -- the Level-1 `VTO` rule. All
+///   other parameters keep their written values for either polarity:
+///   the card's evaluator mirrors the biases for a PMOS card, so `K1`,
+///   `ETA0`, `KT1`, etc. are magnitude coefficients in both cases.
 /// - `LEVEL`, if present, must be exactly `54` (the ngspice BSIM4 level,
 ///   used here purely as routing to this parser). The subset declares no
 ///   BSIM4 version and is not BSIM4-conformant, so any `VERSION` value is
@@ -1150,12 +1157,20 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
 /// override the card `W`/`L` exactly as for programmatic BSIM4 cards.
 pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimError> {
     let (name, model_type, parameters) = bsim4_model_card_tokens(line)?;
-    if !model_type.eq_ignore_ascii_case("nmos") {
+    let kind = if model_type.eq_ignore_ascii_case("nmos") {
+        icstudio_models::MosfetKind::Nmos
+    } else if model_type.eq_ignore_ascii_case("pmos") {
+        icstudio_models::MosfetKind::Pmos
+    } else {
         return Err(SimError(format!(
-            "unsupported BSIM4-subset model type '{model_type}' for model '{name}'; expected NMOS only (the BSIM4-subset card is n-channel only and its evaluator has no PMOS polarity mirror)"
+            "unsupported BSIM4-subset model type '{model_type}' for model '{name}'; expected NMOS or PMOS"
         )));
-    }
-    let mut card = Bsim4Subset::default();
+    };
+    let is_pmos = kind == icstudio_models::MosfetKind::Pmos;
+    let mut card = Bsim4Subset {
+        kind,
+        ..Bsim4Subset::default()
+    };
     for (key, raw) in &parameters {
         match key.as_str() {
             "LEVEL" => {
@@ -1187,7 +1202,12 @@ pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimEr
                     "unsupported BSIM4 selector parameter '{key}={raw}' in model '{name}': the BSIM4-subset card implements no {key} selector (its equations are the fixed documented subset in Bsim4Subset, with no BSIM4 {key} mode to select); omit {key}"
                 )));
             }
-            "VTH0" => card.vth0 = bsim4_model_value(&name, key, raw)?,
+            // PMOS threshold magnitude (the Level-1 `VTO` rule): the
+            // conventional negative BSIM spelling is stored positive.
+            "VTH0" => {
+                let value = bsim4_model_value(&name, key, raw)?;
+                card.vth0 = if is_pmos { value.abs() } else { value };
+            }
             "K1" => card.k1 = bsim4_model_value(&name, key, raw)?,
             "ETA0" => card.eta0 = bsim4_model_value(&name, key, raw)?,
             "NFACTOR" => card.nfactor = bsim4_model_value(&name, key, raw)?,
@@ -1271,7 +1291,7 @@ fn bsim4_model_card_tokens(line: &str) -> Result<Bsim4ModelCardTokens, SimError>
         }
         logical.push_str(trimmed);
     }
-    let form = "'.model <name> NMOS (LEVEL=54 <param>=<value> ...)'";
+    let form = "'.model <name> NMOS|PMOS (LEVEL=54 <param>=<value> ...)'";
     if logical.is_empty() {
         return Err(SimError(format!(
             "BSIM4 model card must have the form {form}, got '{}'",

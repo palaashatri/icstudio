@@ -586,8 +586,10 @@ pub enum Element {
     /// MOSFET evaluated by the BSIM4-class subset card in `icstudio-models`.
     ///
     /// Terminals follow the same `drain, gate, source, bulk` convention as
-    /// [`Element::Mosfet`]; the card is n-channel, and the model itself swaps
-    /// drain and source internally for `Vds < 0` (reverse mode).
+    /// [`Element::Mosfet`]; the card's own `kind` carries the polarity
+    /// (the model mirrors PMOS biases/currents/charges internally), and
+    /// the model itself swaps drain and source internally for negative
+    /// forward `Vds` (reverse mode).
     Bsim4Mosfet {
         name: String,
         drain: usize,
@@ -1143,7 +1145,9 @@ impl Circuit {
 
     /// Adds a MOSFET evaluated by a BSIM4-class subset card.
     ///
-    /// Width and length come from the card (`card.width`, `card.length`).
+    /// Width and length come from the card (`card.width`, `card.length`);
+    /// polarity comes from `card.kind` and is applied inside the card
+    /// evaluation, so no caller-side mirroring is needed for PMOS.
     #[allow(clippy::too_many_arguments)]
     pub fn bsim4_mosfet(
         &mut self,
@@ -2613,11 +2617,14 @@ impl Circuit {
                     let point = bsim4_operating_point(
                         voltages.0, voltages.1, voltages.2, voltages.3, &card,
                     );
-                    // The subset already handles reverse mode internally
-                    // (drain/source swap for Vds < 0), so its derivatives are
-                    // stamped directly; Level-1 instead transforms them in
-                    // `primitive_with_swap`, but both reach the same generic
-                    // current-plus-conductance stamp.
+                    // The subset card already handles reverse mode
+                    // internally (drain/source swap for forward Vds < 0)
+                    // and the PMOS polarity mirror internally (mirrored
+                    // biases, negated current, derivatives physical), so
+                    // its derivatives are stamped directly; Level-1 instead
+                    // transforms them in `primitive_with_swap` and in
+                    // `mosfet_operating_point_at_temperature`, but both
+                    // reach the same generic current-plus-conductance stamp.
                     stamp_mosfet(
                         system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
                     );
@@ -3180,11 +3187,17 @@ pub(crate) fn mosfet_operating_point_at_temperature(
 
 /// Linearised BSIM4-subset drain current and its derivatives.
 ///
-/// The card is n-channel only: unlike [`mosfet_operating_point`] there is no
-/// PMOS polarity mirror, because [`Bsim4Subset`] documents that the caller
-/// mirrors the bias for a p-channel device. Reverse mode (`Vds < 0`) is part
-/// of the card itself, so the returned derivatives are already with respect
-/// to the given terminal voltages.
+/// Polarity and reverse mode are both part of the card itself
+/// ([`Bsim4Subset::terminal_currents`] mirrors a PMOS card's biases and
+/// negates its current, and swaps drain/source for negative forward
+/// `Vds`), so the returned derivatives are already with respect to the
+/// given terminal voltages for either polarity -- the same contract
+/// [`mosfet_operating_point_at_temperature`] reaches via its explicit
+/// polarity mirror. This wrapper therefore needs no polarity branch of
+/// its own; mirroring inside the card is what makes the harmonic-balance
+/// and noise consumers of this function (and of
+/// [`Bsim4Subset::terminal_charges`] directly) agree with the
+/// operating-point/AC stamps for a PMOS device.
 fn bsim4_operating_point(
     drain: f64,
     gate: f64,
@@ -3328,7 +3341,9 @@ fn forward_frame(kind: MosfetKind, (vd, vg, vs, vb): (f64, f64, f64, f64)) -> (f
 /// Jacobian `dQ_phys/dV_phys` equals it, because mirroring both the
 /// charges and the voltages by the polarity sign cancels (sign squared),
 /// and any drain/source swap is already accounted for inside the models
-/// evaluation.
+/// evaluation. (For BSIM4 the card returns physical charges and the
+/// physical Jacobian directly -- see [`stamp_bsim4_charges`] -- which
+/// is the same pair of facts, applied inside `icstudio-models`.)
 #[allow(clippy::too_many_arguments)]
 fn stamp_level1_charges(
     system: &mut RealSystem,
@@ -3363,9 +3378,14 @@ fn stamp_level1_charges(
     );
 }
 
-/// [`stamp_level1_charges`] for the BSIM4 subset, whose card is
-/// n-channel only (sign `+1`, no drain/source mirror beyond the card's
-/// own reverse mode inside `terminal_charges`).
+/// [`stamp_level1_charges`] for the BSIM4 subset. The polarity mirror
+/// lives inside the card: `terminal_charges` already returns physical
+/// terminal charges (negated forward charges on mirrored biases for a
+/// PMOS card) and the physical capacitance matrix, so the sign passed
+/// to [`physical_charges`] here stays `+1` for either polarity -- it is
+/// an identity pass-through kept so both stamps share one helper shape,
+/// exactly as the Level-1 stamp negates forward charges with its sign
+/// because the Level-1 card itself stays in the forward frame.
 #[allow(clippy::too_many_arguments)]
 fn stamp_bsim4_charges(
     system: &mut RealSystem,

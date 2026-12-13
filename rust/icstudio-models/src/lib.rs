@@ -3,8 +3,17 @@
 //! [`Bsim4Subset`] is a small, documented *subset* of the concepts found in the
 //! BSIM4 family of compact models. It is **not** BSIM4-conformant: it has no
 //! short-channel threshold roll-off, no quantisation or poly-depletion terms,
-//! no gate tunnelling, and no PMOS polarity handling (it describes an
-//! n-channel device; the caller mirrors the bias for a p-channel device). Its
+//! and no gate tunnelling. Polarity is carried by [`Bsim4Subset::kind`]
+//! (reusing [`MosfetKind`], exactly as [`MosfetModel`] does): a p-channel
+//! card evaluates the n-channel equations on the mirrored biases
+//! `(Vsg, Vsd, Vsb)` and negates the currents and terminal charges, so every
+//! consumer of [`Bsim4Subset::drain_current`] /
+//! [`Bsim4Subset::terminal_currents`] / [`Bsim4Subset::terminal_charges`]
+//! (which take the physical differences `Vg-Vs`, `Vd-Vs`, `Vb-Vs`) sees the
+//! p-channel device without any caller-side mirroring. `vth0` is the
+//! threshold *magnitude* (positive for both polarities, the Level-1
+//! convention; the text parser accepts the conventional negative PMOS
+//! spelling and stores its magnitude). Its
 //! transient behaviour uses the same documented charge-conservative terminal
 //! charges as the Level-1 card (subset `Cox` and threshold, Ward-Dutton
 //! partition, optional overlaps/junctions; see [`MosfetModel`]), not BSIM4's
@@ -186,14 +195,28 @@ pub struct MosCurrents {
     pub gmb: f64,
 }
 
-/// A documented BSIM4-class subset model card for an n-channel MOSFET.
+/// A documented BSIM4-class subset model card for a MOSFET of either
+/// polarity ([`Bsim4Subset::kind`]).
 ///
 /// Every parameter is public and uses BSIM4 naming where the concept matches.
 /// Lengths are in m, `U0` in cm^2/(V s) (as in BSIM4), `VSAT` in m/s, and
 /// `LAMBDA` in 1/V.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bsim4Subset {
-    /// Zero-bias, long-channel threshold voltage at `Vbs = 0` and `Vds = 0` (V).
+    /// Device polarity, mirroring [`MosfetModel::kind`]: `Nmos` evaluates
+    /// the equations directly; `Pmos` evaluates them on the mirrored
+    /// biases `(Vsg, Vsd, Vsb)` with currents and charges negated (see
+    /// [`Bsim4Subset::drain_current`] / [`Bsim4Subset::terminal_charges`]).
+    /// The default is [`MosfetKind::Nmos`], so every pre-existing card
+    /// (built by value, by [`Bsim4Subset::default`], or with a `..Default`
+    /// spread) keeps its exact historical evaluation.
+    pub kind: MosfetKind,
+    /// Zero-bias, long-channel threshold *magnitude* at `Vbs = 0` and
+    /// `Vds = 0` (V), positive for both polarities (the Level-1 `vto`
+    /// convention). A programmatic PMOS card therefore sets the same
+    /// positive magnitude an NMOS card would; the BSIM4 text parser
+    /// accepts the conventional negative PMOS `VTH0` spelling and stores
+    /// its magnitude.
     pub vth0: f64,
     /// Body-effect coefficient (V^0.5).
     pub k1: f64,
@@ -257,6 +280,7 @@ pub struct Bsim4Subset {
 impl Default for Bsim4Subset {
     fn default() -> Self {
         Bsim4Subset {
+            kind: MosfetKind::Nmos,
             vth0: 0.5,
             k1: 0.5,
             eta0: 0.05,
@@ -385,8 +409,13 @@ impl Bsim4Subset {
         Ok(())
     }
 
-    /// Threshold voltage at `(Vds, Vbs)` including body effect, DIBL, and the
-    /// linear temperature shift (V).
+    /// Threshold magnitude at forward-frame `(Vds, Vbs)` including body
+    /// effect, DIBL, and the linear temperature shift (V).
+    ///
+    /// The arguments are forward-frame voltages for both polarities: a
+    /// p-channel caller passes `(Vsd, Vsb)` here. This is the magnitude
+    /// the mirrored evaluation thresholds against, and it is
+    /// `kind`-independent by construction (`vth0` is stored as a magnitude).
     ///
     /// `Vth = VTH0 + KT1 (T - TNOM) + K1 (sqrt(PHI - Vbs) - sqrt(PHI)) - ETA0 Vds`.
     /// `PHI - Vbs` is floored at 1 mV so a strong forward body bias stays
@@ -411,11 +440,35 @@ impl Bsim4Subset {
         (mobility_temperature * 1.0e-4).max(0.0) / degradation.max(1.0e-3)
     }
 
-    /// Drain-to-source current in A for `(Vgs, Vds, Vbs)` (n-channel).
+    /// Drain-to-source current in A for the physical differences
+    /// `(Vgs, Vds, Vbs) = (Vg-Vs, Vd-Vs, Vb-Vs)`.
     ///
-    /// The card is evaluated in the forward frame for `Vds >= 0`; negative
-    /// `Vds` swaps drain and source and negates the result.
+    /// For an n-channel card this is the historical evaluation: forward
+    /// frame for `Vds >= 0`, and for negative `Vds` drain and source swap
+    /// with the result negated. For a p-channel card ([`MosfetKind::Pmos`])
+    /// the n-channel equations are evaluated on the mirrored biases
+    /// `(Vsg, Vsd, Vsb)` and the current is negated -- the same mirror the
+    /// Level-1 engine applies (`mosfet_operating_point_at_temperature` in
+    /// `icstudio-spice`), here inside the card so that *every* consumer
+    /// (operating-point/AC stamps via `terminal_currents`, harmonic
+    /// balance, noise) sees the p-channel device identically. Hence, for
+    /// cards equal except `kind`, `Pmos` current at physical biases
+    /// `(-Vgs, -Vds, -Vbs)` is exactly `-Nmos` current at `(Vgs, Vds, Vbs)`
+    /// (sign flips are exact in IEEE-754).
     pub fn drain_current(&self, vgs: f64, vds: f64, vbs: f64) -> f64 {
+        match self.kind {
+            MosfetKind::Nmos => self.nmos_drain_current(vgs, vds, vbs),
+            MosfetKind::Pmos => -self.nmos_drain_current(-vgs, -vds, -vbs),
+        }
+    }
+
+    /// The n-channel evaluation behind [`Self::drain_current`], in the
+    /// forward frame: for `Vds >= 0` the forward current, for negative
+    /// `Vds` the drain/source swap with negation. `kind` plays no part
+    /// here; the PMOS mirror negates its inputs before calling this, and
+    /// the series-resistance solve forces an n-channel copy here (see
+    /// [`Self::with_series_resistance`]) so neither path double-mirrors.
+    fn nmos_drain_current(&self, vgs: f64, vds: f64, vbs: f64) -> f64 {
         if vds >= 0.0 {
             self.forward_current(vgs, vds, vbs)
         } else {
@@ -423,10 +476,18 @@ impl Bsim4Subset {
         }
     }
 
-    /// Small-signal terminal currents at `(Vgs, Vds, Vbs)`.
+    /// Small-signal terminal currents at the physical differences
+    /// `(Vgs, Vds, Vbs)`.
     ///
     /// The derivatives are central finite differences of [`Self::drain_current`]
     /// with `h(v) = DERIVATIVE_RELATIVE_STEP * max(|v|, DERIVATIVE_STEP_FLOOR)`.
+    /// For a PMOS card the mirror inside `drain_current` makes `id` the
+    /// negated forward current while `gm`/`gds`/`gmb` keep the forward
+    /// values: each derivative differentiates a negated current with
+    /// respect to a negated bias, and the two signs cancel -- so these
+    /// are already the physical derivatives `dId/dVg`, `dId/dVd`,
+    /// `dId/dVb`, exactly as the Level-1 operating point returns them
+    /// (`polarity * id` with the derivatives unnegated).
     pub fn terminal_currents(&self, vgs: f64, vds: f64, vbs: f64) -> MosCurrents {
         let id = self.drain_current(vgs, vds, vbs);
         let step = |v: f64| DERIVATIVE_RELATIVE_STEP * v.abs().max(DERIVATIVE_STEP_FLOOR);
@@ -440,7 +501,8 @@ impl Bsim4Subset {
         MosCurrents { id, gm, gds, gmb }
     }
 
-    /// Terminal charges (C) and capacitance matrix (F) at `(Vgs, Vds, Vbs)`.
+    /// Terminal charges (C) and capacitance matrix (F) at the physical
+    /// differences `(Vgs, Vds, Vbs)`.
     ///
     /// This is the documented Level-1-style charge model (see
     /// [`MosfetModel::terminal_charges`]) evaluated with this subset's
@@ -450,6 +512,16 @@ impl Bsim4Subset {
     /// partitioning. The intrinsic charge is strong-inversion only, so it
     /// is zero below the subset threshold even though the subset conducts
     /// a smooth subthreshold current there. Width/length are the card's.
+    ///
+    /// For a PMOS card the forward charges are evaluated on the mirrored
+    /// biases `(Vsg, Vsd, Vsb)` and every terminal charge is negated,
+    /// replicating the Level-1 charge mirror (`physical_charges` in
+    /// `icstudio-spice`): the capacitance matrix is returned unchanged,
+    /// because mirroring both the charges and the voltages cancels
+    /// (sign squared). Charge conservation `Qd+Qg+Qs+Qb = 0` therefore
+    /// holds identically for both polarities, and a PMOS card's charges
+    /// at physical `(-Vgs, -Vds, -Vbs)` are exactly the negated charges
+    /// of the otherwise-equal NMOS card at `(Vgs, Vds, Vbs)`.
     pub fn terminal_charges(&self, vgs: f64, vds: f64, vbs: f64) -> MosfetCharges {
         let parameters = level1::ChargeParameters {
             cox: self.oxide_capacitance(),
@@ -460,15 +532,35 @@ impl Bsim4Subset {
             junction_length: self.junction_length,
         };
         let vth_of = |vds: f64, vbs: f64| self.threshold_voltage(vds, vbs);
-        level1::terminal_charges_forward(
-            vgs,
-            vds,
-            vbs,
-            self.width,
-            self.length,
-            &parameters,
-            &vth_of,
-        )
+        match self.kind {
+            MosfetKind::Nmos => level1::terminal_charges_forward(
+                vgs,
+                vds,
+                vbs,
+                self.width,
+                self.length,
+                &parameters,
+                &vth_of,
+            ),
+            MosfetKind::Pmos => {
+                let forward = level1::terminal_charges_forward(
+                    -vgs,
+                    -vds,
+                    -vbs,
+                    self.width,
+                    self.length,
+                    &parameters,
+                    &vth_of,
+                );
+                MosfetCharges {
+                    qd: -forward.qd,
+                    qg: -forward.qg,
+                    qs: -forward.qs,
+                    qb: -forward.qb,
+                    capacitance: forward.capacitance,
+                }
+            }
+        }
     }
 
     /// The forward-frame (Vds >= 0) drain current.
@@ -517,7 +609,15 @@ impl Bsim4Subset {
             return intrinsic;
         }
         let resistance = self.rds;
-        let internal = Bsim4Subset { rds: 0.0, ..*self };
+        // Forced n-channel: this solve runs in the forward frame (the
+        // PMOS mirror negated its inputs before `forward_current`), so a
+        // PMOS copy would mirror a second time inside the residual. For
+        // an NMOS card the forced copy is identical, bit for bit.
+        let internal = Bsim4Subset {
+            kind: MosfetKind::Nmos,
+            rds: 0.0,
+            ..*self
+        };
         let residual = |current: f64| {
             internal.drain_current(
                 vgs - 0.5 * current * resistance,
@@ -773,6 +873,65 @@ mod tests {
         let swapped = model.drain_current(1.4, 0.4, 0.3);
         close(reversed, -swapped, 1e-12, "drain/source swap");
         assert!(forward > 0.0);
+    }
+
+    #[test]
+    fn pmos_mirror_is_exact_negation_of_nmos() {
+        // Same card except `kind`, dressed so every term participates:
+        // series resistance (the PMOS residual must not double-mirror),
+        // overlaps and junctions (charge mirror), DIBL/body/CLM active.
+        let nmos = Bsim4Subset {
+            rds: 25.0,
+            cgso: DEMO_CGSO,
+            cgdo: DEMO_CGDO,
+            cj: DEMO_CJ,
+            ..Bsim4Subset::default()
+        };
+        assert_eq!(nmos.kind, MosfetKind::Nmos);
+        let pmos = Bsim4Subset {
+            kind: MosfetKind::Pmos,
+            ..nmos
+        };
+        pmos.validate().unwrap();
+        for (vgs, vds, vbs) in [
+            (1.2, 0.9, 0.0),
+            (0.9, 0.3, -0.4),
+            (0.2, 1.5, -0.2),
+            (1.4, -0.5, -0.5),
+            (0.0, 0.0, 0.0),
+        ] {
+            let n = nmos.terminal_currents(vgs, vds, vbs);
+            let p = pmos.terminal_currents(-vgs, -vds, -vbs);
+            // Sign flips are exact in IEEE-754 and the derivative steps
+            // depend only on magnitudes, so the mirror is bit-exact:
+            // id negated, gm/gds/gmb (double negation) unchanged.
+            assert_eq!(p.id, -n.id, "id mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(p.gm, n.gm, "gm mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(p.gds, n.gds, "gds mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(p.gmb, n.gmb, "gmb mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(
+                n.gm.signum(),
+                p.gm.signum(),
+                "gm sign at ({vgs}, {vds}, {vbs})"
+            );
+
+            let nc = nmos.terminal_charges(vgs, vds, vbs);
+            let pc = pmos.terminal_charges(-vgs, -vds, -vbs);
+            assert_eq!(pc.qd, -nc.qd, "qd mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(pc.qg, -nc.qg, "qg mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(pc.qs, -nc.qs, "qs mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(pc.qb, -nc.qb, "qb mirror at ({vgs}, {vds}, {vbs})");
+            assert_eq!(pc.capacitance, nc.capacitance, "capacitance mirror");
+            let total = pc.qd + pc.qg + pc.qs + pc.qb;
+            assert!(
+                total.abs() <= 1e-12 * pc.qg.abs().max(1e-18),
+                "PMOS charge not conserved at ({vgs}, {vds}, {vbs}): {total} ({pc:?})"
+            );
+        }
+        // The historical NMOS evaluation is untouched by the mirror.
+        let plain = Bsim4Subset::default();
+        assert_eq!(plain.kind, MosfetKind::Nmos);
+        assert!(plain.drain_current(1.0, 0.4, -0.1) > 0.0);
     }
 
     #[test]

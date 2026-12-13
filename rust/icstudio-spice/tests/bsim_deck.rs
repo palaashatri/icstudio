@@ -15,7 +15,7 @@
 //! parameters are unsupported -- far outside the subset, so the strict
 //! parser refuses instead of silently dropping them.
 
-use icstudio_models::{Bsim4Subset, DeviceModel, DeviceModelPackage};
+use icstudio_models::{Bsim4Subset, DeviceModel, DeviceModelPackage, MosfetKind};
 use icstudio_netlist::SpiceParser;
 use icstudio_spice::netlist::parse_bsim4_model_card;
 use icstudio_spice::{Element, from_netlist_with_model_package};
@@ -35,6 +35,7 @@ fn subset_card() -> Bsim4Subset {
 fn synthetic_subset_card_parses_all_mapped_fields() {
     let (name, card) = parse_bsim4_model_card(SUBSET_CARD).unwrap();
     assert_eq!(name, "nsub");
+    assert_eq!(card.kind, MosfetKind::Nmos);
     assert_eq!(card.vth0, 0.45);
     assert_eq!(card.k1, 0.55);
     assert_eq!(card.eta0, 0.06);
@@ -159,15 +160,23 @@ fn level_version_tnom_and_selector_bounds_are_pinned() {
 }
 
 #[test]
-fn pmos_and_invalid_cards_are_refused_by_name() {
-    // The subset evaluator has no PMOS polarity mirror, so a PMOS card
-    // cannot bind honestly and is refused at the type token.
-    let error = parse_bsim4_model_card(".model psub pmos LEVEL=54 VTH0=-0.9").unwrap_err();
+fn pmos_cards_parse_and_invalid_cards_are_refused_by_name() {
+    // The type token routes polarity exactly as in the Level-1 parser:
+    // `pmos` sets `kind = Pmos`, and the conventional negative BSIM
+    // `VTH0` spelling is stored as the positive threshold magnitude
+    // (the Level-1 `VTO` rule), so both spellings parse identically.
+    // (Mirrors and operating points are pinned in `bsim_pmos.rs`.)
+    let (name, card) = parse_bsim4_model_card(".model psub pmos LEVEL=54 VTH0=-0.9").unwrap();
+    assert_eq!(name, "psub");
+    assert_eq!(card.kind, MosfetKind::Pmos);
+    assert_eq!(card.vth0, 0.9);
+    let (_, magnitude) = parse_bsim4_model_card(".model psub pmos LEVEL=54 VTH0=0.9").unwrap();
+    assert_eq!(magnitude, card);
+    let error = parse_bsim4_model_card(".model bjt npn VTH0=0.4").unwrap_err();
     assert!(
-        error.0.contains("'pmos'") && error.0.contains("n-channel"),
+        error.0.contains("'npn'") && error.0.contains("expected NMOS or PMOS"),
         "{error}"
     );
-    assert!(parse_bsim4_model_card(".model bjt npn VTH0=0.4").is_err());
     // Negative UA / zero U0 pass tokenisation but fail card validation,
     // in the Level-1 invalid-card voice naming the validate label.
     for line in [".model nsub nmos UA=-1e-9", ".model nsub nmos U0=0"] {
@@ -183,9 +192,10 @@ fn pmos_and_invalid_cards_are_refused_by_name() {
 
 /// Verbatim first `.model` block of Sky130 `sky130_fd_pr__pfet_01v8.spice`
 /// (line 42; 86 physical lines of the file's 48 binned blocks). Its type
-/// token is `pmos`, so the census-pinned refusal fires at the type token
-/// before any parameter is read -- see the nfet block for the first
-/// unknown *parameter*.
+/// token is `pmos`, now accepted by the parser (it sets the card's
+/// `kind`), so the census-pinned refusal fires at the first unsupported
+/// *parameter* -- `LMIN`, second token after `LEVEL = 54`, exactly as in
+/// the nfet block below.
 const SKY130_PFET_01V8_FIRST_MODEL: &str = r#".model pshort_model.1 pmos
 + level = 54 lmin = 8E-6 lmax = 2.02E-5 wmin = 7E-6
 + wmax = 1.01E-3 version = 4.5
@@ -368,7 +378,10 @@ const SKY130_NFET_01V8_FIRST_MODEL: &str = r#".model nshort_model.1 nmos
 #[test]
 fn real_sky130_cards_refuse_with_census_pinned_errors() {
     let error = parse_bsim4_model_card(SKY130_PFET_01V8_FIRST_MODEL).unwrap_err();
-    assert!(error.0.contains("'pmos'"), "{error}");
+    assert_eq!(
+        error.0,
+        "unsupported BSIM4 model parameter 'LMIN' in model 'pshort_model.1'"
+    );
     let error = parse_bsim4_model_card(SKY130_NFET_01V8_FIRST_MODEL).unwrap_err();
     assert_eq!(
         error.0,
@@ -402,6 +415,7 @@ fn deck_model_binds_like_the_programmatic_package() {
 
     // Package equivalent with the subset card written out literally.
     let literal = Bsim4Subset {
+        kind: MosfetKind::Nmos,
         vth0: 0.45,
         k1: 0.55,
         eta0: 0.06,

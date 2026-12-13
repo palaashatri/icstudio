@@ -100,7 +100,8 @@ impl DiodeModel {
 pub enum DeviceModel {
     /// Level-1 (Shichman-Hodges) MOSFET card.
     Level1(MosfetModel),
-    /// Documented BSIM4-class subset card (n-channel).
+    /// Documented BSIM4-class subset card (either polarity, per the
+    /// card's own `kind` field).
     Bsim4(Bsim4Subset),
     /// Shockley diode card.
     Diode(DiodeModel),
@@ -249,49 +250,60 @@ impl DeviceModelPackage {
 
     /// Clean-room demo BSIM4-subset package.
     ///
-    /// The [`Bsim4Subset`] describes an n-channel device only (see the
-    /// `icstudio-models` crate docs), so this package declares a single
-    /// `nmos` MOSFET model (plus the default diode card under `diode`). A
-    /// p-channel instance is rejected by name instead of being silently
-    /// evaluated with the wrong polarity. The card is a structural
-    /// demonstration set, not a foundry-qualified model, and `qualified` is
-    /// false.
+    /// Declares an `nmos` and a `pmos` MOSFET model (plus the default
+    /// diode card under `diode`). The PMOS card is the exact mirror of
+    /// the NMOS card: every magnitude identical, only `kind` differs
+    /// ([`crate::MosfetKind::Pmos`]). In particular `vth0` keeps the
+    /// NMOS card's positive *magnitude* (0.45 V) rather than the
+    /// conventional negative BSIM text spelling -- this card stores
+    /// threshold magnitudes for both polarities (the Level-1 convention;
+    /// the text parser accepts a negative PMOS `VTH0` and stores its
+    /// magnitude), and the evaluator mirrors the biases for a PMOS card
+    /// (see [`Bsim4Subset::drain_current`]), so the demo pair conducts
+    /// identically at mirrored biases. The cards are structural
+    /// demonstration sets, not foundry-qualified models, and
+    /// `qualified` is false.
     pub fn open_demo_bsim4() -> Self {
+        let nmos = Bsim4Subset {
+            kind: crate::MosfetKind::Nmos,
+            vth0: 0.45,
+            k1: 0.5,
+            eta0: 0.05,
+            nfactor: 1.3,
+            u0: 400.0,
+            vsat: 1.0e5,
+            lambda: 0.02,
+            width: 2.0e-6,
+            length: 1.0e-6,
+            toxe: 2.0e-9,
+            phi: 0.6,
+            temperature_k: crate::NOMINAL_TEMPERATURE_K,
+            kt1: -1.0e-3,
+            ute: -1.5,
+            ua: 0.0,
+            rds: 0.0,
+            // Same documented demo overlap/junction constants as
+            // the Level-1 demo package; the intrinsic charge uses
+            // this card's Cox from TOXE.
+            cgso: crate::DEMO_CGSO,
+            cgdo: crate::DEMO_CGDO,
+            cj: crate::DEMO_CJ,
+            pb: crate::DEMO_PB,
+            junction_length: crate::DEMO_JUNCTION_LENGTH,
+            flicker_kf: None,
+            flicker_af: None,
+        };
+        // Exact mirror: identical magnitudes, only the polarity differs.
+        let pmos = Bsim4Subset {
+            kind: crate::MosfetKind::Pmos,
+            ..nmos
+        };
         DeviceModelPackage {
             name: "open_demo_bsim4".to_string(),
             qualified: false,
             models: BTreeMap::from([
-                (
-                    "nmos".to_string(),
-                    DeviceModel::Bsim4(Bsim4Subset {
-                        vth0: 0.45,
-                        k1: 0.5,
-                        eta0: 0.05,
-                        nfactor: 1.3,
-                        u0: 400.0,
-                        vsat: 1.0e5,
-                        lambda: 0.02,
-                        width: 2.0e-6,
-                        length: 1.0e-6,
-                        toxe: 2.0e-9,
-                        phi: 0.6,
-                        temperature_k: crate::NOMINAL_TEMPERATURE_K,
-                        kt1: -1.0e-3,
-                        ute: -1.5,
-                        ua: 0.0,
-                        rds: 0.0,
-                        // Same documented demo overlap/junction constants as
-                        // the Level-1 demo package; the intrinsic charge uses
-                        // this card's Cox from TOXE.
-                        cgso: crate::DEMO_CGSO,
-                        cgdo: crate::DEMO_CGDO,
-                        cj: crate::DEMO_CJ,
-                        pb: crate::DEMO_PB,
-                        junction_length: crate::DEMO_JUNCTION_LENGTH,
-                        flicker_kf: None,
-                        flicker_af: None,
-                    }),
-                ),
+                ("nmos".to_string(), DeviceModel::Bsim4(nmos)),
+                ("pmos".to_string(), DeviceModel::Bsim4(pmos)),
                 (
                     "diode".to_string(),
                     DeviceModel::Diode(DiodeModel::default()),
@@ -375,6 +387,28 @@ mod tests {
             }
             other => panic!("open_demo_bsim4 nmos: {other:?}"),
         }
+        // The demo PMOS card is the exact mirror: at the mirrored biases
+        // its charges are the negated NMOS charges (gate charge negative
+        // for holes), with every magnitude (including `vth0`) identical.
+        match (bsim4.device("nmos"), bsim4.device("pmos")) {
+            (Some(DeviceModel::Bsim4(nmos)), Some(DeviceModel::Bsim4(pmos))) => {
+                assert_eq!(nmos.kind, crate::MosfetKind::Nmos);
+                assert_eq!(pmos.kind, crate::MosfetKind::Pmos);
+                assert_eq!(pmos.vth0, nmos.vth0);
+                let n_charges = nmos.terminal_charges(1.2, 0.9, 0.0);
+                let p_charges = pmos.terminal_charges(-1.2, -0.9, 0.0);
+                assert!(p_charges.qg < 0.0, "demo BSIM4 PMOS carries hole charge");
+                assert_eq!(p_charges.qg, -n_charges.qg);
+                assert_eq!(p_charges.qd, -n_charges.qd);
+                assert_eq!(p_charges.qs, -n_charges.qs);
+                assert_eq!(p_charges.qb, -n_charges.qb);
+                assert_eq!(
+                    pmos.drain_current(-1.2, -0.9, 0.0),
+                    -nmos.drain_current(1.2, 0.9, 0.0)
+                );
+            }
+            other => panic!("open_demo_bsim4 nmos/pmos: {other:?}"),
+        }
     }
 
     #[test]
@@ -389,9 +423,21 @@ mod tests {
             assert!(!package.models.is_empty());
         }
         let bsim4 = DeviceModelPackage::open_demo_bsim4();
-        assert_eq!(bsim4.models.len(), 2);
-        assert!(matches!(bsim4.device("nmos"), Some(DeviceModel::Bsim4(_))));
-        assert!(bsim4.device("pmos").is_none());
+        assert_eq!(bsim4.models.len(), 3);
+        assert!(matches!(
+            bsim4.device("nmos"),
+            Some(DeviceModel::Bsim4(Bsim4Subset {
+                kind: crate::MosfetKind::Nmos,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            bsim4.device("pmos"),
+            Some(DeviceModel::Bsim4(Bsim4Subset {
+                kind: crate::MosfetKind::Pmos,
+                ..
+            }))
+        ));
         // Both demo packages carry the default diode card under `diode`,
         // so a placed palette diode (model token `diode`) binds by name.
         for package in [
