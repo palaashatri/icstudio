@@ -1043,7 +1043,9 @@ pub(crate) fn pac_weighted_ratio(
         };
         let magnitude = residual.magnitude();
         let denominator = tol + settings.reltol * scale;
-        let ratio = if !magnitude.is_finite() {
+        // A scale overflowing to infinity must fail, not read as a
+        // zero ratio (finite/∞) -- mirrors hb/pss ratio guards.
+        let ratio = if !magnitude.is_finite() || !denominator.is_finite() {
             f64::INFINITY
         } else if denominator > 0.0 {
             magnitude / denominator
@@ -1083,7 +1085,8 @@ pub(crate) fn pac_tail_ratio(
             settings.abstol
         };
         let denominator = tol + settings.reltol * scale;
-        let ratio = if !tail.is_finite() {
+        // Non-finite scale (denominator) fails closed, never 0.
+        let ratio = if !tail.is_finite() || !denominator.is_finite() {
             f64::INFINITY
         } else if denominator > 0.0 {
             tail / denominator
