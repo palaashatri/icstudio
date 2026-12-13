@@ -2757,7 +2757,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// Alternatively, the PNoise trio `--pnoise-period S
 /// --pnoise-harmonics N --pnoise-freq HZ` (all three required
 /// together, mutually exclusive with every prior mode including
-/// PXF) measures the output-referred periodic noise density
+/// PXF) measures the periodic noise density (output-referred
+/// by default; pair-referred with the optional referral pair
+/// below)
 /// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
 /// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
 /// measure node at `pnoiseFreq`, read via
@@ -2773,7 +2775,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
 /// validator's PNoise bounds (its pure-value/DC-crossing
-/// mirrors), before any run. The core-only graded work cap
+/// mirrors), before any run; with a referral probe the
+/// sideband's range/cap and the derived-axis positivity/DC
+/// bounds are likewise mirrored at parse (see [`optional_pss`]). The core-only graded work cap
 /// (and the shared HB block cap) is NOT pre-checked here:
 /// enforced by the core PNoise validation at run time (it needs
 /// the circuit unknown count) and surfaces by name through this
@@ -2791,14 +2795,20 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
-/// Input referral is deferred on the experiment arms: there are
-/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
-/// flags, and the measure analysis is built mechanically with
-/// referral off (`input_source: None, conversion_sideband: 0`).
+/// The optional referral pair
+/// (`--pnoise-input-source NAME` plus the optional signed
+/// `--pnoise-conversion-sideband K`, default carrier `0` with
+/// a probe) switches the measure to the pair-referred density
+/// (`sqrt(inputReferred first sample)`, in the probe kind's
+/// unit -- `V/sqrt(Hz)` for a voltage-source probe,
+/// `A/sqrt(Hz)` for a current-source probe; see
+/// [`experiment_measure_voltage`]); referral composes with
+/// either trajectory (`--pnoise-steps` HB or PSS), and the
+/// graded work cap's referral multiplier is core-at-run.
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseInputSource":NAME,"pnoiseConversionSideband":κ][,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -6675,7 +6685,9 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// Alternatively, the PNoise trio `--pnoise-period S
 /// --pnoise-harmonics N --pnoise-freq HZ` (all three required
 /// together, mutually exclusive with every prior mode including
-/// PXF) measures the output-referred periodic noise density
+/// PXF) measures the periodic noise density (output-referred
+/// by default; pair-referred with the optional referral pair
+/// below)
 /// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
 /// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
 /// measure node at `pnoiseFreq`, read via
@@ -6691,7 +6703,9 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
 /// validator's PNoise bounds (its pure-value/DC-crossing
-/// mirrors), before any run. The core-only graded work cap
+/// mirrors), before any run; with a referral probe the
+/// sideband's range/cap and the derived-axis positivity/DC
+/// bounds are likewise mirrored at parse (see [`optional_pss`]). The core-only graded work cap
 /// (and the shared HB block cap) is NOT pre-checked here:
 /// enforced by the core PNoise validation at run time (it needs
 /// the circuit unknown count) and surfaces by name through this
@@ -6709,14 +6723,20 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
-/// Input referral is deferred on the experiment arms: there are
-/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
-/// flags, and the measure analysis is built mechanically with
-/// referral off (`input_source: None, conversion_sideband: 0`).
+/// The optional referral pair
+/// (`--pnoise-input-source NAME` plus the optional signed
+/// `--pnoise-conversion-sideband K`, default carrier `0` with
+/// a probe) switches the measure to the pair-referred density
+/// (`sqrt(inputReferred first sample)`, in the probe kind's
+/// unit -- `V/sqrt(Hz)` for a voltage-source probe,
+/// `A/sqrt(Hz)` for a current-source probe; see
+/// [`experiment_measure_voltage`]); referral composes with
+/// either trajectory (`--pnoise-steps` HB or PSS), and the
+/// graded work cap's referral multiplier is core-at-run.
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseInputSource":NAME,"pnoiseConversionSideband":κ][,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -7702,7 +7722,9 @@ fn experiment_montecarlo_json(
 /// Alternatively, the PNoise trio `--pnoise-period S
 /// --pnoise-harmonics N --pnoise-freq HZ` (all three required
 /// together, mutually exclusive with every prior mode including
-/// PXF) measures the output-referred periodic noise density
+/// PXF) measures the periodic noise density (output-referred
+/// by default; pair-referred with the optional referral pair
+/// below)
 /// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
 /// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
 /// measure node at `pnoiseFreq`, read via
@@ -7718,7 +7740,9 @@ fn experiment_montecarlo_json(
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
 /// validator's PNoise bounds (its pure-value/DC-crossing
-/// mirrors), before any run. The core-only graded work cap
+/// mirrors), before any run; with a referral probe the
+/// sideband's range/cap and the derived-axis positivity/DC
+/// bounds are likewise mirrored at parse (see [`optional_pss`]). The core-only graded work cap
 /// (and the shared HB block cap) is NOT pre-checked here:
 /// enforced by the core PNoise validation at run time (it needs
 /// the circuit unknown count) and surfaces by name through this
@@ -7736,14 +7760,20 @@ fn experiment_montecarlo_json(
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
-/// Input referral is deferred on the experiment arms: there are
-/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
-/// flags, and the measure analysis is built mechanically with
-/// referral off (`input_source: None, conversion_sideband: 0`).
+/// The optional referral pair
+/// (`--pnoise-input-source NAME` plus the optional signed
+/// `--pnoise-conversion-sideband K`, default carrier `0` with
+/// a probe) switches the measure to the pair-referred density
+/// (`sqrt(inputReferred first sample)`, in the probe kind's
+/// unit -- `V/sqrt(Hz)` for a voltage-source probe,
+/// `A/sqrt(Hz)` for a current-source probe; see
+/// [`experiment_measure_voltage`]); referral composes with
+/// either trajectory (`--pnoise-steps` HB or PSS), and the
+/// graded work cap's referral multiplier is core-at-run.
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseInputSource":NAME,"pnoiseConversionSideband":κ][,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -8721,7 +8751,9 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Alternatively, the PNoise trio `--pnoise-period S
 /// --pnoise-harmonics N --pnoise-freq HZ` (all three required
 /// together, mutually exclusive with every prior mode including
-/// PXF) measures the output-referred periodic noise density
+/// PXF) measures the periodic noise density (output-referred
+/// by default; pair-referred with the optional referral pair
+/// below)
 /// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
 /// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
 /// measure node at `pnoiseFreq`, read via
@@ -8737,7 +8769,9 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
 /// validator's PNoise bounds (its pure-value/DC-crossing
-/// mirrors), before any run. The core-only graded work cap
+/// mirrors), before any run; with a referral probe the
+/// sideband's range/cap and the derived-axis positivity/DC
+/// bounds are likewise mirrored at parse (see [`optional_pss`]). The core-only graded work cap
 /// (and the shared HB block cap) is NOT pre-checked here:
 /// enforced by the core PNoise validation at run time (it needs
 /// the circuit unknown count) and surfaces by name through this
@@ -8755,14 +8789,20 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
-/// Input referral is deferred on the experiment arms: there are
-/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
-/// flags, and the measure analysis is built mechanically with
-/// referral off (`input_source: None, conversion_sideband: 0`).
+/// The optional referral pair
+/// (`--pnoise-input-source NAME` plus the optional signed
+/// `--pnoise-conversion-sideband K`, default carrier `0` with
+/// a probe) switches the measure to the pair-referred density
+/// (`sqrt(inputReferred first sample)`, in the probe kind's
+/// unit -- `V/sqrt(Hz)` for a voltage-source probe,
+/// `A/sqrt(Hz)` for a current-source probe; see
+/// [`experiment_measure_voltage`]); referral composes with
+/// either trajectory (`--pnoise-steps` HB or PSS), and the
+/// graded work cap's referral multiplier is core-at-run.
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseInputSource":NAME,"pnoiseConversionSideband":κ][,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -9841,7 +9881,9 @@ fn experiment_optimize_json(
 /// Alternatively, the PNoise trio `--pnoise-period S
 /// --pnoise-harmonics N --pnoise-freq HZ` (all three required
 /// together, mutually exclusive with every prior mode including
-/// PXF) measures the output-referred periodic noise density
+/// PXF) measures the periodic noise density (output-referred
+/// by default; pair-referred with the optional referral pair
+/// below)
 /// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
 /// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
 /// measure node at `pnoiseFreq`, read via
@@ -9857,7 +9899,9 @@ fn experiment_optimize_json(
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
 /// validator's PNoise bounds (its pure-value/DC-crossing
-/// mirrors), before any run. The core-only graded work cap
+/// mirrors), before any run; with a referral probe the
+/// sideband's range/cap and the derived-axis positivity/DC
+/// bounds are likewise mirrored at parse (see [`optional_pss`]). The core-only graded work cap
 /// (and the shared HB block cap) is NOT pre-checked here:
 /// enforced by the core PNoise validation at run time (it needs
 /// the circuit unknown count) and surfaces by name through this
@@ -9875,14 +9919,20 @@ fn experiment_optimize_json(
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
-/// Input referral is deferred on the experiment arms: there are
-/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
-/// flags, and the measure analysis is built mechanically with
-/// referral off (`input_source: None, conversion_sideband: 0`).
+/// The optional referral pair
+/// (`--pnoise-input-source NAME` plus the optional signed
+/// `--pnoise-conversion-sideband K`, default carrier `0` with
+/// a probe) switches the measure to the pair-referred density
+/// (`sqrt(inputReferred first sample)`, in the probe kind's
+/// unit -- `V/sqrt(Hz)` for a voltage-source probe,
+/// `A/sqrt(Hz)` for a current-source probe; see
+/// [`experiment_measure_voltage`]); referral composes with
+/// either trajectory (`--pnoise-steps` HB or PSS), and the
+/// graded work cap's referral multiplier is core-at-run.
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseInputSource":NAME,"pnoiseConversionSideband":κ][,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
