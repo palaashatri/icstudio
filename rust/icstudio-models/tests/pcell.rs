@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use icstudio_models::{
-    DeviceModel, DeviceModelPackage, DiodeModel, PackageManager, PcellCache, PcellKey,
+    Bsim4Subset, DeviceModel, DeviceModelPackage, DiodeModel, MosfetModel, PackageManager,
+    PackageManifest, PcellCache, PcellKey,
 };
 use icstudio_project::{Geometry, Layout, LayoutCell, LayoutShape, Rect, read_gds};
 
@@ -75,6 +76,35 @@ fn generated(key: &PcellKey) -> Layout {
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(100);
     sample_layout(&key.name, width)
+}
+
+/// Installs `package` under `root` and returns the manifest plus the
+/// installed text of the model file for `model_name`.
+fn install_and_read_model(
+    root: &Path,
+    package: &DeviceModelPackage,
+    model_name: &str,
+) -> (PackageManifest, String) {
+    let manager = PackageManager::new(root);
+    let manifest = manager.install(package);
+    manager.verify(&manifest).unwrap();
+    let file = manifest
+        .files
+        .iter()
+        .find(|file| file.path.contains(&format!("-{model_name}.model")))
+        .unwrap_or_else(|| panic!("no installed model file for '{model_name}'"));
+    let text = fs::read_to_string(root.join(&manifest.package).join(&file.path)).unwrap();
+    (manifest, text)
+}
+
+fn model_file_hash<'a>(manifest: &'a PackageManifest, model_name: &str) -> &'a str {
+    manifest
+        .files
+        .iter()
+        .find(|file| file.path.contains(&format!("-{model_name}.model")))
+        .unwrap_or_else(|| panic!("no manifest file for '{model_name}'"))
+        .hash
+        .as_str()
 }
 
 #[test]
@@ -336,4 +366,181 @@ fn install_bytes_are_deterministic_across_roots() {
         tree(second.path()),
         "installed bytes must be identical"
     );
+}
+
+#[test]
+fn cards_differing_only_in_cox_install_different_text_and_hash() {
+    // Regression: `model_text` used to omit `cox` (and the other charge /
+    // temperature fields), so two demo-like Level-1 cards differing only
+    // in `cox` installed byte-identical trees.
+    let base = MosfetModel::nmos(0.4, 2.0e-3).with_demo_capacitances();
+    let mut altered = base;
+    altered.cox *= 2.0;
+    let package = |card: MosfetModel| {
+        DeviceModelPackage::new(
+            "cox_probe",
+            false,
+            vec![("nmos".to_string(), DeviceModel::Level1(card))],
+        )
+        .unwrap()
+    };
+
+    let first = TempDir::new("package-cox-a");
+    let second = TempDir::new("package-cox-b");
+    let (manifest_a, text_a) = install_and_read_model(first.path(), &package(base), "nmos");
+    let (manifest_b, text_b) = install_and_read_model(second.path(), &package(altered), "nmos");
+
+    assert_ne!(
+        text_a, text_b,
+        "model text must differ:\n{text_a}\n{text_b}"
+    );
+    assert_ne!(
+        model_file_hash(&manifest_a, "nmos"),
+        model_file_hash(&manifest_b, "nmos"),
+        "installed model file hash must differ"
+    );
+    assert_ne!(manifest_a, manifest_b, "installed tree must differ");
+    assert!(text_a.contains(&format!("cox\t{}\n", base.cox)), "{text_a}");
+    assert!(
+        text_b.contains(&format!("cox\t{}\n", altered.cox)),
+        "{text_b}"
+    );
+
+    // The cards differ only in `cox`, so exactly one line may differ.
+    let differing: Vec<(&str, &str)> = text_a
+        .lines()
+        .zip(text_b.lines())
+        .filter(|(left, right)| left != right)
+        .collect();
+    assert_eq!(differing.len(), 1, "{differing:?}");
+    assert!(
+        differing[0].0.starts_with("cox\t"),
+        "the only differing line must be cox: {:?}",
+        differing[0]
+    );
+}
+
+#[test]
+fn flicker_overrides_are_presence_keyed_for_both_families() {
+    // `None` falls back to the analysis-global flicker value independently
+    // per coefficient, so it emits no line; `Some(v)` (including
+    // `Some(0.0)`, which disables this device's flicker) emits its line.
+    let level1_package = |card: MosfetModel| {
+        DeviceModelPackage::new(
+            "flicker_level1",
+            false,
+            vec![("nmos".to_string(), DeviceModel::Level1(card))],
+        )
+        .unwrap()
+    };
+    let mut level1_some = MosfetModel::nmos(0.4, 2.0e-3).with_demo_capacitances();
+    level1_some.flicker_kf = Some(1.5);
+    level1_some.flicker_af = Some(2.0);
+
+    let none_root = TempDir::new("flicker-level1-none");
+    let some_root = TempDir::new("flicker-level1-some");
+    let level1_none = MosfetModel::nmos(0.4, 2.0e-3).with_demo_capacitances();
+    let (_, none_text) =
+        install_and_read_model(none_root.path(), &level1_package(level1_none), "nmos");
+    let (_, some_text) =
+        install_and_read_model(some_root.path(), &level1_package(level1_some), "nmos");
+    assert_ne!(none_text, some_text);
+    assert!(
+        !none_text
+            .lines()
+            .any(|line| line.starts_with("kf\t") || line.starts_with("af\t")),
+        "None flicker must emit no kf/af line:\n{none_text}"
+    );
+    assert!(some_text.contains("kf\t1.5\n"), "{some_text}");
+    assert!(some_text.contains("af\t2\n"), "{some_text}");
+    // Apart from the two presence-keyed lines the texts are identical.
+    let some_without_flicker: Vec<&str> = some_text
+        .lines()
+        .filter(|line| !line.starts_with("kf\t") && !line.starts_with("af\t"))
+        .collect();
+    let none_lines: Vec<&str> = none_text.lines().collect();
+    assert_eq!(some_without_flicker, none_lines);
+
+    let bsim4_package = |card: Bsim4Subset| {
+        DeviceModelPackage::new(
+            "flicker_bsim4",
+            false,
+            vec![("nmos".to_string(), DeviceModel::Bsim4(card))],
+        )
+        .unwrap()
+    };
+    let bsim4_some_zero = Bsim4Subset {
+        flicker_kf: Some(0.0),
+        ..Bsim4Subset::default()
+    };
+
+    let none_root = TempDir::new("flicker-bsim4-none");
+    let some_root = TempDir::new("flicker-bsim4-some");
+    let (_, none_text) = install_and_read_model(
+        none_root.path(),
+        &bsim4_package(Bsim4Subset::default()),
+        "nmos",
+    );
+    let (_, some_text) =
+        install_and_read_model(some_root.path(), &bsim4_package(bsim4_some_zero), "nmos");
+    assert_ne!(none_text, some_text);
+    assert!(
+        !none_text
+            .lines()
+            .any(|line| line.starts_with("kf\t") || line.starts_with("af\t")),
+        "None flicker must emit no kf/af line:\n{none_text}"
+    );
+    assert!(some_text.contains("kf\t0\n"), "{some_text}");
+    assert!(
+        !some_text.lines().any(|line| line.starts_with("af\t")),
+        "{some_text}"
+    );
+}
+
+#[test]
+fn demo_package_install_text_carries_the_previously_omitted_fields() {
+    let level1_root = TempDir::new("demo-text-level1");
+    let level1_package = DeviceModelPackage::open_demo_level1();
+    let (_, text) = install_and_read_model(level1_root.path(), &level1_package, "nmos");
+    let Some(DeviceModel::Level1(card)) = level1_package.device("nmos") else {
+        panic!("open_demo_level1 nmos card missing");
+    };
+    for line in [
+        format!("cox\t{}\n", card.cox),
+        format!("cgso\t{}\n", card.cgso),
+        format!("cgdo\t{}\n", card.cgdo),
+        format!("cj\t{}\n", card.cj),
+        format!("pb\t{}\n", card.pb),
+        format!("junction_length\t{}\n", card.junction_length),
+        format!("kt1\t{}\n", card.kt1),
+        format!("ute\t{}\n", card.ute),
+    ] {
+        assert!(text.contains(&line), "missing {line:?} in:\n{text}");
+    }
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("kf\t") || line.starts_with("af\t")),
+        "demo flicker is None and must emit no kf/af line:\n{text}"
+    );
+
+    let bsim4_root = TempDir::new("demo-text-bsim4");
+    let bsim4_package = DeviceModelPackage::open_demo_bsim4();
+    let (_, text) = install_and_read_model(bsim4_root.path(), &bsim4_package, "nmos");
+    let Some(DeviceModel::Bsim4(card)) = bsim4_package.device("nmos") else {
+        panic!("open_demo_bsim4 nmos card missing");
+    };
+    for line in [
+        format!("kt1\t{}\n", card.kt1),
+        format!("ute\t{}\n", card.ute),
+        format!("ua\t{}\n", card.ua),
+        format!("rds\t{}\n", card.rds),
+        format!("cgso\t{}\n", card.cgso),
+        format!("cgdo\t{}\n", card.cgdo),
+        format!("cj\t{}\n", card.cj),
+        format!("pb\t{}\n", card.pb),
+        format!("junction_length\t{}\n", card.junction_length),
+    ] {
+        assert!(text.contains(&line), "missing {line:?} in:\n{text}");
+    }
 }

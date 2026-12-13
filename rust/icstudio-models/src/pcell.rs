@@ -609,8 +609,23 @@ fn package_files(package: &DeviceModelPackage) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
-/// Canonical text of one model card: every field on its own `name <TAB> value`
-/// line, with shortest-round-trip float formatting.
+/// Canonical text of one model card: every field on its own
+/// `name <TAB> value` line, in struct-declaration order, with
+/// shortest-round-trip float formatting. Scalar fields are emitted
+/// unconditionally, including at their defaults, so two cards that
+/// differ in any scalar field never share an installed text or hash.
+/// The `Option` flicker overrides are presence-keyed: `None` emits no
+/// line (mirroring the fall back to the analysis-global value) and
+/// `Some(v)` emits its line, including `Some(0.0)`. Keys are this
+/// file's existing lower-case install tokens: the parser/SPICE
+/// spellings `KT1`/`UTE`/`KF`/`AF`/`COX`/`CGSO`/`CGDO`/`CJ`/`PB` appear
+/// as `kt1`/`ute`/`kf`/`af`/`cox`/`cgso`/`cgdo`/`cj`/`pb`, matching the
+/// existing `vto`/`kp`/`temperature_k` tokens, and `junction_length`
+/// (which has no parser token) uses its field name, as in the
+/// `JUNCTION_LENGTH` label in `Bsim4Subset::validate`, lower-cased.
+/// There is no decoder for this text -- installation is write-only --
+/// so these tokens need not be accepted by the strict Level-1
+/// `.model` parser.
 fn model_text(name: &str, model: &DeviceModel) -> String {
     let mut text = format!("name\t{}\nfamily\t{}\n", escape_field(name), model.family());
     match model {
@@ -625,6 +640,20 @@ fn model_text(name: &str, model: &DeviceModel) -> String {
             text.push_str(&format!("lambda\t{}\n", card.lambda));
             text.push_str(&format!("gamma\t{}\n", card.gamma));
             text.push_str(&format!("phi\t{}\n", card.phi));
+            text.push_str(&format!("cox\t{}\n", card.cox));
+            text.push_str(&format!("cgso\t{}\n", card.cgso));
+            text.push_str(&format!("cgdo\t{}\n", card.cgdo));
+            text.push_str(&format!("cj\t{}\n", card.cj));
+            text.push_str(&format!("pb\t{}\n", card.pb));
+            text.push_str(&format!("junction_length\t{}\n", card.junction_length));
+            text.push_str(&format!("kt1\t{}\n", card.kt1));
+            text.push_str(&format!("ute\t{}\n", card.ute));
+            if let Some(kf) = card.flicker_kf {
+                text.push_str(&format!("kf\t{kf}\n"));
+            }
+            if let Some(af) = card.flicker_af {
+                text.push_str(&format!("af\t{af}\n"));
+            }
         }
         DeviceModel::Bsim4(card) => {
             text.push_str(&format!("vth0\t{}\n", card.vth0));
@@ -639,6 +668,21 @@ fn model_text(name: &str, model: &DeviceModel) -> String {
             text.push_str(&format!("toxe\t{}\n", card.toxe));
             text.push_str(&format!("phi\t{}\n", card.phi));
             text.push_str(&format!("temperature_k\t{}\n", card.temperature_k));
+            text.push_str(&format!("kt1\t{}\n", card.kt1));
+            text.push_str(&format!("ute\t{}\n", card.ute));
+            text.push_str(&format!("ua\t{}\n", card.ua));
+            text.push_str(&format!("rds\t{}\n", card.rds));
+            text.push_str(&format!("cgso\t{}\n", card.cgso));
+            text.push_str(&format!("cgdo\t{}\n", card.cgdo));
+            text.push_str(&format!("cj\t{}\n", card.cj));
+            text.push_str(&format!("pb\t{}\n", card.pb));
+            text.push_str(&format!("junction_length\t{}\n", card.junction_length));
+            if let Some(kf) = card.flicker_kf {
+                text.push_str(&format!("kf\t{kf}\n"));
+            }
+            if let Some(af) = card.flicker_af {
+                text.push_str(&format!("af\t{af}\n"));
+            }
         }
         DeviceModel::Diode(card) => {
             text.push_str(&format!(
