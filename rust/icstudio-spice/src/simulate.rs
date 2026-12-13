@@ -295,21 +295,50 @@ pub enum Analysis {
     /// [`crate::pnoise`]), while the diagonal density and the
     /// per-frequency cross-term fraction remain available in the
     /// core [`crate::PnoiseSolution`]; the summary block carries
-    /// the maximum cross-term fraction. Thermal (white) noise
-    /// only: flicker excluded phase 1, and capacitors,
-    /// inductors, and Verilog-A instances are excluded by name
-    /// (noiseless here, exactly as in OP noise); the included
-    /// classes are resistors and MOSFETs (Level-1 and
-    /// BSIM4-subset thermal) and Shockley diodes
-    /// (shot+thermal). The core is handed
-    /// `NoiseParameters::default()` with `flicker_kf` pinned to
-    /// `0.0` (surface pin: flicker surfaces deferred until
-    /// identity folding of noise parameters lands, so persisted
-    /// surface results stay byte-identical); its `temperature_k` is
-    /// validated but superseded inside the core by the circuit's
-    /// effective (HB-context) temperature for every `4 k T`
-    /// prefactor (the documented spike semantics), so a circuit
-    /// temperature corner still applies through the core.
+    /// the maximum cross-term fraction. Flicker noise is
+    /// included (the phase-1-stipulated POST convention in the
+    /// core, exactly as OP noise has long run it at the default
+    /// `KF`): the core is handed `NoiseParameters::default()`
+    /// unmodified (`flicker_kf = 1e-25`, `flicker_af = 1`,
+    /// `gamma = 2/3`, default oxide capacitance), so a surface
+    /// PNoise run carries the same flicker-inclusive densities
+    /// OP noise would at those parameters, with `gamma`
+    /// consumed by the core as the MOSFET thermal prefactor.
+    /// Capacitors, inductors, and Verilog-A instances are
+    /// excluded by name (noiseless here, exactly as in OP
+    /// noise); the included classes are resistors and MOSFETs
+    /// (Level-1 and BSIM4-subset thermal, plus Level-1/BSIM4
+    /// flicker at `KF > 0`) and Shockley diodes
+    /// (shot+thermal). The parameters' `temperature_k` is
+    /// validated but superseded inside the core by the
+    /// circuit's effective (HB-context) temperature for every
+    /// `4 k T` prefactor (the documented spike semantics, as
+    /// before), so a circuit temperature corner still applies
+    /// through the core; it is NOT folded into the run
+    /// identity (the circuit temperature itself folds through
+    /// the shared `temperature:` line in `run_input_text`
+    /// when a request temperature is present).
+    ///
+    /// Identity (breaking change for PNoise arm runs only,
+    /// loudly intended): the flicker parameters fold into the
+    /// run identity ONLY when `flicker_kf > 0` (presence-keyed
+    /// like temperature), as the token
+    /// ` flicker kf=0.0000000000000000000000001 af=1 gamma=0.6666666666666666 cox=0.017265666234960002`
+    /// appended after the `points=`/trajectory position (see
+    /// `pnoise_flicker_identity`); `gamma` folds only inside
+    /// that same `KF > 0` token, and `AF`/`Cox` are inert at
+    /// `KF = 0`. The arm always passes the default parameters
+    /// now, so the token is always present for arm runs.
+    /// Legacy `KF = 0`-pinned-era persisted runs are
+    /// unaffected on read: the result store deserializes the
+    /// manifest `run_id` verbatim from the stored record
+    /// (`icstudio-results` `ResultCodec::deserialize`) and no
+    /// code recomputes a persisted run's identity on read
+    /// (`run_identity` is called only in `run_bound` for a
+    /// fresh run). A fresh PNoise run recomputed today
+    /// therefore gets a new run id (and flicker-inclusive
+    /// densities at low frequencies); persisted manifests
+    /// are read exactly as stored.
     ///
     /// Trajectory selection matches [`Self::Pac`]:
     /// `trajectory_steps == 0` selects the harmonic-balance
@@ -484,11 +513,12 @@ impl Analysis {
                 trajectory_steps,
             } => format!(
                 "analysis: pnoise period={} harmonics={harmonics} output={output_node} \
-                 start={} stop={} points={points}{}\n",
+                 start={} stop={} points={points}{}{}\n",
                 canonical_number(*period),
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency),
-                pac_trajectory_identity(*trajectory_steps)
+                pac_trajectory_identity(*trajectory_steps),
+                pnoise_flicker_identity(&NoiseParameters::default())
             ),
             Analysis::Noise {
                 start_frequency,
@@ -767,6 +797,46 @@ fn pac_trajectory_identity(trajectory_steps: usize) -> String {
         String::new()
     } else {
         format!(" trajectory=pss steps={trajectory_steps}")
+    }
+}
+
+/// The PNoise flicker parameters as folded into the run identity
+/// (see [`Analysis::identity_text`]), presence-keyed on
+/// `flicker_kf > 0` exactly like the temperature fold: `""` at
+/// `KF == 0` (the legacy `KF = 0`-pinned-era PNoise identity
+/// text, byte-identical), and at `KF > 0` the token
+/// ` flicker kf=<canonical> af=<canonical> gamma=<canonical> cox=<canonical>`
+/// (each `<canonical>` via [`canonical_number`]), appended after
+/// the `points=`/trajectory position and before the closing
+/// newline. `gamma` folds ONLY inside this `KF > 0` token:
+/// gamma affects even `KF = 0` thermal densities, but the legacy
+/// surface runs used the default gamma implicitly and unfolded,
+/// so folding it unconditionally would needlessly break their
+/// identity shape; `AF` and `Cox` are inert at `KF = 0` and fold
+/// under the same condition. `temperature_k` is NOT folded here:
+/// the core validates it but supersedes it with the circuit's
+/// effective temperature, and that circuit temperature already
+/// folds through the shared `temperature:` line in
+/// `run_input_text` when a request temperature is present.
+///
+/// There is no flicker field on [`Analysis::Pnoise`]: the
+/// `run_bound` arm always passes [`NoiseParameters::default()`]
+/// (its `KF = 1e-25 > 0`), so `identity_text` folds this helper
+/// at the defaults and the token is always present for arm
+/// runs. That is a breaking identity change for fresh PNoise
+/// runs only; persisted legacy manifests are read verbatim
+/// (see the variant docs).
+fn pnoise_flicker_identity(noise: &NoiseParameters) -> String {
+    if noise.flicker_kf > 0.0 {
+        format!(
+            " flicker kf={} af={} gamma={} cox={}",
+            canonical_number(noise.flicker_kf),
+            canonical_number(noise.flicker_af),
+            canonical_number(noise.gamma),
+            canonical_number(noise.oxide_capacitance)
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -1095,8 +1165,10 @@ impl SimulationRequest {
     /// frequencies. An empty `output_node` selects the first
     /// non-ground node of the bound circuit (the documented
     /// default, filled in by `resolve` before the run identity is
-    /// hashed, mirroring the noise output-node default). Cost is
-    /// one adjoint LU per output point (no noise-source
+    /// hashed, mirroring the noise output-node default). The
+    /// arm runs flicker at [`NoiseParameters::default()`]
+    /// (folded into the run identity, see [`Analysis::Pnoise`]).
+    /// Cost is one adjoint LU per output point (no noise-source
     /// multiplier) plus one shared trajectory; experiments are
     /// deferred (Phase-1 surfaces only). See [`Analysis::Pnoise`].
     #[allow(clippy::too_many_arguments)]
@@ -4296,22 +4368,22 @@ fn run_bound(
             // the core entry, and the PSS step caps
             // (`4H + 1..=20_000`) from `PacTrajectory::validate`,
             // all surfacing by name as runtime simulation errors.
-            // Noise parameters are the library defaults EXCEPT
-            // `flicker_kf`, pinned to 0.0 here: the core now
-            // implements periodic flicker (POST convention), and
-            // the default KF is nonzero, so handing the core the
-            // unmodified defaults would silently change every
-            // persisted surface PNoise result under an unchanged
-            // run identity. Flicker surfaces are deferred until
-            // identity folding of noise parameters lands; the
-            // core spike proves the flicker physics with explicit
-            // KF in tests. With KF = 0 the core reproduces the
-            // legacy thermal-only densities bit-for-bit. Only
-            // `gamma` is otherwise consumed, `temperature_k` is
-            // validated but superseded inside the core by the
-            // circuit effective (HB-context) temperature — the
-            // documented spike semantics, so a circuit temperature
-            // corner applies.
+            // Noise parameters are the library defaults
+            // unmodified: flicker is included at the default
+            // `KF = 1e-25` (POST convention, exactly as OP
+            // noise runs it), `gamma = 2/3` is consumed by the
+            // core as the MOSFET thermal prefactor, and
+            // `temperature_k` is validated but superseded
+            // inside the core by the circuit effective
+            // (HB-context) temperature — the documented spike
+            // semantics, so a circuit temperature corner
+            // applies. The flicker parameters fold into the
+            // run identity presence-keyed on `KF > 0` (see
+            // `pnoise_flicker_identity` and the variant docs),
+            // so this unpin is a loud, intended breaking
+            // identity change for fresh PNoise arm runs only;
+            // persisted legacy manifests are read verbatim
+            // and are never recomputed on read.
             // Full mode (WG evidence): the summary sweep and the
             // persisted set carry the full `output_density` as the
             // single `outputDensity` signal (V^2/Hz, the noise
@@ -4330,10 +4402,7 @@ fn run_bound(
                 harmonics: *harmonics,
                 output_node: output_node.clone(),
                 output_frequencies,
-                noise: NoiseParameters {
-                    flicker_kf: 0.0,
-                    ..NoiseParameters::default()
-                },
+                noise: NoiseParameters::default(),
             };
             let solution = circuit.periodic_noise_with_trajectory(
                 &options,
@@ -10243,6 +10312,50 @@ mod tests {
         (circuit, 1.0e-6)
     }
 
+    /// F2 isolated-LO fixture (the `tests/pnoise.rs` F2 Level-1
+    /// shape): the same saturation stage DC-biased at gate
+    /// 1.0 V, plus a 0.5 V, 1 MHz sine LO on a branch sharing
+    /// only ground with the MOSFET branch, so `Id`/`gm` and
+    /// every noise intensity are constant along the trajectory
+    /// while the circuit is genuinely periodic. The POST
+    /// flicker kernel then collapses to its `r = 0` term and
+    /// the output density is the OP flicker formula through
+    /// the (constant) transfer — the closed form derived in
+    /// `pnoise_run_bound_flicker_dominates_at_low_frequency`.
+    fn pnoise_mosfet_isolated_lo_circuit() -> (Circuit, f64) {
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let gate = circuit.node("gate");
+        let output = circuit.node("out");
+        let lo = circuit.node("lo");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", vdd, ground, 3.3);
+        circuit.voltage_source("VG", gate, ground, 1.0);
+        circuit.voltage_waveform(
+            "VLO",
+            lo,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 0.5,
+                frequency: 1.0e6,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("RLO", lo, ground, 1_000.0);
+        circuit.resistor("RD", vdd, output, 1_000.0);
+        let model = MosfetModel {
+            lambda: 0.02,
+            gamma: 0.0,
+            kt1: 0.0,
+            ute: 0.0,
+            ..MosfetModel::nmos(0.4, 2.0e-6)
+        };
+        circuit.mosfet("M1", output, gate, ground, ground, 1.0e-3, 1.0e-6, model);
+        (circuit, 1.0e-6)
+    }
+
     fn endpoint_pnoise_block() -> PnoiseSummary {
         PnoiseSummary {
             period: 1e-3,
@@ -10289,19 +10402,27 @@ mod tests {
         let analysis = variant(1e-3, 1, "out", 300.0, 1700.0, 2, 0);
         assert_eq!(analysis.name(), "pnoise");
         // The exact fold at `trajectory_steps == 0`: every stored
-        // field, no trajectory token (the legacy-shaped identity
-        // for this variant, exactly as PAC at 0).
+        // field, no trajectory token, plus the flicker token at
+        // the arm's default parameters (always present for arm
+        // runs now that the `KF = 0` pin is removed; the
+        // pre-unpin legacy strings had neither token — see
+        // `pnoise_flicker_identity_folds_only_when_kf_positive`).
         assert_eq!(
             analysis.identity_text(),
             "analysis: pnoise period=0.001 harmonics=1 output=out \
-             start=300 stop=1700 points=2\n"
+             start=300 stop=1700 points=2 \
+             flicker kf=0.0000000000000000000000001 af=1 \
+             gamma=0.6666666666666666 cox=0.017265666234960002\n"
         );
-        // `> 0` folds only the trajectory selection, appended
-        // after `points=<n>` (the PAC fold).
+        // `> 0` folds the trajectory selection after
+        // `points=<n>` (the PAC fold), with the flicker token
+        // after the trajectory position.
         assert_eq!(
             variant(1e-3, 1, "out", 300.0, 1700.0, 2, 2000).identity_text(),
             "analysis: pnoise period=0.001 harmonics=1 output=out \
-             start=300 stop=1700 points=2 trajectory=pss steps=2000\n"
+             start=300 stop=1700 points=2 trajectory=pss steps=2000 \
+             flicker kf=0.0000000000000000000000001 af=1 \
+             gamma=0.6666666666666666 cox=0.017265666234960002\n"
         );
         let others = [
             variant(2e-3, 1, "out", 300.0, 1700.0, 2, 0),
@@ -10360,6 +10481,159 @@ mod tests {
             defaulted.analysis,
             variant(1e-3, 1, "", 300.0, 1700.0, 2, 0)
         );
+    }
+
+    #[test]
+    fn pnoise_flicker_identity_folds_only_when_kf_positive() {
+        // Presence-keyed like temperature: the token folds the
+        // flicker parameters (and gamma) ONLY at `KF > 0`; at
+        // `KF = 0` it is empty, reproducing the legacy
+        // `KF = 0`-pinned-era PNoise identity text exactly.
+        let default = NoiseParameters::default();
+        let token = pnoise_flicker_identity(&default);
+        assert_eq!(
+            token,
+            " flicker kf=0.0000000000000000000000001 af=1 \
+             gamma=0.6666666666666666 cox=0.017265666234960002"
+        );
+        // The arm always passes the defaults, so the analysis
+        // identity carries this token after points/trajectory.
+        let analysis = Analysis::Pnoise {
+            period: 1e-3,
+            harmonics: 1,
+            output_node: "out".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 0,
+        };
+        assert!(
+            analysis.identity_text().ends_with(&format!("{token}\n")),
+            "{}",
+            analysis.identity_text()
+        );
+
+        // `KF = 0` explicit construction: no token, and the
+        // identity text rebuilt with the (empty) token is the
+        // exact pre-unpin legacy string.
+        let kf0 = NoiseParameters {
+            flicker_kf: 0.0,
+            ..default
+        };
+        assert_eq!(pnoise_flicker_identity(&kf0), "");
+        assert_eq!(
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2{}\n",
+                pnoise_flicker_identity(&kf0)
+            ),
+            "analysis: pnoise period=0.001 harmonics=1 output=out \
+             start=300 stop=1700 points=2\n"
+        );
+
+        // Gamma folds iff `KF > 0`: a gamma-only difference
+        // changes the token at the default `KF`, and is inert
+        // (empty token) at `KF = 0`.
+        let gamma_other = NoiseParameters {
+            gamma: 1.0,
+            ..default
+        };
+        assert_ne!(pnoise_flicker_identity(&gamma_other), token);
+        assert!(
+            pnoise_flicker_identity(&gamma_other).contains("gamma=1 "),
+            "{}",
+            pnoise_flicker_identity(&gamma_other)
+        );
+        let kf0_gamma_other = NoiseParameters { gamma: 1.0, ..kf0 };
+        assert_eq!(pnoise_flicker_identity(&kf0_gamma_other), "");
+
+        // AF/Cox fold under the same condition (inert at
+        // `KF = 0`), and a `KF` difference itself folds.
+        for changed in [
+            NoiseParameters {
+                flicker_af: 2.0,
+                ..default
+            },
+            NoiseParameters {
+                oxide_capacitance: 0.008,
+                ..default
+            },
+            NoiseParameters {
+                flicker_kf: 2.0e-25,
+                ..default
+            },
+        ] {
+            assert_ne!(pnoise_flicker_identity(&changed), token, "{changed:?}");
+        }
+        assert!(
+            pnoise_flicker_identity(&NoiseParameters {
+                flicker_af: 2.0,
+                ..default
+            })
+            .contains("af=2 "),
+            "{}",
+            pnoise_flicker_identity(&NoiseParameters {
+                flicker_af: 2.0,
+                ..default
+            })
+        );
+        assert_eq!(
+            pnoise_flicker_identity(&NoiseParameters {
+                flicker_af: 2.0,
+                ..kf0
+            }),
+            ""
+        );
+        assert_eq!(
+            pnoise_flicker_identity(&NoiseParameters {
+                oxide_capacitance: 0.008,
+                ..kf0
+            }),
+            ""
+        );
+
+        // `temperature_k` is NOT folded by the flicker token
+        // (validated-but-ignored in the core; the circuit
+        // temperature folds instead, below).
+        let temp_other = NoiseParameters {
+            temperature_k: 350.0,
+            ..default
+        };
+        assert_eq!(pnoise_flicker_identity(&temp_other), token);
+
+        // The circuit (request) temperature DOES fold PNoise
+        // runs, through the shared `temperature:` line in
+        // `run_input_text`, composing with the flicker token.
+        let canonical = ".subckt pnoiserc\n.ends pnoiserc\n";
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &analysis,
+        );
+        assert!(!absent.contains("temperature:"), "{absent:?}");
+        assert!(absent.contains(&token), "{absent:?}");
+        let corner = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            Some(350.0),
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &analysis,
+        );
+        assert_ne!(corner, absent);
+        assert!(corner.contains("temperature: 350\n"), "{corner:?}");
+        assert!(corner.contains(&token), "{corner:?}");
     }
 
     #[test]
@@ -10680,8 +10954,9 @@ mod tests {
     #[test]
     fn pnoise_run_bound_mosfet_matches_the_core_solution() {
         // The run_bound arm must reproduce a direct core run with
-        // the same options (KF=0-pinned defaults noise, HB
-        // trajectory -- the surface pin in the PNoise arm above)
+        // the same options (library-default noise parameters,
+        // flicker included at `KF = 1e-25` -- the unpinned
+        // default in the PNoise arm above, HB trajectory)
         // bit for bit in the carried fields: same deterministic
         // HB solve, same adjoint solves, `integrate()` from the
         // solution.
@@ -10710,10 +10985,7 @@ mod tests {
                     harmonics: 5,
                     output_node: "out".to_string(),
                     output_frequencies: frequencies,
-                    noise: NoiseParameters {
-                        flicker_kf: 0.0,
-                        ..NoiseParameters::default()
-                    },
+                    noise: NoiseParameters::default(),
                 },
                 PacTrajectory::Hb,
                 AccuracyMode::Moderate,
@@ -10760,13 +11032,14 @@ mod tests {
         assert_eq!(summary.iterations(), solution.hb_newton_iterations);
 
         // Included/excluded metadata on this fixture (G3 shape):
-        // drain resistor and MOSFET thermal included, nothing
-        // excluded.
+        // drain resistor and MOSFET thermal+flicker included
+        // (the default `KF > 0` switches the MOSFET class),
+        // nothing excluded.
         assert_eq!(counters.included_source_count, 2);
         assert_eq!(counters.excluded_source_count, 0);
         assert_eq!(
             counters.included_source_classes,
-            vec!["resistor thermal", "Level-1 MOSFET thermal"]
+            vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"]
         );
         assert_eq!(solution.included_sources, vec!["RD", "M1"]);
 
@@ -10794,6 +11067,185 @@ mod tests {
                 .iter()
                 .all(|&(_, v)| v >= 0.0 && v.is_finite())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_run_bound_flicker_dominates_at_low_frequency_against_analytic() {
+        // End-to-end through `run_bound` with the arm's default
+        // (flicker-inclusive) parameters, on the F2 isolated-LO
+        // fixture at 100 Hz. Analytic closed form derived
+        // in-test from the OP flicker formula through the
+        // constant transfer (the F2 pattern in
+        // `tests/pnoise.rs`): saturation Level-1 stage,
+        // `Vgs = 1.0`, `Vto = 0.4`, `beta = KP*W/L =
+        // 2e-6 * 1e-3/1e-6`, `lambda = 0.02`, `RD = 1 k` to a
+        // 3.3 V AC-ground rail. `Id = I0(1 + lambda*Vds)` with
+        // `I0 = beta*ov^2/2` and `Vds = 3.3 - Id*RD` is linear
+        // in `Id`, giving the closed form below; `gm =
+        // beta*ov(1 + lambda*Vds)`, `gds = I0*lambda`. Each
+        // drain/RD noise current reaches `out` through
+        // `1/(1/RD + gds)` (gate/source/bulk are AC ground for
+        // the drain-source injection; the isolated LO branch
+        // transfers nothing to `out`). Densities: flicker
+        // `KF|Id|^AF/(f Cox L^2)` at the defaults, MOSFET
+        // white `4 k T gamma gm`, RD white `4 k T / RD`, all
+        // one-sided A^2/Hz at `T = 300.15` (the circuit-
+        // effective temperature; `kt1 = ute = 0`).
+        //
+        // Band derivation: the HB block stamps carry the
+        // `GMIN = 1e-12` S shunt against the ~1e-3 S output
+        // conductance, perturbing the transfer by ~1e-9
+        // relative and a PSD by ~2e-9; Conservative Newton
+        // (reltol 1e-9) bounds the operating-point driven
+        // `Id`/`gm` error at the same order. The asserted
+        // 5e-9 relative PSD band covers both with margin
+        // (the F2/G1b band), and the measured deviation is
+        // printed below.
+        const BAND: f64 = 5.0e-9;
+        const FREQUENCY: f64 = 100.0;
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pnoise-flicker-demo",
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .unwrap();
+        let (circuit, period) = pnoise_mosfet_isolated_lo_circuit();
+        let analysis = Analysis::Pnoise {
+            period,
+            harmonics: 5,
+            output_node: "out".to_string(),
+            start_frequency: FREQUENCY,
+            stop_frequency: FREQUENCY,
+            points: 1,
+            trajectory_steps: 0,
+        };
+        let summary = run_bound(
+            &root,
+            &circuit,
+            "pnoise-flicker-canonical",
+            "pnoiserc",
+            "open_demo_level1",
+            &analysis,
+            AccuracyMode::Conservative,
+            true,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        println!("pnoise flicker summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pnoise");
+        let counters = summary.pnoise().expect("pnoise counters");
+        assert!(
+            counters
+                .included_source_classes
+                .contains(&"Level-1 MOSFET thermal+flicker".to_string()),
+            "default KF>0 must switch the MOSFET class to thermal+flicker: {:?}",
+            counters.included_source_classes
+        );
+        let sweep = summary.sweep().expect("pnoise sweep");
+        assert_eq!(sweep.signals.len(), 1);
+        let signal = &sweep.signals[0];
+        assert_eq!(signal.name, "outputDensity");
+        assert_eq!(signal.unit, "V^2/Hz");
+        assert_eq!(signal.preview[0].0, FREQUENCY);
+        let psd = signal.preview[0].1;
+        assert!(psd > 0.0 && psd.is_finite(), "psd {psd:e}");
+
+        // Closed form (see the derivation above).
+        let rd = 1_000.0f64;
+        let vdd = 3.3f64;
+        let lambda = 0.02f64;
+        let overdrive = 1.0f64 - 0.4f64;
+        let beta = 2.0e-6 * (1.0e-3 / 1.0e-6);
+        let i0 = 0.5 * beta * overdrive * overdrive;
+        let id = i0 * (1.0 + lambda * vdd) / (1.0 + i0 * lambda * rd);
+        let vds = vdd - id * rd;
+        assert!(
+            vds > overdrive,
+            "fixture must stay in saturation: vds {vds}"
+        );
+        let gm = beta * overdrive * (1.0 + lambda * vds);
+        let gds = i0 * lambda;
+        let noise = NoiseParameters::default();
+        let four_kt =
+            4.0 * icstudio_models::BOLTZMANN_CONSTANT * icstudio_models::NOMINAL_TEMPERATURE_K;
+        let flicker_current = noise.flicker_kf * id.abs().powf(noise.flicker_af)
+            / (FREQUENCY * noise.oxide_capacitance * 1.0e-6 * 1.0e-6);
+        let thermal_current = four_kt * noise.gamma * gm + four_kt / rd;
+        let transfer_squared = 1.0 / (1.0 / rd + gds).powi(2);
+        let analytic = (flicker_current + thermal_current) * transfer_squared;
+        let analytic_thermal_only = thermal_current * transfer_squared;
+        let rel = (psd - analytic).abs() / analytic;
+        println!(
+            "pnoise flicker dominance @{FREQUENCY} Hz: psd={psd:e} analytic={analytic:e} \
+             rel={rel:e} (band {BAND:e}) Id={id:e} gm={gm:e} gds={gds:e} \
+             flicker_current={flicker_current:e} thermal_current={thermal_current:e} \
+             analytic_thermal_only={analytic_thermal_only:e}",
+        );
+        assert!(
+            rel <= BAND,
+            "run_bound flicker PSD {psd:e} vs analytic {analytic:e}: rel {rel:e}"
+        );
+
+        // KF=0-pin comparison: a direct core run with the old
+        // pinned parameters must differ hugely (flicker really
+        // dominates at 100 Hz, and the arm value really is the
+        // flicker-inclusive one), while still matching the
+        // thermal-only closed form.
+        let kf0_solution = circuit
+            .periodic_noise_with_trajectory(
+                &PnoiseOptions {
+                    period,
+                    harmonics: 5,
+                    output_node: "out".to_string(),
+                    output_frequencies: vec![FREQUENCY],
+                    noise: NoiseParameters {
+                        flicker_kf: 0.0,
+                        ..NoiseParameters::default()
+                    },
+                },
+                PacTrajectory::Hb,
+                AccuracyMode::Conservative,
+            )
+            .unwrap();
+        let kf0_psd = kf0_solution.output_density[0];
+        let dominance = psd / kf0_psd;
+        let rel_kf0 = (kf0_psd - analytic_thermal_only).abs() / analytic_thermal_only;
+        println!(
+            "pnoise flicker dominance ratio: run_bound {psd:e} / KF=0 core {kf0_psd:e} = \
+             {dominance:e}; KF=0 vs analytic thermal-only rel={rel_kf0:e} \
+             classes={:?}",
+            kf0_solution.included_source_classes
+        );
+        assert!(
+            dominance > 100.0,
+            "flicker must dominate thermal at 100 Hz, ratio {dominance:e}"
+        );
+        assert!(
+            rel_kf0 <= BAND,
+            "KF=0 core {kf0_psd:e} vs analytic thermal-only {analytic_thermal_only:e}: \
+             rel {rel_kf0:e}"
+        );
+
+        // Persisted signal unchanged in name/unit/shape.
+        assert_eq!(summary.persisted_run(), Some(summary.run_id()));
+        let stored = ResultStore::open(&results_root(&root).join(summary.run_id())).unwrap();
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        assert_eq!(stored.manifest().run_id, summary.run_id());
+        assert_eq!(stored.signals().len(), 1);
+        let persisted = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted outputDensity");
+        assert_eq!(persisted.unit, "V^2/Hz");
+        assert_eq!(persisted.axis, vec![FREQUENCY]);
+        assert_eq!(persisted.values, vec![psd]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
