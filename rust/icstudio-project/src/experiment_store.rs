@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacAutonomous?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfAutonomous?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseAutonomous?, pnoiseSteps?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacAutonomous?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfAutonomous?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseAutonomous?, pnoiseSteps?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacAutonomous?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfAutonomous?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseAutonomous?, pnoiseSteps?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacAutonomous?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfAutonomous?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseAutonomous?, pnoiseSteps?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacAutonomous?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfAutonomous?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseAutonomous?, pnoiseSteps?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -448,13 +448,16 @@
 //! A spec of any kind may also carry the required-together keys
 //! `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
 //! `pacStopFrequency`, and `pacPoints`, plus the optional string
-//! `pacInputSource`: a periodic-AC (PAC) stimulus -- LO period in
+//! `pacInputSource` and the optional boolean `pacAutonomous` (after
+//! `pacInputSource`, before `pacSteps`): a periodic-AC (PAC) stimulus -- LO period in
 //! seconds, retained sideband count, and a log-spaced input-frequency
 //! sweep from `pacStartFrequency` to `pacStopFrequency` over
 //! `pacPoints` points -- threaded into every measure evaluation by
 //! the surfaces as a periodic-AC run about the trajectory
-//! selected by the optional `pacSteps` key (see below) whose
-//! measure value is the documented invented-but-precise PAC measure
+//! selected by the optional `pacSteps` key and the optional
+//! `pacAutonomous` key (see below; the stored `pacPeriod` is then
+//! the autonomous run's period guess and the solved period is the
+//! core's) whose measure value is the documented invented-but-precise PAC measure
 //! definition: the `k = 0` sideband magnitude at the measure node at
 //! the first input frequency, which is `pacStartFrequency` by the
 //! core `ac_frequencies` construction, read from the PAC summary
@@ -480,11 +483,14 @@
 //! key list), before the PAC grouping or any PAC value is examined
 //! and before `persist`. The five required keys must be given
 //! together: any one present without all five -- and
-//! `pacInputSource` alone, which counts as PAC presence -- is
+//! `pacInputSource` alone, which counts as PAC presence, and
+//! `pacAutonomous` alone, which likewise counts as PAC presence
+//! but does not satisfy the group (mirroring that precedent) -- is
 //! refused before any PAC value is examined, naming the first
 //! present key and the first missing key in `pacPeriod`,
 //! `pacHarmonics`, `pacStartFrequency`, `pacStopFrequency`,
-//! `pacPoints`, `pacInputSource` order (a present `null` counts as
+//! `pacPoints`, `pacInputSource`, `pacAutonomous`, `pacSteps`
+//! order (a present `null` counts as
 //! present for the mutual exclusion and the grouping and is then
 //! wrong-typed): `'<present>' requires '<missing>'; pacPeriod,
 //! pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints
@@ -518,8 +524,21 @@
 //! and whitespace-only text -- is kept verbatim, and an absent,
 //! empty, or whitespace-only source is the core `resolve()` default
 //! (the first independent source) at run time, so no non-empty rule
-//! is imposed here (contrast `dcSource`). The DC-crossing rejection
-//! IS mirrored here, because it is a pure function of the stored
+//! is imposed here (contrast `dcSource`). The optional
+//! `pacAutonomous` key, after `pacInputSource` and before
+//! `pacSteps`, selects the core autonomous-PSS trajectory: the
+//! stored `pacPeriod` is its period guess, the measure helpers
+//! above are unchanged over the autonomous summaries, and the
+//! core's solved-period guard (relative period change
+//! `rho >= 0.03`), steps floor `4H + 1`, and work cap are
+//! runtime/core bounds deferred to the run (below). When present
+//! it must be a JSON boolean (`'<key>' must be a boolean`, the
+//! `persist` wording style through [`experiment_bool_value`]);
+//! explicit `false` is valid legacy, and absent stays valid
+//! everywhere (byte-identical legacy specs and mutual spellings).
+//! The DC-crossing rejection
+//! IS mirrored here (when `pacAutonomous` is absent or `false`),
+//! because it is a pure function of the stored
 //! values: the swept input frequencies are the core
 //! `ac_frequencies` log-spaced vector over
 //! `pacStartFrequency..=pacStopFrequency` at `pacPoints` points
@@ -534,13 +553,32 @@
 //! and pacStopFrequency '<text>': input frequency <freq:e> Hz
 //! crosses DC at sideband k = <k> (f_in + k*f0 = 0 within relative
 //! tolerance 1e-9, f0 = <f0:e> Hz, harmonics = <H>)`, after the
-//! progression bound. NOT mirrored (core-at-run, needing the
+//! progression bound -- but SKIPPED when `pacAutonomous` is
+//! `true`: a guess-period (`f0 = 1/pacPeriod`) crossing is
+//! meaningless once the core solves the period, and the core's
+//! `rho >= 0.03` guard at the solved period owns the crossing
+//! bound at run time. When `pacAutonomous` is absent or `false`
+//! every mirror above is unchanged byte-identical. NOT mirrored (core-at-run, needing the
 //! circuit): the graded work cap
 //! (`pacPoints * ((2*pacHarmonics + 1) * n)^3 <= 2e9`, needing the
 //! circuit unknown count `n` -- as does the shared HB block cap
 //! `(2H + 1) * n <= 900`); the core's `PacOptions::validate`
 //! enforces that bound at run time, named through the simulate arm
-//! channels. All six PAC keys absent stays
+//! channels. `pacAutonomous` being `true` requires `pacSteps`
+//! present and positive -- absent or `0` is refused (after the PAC
+//! values, before the steps values) with `'pacAutonomous'
+//! requires 'pacSteps'; pacAutonomous is true while pacSteps is
+//! absent or 0, pacSteps must be present and positive when
+//! pacAutonomous is true` -- while the steps floor `4H + 1` is
+//! deferred to the core for an autonomous run: this validator
+//! range-checks the steps integer/`0..=20000` when present, so
+//! `pacAutonomous:true` with `pacSteps:3` at `pacHarmonics:5`
+//! passes this validator and the core names the floor at run
+//! time (absent/`false` keeps the existing floor mirror). The
+//! experiments measure is the existing PAC helper over the
+//! autonomous summary when `pacAutonomous` is `true`. All PAC
+//! keys (the five, `pacInputSource`, `pacAutonomous`, and
+//! `pacSteps`) absent stays
 //! valid everywhere (byte-identical legacy specs). The check applies
 //! on every kind (corners, montecarlo, optimize, sensitivity, and
 //! yield), at the same point in each branch's ordering after the
@@ -553,21 +591,28 @@
 //! all tran, AC, and noise errors -- a `noiseFreq` error wins over a
 //! PAC/noise mutual-exclusion refusal) wins over the PAC mutual
 //! exclusion, which wins over the PAC grouping, which wins over the
-//! PAC values, which win over the PXF mutual exclusion, the PXF
+//! PAC values (including the progression bound and, unless
+//! `pacAutonomous` is `true`, the DC-crossing bound), which win
+//! over the PAC autonomous values, which win over the `pacSteps`
+//! values, which win over the PXF mutual exclusion, the PXF
 //! grouping, the PXF values, the PNoise mutual exclusion, the
 //! PNoise grouping, and the PNoise values, which win over
 //! `persist`.
 //!
 //! A spec of any kind may also carry the required-together keys
 //! `pxfPeriod`, `pxfHarmonics`, `pxfInputSources`,
-//! `pxfStartFrequency`, `pxfStopFrequency`, and `pxfPoints`: a
+//! `pxfStartFrequency`, `pxfStopFrequency`, and `pxfPoints`, plus
+//! the optional boolean `pxfAutonomous` (after `pxfPoints`,
+//! before `pxfSteps`): a
 //! periodic-transfer-function (PXF) stimulus -- LO period in
 //! seconds, retained sideband count, the named probe sources
 //! driven in turn, and a log-spaced input-frequency sweep from
 //! `pxfStartFrequency` to `pxfStopFrequency` over `pxfPoints`
 //! points per probe -- threaded into every measure evaluation by
 //! the surfaces as a PXF run about the trajectory selected by
-//! the optional `pxfSteps` key (see below) whose measure
+//! the optional `pxfSteps` key and the optional
+//! `pxfAutonomous` key (see below; the stored `pxfPeriod` is
+//! then the autonomous run's period guess) whose measure
 //! value is the documented invented-but-precise PXF definition:
 //! the FIRST probe's `k = 0` sideband magnitude at the measure
 //! node at the first input frequency, which is
@@ -594,11 +639,14 @@
 //! / AC / noise / PAC analog naming the prior selection against
 //! the full PXF key list), before the PXF grouping or any PXF
 //! value is examined and before `persist`. The six keys must be
-//! given together: any one present without all six is refused
+//! given together: any one present without all six -- and
+//! `pxfAutonomous` alone, which counts as PXF presence but does
+//! not satisfy the group -- is refused
 //! before any PXF value is examined, naming the first present key
 //! and the first missing key in `pxfPeriod`, `pxfHarmonics`,
 //! `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`,
-//! `pxfPoints` order (a present `null` counts as present for the
+//! `pxfPoints`, `pxfAutonomous`, `pxfSteps` order (a present
+//! `null` counts as present for the
 //! mutual exclusion and the grouping and is then wrong-typed):
 //! `'<present>' requires '<missing>'; pxfPeriod, pxfHarmonics,
 //! pxfInputSources, pxfStartFrequency, pxfStopFrequency and
@@ -642,7 +690,19 @@
 //! `'pxfStopFrequency' must be greater than or equal to
 //! 'pxfStartFrequency', found pxfStartFrequency '<start text>'
 //! and pxfStopFrequency '<stop text>'`, in the PAC progression
-//! voice. The DC-crossing rejection IS mirrored here, because it
+//! voice. The optional `pxfAutonomous` key, after `pxfPoints`
+//! and before `pxfSteps`, selects the core autonomous-PSS
+//! trajectory: the stored `pxfPeriod` is its period guess, the
+//! measure helper above is unchanged over the autonomous
+//! summaries, and the core's solved-period guard
+//! (`rho >= 0.03`), steps floor `4H + 1`, and work cap are
+//! runtime/core bounds deferred to the run. When present it must
+//! be a JSON boolean (`'<key>' must be a boolean`, the `persist`
+//! wording style through [`experiment_bool_value`]); explicit
+//! `false` is valid legacy, and absent stays valid everywhere
+//! (byte-identical legacy specs and mutual spellings). The
+//! DC-crossing rejection IS mirrored here (when `pxfAutonomous`
+//! is absent or `false`), because it
 //! is a pure function of the stored values:
 //! the swept input frequencies are the core `ac_frequencies`
 //! log-spaced vector (endpoints exact; a single point is the
@@ -655,14 +715,32 @@
 //! pxfStartFrequency '<text>' and pxfStopFrequency '<text>':
 //! input frequency <freq:e> Hz crosses DC at sideband k = <k>
 //! (f_in + k*f0 = 0 within relative tolerance 1e-9, f0 = <f0:e>
-//! Hz, harmonics = <H>)`. The remaining PXF bounds are NOT
+//! Hz, harmonics = <H>)` -- but SKIPPED when `pxfAutonomous` is
+//! `true`: a guess-period (`f0 = 1/pxfPeriod`) crossing is
+//! meaningless once the core solves the period, and the core's
+//! `rho >= 0.03` guard at the solved period owns the crossing
+//! bound at run time. When `pxfAutonomous` is absent or `false`
+//! every mirror above is unchanged byte-identical. The remaining PXF bounds are NOT
 //! mirrored here: the graded TOTAL work cap
 //! (`probes * points * ((2H + 1) * n)^3 <= 2e9`, needing the
 //! circuit unknown count `n`, as does the shared HB block cap
 //! `(2H + 1) * n <= 900`) and the probe-existence check are
 //! enforced at run time by the core's `PxfOptions::validate` and
 //! bound-circuit resolution, named through the simulate arm
-//! channels. All six PXF keys absent stays valid everywhere
+//! channels. `pxfAutonomous` being `true` requires `pxfSteps`
+//! present and positive -- absent or `0` is refused (after the
+//! PXF values, before the steps values) with `'pxfAutonomous'
+//! requires 'pxfSteps'; pxfAutonomous is true while pxfSteps is
+//! absent or 0, pxfSteps must be present and positive when
+//! pxfAutonomous is true` -- while the steps floor `4H + 1` is
+//! deferred to the core for an autonomous run: this validator
+//! range-checks the steps integer/`0..=20000` when present, so
+//! `pxfAutonomous:true` with `pxfSteps:3` at `pxfHarmonics:5`
+//! passes this validator and the core names the floor at run
+//! time (absent/`false` keeps the existing floor mirror). The
+//! experiments measure is the existing PXF helper over the
+//! autonomous summary when `pxfAutonomous` is `true`. All PXF
+//! keys (the six, `pxfAutonomous`, and `pxfSteps`) absent stays valid everywhere
 //! (byte-identical legacy specs). The check applies on every kind
 //! (corners, montecarlo, optimize, sensitivity, and yield), at
 //! the same point in each branch's ordering after the PAC keys
@@ -676,7 +754,10 @@
 //! check (including all tran, AC, noise, and PAC errors -- a PAC
 //! error wins over a PXF/PAC mutual-exclusion refusal) wins over
 //! the PXF mutual exclusion, which wins over the PXF grouping,
-//! which wins over the PXF values, which win over the PNoise
+//! which wins over the PXF values (including, unless
+//! `pxfAutonomous` is `true`, the DC-crossing bound), which win
+//! over the PXF autonomous values, which win over the `pxfSteps`
+//! values, which win over the PNoise
 //! mutual exclusion, the PNoise grouping, and the PNoise values,
 //! and win over `persist`.
 //!
@@ -686,8 +767,12 @@
 //! retained sideband count, and a single output frequency in
 //! hertz -- threaded into every measure evaluation by the
 //! surfaces as a PNoise run about the trajectory selected by
-//! the optional `pnoiseSteps` key (see the trajectory-steps
-//! paragraph below; absent/`0` is the HB trajectory) whose
+//! the optional `pnoiseSteps` key and the optional boolean
+//! `pnoiseAutonomous` key (after the referral pair, before
+//! `pnoiseSteps`; see below and the trajectory-steps paragraph;
+//! absent/`0` is the HB trajectory, and with `pnoiseAutonomous`
+//! the stored `pnoisePeriod` is the autonomous period guess)
+//! whose
 //! measure value is the documented invented-but-precise PNoise
 //! definition: the output-referred periodic noise density
 //! `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
@@ -715,10 +800,15 @@
 //! PAC / PXF analog naming the prior selection against the full
 //! PNoise key list), before the PNoise grouping or any PNoise
 //! value is examined and before `persist`. The three keys must
-//! be given together: any one present without all three is
+//! be given together: any one present without all three -- and
+//! `pnoiseAutonomous` alone, which counts as PNoise presence but
+//! does not satisfy the trio (mirroring the referral-alone
+//! precedent) -- is
 //! refused before any PNoise value is examined, naming the first
 //! present key and the first missing key in `pnoisePeriod`,
-//! `pnoiseHarmonics`, `pnoiseFreq` order (a present `null` counts
+//! `pnoiseHarmonics`, `pnoiseFreq`, `pnoiseInputSource`,
+//! `pnoiseConversionSideband`, `pnoiseAutonomous`, `pnoiseSteps`
+//! order (a present `null` counts
 //! as present for the mutual exclusion and the grouping and is
 //! then wrong-typed): `'<present>' requires '<missing>';
 //! pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given
@@ -734,8 +824,21 @@
 //! between 1 and 10, found '<text>'`, the `pacHarmonics`
 //! wording); and `pnoiseFreq` must be finite and positive
 //! (`'pnoiseFreq' must be a finite number` / `'pnoiseFreq' must
-//! be positive, found '<text>'`). The DC-crossing rejection IS
-//! mirrored here as a pure function of the stored values, as for
+//! be positive, found '<text>'`). The optional
+//! `pnoiseAutonomous` key, after `pnoiseConversionSideband` and
+//! before `pnoiseSteps`, selects the core autonomous-PSS
+//! trajectory: the stored `pnoisePeriod` is its period guess,
+//! the measure helpers above are unchanged over the autonomous
+//! summaries, and the core's solved-period guard
+//! (`rho >= 0.03`), steps floor `4H + 1`, and work cap are
+//! runtime/core bounds deferred to the run. When present it must
+//! be a JSON boolean (`'<key>' must be a boolean`, the `persist`
+//! wording style through [`experiment_bool_value`]); explicit
+//! `false` is valid legacy, and absent stays valid everywhere
+//! (byte-identical legacy specs and mutual spellings). The
+//! DC-crossing rejection IS
+//! mirrored here (when `pnoiseAutonomous` is absent or `false`)
+//! as a pure function of the stored values, as for
 //! PXF: the single output frequency is refused when it lands on
 //! `f + k*f0 = 0` for some `|k| <= pnoiseHarmonics` within the
 //! core's relative tolerance `1e-9` (`f0 = 1/pnoisePeriod`),
@@ -743,7 +846,12 @@
 //! at a sideband, found pnoisePeriod '<text>' and pnoiseFreq
 //! '<text>': output frequency <freq:e> Hz crosses DC at sideband
 //! k = <k> (f_in + k*f0 = 0 within relative tolerance 1e-9,
-//! f0 = <f0:e> Hz, harmonics = <H>)`; there is no progression
+//! f0 = <f0:e> Hz, harmonics = <H>)` -- but SKIPPED when
+//! `pnoiseAutonomous` is `true`: a guess-period
+//! (`f0 = 1/pnoisePeriod`) crossing is meaningless once the core
+//! solves the period, and the core's `rho >= 0.03` guard at the
+//! solved period owns the crossing bound at run time. There is
+//! no progression
 //! bound to mirror for a single frequency. The optional referral
 //! keys `pnoiseInputSource` and `pnoiseConversionSideband` are
 //! add-ons within the PNoise mode group, after `pnoiseFreq` and
@@ -773,7 +881,13 @@
 //! exactly from the core `"PNoise conversion"` check at the
 //! `1e-9` relative tolerance with the stored `pnoisePeriod`/
 //! `pnoiseFreq`/`pnoiseConversionSideband` texts in the refusals
-//! (see [`experiment_validate_optional_pnoise_keys`]). With
+//! (see [`experiment_validate_optional_pnoise_keys`]) -- with
+//! the derived-axis DC-crossing bound SKIPPED when
+//! `pnoiseAutonomous` is `true` with referral on (the solved
+//! `f0`, not the guess `1/pnoisePeriod`, owns it at run time;
+//! the derived positivity bound above is unchanged). When
+//! `pnoiseAutonomous` is absent or `false` every referral mirror
+//! is unchanged byte-identical. With
 //! referral on the measure value is instead the input-referred
 //! periodic noise density `sqrt(referred PSD)` at the measure
 //! node at `pnoiseFreq`, read via
@@ -795,8 +909,23 @@
 //! block cap `(2H + 1) * n <= 900`), the probe-existence check,
 //! and the zero-gain refusal are enforced at run time by the
 //! core's `PnoiseOptions::validate` and bound-circuit resolution,
-//! named through the simulate arm channels. All PNoise keys
-//! (trio and add-ons) absent stays valid everywhere
+//! named through the simulate arm channels. `pnoiseAutonomous`
+//! being `true` requires `pnoiseSteps` present and positive --
+//! absent or `0` is refused (after the referral values, before
+//! the steps values) with `'pnoiseAutonomous' requires
+//! 'pnoiseSteps'; pnoiseAutonomous is true while pnoiseSteps is
+//! absent or 0, pnoiseSteps must be present and positive when
+//! pnoiseAutonomous is true` -- while the steps floor `4H + 1`
+//! is deferred to the core for an autonomous run: this validator
+//! range-checks the steps integer/`0..=20000` when present, so
+//! `pnoiseAutonomous:true` with `pnoiseSteps:3` at
+//! `pnoiseHarmonics:5` passes this validator and the core names
+//! the floor at run time (absent/`false` keeps the existing
+//! floor mirror). The experiments measures are the existing
+//! PNoise helpers over the autonomous summary when
+//! `pnoiseAutonomous` is `true`. All PNoise keys
+//! (trio, referral add-ons, `pnoiseAutonomous`, and
+//! `pnoiseSteps`) absent stays valid everywhere
 //! (byte-identical legacy specs). The check applies
 //! on every kind (corners, montecarlo, optimize, sensitivity,
 //! and yield), at the same point in each branch's ordering after
@@ -810,25 +939,33 @@
 //! (including all tran, AC, noise, PAC, and PXF errors -- a PXF
 //! error wins over a PNoise/PXF mutual-exclusion refusal) wins
 //! over the PNoise mutual exclusion, which wins over the PNoise
-//! grouping, which wins over the trio PNoise values, which win
-//! over the referral values (including the derived-axis bounds),
-//! which win over `pnoiseSteps` and `persist`.
+//! grouping, which wins over the trio PNoise values (including,
+//! unless `pnoiseAutonomous` is `true`, the output DC-crossing
+//! bound), which win
+//! over the referral values (including, unless autonomous, the
+//! derived-axis DC-crossing bound), which win over the PNoise
+//! autonomous values, which win over `pnoiseSteps` and
+//! `persist`.
 //!
 //! A spec in a PAC, PXF, or PNoise measure mode may also carry
 //! that mode's optional trajectory-steps key -- `pacSteps`,
 //! `pxfSteps`, or `pnoiseSteps`, each independent and
 //! presence-keyed within its mode, after that mode's existing
-//! keys (`pacInputSource`, `pxfPoints`, and -- within PNoise, the
-//! trio plus the separate referral keys above -- `pnoiseFreq`
-//! respectively) and before the next mode and `persist`. Within
+//! keys (`pacInputSource` then `pacAutonomous`, `pxfPoints` then
+//! `pxfAutonomous`, and -- within PNoise, the trio plus the
+//! separate referral keys above then `pnoiseAutonomous` --
+//! `pnoiseFreq` respectively) and before the next mode and
+//! `persist`. Within
 //! PNoise the steps key stays last in the group, after the
-//! referral values; referral experiments are bound to the HB
+//! referral and autonomous values; referral experiments are bound to the HB
 //! trajectory by the surfaces in this slice (see above), so the
 //! steps key's PSS selection is separate from and unchanged by
 //! the referral keys.
 //! Absent is `0`: the HB trajectory, byte-identical legacy
 //! everywhere (stored bytes, and the legacy mutual-exclusion
-//! group spellings, are unchanged when no steps key is present).
+//! group spellings, are unchanged when neither the steps key nor
+//! that mode's autonomous key is present; present add-on keys
+//! gain their segments in group order, autonomous before steps).
 //! An explicit `0` is semantically identical to absent (the HB
 //! trajectory) but is stored verbatim like every other key; this
 //! validator only stores keys, so whether a surface folds an
@@ -854,7 +991,13 @@
 //! `pacHarmonics`/`pxfHarmonics`/`pnoiseHarmonics` value; the
 //! floor check is skipped when that harmonics key is absent
 //! from the spec, because the mode grouping refusal fires
-//! first). Ordering within each mode group is mutual exclusion
+//! first, and it is also deferred to the core (skipped here,
+//! integer/range still checked) when that mode's autonomous key
+//! is `true`, as in each mode paragraph above). The autonomous
+//! key alone counts as mode presence without satisfying the
+//! group, must be a boolean (`'<key>' must be a boolean`), and
+//! when `true` requires the steps key present and positive
+//! (see the mode paragraphs for the exact refusal). Ordering within each mode group is mutual exclusion
 //! (the steps key alone counts as mode presence, so steps alone
 //! with any prior selection in the driven, autonomous, HB, DC,
 //! tran, AC, noise, PAC, PXF precedence chain is the named
@@ -863,8 +1006,10 @@
 //! not join the required-together group, so steps alone without
 //! the mode group is the grouping refusal naming the first
 //! missing required key), then the existing mode values (within
-//! PNoise, then the referral values), then
-//! the steps value (integer, range, floor) last within the
+//! PNoise, then the referral values), then the autonomous
+//! values (boolean shape, steps-required rule), then
+//! the steps value (integer, range, and floor unless autonomous)
+//! last within the
 //! group -- so, cross-mode, a PAC error (including a `pacSteps`
 //! floor error) wins over a PXF mutual exclusion, a PXF error
 //! (including `pxfSteps`) wins over a PNoise mutual exclusion,
@@ -971,10 +1116,17 @@
 //! referral on), block cap, probe-existence, and zero-gain bounds
 //! stay runtime-only, in the core's `PnoiseOptions::validate` and
 //! bound-circuit resolution), and an optional per-mode
-//! trajectory-steps key (`pacSteps`/`pxfSteps`/`pnoiseSteps` within
-//! its mode, after that mode's existing keys: an unsigned integer
-//! in `0..=20000`, with a positive count at least
-//! `4*<mode harmonics> + 1`) on every kind, a yield `spec` whose
+//! autonomous key (`pacAutonomous`/`pxfAutonomous`/
+//! `pnoiseAutonomous` within its mode, after that mode's existing
+//! and referral keys and before its steps key: a boolean, with
+//! `true` requiring the steps key present and positive, the
+//! guess-period DC-crossing mirrors skipped and the steps floor
+//! deferred to the core at the solved period) and an optional
+//! per-mode trajectory-steps key (`pacSteps`/`pxfSteps`/
+//! `pnoiseSteps` within its mode, after the autonomous key: an
+//! unsigned integer in `0..=20000`, with a positive count at
+//! least `4*<mode harmonics> + 1` unless autonomous) on every
+//! kind, a yield `spec` whose
 //! bounds satisfy `low <= high`, and an optimize spec whose
 //! `parameters` are non-empty, duplicate-free, and ordered
 //! `low < high` per parameter, with a positive `maxIterations` and a
@@ -1028,8 +1180,12 @@
 //! `pnoiseConversionSideband` (also on
 //! every kind, mutually exclusive with every prior measure
 //! selection including PXF), and the validated optional per-mode
-//! trajectory-steps handling (`pacSteps` within PAC, `pxfSteps`
-//! within PXF, `pnoiseSteps` within PNoise; see below).
+//! autonomous handling (`pacAutonomous` within PAC,
+//! `pxfAutonomous` within PXF, `pnoiseAutonomous` within PNoise
+//! after the referral pair; see below), and the validated
+//! optional per-mode trajectory-steps handling (`pacSteps`
+//! within PAC, `pxfSteps` within PXF, `pnoiseSteps` within
+//! PNoise; see below).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -2785,12 +2941,17 @@ fn experiment_validate_optional_noise_freq(spec: &JsonValue) -> Result<(), Strin
 /// values (including that mode's harmonics, already proved in
 /// `1..=10`) have passed, so the floor check is skipped whenever
 /// the mode harmonics are absent (the grouping refusal fires
-/// first).
+/// first). When the mode's autonomous key is `true` the caller
+/// passes `enforce_floor: false`: the integer/range checks above
+/// still run, but the `4*H + 1` floor is deferred to the core at
+/// the solved period (core-owned), so an autonomous spec with a
+/// positive steps count below the floor passes this validator.
 fn experiment_validate_trajectory_steps(
     steps: &JsonValue,
     label: &str,
     harmonics_label: &str,
     harmonics: u64,
+    enforce_floor: bool,
 ) -> Result<(), String> {
     let steps_value = experiment_integer_value(steps, label)?;
     // `experiment_integer_value` already proved the value is a
@@ -2805,7 +2966,7 @@ fn experiment_validate_trajectory_steps(
             "'{label}' must be between 0 and 20000, found '{found}'"
         ));
     }
-    if steps_value > 0 {
+    if enforce_floor && steps_value > 0 {
         let minimum = 4 * harmonics + 1;
         if steps_value < minimum {
             return Err(format!(
@@ -2813,6 +2974,53 @@ fn experiment_validate_trajectory_steps(
                  (4*{harmonics_label} + 1), found '{found}'"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Optional per-mode autonomous key (`pacAutonomous`/`pxfAutonomous`/
+/// `pnoiseAutonomous`), validated after its mode's values (within
+/// PNoise, after the referral values) and before its steps values:
+/// absent and explicit `false` are valid legacy; a present value
+/// must be a JSON boolean through [`experiment_bool_value`]
+/// (`'<autonomous label>' must be a boolean`, the `persist`
+/// wording style -- a present `1`, `"true"`, `null`, array, or
+/// object is wrong-typed). `true` requires the mode's steps key
+/// present and positive: absent or `0` is refused with
+/// `'<autonomous label>' requires '<steps label>';
+/// <autonomous label> is true while <steps label> is absent or
+/// 0, <steps label> must be present and positive when
+/// <autonomous label> is true`. The steps-required rule reads
+/// the steps integer through [`experiment_integer_value`], so a
+/// wrong-typed steps value names the usual unsigned-integer
+/// refusal here (identical wording to the steps stage); a
+/// positive count below the `4*H + 1` floor passes this stage
+/// and, for autonomous runs, the floor itself is deferred to
+/// the core (see [`experiment_validate_trajectory_steps`]).
+fn experiment_validate_autonomous_steps_required(
+    autonomous: Option<&JsonValue>,
+    autonomous_label: &str,
+    steps: Option<&JsonValue>,
+    steps_label: &str,
+) -> Result<(), String> {
+    let Some(value) = autonomous else {
+        return Ok(());
+    };
+    if !experiment_bool_value(value, autonomous_label)? {
+        return Ok(());
+    }
+    let required = || {
+        format!(
+            "'{autonomous_label}' requires '{steps_label}'; \
+             {autonomous_label} is true while {steps_label} is absent or 0, \
+             {steps_label} must be present and positive when {autonomous_label} is true"
+        )
+    };
+    let Some(steps) = steps else {
+        return Err(required());
+    };
+    if experiment_integer_value(steps, steps_label)? == 0 {
+        return Err(required());
     }
     Ok(())
 }
@@ -2847,10 +3055,13 @@ const PAC_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
 /// `pacStopFrequency`, and `pacPoints` must be given together: any
 /// of them present without all five -- and `pacInputSource` alone,
-/// which counts as PAC presence -- is refused by name before any PAC
+/// which counts as PAC presence, and `pacAutonomous` alone, which
+/// likewise counts as PAC presence without satisfying the group --
+/// is refused by name before any PAC
 /// value is examined, naming the first present key and the first
 /// missing key in `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
-/// `pacStopFrequency`, `pacPoints`, `pacInputSource` order (a
+/// `pacStopFrequency`, `pacPoints`, `pacInputSource`,
+/// `pacAutonomous`, `pacSteps` order (a
 /// present `null` counts as present for the mutual exclusion and the
 /// grouping and is then wrong-typed) -- `'<present>' requires
 /// '<missing>'; pacPeriod, pacHarmonics, pacStartFrequency,
@@ -2884,8 +3095,16 @@ const PAC_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// than `pacStartFrequency`, refused with `'pacStopFrequency' must
 /// be greater than or equal to 'pacStartFrequency', found
 /// pacStartFrequency '<start text>' and pacStopFrequency '<stop
-/// text>'` in the DC progression voice. The DC-crossing rejection
-/// IS mirrored here, because it is a pure function of the stored
+/// text>'` in the DC progression voice. The optional
+/// `pacAutonomous` key (after `pacInputSource`, before
+/// `pacSteps`) must, when present, be a boolean
+/// (`'pacAutonomous' must be a boolean`, the `persist` wording
+/// style); explicit `false` is valid legacy. It is validated
+/// after the PAC values below and before `pacSteps` (see
+/// [`experiment_validate_autonomous_steps_required`]): `true`
+/// requires `pacSteps` present and positive. The DC-crossing
+/// rejection IS mirrored here (absent/`false` autonomous),
+/// because it is a pure function of the stored
 /// values: the swept input frequencies are the core
 /// `ac_frequencies` log-spaced vector over
 /// `pacStartFrequency..=pacStopFrequency` at `pacPoints` points
@@ -2900,7 +3119,14 @@ const PAC_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// and pacStopFrequency '<text>': input frequency <freq:e> Hz
 /// crosses DC at sideband k = <k> (f_in + k*f0 = 0 within relative
 /// tolerance 1e-9, f0 = <f0:e> Hz, harmonics = <H>)`, after the
-/// progression bound. NOT mirrored (core-at-run, needing the
+/// progression bound -- but SKIPPED when `pacAutonomous` is
+/// `true` (the stored `pacPeriod` is then only the autonomous
+/// period guess; the core's `rho >= 0.03` guard at the solved
+/// period owns the crossing bound, and its steps floor
+/// `4H + 1` and work cap likewise stay core-at-run: this
+/// validator range-checks steps when present, so autonomous
+/// `pacSteps:3` at `pacHarmonics:5` passes here and the core
+/// names the floor at run time). NOT mirrored (core-at-run, needing the
 /// circuit): the graded work cap
 /// (`points * ((2H + 1) * n)^3 <= 2e9`, which needs the circuit
 /// unknown count `n`, as does the shared HB block cap); the core's
@@ -2914,6 +3140,11 @@ const PAC_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// (`icstudio_spice::pac_k0_node_magnitude`); the preview is
 /// multi-point by design and the first sample is defined at every
 /// point count, so no single-point bound applies. The optional
+/// `pacAutonomous` key counts as PAC presence for the mutual
+/// exclusion, does not satisfy the required group, and with
+/// `true` selects the autonomous trajectory (stored `pacPeriod`
+/// the guess; the existing measure helper then reads the
+/// autonomous summary). The optional
 /// `pacSteps` key counts as PAC presence for the mutual exclusion,
 /// does not join the required-together group, and is validated
 /// last within the group (see
@@ -2923,19 +3154,20 @@ const PAC_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String> {
     /// Stored-spec spelling of the optional PAC key group as it
     /// appears in the mutual-exclusion refusals. The legacy
-    /// spelling (no steps key) is kept byte-identical when
-    /// `pacSteps` is absent; when it is present the spelling gains
-    /// `/pacSteps` (the steps key lives within the PAC group, after
-    /// `pacInputSource`).
+    /// spelling is kept byte-identical when no add-on key is
+    /// present; a present `pacAutonomous` gains `/pacAutonomous`
+    /// after `pacInputSource`, and a present `pacSteps` gains
+    /// `/pacSteps` last (both present gain both segments in that
+    /// order).
     const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
                             pacPoints/pacInputSource";
-    const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
-                                       pacStopFrequency/pacPoints/pacInputSource/pacSteps";
-    let pac_keys = if spec.get("pacSteps").is_some() {
-        PAC_KEYS_WITH_STEPS
-    } else {
-        PAC_KEYS
-    };
+    let mut pac_keys = PAC_KEYS.to_string();
+    if spec.get("pacAutonomous").is_some() {
+        pac_keys.push_str("/pacAutonomous");
+    }
+    if spec.get("pacSteps").is_some() {
+        pac_keys.push_str("/pacSteps");
+    }
     let keys = [
         ("pacPeriod", spec.get("pacPeriod")),
         ("pacHarmonics", spec.get("pacHarmonics")),
@@ -2943,6 +3175,7 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
         ("pacStopFrequency", spec.get("pacStopFrequency")),
         ("pacPoints", spec.get("pacPoints")),
         ("pacInputSource", spec.get("pacInputSource")),
+        ("pacAutonomous", spec.get("pacAutonomous")),
         ("pacSteps", spec.get("pacSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
@@ -3080,49 +3313,74 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
              and pacStopFrequency '{stop_text}'"
         ));
     }
+    // Provisional pure-value read for the DC skip below: only an
+    // actual boolean `true` skips the guess-period mirror. The
+    // autonomous key's boolean shape is validated at its own
+    // stage after the mode values (see below), so a wrong-typed
+    // value still runs this mirror first.
+    let autonomous_is_true = matches!(keys[6].1, Some(JsonValue::Bool(true)));
     // The DC-crossing rejection, mirrored exactly (see the doc
-    // comment): reconstruct the core's log-spaced input-frequency
+    // comment; skipped when autonomous, the solved period owning
+    // it): reconstruct the core's log-spaced input-frequency
     // vector (endpoints exact; a single point is the start), then
     // refuse any frequency landing on `f_in + k*f0 = 0` within the
     // core's relative tolerance.
-    let points_count = points_value as usize;
-    let frequencies: Vec<f64> = if points_count == 1 {
-        vec![start_value]
-    } else {
-        let ratio = stop_value / start_value;
-        (0..points_count)
-            .map(|index| {
-                if index == 0 {
-                    start_value
-                } else if index == points_count - 1 {
-                    stop_value
-                } else {
-                    start_value * ratio.powf(index as f64 / (points_count - 1) as f64)
-                }
-            })
-            .collect()
-    };
-    let f0 = 1.0 / period_value;
-    for frequency in &frequencies {
-        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-            let crossing = -(k as f64) * f0;
-            let tolerance = PAC_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
-            if (frequency - crossing).abs() <= tolerance {
-                return Err(format!(
-                    "'pacStartFrequency'/'pacStopFrequency' must not cross DC at a \
+    if !autonomous_is_true {
+        let points_count = points_value as usize;
+        let frequencies: Vec<f64> = if points_count == 1 {
+            vec![start_value]
+        } else {
+            let ratio = stop_value / start_value;
+            (0..points_count)
+                .map(|index| {
+                    if index == 0 {
+                        start_value
+                    } else if index == points_count - 1 {
+                        stop_value
+                    } else {
+                        start_value * ratio.powf(index as f64 / (points_count - 1) as f64)
+                    }
+                })
+                .collect()
+        };
+        let f0 = 1.0 / period_value;
+        for frequency in &frequencies {
+            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                let crossing = -(k as f64) * f0;
+                let tolerance = PAC_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+                if (frequency - crossing).abs() <= tolerance {
+                    return Err(format!(
+                        "'pacStartFrequency'/'pacStopFrequency' must not cross DC at a \
                      sideband, found pacPeriod '{period_text}', pacStartFrequency \
                      '{start_text}' and pacStopFrequency '{stop_text}': input \
                      frequency {frequency:e} Hz crosses DC at sideband k = {k} \
                      (f_in + k*f0 = 0 within relative tolerance \
                      {PAC_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
                      {harmonics_value})"
-                ));
+                    ));
+                }
             }
         }
     }
-    // The optional trajectory-steps key, last within the PAC group.
-    if let Some(steps) = keys[6].1 {
-        experiment_validate_trajectory_steps(steps, "pacSteps", "pacHarmonics", harmonics_value)?;
+    // The optional autonomous values, after the PAC values
+    // (including the DC mirror above when not autonomous) and
+    // before the steps values.
+    experiment_validate_autonomous_steps_required(
+        keys[6].1,
+        "pacAutonomous",
+        keys[7].1,
+        "pacSteps",
+    )?;
+    // The optional trajectory-steps key, last within the PAC group
+    // (its floor is deferred to the core when autonomous).
+    if let Some(steps) = keys[7].1 {
+        experiment_validate_trajectory_steps(
+            steps,
+            "pacSteps",
+            "pacHarmonics",
+            harmonics_value,
+            !autonomous_is_true,
+        )?;
     }
     Ok(())
 }
@@ -3155,9 +3413,12 @@ const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// and the PXF values win over `persist`. The six keys `pxfPeriod`, `pxfHarmonics`,
 /// `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`, and
 /// `pxfPoints` must be given together: any of them present without
-/// all six is refused by name before any PXF value is examined,
+/// all six -- and `pxfAutonomous` alone, which counts as PXF
+/// presence without satisfying the group -- is refused by name
+/// before any PXF value is examined,
 /// naming the first present key and the first missing key in that
-/// order (a present `null` counts as present for the mutual
+/// order (`pxfPeriod` ... `pxfPoints`, `pxfAutonomous`, `pxfSteps`)
+/// (a present `null` counts as present for the mutual
 /// exclusion and the grouping and is then wrong-typed) --
 /// `'<present>' requires '<missing>'; pxfPeriod, pxfHarmonics,
 /// pxfInputSources, pxfStartFrequency, pxfStopFrequency and
@@ -3204,7 +3465,15 @@ const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// refused with `'pxfStopFrequency' must be greater than or equal
 /// to 'pxfStartFrequency', found pxfStartFrequency '<start text>'
 /// and pxfStopFrequency '<stop text>'` in the PAC progression
-/// voice. The DC-crossing rejection IS mirrored here, because it
+/// voice. The optional `pxfAutonomous` key (after `pxfPoints`,
+/// before `pxfSteps`) must, when present, be a boolean
+/// (`'pxfAutonomous' must be a boolean`, the `persist` wording
+/// style); explicit `false` is valid legacy, and `true` requires
+/// `pxfSteps` present and positive (validated after the PXF
+/// values, before the steps values; see
+/// [`experiment_validate_autonomous_steps_required`]). The
+/// DC-crossing rejection IS mirrored here (absent/`false`
+/// autonomous), because it
 /// is a pure function of the stored values: the swept input
 /// frequencies are the core `ac_frequencies` log-spaced vector over
 /// `pxfStartFrequency..=pxfStopFrequency` at `pxfPoints` points
@@ -3219,7 +3488,14 @@ const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// and pxfStopFrequency '<text>': input frequency <freq:e> Hz
 /// crosses DC at sideband k = <k> (f_in + k*f0 = 0 within relative
 /// tolerance 1e-9, f0 = <f0:e> Hz, harmonics = <H>)`, after the
-/// progression bound. NOT mirrored (core-at-run, needing the
+/// progression bound -- but SKIPPED when `pxfAutonomous` is
+/// `true` (stored `pxfPeriod` then only the autonomous period
+/// guess; the core's `rho >= 0.03` guard at the solved period
+/// owns the crossing bound, and its steps floor `4H + 1` and
+/// work cap likewise stay core-at-run: this validator
+/// range-checks steps when present, so autonomous `pxfSteps:3`
+/// at `pxfHarmonics:5` passes here and the core names the floor
+/// at run time). NOT mirrored (core-at-run, needing the
 /// circuit): the graded TOTAL work cap
 /// (`probes * points * ((2H + 1) * n)^3 <= 2e9`, needing the
 /// circuit unknown count `n`, as does the shared HB block cap
@@ -3237,39 +3513,44 @@ const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// the first probe's `k = 0` preview only by the landed contract
 /// and is multi-point by design, so the first sample is defined at
 /// every point count and no single-point bound applies. The
+/// optional `pxfAutonomous` key counts as PXF presence for the
+/// mutual exclusion (and `pacAutonomous`/`pacSteps` as PAC
+/// presence in the PAC-cross refusal), does not satisfy the
+/// required group, and with `true` selects the autonomous
+/// trajectory (stored `pxfPeriod` the guess; the existing
+/// measure helper then reads the autonomous summary). The
 /// optional `pxfSteps` key counts as PXF presence for the mutual
-/// exclusion (and `pacSteps` as PAC presence in the PAC-cross
-/// refusal), does not join the required-together group, and is
+/// exclusion, does not join the required-together group, and is
 /// validated last within the group (see
 /// [`experiment_validate_trajectory_steps`]): absent/`0` is the HB
 /// trajectory (byte-identical legacy when absent), a positive
 /// count is the driven-PSS trajectory at that many steps.
 fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String> {
     /// Stored-spec spelling of the PXF key group as it appears in
-    /// the mutual-exclusion refusals. The legacy spelling (no
-    /// steps key) is kept byte-identical when `pxfSteps` is absent;
-    /// when present the spelling gains `/pxfSteps` (the steps key
-    /// lives within the PXF group, after `pxfPoints`). The PAC
+    /// the mutual-exclusion refusals. The legacy spelling is kept
+    /// byte-identical when no add-on key is present; a present
+    /// `pxfAutonomous` gains `/pxfAutonomous` after `pxfPoints`,
+    /// and a present `pxfSteps` gains `/pxfSteps` last. The PAC
     /// group spelling in the PAC-cross refusal follows the same
-    /// rule for `pacSteps`.
+    /// rule for `pacAutonomous`/`pacSteps`.
     const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
                             pxfStopFrequency/pxfPoints";
-    const PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
-                                       pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
     const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
                             pacPoints/pacInputSource";
-    const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
-                                       pacStopFrequency/pacPoints/pacInputSource/pacSteps";
-    let pxf_keys = if spec.get("pxfSteps").is_some() {
-        PXF_KEYS_WITH_STEPS
-    } else {
-        PXF_KEYS
-    };
-    let pac_keys = if spec.get("pacSteps").is_some() {
-        PAC_KEYS_WITH_STEPS
-    } else {
-        PAC_KEYS
-    };
+    let mut pxf_keys = PXF_KEYS.to_string();
+    if spec.get("pxfAutonomous").is_some() {
+        pxf_keys.push_str("/pxfAutonomous");
+    }
+    if spec.get("pxfSteps").is_some() {
+        pxf_keys.push_str("/pxfSteps");
+    }
+    let mut pac_keys = PAC_KEYS.to_string();
+    if spec.get("pacAutonomous").is_some() {
+        pac_keys.push_str("/pacAutonomous");
+    }
+    if spec.get("pacSteps").is_some() {
+        pac_keys.push_str("/pacSteps");
+    }
     let keys = [
         ("pxfPeriod", spec.get("pxfPeriod")),
         ("pxfHarmonics", spec.get("pxfHarmonics")),
@@ -3277,6 +3558,7 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
         ("pxfStartFrequency", spec.get("pxfStartFrequency")),
         ("pxfStopFrequency", spec.get("pxfStopFrequency")),
         ("pxfPoints", spec.get("pxfPoints")),
+        ("pxfAutonomous", spec.get("pxfAutonomous")),
         ("pxfSteps", spec.get("pxfSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
@@ -3334,6 +3616,7 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
         || spec.get("pacStopFrequency").is_some()
         || spec.get("pacPoints").is_some()
         || spec.get("pacInputSource").is_some()
+        || spec.get("pacAutonomous").is_some()
         || spec.get("pacSteps").is_some()
     {
         return Err(format!(
@@ -3458,49 +3741,74 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
              and pxfStopFrequency '{stop_text}'"
         ));
     }
+    // Provisional pure-value read for the DC skip below: only an
+    // actual boolean `true` skips the guess-period mirror. The
+    // autonomous key's boolean shape is validated at its own
+    // stage after the mode values (see below), so a wrong-typed
+    // value still runs this mirror first.
+    let autonomous_is_true = matches!(keys[6].1, Some(JsonValue::Bool(true)));
     // The DC-crossing rejection, mirrored exactly (see the doc
-    // comment): reconstruct the core's log-spaced input-frequency
+    // comment; skipped when autonomous, the solved period owning
+    // it): reconstruct the core's log-spaced input-frequency
     // vector (endpoints exact; a single point is the start), then
     // refuse any frequency landing on `f_in + k*f0 = 0` within the
     // core's relative tolerance.
-    let points_count = points_value as usize;
-    let frequencies: Vec<f64> = if points_count == 1 {
-        vec![start_value]
-    } else {
-        let ratio = stop_value / start_value;
-        (0..points_count)
-            .map(|index| {
-                if index == 0 {
-                    start_value
-                } else if index == points_count - 1 {
-                    stop_value
-                } else {
-                    start_value * ratio.powf(index as f64 / (points_count - 1) as f64)
-                }
-            })
-            .collect()
-    };
-    let f0 = 1.0 / period_value;
-    for frequency in &frequencies {
-        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-            let crossing = -(k as f64) * f0;
-            let tolerance = PXF_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
-            if (frequency - crossing).abs() <= tolerance {
-                return Err(format!(
-                    "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a \
+    if !autonomous_is_true {
+        let points_count = points_value as usize;
+        let frequencies: Vec<f64> = if points_count == 1 {
+            vec![start_value]
+        } else {
+            let ratio = stop_value / start_value;
+            (0..points_count)
+                .map(|index| {
+                    if index == 0 {
+                        start_value
+                    } else if index == points_count - 1 {
+                        stop_value
+                    } else {
+                        start_value * ratio.powf(index as f64 / (points_count - 1) as f64)
+                    }
+                })
+                .collect()
+        };
+        let f0 = 1.0 / period_value;
+        for frequency in &frequencies {
+            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                let crossing = -(k as f64) * f0;
+                let tolerance = PXF_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+                if (frequency - crossing).abs() <= tolerance {
+                    return Err(format!(
+                        "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a \
                      sideband, found pxfPeriod '{period_text}', pxfStartFrequency \
                      '{start_text}' and pxfStopFrequency '{stop_text}': input \
                      frequency {frequency:e} Hz crosses DC at sideband k = {k} \
                      (f_in + k*f0 = 0 within relative tolerance \
                      {PXF_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
                      {harmonics_value})"
-                ));
+                    ));
+                }
             }
         }
     }
-    // The optional trajectory-steps key, last within the PXF group.
-    if let Some(steps) = keys[6].1 {
-        experiment_validate_trajectory_steps(steps, "pxfSteps", "pxfHarmonics", harmonics_value)?;
+    // The optional autonomous values, after the PXF values
+    // (including the DC mirror above when not autonomous) and
+    // before the steps values.
+    experiment_validate_autonomous_steps_required(
+        keys[6].1,
+        "pxfAutonomous",
+        keys[7].1,
+        "pxfSteps",
+    )?;
+    // The optional trajectory-steps key, last within the PXF group
+    // (its floor is deferred to the core when autonomous).
+    if let Some(steps) = keys[7].1 {
+        experiment_validate_trajectory_steps(
+            steps,
+            "pxfSteps",
+            "pxfHarmonics",
+            harmonics_value,
+            !autonomous_is_true,
+        )?;
     }
     Ok(())
 }
@@ -3538,9 +3846,12 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// wins over the PNoise grouping, the PNoise values, and
 /// `persist`, and the PNoise values win over `persist`. The three
 /// keys `pnoisePeriod`, `pnoiseHarmonics`, and `pnoiseFreq` must
-/// be given together: any of them present without all three is
+/// be given together: any of them present without all three --
+/// and `pnoiseAutonomous` alone, which counts as PNoise presence
+/// without satisfying the trio -- is
 /// refused by name before any PNoise value is examined, naming
 /// the first present key and the first missing key in that order
+/// (trio, referral keys, `pnoiseAutonomous`, `pnoiseSteps`)
 /// (a present `null` counts as present for the mutual exclusion
 /// and the grouping and is then wrong-typed) --
 /// `'<present>' requires '<missing>'; pnoisePeriod,
@@ -3558,8 +3869,16 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// `'pnoiseHarmonics' must be between 1 and 10, found '<text>'`
 /// (the `pacHarmonics` range wording); and `pnoiseFreq` must be
 /// finite (`'pnoiseFreq' must be a finite number`) and positive
-/// (`'pnoiseFreq' must be positive, found '<text>'`). The
-/// DC-crossing rejection IS mirrored here, because it is a pure
+/// (`'pnoiseFreq' must be positive, found '<text>'`). The optional
+/// `pnoiseAutonomous` key (after `pnoiseConversionSideband`,
+/// before `pnoiseSteps`) must, when present, be a boolean
+/// (`'pnoiseAutonomous' must be a boolean`, the `persist`
+/// wording style); explicit `false` is valid legacy, and `true`
+/// requires `pnoiseSteps` present and positive (validated after
+/// the referral values, before the steps values; see
+/// [`experiment_validate_autonomous_steps_required`]). The
+/// DC-crossing rejection IS mirrored here (absent/`false`
+/// autonomous), because it is a pure
 /// function of the stored values: the single output frequency is
 /// refused when it lands on a DC crossing `f + k*f0 = 0` for some
 /// `|k| <= pnoiseHarmonics` within the core's relative tolerance
@@ -3571,7 +3890,15 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// found pnoisePeriod '<text>' and pnoiseFreq '<text>': output
 /// frequency <freq:e> Hz crosses DC at sideband k = <k> (f_in +
 /// k*f0 = 0 within relative tolerance 1e-9, f0 = <f0:e> Hz,
-/// harmonics = <H>)`, after the values above; there is no
+/// harmonics = <H>)`, after the values above -- but SKIPPED
+/// when `pnoiseAutonomous` is `true` (stored `pnoisePeriod`
+/// then only the autonomous period guess; the core's
+/// `rho >= 0.03` guard at the solved period owns the crossing
+/// bound, and its steps floor `4H + 1` and work cap likewise
+/// stay core-at-run: this validator range-checks steps when
+/// present, so autonomous `pnoiseSteps:3` at
+/// `pnoiseHarmonics:5` passes here and the core names the
+/// floor at run time); there is no
 /// progression bound for a single frequency. The optional
 /// referral keys `pnoiseInputSource` and
 /// `pnoiseConversionSideband` are add-ons within the PNoise mode
@@ -3633,7 +3960,11 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// pnoiseFreq '<text>' and pnoiseConversionSideband '<text>':
 /// derived input frequency <derived:e> Hz crosses DC at sideband
 /// k = <k> (f_in + k*f0 = 0 within relative tolerance 1e-9,
-/// f0 = <f0:e> Hz, harmonics = <H>)`, after the positivity bound.
+/// f0 = <f0:e> Hz, harmonics = <H>)`, after the positivity bound
+/// -- but that derived-axis DC bound is SKIPPED when
+/// `pnoiseAutonomous` is `true` with referral on (the solved
+/// `f0` owns it; the derived positivity bound above is
+/// unchanged).
 /// NOT mirrored (runtime-only in the core, needing the circuit):
 /// the graded work cap (points * ((2H + 1) * n)^3, doubled with
 /// referral on -- the x2 referral multiplier -- here a single
@@ -3673,17 +4004,26 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// combination, which the surfaces' HB bound governs at run time
 /// (the runtime-only split above). A multi-point density trace
 /// is refused by name in both helpers. The optional
+/// `pnoiseAutonomous` key counts as PNoise presence for the
+/// mutual exclusion (and `pacAutonomous`/`pxfAutonomous` as
+/// PAC/PXF presence in the cross refusals), does not satisfy
+/// the trio, and with `true` selects the autonomous trajectory
+/// (stored `pnoisePeriod` the guess; the existing measure
+/// helpers then read the autonomous summary). The optional
 /// `pnoiseSteps` key counts as PNoise presence for the mutual
 /// exclusion (and `pacSteps`/`pxfSteps` as PAC/PXF presence in
 /// the cross refusals), does not join the required-together
 /// group, and is validated last within the group (see
 /// [`experiment_validate_trajectory_steps`]). Ordering within
 /// the group is therefore: mutual exclusion (any PNoise key,
-/// referral keys included, against every prior mode), then the
-/// trio grouping, then the trio values (including the output
+/// referral and autonomous keys included, against every prior
+/// mode), then the
+/// trio grouping, then the trio values (including, unless
+/// autonomous, the output
 /// DC-crossing bound), then the referral values (source, sideband
 /// integer/range/harmonic-cap/pair, derived positivity, derived
-/// DC-crossing), then `pnoiseSteps`, then `persist` -- so every
+/// DC-crossing unless autonomous), then the autonomous values,
+/// then `pnoiseSteps`, then `persist` -- so every
 /// PXF error wins over a PNoise mutual refusal, a PNoise mutual
 /// refusal wins over the trio grouping, the trio values win over
 /// referral values, and a referral DC-crossing refusal wins over
@@ -3694,24 +4034,23 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
     /// body below): the legacy spelling is kept byte-identical
     /// when no add-on key is present; present referral keys gain
     /// `/pnoiseInputSource` and/or `/pnoiseConversionSideband`
-    /// after `pnoiseFreq`, and a present `pnoiseSteps` gains
-    /// `/pnoiseSteps` last. The PAC/PXF group spellings in the
-    /// cross refusals follow the same rule for `pacSteps`/`pxfSteps`.
+    /// after `pnoiseFreq`, a present `pnoiseAutonomous` gains
+    /// `/pnoiseAutonomous` after them, and a present `pnoiseSteps`
+    /// gains `/pnoiseSteps` last. The PAC/PXF group spellings in
+    /// the cross refusals follow the same rule for their
+    /// autonomous/steps keys.
     const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
     const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
                             pacPoints/pacInputSource";
-    const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
-                                       pacStopFrequency/pacPoints/pacInputSource/pacSteps";
     const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
                             pxfStopFrequency/pxfPoints";
-    const PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
-                                       pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
     // The PNoise group spelling gains each present add-on key in
-    // group order (referral keys after `pnoiseFreq`, then the
-    // trajectory-steps key last): no add-on present is the legacy
-    // spelling byte-identical, steps alone gains only `/pnoiseSteps`
-    // (the landed trajectory spelling), and referral keys alone (or
-    // with steps) gain their segments in that order.
+    // group order (referral keys after `pnoiseFreq`, then
+    // `pnoiseAutonomous`, then the trajectory-steps key last):
+    // no add-on present is the legacy spelling byte-identical,
+    // steps alone gains only `/pnoiseSteps` (the landed
+    // trajectory spelling), and referral keys alone (or with
+    // autonomous/steps) gain their segments in that order.
     let mut pnoise_keys = PNOISE_KEYS.to_string();
     if spec.get("pnoiseInputSource").is_some() {
         pnoise_keys.push_str("/pnoiseInputSource");
@@ -3719,19 +4058,26 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
     if spec.get("pnoiseConversionSideband").is_some() {
         pnoise_keys.push_str("/pnoiseConversionSideband");
     }
+    if spec.get("pnoiseAutonomous").is_some() {
+        pnoise_keys.push_str("/pnoiseAutonomous");
+    }
     if spec.get("pnoiseSteps").is_some() {
         pnoise_keys.push_str("/pnoiseSteps");
     }
-    let pac_keys = if spec.get("pacSteps").is_some() {
-        PAC_KEYS_WITH_STEPS
-    } else {
-        PAC_KEYS
-    };
-    let pxf_keys = if spec.get("pxfSteps").is_some() {
-        PXF_KEYS_WITH_STEPS
-    } else {
-        PXF_KEYS
-    };
+    let mut pac_keys = PAC_KEYS.to_string();
+    if spec.get("pacAutonomous").is_some() {
+        pac_keys.push_str("/pacAutonomous");
+    }
+    if spec.get("pacSteps").is_some() {
+        pac_keys.push_str("/pacSteps");
+    }
+    let mut pxf_keys = PXF_KEYS.to_string();
+    if spec.get("pxfAutonomous").is_some() {
+        pxf_keys.push_str("/pxfAutonomous");
+    }
+    if spec.get("pxfSteps").is_some() {
+        pxf_keys.push_str("/pxfSteps");
+    }
     let keys = [
         ("pnoisePeriod", spec.get("pnoisePeriod")),
         ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
@@ -3741,6 +4087,7 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
             "pnoiseConversionSideband",
             spec.get("pnoiseConversionSideband"),
         ),
+        ("pnoiseAutonomous", spec.get("pnoiseAutonomous")),
         ("pnoiseSteps", spec.get("pnoiseSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
@@ -3799,6 +4146,7 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
         || spec.get("pacStopFrequency").is_some()
         || spec.get("pacPoints").is_some()
         || spec.get("pacInputSource").is_some()
+        || spec.get("pacAutonomous").is_some()
         || spec.get("pacSteps").is_some()
     {
         return Err(format!(
@@ -3812,6 +4160,7 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
         || spec.get("pxfStartFrequency").is_some()
         || spec.get("pxfStopFrequency").is_some()
         || spec.get("pxfPoints").is_some()
+        || spec.get("pxfAutonomous").is_some()
         || spec.get("pxfSteps").is_some()
     {
         return Err(format!(
@@ -3874,23 +4223,32 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
             "'pnoiseFreq' must be positive, found '{freq_text}'"
         ));
     }
+    // Provisional pure-value read for the DC skips below: only
+    // an actual boolean `true` skips the guess-period mirrors.
+    // The autonomous key's boolean shape is validated at its
+    // own stage after the referral values (see below), so a
+    // wrong-typed value still runs these mirrors first.
+    let autonomous_is_true = matches!(keys[5].1, Some(JsonValue::Bool(true)));
     // The DC-crossing rejection for the single output frequency,
-    // mirrored exactly (see the doc comment): refuse when the
+    // mirrored exactly (see the doc comment; skipped when
+    // autonomous, the solved period owning it): refuse when the
     // frequency lands on `f + k*f0 = 0` for some `|k| <= H` within
     // the core's relative tolerance, using the core's formula.
     let f0 = 1.0 / period_value;
-    for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-        let crossing = -(k as f64) * f0;
-        let tolerance = PNOISE_DC_CROSSING_REL_TOL * freq_value.abs().max(crossing.abs());
-        if (freq_value - crossing).abs() <= tolerance {
-            return Err(format!(
-                "'pnoiseFreq' must not cross DC at a sideband, found \
+    if !autonomous_is_true {
+        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PNOISE_DC_CROSSING_REL_TOL * freq_value.abs().max(crossing.abs());
+            if (freq_value - crossing).abs() <= tolerance {
+                return Err(format!(
+                    "'pnoiseFreq' must not cross DC at a sideband, found \
                  pnoisePeriod '{period_text}' and pnoiseFreq '{freq_text}': \
                  output frequency {freq_value:e} Hz crosses DC at sideband \
                  k = {k} (f_in + k*f0 = 0 within relative tolerance \
                  {PNOISE_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
                  {harmonics_value})"
-            ));
+                ));
+            }
         }
     }
     // Referral values, after the trio values (including the output
@@ -3982,29 +4340,44 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
                  is positive"
             ));
         }
-        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-            let crossing = -(k as f64) * f0;
-            let tolerance = PNOISE_DC_CROSSING_REL_TOL * derived.abs().max(crossing.abs());
-            if (derived - crossing).abs() <= tolerance {
-                return Err(format!(
-                    "'pnoiseConversionSideband' derived input frequency must not \
+        // The derived-axis DC bound is skipped when autonomous
+        // (the solved f0 owns it; positivity above is unchanged).
+        if !autonomous_is_true {
+            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                let crossing = -(k as f64) * f0;
+                let tolerance = PNOISE_DC_CROSSING_REL_TOL * derived.abs().max(crossing.abs());
+                if (derived - crossing).abs() <= tolerance {
+                    return Err(format!(
+                        "'pnoiseConversionSideband' derived input frequency must not \
                      cross DC at a sideband, found pnoisePeriod '{period_text}', \
                      pnoiseFreq '{freq_text}' and pnoiseConversionSideband \
                      '{sideband_text}': derived input frequency {derived:e} Hz \
                      crosses DC at sideband k = {k} (f_in + k*f0 = 0 within \
                      relative tolerance {PNOISE_DC_CROSSING_REL_TOL:e}, \
                      f0 = {f0:e} Hz, harmonics = {harmonics_value})"
-                ));
+                    ));
+                }
             }
         }
     }
-    // The optional trajectory-steps key, last within the PNoise group.
-    if let Some(steps) = keys[5].1 {
+    // The optional autonomous values, after the referral values
+    // (including the derived-axis DC mirror above when not
+    // autonomous) and before the steps values.
+    experiment_validate_autonomous_steps_required(
+        keys[5].1,
+        "pnoiseAutonomous",
+        keys[6].1,
+        "pnoiseSteps",
+    )?;
+    // The optional trajectory-steps key, last within the PNoise
+    // group (its floor is deferred to the core when autonomous).
+    if let Some(steps) = keys[6].1 {
         experiment_validate_trajectory_steps(
             steps,
             "pnoiseSteps",
             "pnoiseHarmonics",
             harmonics_value,
+            !autonomous_is_true,
         )?;
     }
     Ok(())
@@ -12036,6 +12409,590 @@ mod tests {
                 "pnoise-alone",
                 r##","pnoiseSteps":0"##.to_string(),
                 format!("'pnoiseSteps' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
+            ),
+        ] {
+            let spec_text = templates[0].1.replace("__EXTRA__", &extra);
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"corners","spec":{spec_text}}}"#),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autonomous_keys_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        let valid_pac = r##","pacPeriod":1e-3,"pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2"##;
+        let valid_pxf = r##","pxfPeriod":1e-3,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2"##;
+        let valid_pnoise = r##","pnoisePeriod":1e-3,"pnoiseHarmonics":1,"pnoiseFreq":300"##;
+        const PAC_GROUP_SUFFIX: &str = "pacPeriod, pacHarmonics, pacStartFrequency, \
+             pacStopFrequency and pacPoints must be given together";
+        const PXF_GROUP_SUFFIX: &str = "pxfPeriod, pxfHarmonics, pxfInputSources, \
+             pxfStartFrequency, pxfStopFrequency and pxfPoints must be given together";
+        const PNOISE_GROUP_SUFFIX: &str =
+            "pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together";
+        const PAC_AUTO_REQUIRED: &str = "'pacAutonomous' requires 'pacSteps'; \
+             pacAutonomous is true while pacSteps is absent or 0, pacSteps must be \
+             present and positive when pacAutonomous is true";
+        const PXF_AUTO_REQUIRED: &str = "'pxfAutonomous' requires 'pxfSteps'; \
+             pxfAutonomous is true while pxfSteps is absent or 0, pxfSteps must be \
+             present and positive when pxfAutonomous is true";
+        const PNOISE_AUTO_REQUIRED: &str = "'pnoiseAutonomous' requires 'pnoiseSteps'; \
+             pnoiseAutonomous is true while pnoiseSteps is absent or 0, pnoiseSteps \
+             must be present and positive when pnoiseAutonomous is true";
+        const MUTUAL_DRIVEN_PAC_AUTO: &str = "'pssPeriod'/'pacPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pacPeriod/pacHarmonics/\
+             pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/\
+             pacAutonomous must not be given together";
+        const MUTUAL_NOISE_PAC_AUTO: &str = "'noiseFreq'/'pacPeriod' are mutually \
+             exclusive; noiseFreq and pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource/pacAutonomous must not be \
+             given together";
+        const MUTUAL_DRIVEN_PXF_AUTO: &str = "'pssPeriod'/'pxfPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pxfPeriod/pxfHarmonics/\
+             pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/\
+             pxfAutonomous must not be given together";
+        const MUTUAL_AC_PNOISE_AUTO: &str = "'acFreq'/'pnoisePeriod' are mutually \
+             exclusive; acFreq and pnoisePeriod/pnoiseHarmonics/pnoiseFreq/\
+             pnoiseAutonomous must not be given together";
+        const MUTUAL_PAC_AUTO_STEPS_PXF: &str = "'pacPeriod'/'pxfPeriod' are mutually \
+             exclusive; pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource/pacAutonomous/pacSteps and \
+             pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+             pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_PAC_PXF_AUTO_STEPS: &str = "'pacPeriod'/'pxfPeriod' are mutually \
+             exclusive; pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource and pxfPeriod/pxfHarmonics/\
+             pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/\
+             pxfAutonomous/pxfSteps must not be given together";
+        const MUTUAL_PXF_AUTO_STEPS_PNOISE: &str = "'pxfPeriod'/'pnoisePeriod' are \
+             mutually exclusive; pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfAutonomous/pxfSteps and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+        const MUTUAL_PAC_PNOISE_AUTO: &str = "'pacPeriod'/'pnoisePeriod' are mutually \
+             exclusive; pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseAutonomous must not be \
+             given together";
+        const MUTUAL_PXF_PNOISE_AUTO: &str = "'pxfPeriod'/'pnoisePeriod' are mutually \
+             exclusive; pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+             pxfStopFrequency/pxfPoints and pnoisePeriod/pnoiseHarmonics/\
+             pnoiseFreq/pnoiseAutonomous must not be given together";
+        const PAC_DC: &str = "'pacStartFrequency'/'pacStopFrequency' must not cross \
+             DC at a sideband, found pacPeriod '1e-3', pacStartFrequency '1000' \
+             and pacStopFrequency '1700': input frequency 1e3 Hz crosses DC at \
+             sideband k = -1 (f_in + k*f0 = 0 within relative tolerance 1e-9, \
+             f0 = 1e3 Hz, harmonics = 1)";
+        const PXF_DC: &str = "'pxfStartFrequency'/'pxfStopFrequency' must not cross \
+             DC at a sideband, found pxfPeriod '1e-3', pxfStartFrequency '1000' \
+             and pxfStopFrequency '1700': input frequency 1e3 Hz crosses DC at \
+             sideband k = -1 (f_in + k*f0 = 0 within relative tolerance 1e-9, \
+             f0 = 1e3 Hz, harmonics = 1)";
+        const PNOISE_DC: &str = "'pnoiseFreq' must not cross DC at a sideband, \
+             found pnoisePeriod '1e-3' and pnoiseFreq '1000': output frequency \
+             1e3 Hz crosses DC at sideband k = -1 (f_in + k*f0 = 0 within relative \
+             tolerance 1e-9, f0 = 1e3 Hz, harmonics = 1)";
+        const DERIVED_DC: &str = "'pnoiseConversionSideband' derived input \
+             frequency must not cross DC at a sideband, found pnoisePeriod '1e-3', \
+             pnoiseFreq '10000' and pnoiseConversionSideband '5': derived input \
+             frequency 5e3 Hz crosses DC at sideband k = -5 (f_in + k*f0 = 0 within \
+             relative tolerance 1e-9, f0 = 1e3 Hz, harmonics = 5)";
+        let pac_crossing = r##","pacPeriod":1e-3,"pacHarmonics":1,"pacStartFrequency":1000,"pacStopFrequency":1700,"pacPoints":2"##;
+        let pxf_crossing = r##","pxfPeriod":1e-3,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1000,"pxfStopFrequency":1700,"pxfPoints":2"##;
+        let pnoise_crossing = r##","pnoisePeriod":1e-3,"pnoiseHarmonics":1,"pnoiseFreq":1000"##;
+        let derived_crossing = |auto: &str| {
+            format!(
+                r##","pnoisePeriod":1e-3,"pnoiseHarmonics":5,"pnoiseFreq":10000,"pnoiseInputSource":"VLO","pnoiseConversionSideband":5{auto},"pnoiseSteps":21"##
+            )
+        };
+
+        // Valid round-trips on every kind: autonomous true with a
+        // positive steps count, explicit false (with and without
+        // steps 0), a floor-deferred autonomous count (steps 3 at
+        // H=5 passes this validator; the core names the floor at
+        // run), and absent legacy (no autonomous/steps key stored,
+        // byte-identical descriptor-side keys untouched).
+        let root = temporary("autonomous-keys-ok");
+        for (kind, template) in templates {
+            for (suffix, extra, needle) in [
+                ("pac-absent", valid_pac.to_string(), r#""pacPoints":2"#),
+                (
+                    "pac-true-steps",
+                    format!(r##"{valid_pac},"pacAutonomous":true,"pacSteps":5"##),
+                    r#""pacAutonomous":true"#,
+                ),
+                (
+                    "pac-true-source-steps",
+                    format!(
+                        r##"{valid_pac},"pacInputSource":"VPROBE","pacAutonomous":true,"pacSteps":5"##
+                    ),
+                    r#""pacAutonomous":true"#,
+                ),
+                (
+                    "pac-false",
+                    format!(r##"{valid_pac},"pacAutonomous":false"##),
+                    r#""pacAutonomous":false"#,
+                ),
+                (
+                    "pac-false-steps0",
+                    format!(r##"{valid_pac},"pacAutonomous":false,"pacSteps":0"##),
+                    r#""pacSteps":0"#,
+                ),
+                (
+                    "pac-floor-deferred",
+                    r##","pacPeriod":1e-3,"pacHarmonics":5,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacAutonomous":true,"pacSteps":3"##.to_string(),
+                    r#""pacSteps":3"#,
+                ),
+                ("pxf-absent", valid_pxf.to_string(), r#""pxfPoints":2"#),
+                (
+                    "pxf-true-steps",
+                    format!(r##"{valid_pxf},"pxfAutonomous":true,"pxfSteps":5"##),
+                    r#""pxfAutonomous":true"#,
+                ),
+                (
+                    "pxf-false",
+                    format!(r##"{valid_pxf},"pxfAutonomous":false"##),
+                    r#""pxfAutonomous":false"#,
+                ),
+                (
+                    "pxf-false-steps0",
+                    format!(r##"{valid_pxf},"pxfAutonomous":false,"pxfSteps":0"##),
+                    r#""pxfSteps":0"#,
+                ),
+                (
+                    "pxf-floor-deferred",
+                    r##","pxfPeriod":1e-3,"pxfHarmonics":5,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2,"pxfAutonomous":true,"pxfSteps":3"##.to_string(),
+                    r#""pxfSteps":3"#,
+                ),
+                (
+                    "pnoise-absent",
+                    valid_pnoise.to_string(),
+                    r#""pnoiseFreq":300"#,
+                ),
+                (
+                    "pnoise-true-steps",
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":true,"pnoiseSteps":5"##),
+                    r#""pnoiseAutonomous":true"#,
+                ),
+                (
+                    "pnoise-false",
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":false"##),
+                    r#""pnoiseAutonomous":false"#,
+                ),
+                (
+                    "pnoise-false-steps0",
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":false,"pnoiseSteps":0"##),
+                    r#""pnoiseSteps":0"#,
+                ),
+                (
+                    "pnoise-floor-deferred",
+                    r##","pnoisePeriod":1e-3,"pnoiseHarmonics":5,"pnoiseFreq":300,"pnoiseAutonomous":true,"pnoiseSteps":3"##.to_string(),
+                    r#""pnoiseSteps":3"#,
+                ),
+                (
+                    "pnoise-ref-true-steps",
+                    r##","pnoisePeriod":1e-3,"pnoiseHarmonics":2,"pnoiseFreq":1700,"pnoiseInputSource":"VLO","pnoiseAutonomous":true,"pnoiseSteps":9"##.to_string(),
+                    r#""pnoiseAutonomous":true"#,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}: {}",
+                    experiment_validate_spec(kind, &spec).unwrap_err()
+                );
+                let name = format!("{kind}-auto-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                assert!(text.contains(needle), "{kind} {suffix}: {text}");
+                if suffix.ends_with("absent") {
+                    assert!(
+                        !text.contains("Autonomous") && !text.contains("Steps"),
+                        "{kind} {suffix}: {text}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Grouping alone, bool wrong-types, true-without-steps and
+        // true-with-steps-0 refusals on every kind.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r##","pacAutonomous":true"##.to_string(),
+                    format!("'pacAutonomous' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pacAutonomous":false"##.to_string(),
+                    format!("'pacAutonomous' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pacAutonomous":null"##.to_string(),
+                    format!("'pacAutonomous' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pacAutonomous":true,"pacSteps":5"##.to_string(),
+                    format!("'pacAutonomous' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pxfAutonomous":true"##.to_string(),
+                    format!("'pxfAutonomous' requires 'pxfPeriod'; {PXF_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pxfAutonomous":false,"pxfSteps":5"##.to_string(),
+                    format!("'pxfAutonomous' requires 'pxfPeriod'; {PXF_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pnoiseAutonomous":true"##.to_string(),
+                    format!("'pnoiseAutonomous' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pnoiseAutonomous":true,"pnoiseSteps":5"##.to_string(),
+                    format!("'pnoiseAutonomous' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
+                ),
+                (
+                    format!(r##"{valid_pac},"pacAutonomous":1"##),
+                    "'pacAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac},"pacAutonomous":"true""##),
+                    "'pacAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac},"pacAutonomous":null"##),
+                    "'pacAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pxfAutonomous":1"##),
+                    "'pxfAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pxfAutonomous":"true""##),
+                    "'pxfAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pxfAutonomous":null"##),
+                    "'pxfAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":1"##),
+                    "'pnoiseAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":"true""##),
+                    "'pnoiseAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":null"##),
+                    "'pnoiseAutonomous' must be a boolean".to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac},"pacAutonomous":true"##),
+                    PAC_AUTO_REQUIRED.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac},"pacAutonomous":true,"pacSteps":0"##),
+                    PAC_AUTO_REQUIRED.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pxfAutonomous":true"##),
+                    PXF_AUTO_REQUIRED.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pxfAutonomous":true,"pxfSteps":0"##),
+                    PXF_AUTO_REQUIRED.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":true"##),
+                    PNOISE_AUTO_REQUIRED.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pnoise},"pnoiseAutonomous":true,"pnoiseSteps":0"##),
+                    PNOISE_AUTO_REQUIRED.to_string(),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("autonomous-keys-bad");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Mutuals vs prior modes on every kind (autonomous counts
+        // as mode presence; spellings gain the autonomous segment
+        // in group order, steps last, legacy byte-identical when
+        // the autonomous key is absent).
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pacAutonomous":true"##
+                        .to_string(),
+                    MUTUAL_DRIVEN_PAC_AUTO.to_string(),
+                ),
+                (
+                    r##","noiseFreq":1000,"pacAutonomous":true"##.to_string(),
+                    MUTUAL_NOISE_PAC_AUTO.to_string(),
+                ),
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pxfAutonomous":true"##
+                        .to_string(),
+                    MUTUAL_DRIVEN_PXF_AUTO.to_string(),
+                ),
+                (
+                    r##","acFreq":1000,"pnoiseAutonomous":true"##.to_string(),
+                    MUTUAL_AC_PNOISE_AUTO.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac},"pacAutonomous":true,"pacSteps":5{valid_pxf}"##),
+                    MUTUAL_PAC_AUTO_STEPS_PXF.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac}{valid_pxf},"pxfAutonomous":true,"pxfSteps":5"##),
+                    MUTUAL_PAC_PXF_AUTO_STEPS.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pxfAutonomous":true,"pxfSteps":5{valid_pnoise}"##),
+                    MUTUAL_PXF_AUTO_STEPS_PNOISE.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pac},"pnoiseAutonomous":true"##),
+                    MUTUAL_PAC_PNOISE_AUTO.to_string(),
+                ),
+                (
+                    format!(r##"{valid_pxf},"pnoiseAutonomous":true"##),
+                    MUTUAL_PXF_PNOISE_AUTO.to_string(),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // DC-crossing pairs: a guess-crossing spec is refused when
+        // autonomous is absent or explicit false, and accepted
+        // when autonomous is true (the solved-period core guard
+        // owns it), for PAC, PXF, PNoise output, and the PNoise
+        // derived referral axis.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (pac_crossing.to_string(), PAC_DC.to_string()),
+                (
+                    format!(r##"{pac_crossing},"pacAutonomous":false"##),
+                    PAC_DC.to_string(),
+                ),
+                (pxf_crossing.to_string(), PXF_DC.to_string()),
+                (
+                    format!(r##"{pxf_crossing},"pxfAutonomous":false"##),
+                    PXF_DC.to_string(),
+                ),
+                (pnoise_crossing.to_string(), PNOISE_DC.to_string()),
+                (
+                    format!(r##"{pnoise_crossing},"pnoiseAutonomous":false"##),
+                    PNOISE_DC.to_string(),
+                ),
+                (derived_crossing(""), DERIVED_DC.to_string()),
+                (
+                    derived_crossing(r##","pnoiseAutonomous":false"##),
+                    DERIVED_DC.to_string(),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+            }
+            for extra in [
+                format!(r##"{pac_crossing},"pacAutonomous":true,"pacSteps":5"##),
+                format!(r##"{pxf_crossing},"pxfAutonomous":true,"pxfSteps":5"##),
+                format!(r##"{pnoise_crossing},"pnoiseAutonomous":true,"pnoiseSteps":5"##),
+                derived_crossing(r##","pnoiseAutonomous":true"##),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {extra}: {}",
+                    experiment_validate_spec(kind, &spec).unwrap_err()
+                );
+            }
+        }
+
+        // Ordering exemplars (corners; verified against the
+        // current chain, in which each mode validator runs whole
+        // before the next mode's mutual exclusion): PAC mutual >
+        // PXF grouping, PAC grouping (pacAutonomous alone) > PXF
+        // mutual, grouping > autonomous shape, PAC values >
+        // autonomous > steps > persist, the autonomous-required
+        // error > a PXF mutual, PXF values > autonomous > steps >
+        // PNoise mutual, and PNoise referral > autonomous > steps.
+        // A floor-deferred autonomous spec reaches `persist`.
+        let ordering: Vec<(String, String)> = vec![
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pacAutonomous":true,"pxfPeriod":1e-3}"#.to_string(),
+                MUTUAL_DRIVEN_PAC_AUTO.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacAutonomous":true{valid_pxf}}}"##
+                ),
+                format!("'pacAutonomous' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacAutonomous":"true","persist":"yes"}"#.to_string(),
+                format!("'pacAutonomous' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":"bad","pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacAutonomous":1,"pacSteps":20001,"persist":"yes"}"#.to_string(),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":1e-3,"pacHarmonics":1,"pacStartFrequency":1700,"pacStopFrequency":300,"pacPoints":2,"pacAutonomous":1,"pacSteps":20001,"persist":"yes"}"#.to_string(),
+                "'pacStopFrequency' must be greater than or equal to \
+                 'pacStartFrequency', found pacStartFrequency '1700' \
+                 and pacStopFrequency '300'"
+                    .to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pac},"pacAutonomous":1,"pacSteps":20001,"persist":"yes"}}"##
+                ),
+                "'pacAutonomous' must be a boolean".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pac},"pacAutonomous":true,"pacSteps":0,"persist":"yes"}}"##
+                ),
+                PAC_AUTO_REQUIRED.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pac},"pacAutonomous":true{valid_pxf}}}"##
+                ),
+                PAC_AUTO_REQUIRED.to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":1e-3,"pacHarmonics":5,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacAutonomous":true,"pacSteps":3,"persist":"yes"}"#.to_string(),
+                "'persist' must be a boolean".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pac},"pacAutonomous":false,"pacSteps":4,"persist":"yes"}}"##
+                ),
+                "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '4'"
+                    .to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":"bad","pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2,"pxfAutonomous":1,"pxfSteps":20001}"#.to_string(),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pxf},"pxfAutonomous":"true","pxfSteps":20001}}"##
+                ),
+                "'pxfAutonomous' must be a boolean".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":1e-3,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2,"pxfSteps":4{valid_pnoise}}}"##
+                ),
+                "'pxfSteps' must be 0 or at least 5 (4*pxfHarmonics + 1), found '4'"
+                    .to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pnoise},"pnoiseInputSource":"","pnoiseAutonomous":1,"pnoiseSteps":20001}}"##
+                ),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pnoise},"pnoiseAutonomous":1,"pnoiseSteps":20001}}"##
+                ),
+                "'pnoiseAutonomous' must be a boolean".to_string(),
+            ),
+        ];
+        for (text, needle) in &ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored
+        // file (corners exemplars).
+        let root = temporary("autonomous-keys-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (name, extra, needle) in [
+            (
+                "pac-auto-no-steps",
+                format!(r##"{valid_pac},"pacAutonomous":true"##),
+                PAC_AUTO_REQUIRED.to_string(),
+            ),
+            (
+                "pxf-auto-bool",
+                format!(r##"{valid_pxf},"pxfAutonomous":1"##),
+                "'pxfAutonomous' must be a boolean".to_string(),
+            ),
+            (
+                "pnoise-auto-alone",
+                r##","pnoiseAutonomous":true"##.to_string(),
+                format!("'pnoiseAutonomous' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
             ),
         ] {
             let spec_text = templates[0].1.replace("__EXTRA__", &extra);
