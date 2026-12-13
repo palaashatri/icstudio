@@ -61,11 +61,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1349,10 +1349,14 @@ fn commit_manager_mutation(
 /// [`icstudio_spice::pac_k0_node_magnitude`], and the core-only
 /// work-cap/DC-crossing constraints surface by name at run time
 /// through each arm's usual failure routing (not pre-checked at
-/// parse time). The `experiment` arms gain NO trajectory flags:
-/// experiment PAC measures are HB-trajectory only in this slice
-/// (`trajectory_steps` is always the HB selection there), and a
-/// PSS-trajectory measure mode is documented deferred.
+/// parse time). The `experiment` arms gain the optional
+/// `--pac-steps N` trajectory flag inside the PAC mode (see
+/// [`optional_pss`]): absent or `0` is the HB trajectory
+/// byte-identically, `N > 0` the PSS shooting trajectory (a
+/// pulse LO is admissible only there), with the
+/// `4*H + 1..=20000` floor/cap mirrored from the store
+/// validator at parse time and re-validated by the core at
+/// run time through each arm's usual failure routing.
 ///
 /// PXF (`--analysis pxf`) is bounded periodic transfer function:
 /// the single-probe PAC computation above generalized to several
@@ -1434,11 +1438,15 @@ fn commit_manager_mutation(
 /// sideband tail ratios reported, not gated. Unlike pac, pxf has
 /// NO default probe: there is no first-independent-source fallback,
 /// so `--input-source` omission is a usage error, never a run.
-/// The `experiment` arms gain NO pxf flags in this slice: PXF
-/// measure experiments are deferred (no measure surface reads a
-/// multi-probe column), and no experiment arm gains trajectory
-/// flags either (experiment pac measures stay HB-trajectory only,
-/// documented deferred above).
+/// The `experiment` arms gain the PXF measure mode (the
+/// `--pxf-period`/`--pxf-harmonics`/`--pxf-input-source`/
+/// `--pxf-start-frequency`/`--pxf-stop-frequency`/`--pxf-points`
+/// sextet plus the optional `--pxf-steps`, documented on the
+/// experiment arms below and in [`optional_pss`]): the
+/// measured value is the first probe's `k = 0` magnitude at
+/// the first input frequency, about the HB trajectory absent
+/// steps and about one shared PSS trajectory when
+/// `--pxf-steps N > 0` (a pulse LO is admissible only there).
 ///
 /// PNOISE (`--analysis pnoise`) is bounded periodic noise: the
 /// one-sided output noise power density (V^2/Hz) at the named
@@ -1533,14 +1541,14 @@ fn commit_manager_mutation(
 /// HB trajectory, the driven-PSS source rules on the PSS
 /// trajectory), plus the core block cap, the DC-crossing
 /// rejection, and the sideband tail ratios reported, not gated.
-/// The `experiment` arms gain NO pnoise sweep flags here: the
-/// periodic-noise measure trio (`--pnoise-period`
-/// /`--pnoise-harmonics`/`--pnoise-freq`, documented on the
-/// experiment arms below) reads the same `Analysis::Pnoise`
-/// arm about the HB trajectory, so experiment measures carry
-/// the same defaults -- MOSFET flicker included at
-/// KF = 1e-25 -- and no experiment arm gains trajectory
-/// flags either.
+/// The `experiment` arms gain the periodic-noise measure
+/// trio (`--pnoise-period`/`--pnoise-harmonics`/`--pnoise-freq`
+/// plus the optional `--pnoise-steps`, documented on the
+/// experiment arms below) reading the same `Analysis::Pnoise`
+/// arm about the selected trajectory (HB absent/`0` steps,
+/// PSS shooting when `--pnoise-steps N > 0`), so experiment
+/// measures carry the same defaults -- MOSFET flicker
+/// included at KF = 1e-25.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -2185,7 +2193,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -2516,6 +2524,7 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
 /// N --pac-start-frequency HZ --pac-stop-frequency HZ
 /// --pac-points K` with the optional `--pac-input-source NAME`
+/// and the optional `--pac-steps N`
 /// (mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, and the Noise flag, decided
 /// after the driven, autonomous, HB, DC, Tran, AC, and Noise
@@ -2530,8 +2539,15 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// first input frequency, never an interpolation between swept
 /// frequencies and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal sideband response about the HB trajectory at the
-/// LO period instead of its operating point, and the quintet
+/// small-signal sideband response about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; the driven-PSS shooting trajectory when
+/// `--pac-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- and the `4*H + 1..=20000`
+/// floor/cap is mirrored at parse time and re-validated by
+/// the core at run time through this arm's usual failure
+/// routing, with nothing persisted for a failed evaluation)
+/// instead of its operating point, and the quintet
 /// folds into the persisted run identity (manifest analysis
 /// `pac`). The typed `--pac-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
@@ -2554,7 +2570,7 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS[,"pacSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
@@ -2562,7 +2578,8 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
 /// N --pxf-input-source NAME... --pxf-start-frequency HZ
 /// --pxf-stop-frequency HZ --pxf-points K` (repeatable
-/// `--pxf-input-source`, at least one occurrence required;
+/// `--pxf-input-source`, at least one occurrence required, plus
+/// the optional `--pxf-steps N`;
 /// mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
 /// quintet, decided after the driven, autonomous, HB, DC, Tran,
@@ -2579,10 +2596,16 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// interpolation between swept frequencies, never another
 /// probe's column, and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal periodic transfer about the HB trajectory at the
-/// LO period instead of its operating point, and the sextet
-/// folds into the persisted run identity (manifest analysis
-/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// small-signal periodic transfer about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; one shared driven-PSS trajectory when
+/// `--pxf-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- with the parse-time floor/cap
+/// mirror and the core's run-time re-validation through
+/// this arm's usual failure routing, nothing persisted for a
+/// failed evaluation) instead of its operating point, and
+/// the sextet folds into the persisted run identity
+/// (manifest analysis `pxf`). Each typed `--pxf-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
 /// as the DC quad's source does
 /// ([`bound_experiment_dc_analysis`]), in argv order with the
@@ -2606,7 +2629,7 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS[,"pxfSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
@@ -2620,9 +2643,11 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// [`icstudio_spice::pnoise_node_density`] from a
 /// single-frequency PNoise run (`start_frequency ==
 /// stop_frequency == pnoiseFreq`, one point, `output_node` set
-/// to the measure node) about the HB trajectory: experiments
-/// are HB-trajectory only (a PSS-trajectory PNoise experiment
-/// is deferred, documented here and in [`optional_pss`]).
+/// to the measure node) about the selected trajectory: the
+/// optional `--pnoise-steps N > 0` selects the PSS shooting
+/// trajectory at `N` steps per period (a pulse LO is
+/// admissible only there), absent/`0` the HB trajectory
+/// byte-identically (see [`optional_pss`]).
 /// At parse time the period/freq must be finite and strictly
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
@@ -2648,7 +2673,7 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -3300,14 +3325,23 @@ fn append_supply_to_history_descriptor(
 /// `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
 /// from a single-frequency PNoise run (`start_frequency ==
 /// stop_frequency == freq`, one point, `output_node` set to the
-/// measure node) about the HB trajectory -- experiments are
-/// HB-trajectory only (a PSS-trajectory PNoise experiment is
-/// deferred, exactly as for PAC/PXF). The density is the
+/// measure node) about the selected trajectory (`pnoiseSteps`
+/// absent/`0` is HB, a positive count is the driven-PSS
+/// trajectory at that many steps per period, exactly as for
+/// PAC/PXF). The density is the
 /// full flicker-inclusive density at the `NoiseParameters`
 /// defaults (MOSFET flicker under the POST convention,
 /// KF = 1e-25 representative, not process data; resistor and
 /// diode flicker zero), exactly as in
 /// `simulate --analysis pnoise`.
+/// Each of the PAC/PXF/PNoise variants also carries its
+/// `trajectory_steps` (`--pac-steps`/`--pxf-steps`/
+/// `--pnoise-steps`, steps per LO period): `0` (absent or
+/// explicit) is the HB trajectory byte-identically, a positive
+/// count in `4*H + 1..=20000` (the stage's parsed harmonics)
+/// is the driven-PSS shooting trajectory -- a pulse LO is
+/// admissible only on the PSS trajectory for the PAC/PXF
+/// measures (and, by the same core rule, for PNoise density).
 /// The pairs/quad/flags/sextet/trio are mutually exclusive (see
 /// [`optional_pss`]); absent all is the legacy operating point.
 ///
@@ -3356,6 +3390,7 @@ enum ExperimentPssMeasure {
         start: f64,
         stop: f64,
         points: usize,
+        trajectory_steps: usize,
     },
     Pxf {
         period: f64,
@@ -3364,11 +3399,13 @@ enum ExperimentPssMeasure {
         start: f64,
         stop: f64,
         points: usize,
+        trajectory_steps: usize,
     },
     Pnoise {
         period: f64,
         harmonics: usize,
         freq: f64,
+        trajectory_steps: usize,
     },
 }
 
@@ -3634,8 +3671,11 @@ enum ExperimentPssMeasure {
 ///     accepts exactly that run).
 /// 16. Mutual exclusion, prior measure modes versus PAC: any
 ///     `--pac-period`, `--pac-harmonics`, `--pac-start-frequency`,
-///     `--pac-stop-frequency`, `--pac-points`, or
-///     `--pac-input-source` flag present (peeked, not yet consumed)
+///     `--pac-stop-frequency`, `--pac-points`,
+///     `--pac-input-source`, or `--pac-steps` flag present
+///     (peeked, not yet consumed; the steps flag's key-group
+///     spelling gains `/--pac-steps` only when it is present,
+///     the landed validator's conditional rule)
 ///     together with a valid driven pair is the named usage error
 ///     `{command} --pss-period/--pac-period are mutually exclusive;
 ///     --pss-period/--pss-time-step and
@@ -3677,6 +3717,10 @@ enum ExperimentPssMeasure {
 ///     grouping refusal: the source is present but no required
 ///     flag is, so the first-present name is `--pac-input-source`
 ///     and the first-missing name is `--pac-period`.
+///     `--pac-steps` alone is the same refusal naming
+///     `--pac-steps` (the validator's `pacSteps`-key presence;
+///     with the source also present the source names first, the
+///     validator's key order).
 /// 18. PAC values, consumed in the validator order -- period
 ///     through [`required_positive_number`] (finite, strictly
 ///     positive seconds, the `simulate --analysis pac` discipline),
@@ -3692,7 +3736,17 @@ enum ExperimentPssMeasure {
 ///     as an absent one does). Then the progression bound
 ///     (`--pac-stop-frequency` must not be less than
 ///     `--pac-start-frequency`, echoing the parsed inputs; equal
-///     start/stop stays the core's valid single-point sweep). The
+///     start/stop stays the core's valid single-point sweep).
+///     Then the trajectory-steps sub-stage LAST: the optional
+///     `--pac-steps` through the shared [`optional_usize`]
+///     shape (absent or `0` is the HB trajectory,
+///     byte-identically; a valueless occurrence is its
+///     `--pac-steps requires a value` error), then
+///     [`validate_experiment_trajectory_steps`] mirrors the
+///     store validator's `pacSteps` cap (`between 0 and 20000`)
+///     and floor (`0 or at least 4*H + 1` for this stage's
+///     parsed harmonics) by name, before any load or run; the
+///     core re-validates the same range at run time. The
 ///     core-only constraints -- the graded work cap and the
 ///     DC-crossing rejection in the core PAC validation -- are
 ///     NOT pre-checked here: they surface by name at run time
@@ -3701,9 +3755,12 @@ enum ExperimentPssMeasure {
 ///     reported before any schematic load or run.
 /// 19. Mutual exclusion, prior measure modes versus PXF: any
 ///     `--pxf-period`, `--pxf-harmonics`, `--pxf-input-source`,
-///     `--pxf-start-frequency`, `--pxf-stop-frequency`, or
-///     `--pxf-points` flag present (peeked, not yet consumed;
-///     `--pxf-input-source` occurrences count as presence)
+///     `--pxf-start-frequency`, `--pxf-stop-frequency`,
+///     `--pxf-points`, or `--pxf-steps` flag present (peeked,
+///     not yet consumed; `--pxf-input-source` occurrences count
+///     as presence, and the PXF/PAC key-group spellings gain
+///     their steps suffix only when the respective flag is
+///     present, the landed conditional rule)
 ///     together with a valid driven pair is the named usage error
 ///     `{command} --pss-period/--pxf-period are mutually exclusive;
 ///     --pss-period/--pss-time-step and
@@ -3751,6 +3808,8 @@ enum ExperimentPssMeasure {
 ///     occurrence is the zero-sources grouping refusal naming
 ///     `--pxf-input-source` as the first missing flag), before any
 ///     PXF value (or missing value) is inspected.
+///     `--pxf-steps` alone is the same refusal naming
+///     `--pxf-steps` against `--pxf-period`.
 /// 21. PXF values, consumed in the validator order -- period
 ///     through [`required_positive_number`] (finite, strictly
 ///     positive seconds, the `simulate --analysis pxf` discipline),
@@ -3780,7 +3839,11 @@ enum ExperimentPssMeasure {
 ///     points (the log-spaced input frequencies reconstructed
 ///     exactly as the core `ac_frequencies` builds them, refused
 ///     when any lands on `f_in + k*f0 = 0`, `|k| <= H`, within
-///     relative tolerance `1e-9` -- see [`pxf_dc_crossing`]). The
+///     relative tolerance `1e-9` -- see [`pxf_dc_crossing`]).
+///     Then the trajectory-steps sub-stage LAST (step 18's,
+///     verbatim, for `--pxf-steps` against this stage's parsed
+///     harmonics; one PSS trajectory is shared by every probe
+///     column). The
 ///     remaining core-only constraints -- the graded TOTAL work
 ///     cap (which needs the circuit unknown count, multiplied by
 ///     the probe count) and probe existence after bound
@@ -3793,8 +3856,10 @@ enum ExperimentPssMeasure {
 ///     routing, with nothing persisted for a failed evaluation,
 ///     documented on every arm.
 /// 22. Mutual exclusion, prior measure modes versus PNoise: any
-///     `--pnoise-period`, `--pnoise-harmonics`, or `--pnoise-freq`
-///     flag present (peeked, not yet consumed) together with a
+///     `--pnoise-period`, `--pnoise-harmonics`, `--pnoise-freq`,
+///     or `--pnoise-steps` flag present (peeked, not yet
+///     consumed; the conditional steps suffixes of step 19
+///     apply here too) together with a
 ///     valid driven pair is the named usage error `{command}
 ///     --pss-period/--pnoise-period are mutually exclusive;
 ///     --pss-period/--pss-time-step and
@@ -3844,7 +3909,8 @@ enum ExperimentPssMeasure {
 ///     --pnoise-harmonics; --pnoise-period, --pnoise-harmonics and
 ///     --pnoise-freq must be given together`, or the generalized
 ///     form), before any PNoise value (or missing value) is
-///     inspected.
+///     inspected. `--pnoise-steps` alone is the same refusal
+///     naming `--pnoise-steps` against `--pnoise-period`.
 /// 24. PNoise values, consumed in the validator order -- period
 ///     through [`required_positive_number`] (finite, strictly
 ///     positive seconds), harmonics through the shared
@@ -3856,7 +3922,10 @@ enum ExperimentPssMeasure {
 ///     frequency reconstructed exactly as the core
 ///     `ac_frequencies` builds a one-point sweep, refused when it
 ///     lands on `f + k*f0 = 0`, `|k| <= H`, within relative
-///     tolerance `1e-9` -- see [`pnoise_dc_crossing`]). There is
+///     tolerance `1e-9` -- see [`pnoise_dc_crossing`]). Then
+///     the trajectory-steps sub-stage LAST (step 18's, verbatim,
+///     for `--pnoise-steps` against this stage's parsed
+///     harmonics). There is
 ///     no progression bound for a single frequency. The remaining
 ///     core-only constraint -- the graded work cap
 ///     (`points * block^3`, here one point, needing the circuit
@@ -3911,7 +3980,11 @@ enum ExperimentPssMeasure {
 /// step-22 mutual exclusion and the step-23 grouping (both
 /// peeked) beat every PNoise missing value, and each PNoise
 /// flag's missing value beats the later PNoise flags' value
-/// checks. Every rejection is reported before any schematic
+/// checks. Each mode's steps flag is consumed last in its
+/// stage (after that stage's progression/DC-crossing checks),
+/// so a valueless steps flag loses to every earlier value
+/// error in its stage and beats the later stages' peeks.
+/// Every rejection is reported before any schematic
 /// load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
@@ -4405,55 +4478,77 @@ fn optional_pss(
         .map(|flag| args.iter().any(|arg| arg == flag))
         .collect();
     let pac_input_source_present = args.iter().any(|arg| arg == "--pac-input-source");
-    if pac_present_flags.iter().any(|present| *present) || pac_input_source_present {
+    // The optional `--pac-steps` flag's presence counts as PAC
+    // mode presence exactly like `--pac-input-source`'s: alone it
+    // is the grouping refusal below, and with any prior mode it
+    // is that mode's mutual-exclusion refusal -- the PXF
+    // `--pxf-input-source` peek precedent, mirrored from the
+    // store validator's `pacSteps`-key presence.
+    let pac_steps_present = args.iter().any(|arg| arg == "--pac-steps");
+    if pac_present_flags.iter().any(|present| *present)
+        || pac_input_source_present
+        || pac_steps_present
+    {
+        // The legacy spelling (no steps flag) stays
+        // byte-identical; a present `--pac-steps` gains
+        // `/--pac-steps` (the landed validator's conditional
+        // PAC key-group spelling, in flag voice).
         const PAC_LIST: &str = "--pac-period/--pac-harmonics/\
             --pac-start-frequency/--pac-stop-frequency/--pac-points/--pac-input-source";
+        const PAC_LIST_WITH_STEPS: &str = "--pac-period/--pac-harmonics/\
+            --pac-start-frequency/--pac-stop-frequency/--pac-points/--pac-input-source/\
+            --pac-steps";
+        let pac_list = if pac_steps_present {
+            PAC_LIST_WITH_STEPS
+        } else {
+            PAC_LIST
+        };
         if driven.is_some() {
             return Err(usage(format!(
                 "{command} --pss-period/--pac-period are mutually exclusive; \
-                 --pss-period/--pss-time-step and {PAC_LIST} \
+                 --pss-period/--pss-time-step and {pac_list} \
                  must not be given together"
             )));
         }
         if autonomous.is_some() {
             return Err(usage(format!(
                 "{command} --pss-auto-period/--pac-period are mutually exclusive; \
-                 --pss-auto-period/--pss-auto-time-step and {PAC_LIST} \
+                 --pss-auto-period/--pss-auto-time-step and {pac_list} \
                  must not be given together"
             )));
         }
         if hb.is_some() {
             return Err(usage(format!(
                 "{command} --hb-period/--pac-period are mutually exclusive; \
-                 --hb-period/--hb-harmonics and {PAC_LIST} \
+                 --hb-period/--hb-harmonics and {pac_list} \
                  must not be given together"
             )));
         }
         if dc.is_some() {
             return Err(usage(format!(
                 "{command} --dc-source/--pac-period are mutually exclusive; \
-                 --dc-source/--dc-start/--dc-stop/--dc-step and {PAC_LIST} \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and {pac_list} \
                  must not be given together"
             )));
         }
         if tran.is_some() {
             return Err(usage(format!(
                 "{command} --tran-stop/--pac-period are mutually exclusive; \
-                 --tran-stop/--tran-step and {PAC_LIST} \
+                 --tran-stop/--tran-step and {pac_list} \
                  must not be given together"
             )));
         }
         if ac.is_some() {
             return Err(usage(format!(
                 "{command} --ac-freq/--pac-period are mutually exclusive; \
-                 --ac-freq and {PAC_LIST} \
+                 --ac-freq and {pac_list} \
                  must not be given together"
             )));
         }
         if noise.is_some() {
             return Err(usage(format!(
                 "{command} --noise-freq/--pac-period are mutually exclusive; \
-                 --noise-freq and {PAC_LIST} \
+                 --noise-freq and {pac_list} \
                  must not be given together"
             )));
         }
@@ -4464,11 +4559,15 @@ fn optional_pss(
     // error echoes the first present flag and the first missing
     // flag in period/harmonics/start/stop/points order, before
     // any PAC value (or missing value) is inspected.
-    let pac = if pac_present_flags.iter().all(|present| !*present) && !pac_input_source_present {
+    let pac = if pac_present_flags.iter().all(|present| !*present)
+        && !pac_input_source_present
+        && !pac_steps_present
+    {
         None
     } else if pac_present_flags.iter().all(|present| *present) {
         // Step 18: PAC values in validator order, then the
-        // progression bound echoing the parsed inputs. The
+        // progression bound echoing the parsed inputs, then the
+        // trajectory-steps sub-stage LAST (see below). The
         // core-only work-cap and DC-crossing constraints are not
         // pre-checked here (see the fn docs).
         let period = required_positive_number(args, "--pac-period")?;
@@ -4484,6 +4583,20 @@ fn optional_pss(
                  --pac-stop-frequency '{stop}'"
             )));
         }
+        // Step 18a: the trajectory-steps sub-stage, LAST in the
+        // PAC stage: the shared `optional_usize` shape (absent or
+        // `0` = the HB trajectory, byte-identical legacy; a
+        // valueless occurrence is its `--pac-steps requires a
+        // value` error), then the floor/cap mirror of the store
+        // validator's `pacSteps` bounds against this stage's
+        // parsed harmonics, named before any load or run.
+        let trajectory_steps = optional_usize(args, "--pac-steps")?;
+        validate_experiment_trajectory_steps(
+            "--pac-steps",
+            "--pac-harmonics",
+            harmonics,
+            trajectory_steps,
+        )?;
         Some(ExperimentPssMeasure::Pac {
             period,
             harmonics,
@@ -4491,6 +4604,7 @@ fn optional_pss(
             start,
             stop,
             points,
+            trajectory_steps,
         })
     } else {
         let first_present = if pac_present_flags.iter().any(|present| *present) {
@@ -4498,8 +4612,10 @@ fn optional_pss(
                 .iter()
                 .position(|present| *present)
                 .expect("some PAC flag present")]
-        } else {
+        } else if pac_input_source_present {
             "--pac-input-source"
+        } else {
+            "--pac-steps"
         };
         let first_missing = pac_flags[pac_present_flags
             .iter()
@@ -4536,64 +4652,83 @@ fn optional_pss(
         .iter()
         .map(|flag| args.iter().any(|arg| arg == flag))
         .collect();
-    if pxf_present_flags.iter().any(|present| *present) {
+    // The optional `--pxf-steps` flag's presence counts as PXF
+    // mode presence exactly like a `--pxf-input-source`
+    // occurrence does (see the PAC stage's `--pac-steps` peek):
+    // alone it is the grouping refusal, with any prior mode it
+    // is that mode's mutual-exclusion refusal.
+    let pxf_steps_present = args.iter().any(|arg| arg == "--pxf-steps");
+    if pxf_present_flags.iter().any(|present| *present) || pxf_steps_present {
         const PXF_LIST: &str = "--pxf-period/--pxf-harmonics/\
             --pxf-input-source/--pxf-start-frequency/--pxf-stop-frequency/--pxf-points";
+        const PXF_LIST_WITH_STEPS: &str = "--pxf-period/--pxf-harmonics/\
+            --pxf-input-source/--pxf-start-frequency/--pxf-stop-frequency/--pxf-points/\
+            --pxf-steps";
+        let pxf_list = if pxf_steps_present {
+            PXF_LIST_WITH_STEPS
+        } else {
+            PXF_LIST
+        };
         if driven.is_some() {
             return Err(usage(format!(
                 "{command} --pss-period/--pxf-period are mutually exclusive; \
-                 --pss-period/--pss-time-step and {PXF_LIST} \
+                 --pss-period/--pss-time-step and {pxf_list} \
                  must not be given together"
             )));
         }
         if autonomous.is_some() {
             return Err(usage(format!(
                 "{command} --pss-auto-period/--pxf-period are mutually exclusive; \
-                 --pss-auto-period/--pss-auto-time-step and {PXF_LIST} \
+                 --pss-auto-period/--pss-auto-time-step and {pxf_list} \
                  must not be given together"
             )));
         }
         if hb.is_some() {
             return Err(usage(format!(
                 "{command} --hb-period/--pxf-period are mutually exclusive; \
-                 --hb-period/--hb-harmonics and {PXF_LIST} \
+                 --hb-period/--hb-harmonics and {pxf_list} \
                  must not be given together"
             )));
         }
         if dc.is_some() {
             return Err(usage(format!(
                 "{command} --dc-source/--pxf-period are mutually exclusive; \
-                 --dc-source/--dc-start/--dc-stop/--dc-step and {PXF_LIST} \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and {pxf_list} \
                  must not be given together"
             )));
         }
         if tran.is_some() {
             return Err(usage(format!(
                 "{command} --tran-stop/--pxf-period are mutually exclusive; \
-                 --tran-stop/--tran-step and {PXF_LIST} \
+                 --tran-stop/--tran-step and {pxf_list} \
                  must not be given together"
             )));
         }
         if ac.is_some() {
             return Err(usage(format!(
                 "{command} --ac-freq/--pxf-period are mutually exclusive; \
-                 --ac-freq and {PXF_LIST} \
+                 --ac-freq and {pxf_list} \
                  must not be given together"
             )));
         }
         if noise.is_some() {
             return Err(usage(format!(
                 "{command} --noise-freq/--pxf-period are mutually exclusive; \
-                 --noise-freq and {PXF_LIST} \
+                 --noise-freq and {pxf_list} \
                  must not be given together"
             )));
         }
         if pac.is_some() {
+            let pac_steps_suffix = if pac_steps_present {
+                "/--pac-steps"
+            } else {
+                ""
+            };
             return Err(usage(format!(
                 "{command} --pac-period/--pxf-period are mutually exclusive; \
                  --pac-period/--pac-harmonics/--pac-start-frequency/\
-                 --pac-stop-frequency/--pac-points/--pac-input-source \
-                 and {PXF_LIST} must not be given together"
+                 --pac-stop-frequency/--pac-points/--pac-input-source{pac_steps_suffix} \
+                 and {pxf_list} must not be given together"
             )));
         }
     }
@@ -4604,7 +4739,7 @@ fn optional_pss(
     // (zero sources) is named here as the first missing flag
     // whenever it is the first missing entry, before any PXF
     // value (or missing value) is inspected.
-    let pxf = if pxf_present_flags.iter().all(|present| !*present) {
+    let pxf = if pxf_present_flags.iter().all(|present| !*present) && !pxf_steps_present {
         None
     } else if pxf_present_flags.iter().all(|present| *present) {
         // Step 21: PXF values in validator order, then the
@@ -4660,6 +4795,18 @@ fn optional_pss(
                  1e-9, f0 = {f0:e} Hz, harmonics = {harmonics})"
             )));
         }
+        // Step 21a: the trajectory-steps sub-stage, LAST in the
+        // PXF stage (the PAC stage's step 18a verbatim, against
+        // this stage's parsed harmonics): shared `optional_usize`
+        // shape, then the `pxfSteps` floor/cap mirror. One PSS
+        // trajectory is shared by every probe column.
+        let trajectory_steps = optional_usize(args, "--pxf-steps")?;
+        validate_experiment_trajectory_steps(
+            "--pxf-steps",
+            "--pxf-harmonics",
+            harmonics,
+            trajectory_steps,
+        )?;
         Some(ExperimentPssMeasure::Pxf {
             period,
             harmonics,
@@ -4667,12 +4814,17 @@ fn optional_pss(
             start,
             stop,
             points,
+            trajectory_steps,
         })
     } else {
-        let first_present = pxf_flags[pxf_present_flags
-            .iter()
-            .position(|present| *present)
-            .expect("some PXF flag present")];
+        let first_present = if pxf_present_flags.iter().any(|present| *present) {
+            pxf_flags[pxf_present_flags
+                .iter()
+                .position(|present| *present)
+                .expect("some PXF flag present")]
+        } else {
+            "--pxf-steps"
+        };
         let first_missing = pxf_flags[pxf_present_flags
             .iter()
             .position(|present| !*present)
@@ -4702,71 +4854,93 @@ fn optional_pss(
         .iter()
         .map(|flag| args.iter().any(|arg| arg == flag))
         .collect();
-    if pnoise_present_flags.iter().any(|present| *present) {
+    // The optional `--pnoise-steps` flag's presence counts as
+    // PNoise mode presence exactly like `--pac-steps`'s does in
+    // the PAC stage: alone it is the grouping refusal, with any
+    // prior mode it is that mode's mutual-exclusion refusal.
+    let pnoise_steps_present = args.iter().any(|arg| arg == "--pnoise-steps");
+    if pnoise_present_flags.iter().any(|present| *present) || pnoise_steps_present {
         const PNOISE_LIST: &str = "--pnoise-period/--pnoise-harmonics/--pnoise-freq";
+        const PNOISE_LIST_WITH_STEPS: &str =
+            "--pnoise-period/--pnoise-harmonics/--pnoise-freq/--pnoise-steps";
+        let pnoise_list = if pnoise_steps_present {
+            PNOISE_LIST_WITH_STEPS
+        } else {
+            PNOISE_LIST
+        };
         if driven.is_some() {
             return Err(usage(format!(
                 "{command} --pss-period/--pnoise-period are mutually exclusive; \
-                 --pss-period/--pss-time-step and {PNOISE_LIST} \
+                 --pss-period/--pss-time-step and {pnoise_list} \
                  must not be given together"
             )));
         }
         if autonomous.is_some() {
             return Err(usage(format!(
                 "{command} --pss-auto-period/--pnoise-period are mutually exclusive; \
-                 --pss-auto-period/--pss-auto-time-step and {PNOISE_LIST} \
+                 --pss-auto-period/--pss-auto-time-step and {pnoise_list} \
                  must not be given together"
             )));
         }
         if hb.is_some() {
             return Err(usage(format!(
                 "{command} --hb-period/--pnoise-period are mutually exclusive; \
-                 --hb-period/--hb-harmonics and {PNOISE_LIST} \
+                 --hb-period/--hb-harmonics and {pnoise_list} \
                  must not be given together"
             )));
         }
         if dc.is_some() {
             return Err(usage(format!(
                 "{command} --dc-source/--pnoise-period are mutually exclusive; \
-                 --dc-source/--dc-start/--dc-stop/--dc-step and {PNOISE_LIST} \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and {pnoise_list} \
                  must not be given together"
             )));
         }
         if tran.is_some() {
             return Err(usage(format!(
                 "{command} --tran-stop/--pnoise-period are mutually exclusive; \
-                 --tran-stop/--tran-step and {PNOISE_LIST} \
+                 --tran-stop/--tran-step and {pnoise_list} \
                  must not be given together"
             )));
         }
         if ac.is_some() {
             return Err(usage(format!(
                 "{command} --ac-freq/--pnoise-period are mutually exclusive; \
-                 --ac-freq and {PNOISE_LIST} \
+                 --ac-freq and {pnoise_list} \
                  must not be given together"
             )));
         }
         if noise.is_some() {
             return Err(usage(format!(
                 "{command} --noise-freq/--pnoise-period are mutually exclusive; \
-                 --noise-freq and {PNOISE_LIST} \
+                 --noise-freq and {pnoise_list} \
                  must not be given together"
             )));
         }
         if pac.is_some() {
+            let pac_steps_suffix = if pac_steps_present {
+                "/--pac-steps"
+            } else {
+                ""
+            };
             return Err(usage(format!(
                 "{command} --pac-period/--pnoise-period are mutually exclusive; \
                  --pac-period/--pac-harmonics/--pac-start-frequency/\
-                 --pac-stop-frequency/--pac-points/--pac-input-source \
-                 and {PNOISE_LIST} must not be given together"
+                 --pac-stop-frequency/--pac-points/--pac-input-source{pac_steps_suffix} \
+                 and {pnoise_list} must not be given together"
             )));
         }
         if pxf.is_some() {
+            let pxf_steps_suffix = if pxf_steps_present {
+                "/--pxf-steps"
+            } else {
+                ""
+            };
             return Err(usage(format!(
                 "{command} --pxf-period/--pnoise-period are mutually exclusive; \
                  --pxf-period/--pxf-harmonics/--pxf-input-source/\
-                 --pxf-start-frequency/--pxf-stop-frequency/--pxf-points \
-                 and {PNOISE_LIST} must not be given together"
+                 --pxf-start-frequency/--pxf-stop-frequency/--pxf-points{pxf_steps_suffix} \
+                 and {pnoise_list} must not be given together"
             )));
         }
     }
@@ -4774,7 +4948,7 @@ fn optional_pss(
     // all-or-none by peeked presence (the step-7 DC / step-17 PAC
     // / step-20 PXF peek precedent), before any PNoise value (or
     // missing value) is inspected.
-    let pnoise = if pnoise_present_flags.iter().all(|present| !*present) {
+    let pnoise = if pnoise_present_flags.iter().all(|present| !*present) && !pnoise_steps_present {
         None
     } else if pnoise_present_flags.iter().all(|present| *present) {
         // Step 24: PNoise values in validator order, then the
@@ -4793,16 +4967,33 @@ fn optional_pss(
                  tolerance 1e-9, f0 = {f0:e} Hz, harmonics = {harmonics})"
             )));
         }
+        // Step 24a: the trajectory-steps sub-stage, LAST in the
+        // PNoise stage (the PAC stage's step 18a verbatim,
+        // against this stage's parsed harmonics): shared
+        // `optional_usize` shape, then the `pnoiseSteps`
+        // floor/cap mirror.
+        let trajectory_steps = optional_usize(args, "--pnoise-steps")?;
+        validate_experiment_trajectory_steps(
+            "--pnoise-steps",
+            "--pnoise-harmonics",
+            harmonics,
+            trajectory_steps,
+        )?;
         Some(ExperimentPssMeasure::Pnoise {
             period,
             harmonics,
             freq,
+            trajectory_steps,
         })
     } else {
-        let first_present = pnoise_flags[pnoise_present_flags
-            .iter()
-            .position(|present| *present)
-            .expect("some PNoise flag present")];
+        let first_present = if pnoise_present_flags.iter().any(|present| *present) {
+            pnoise_flags[pnoise_present_flags
+                .iter()
+                .position(|present| *present)
+                .expect("some PNoise flag present")]
+        } else {
+            "--pnoise-steps"
+        };
         let first_missing = pnoise_flags[pnoise_present_flags
             .iter()
             .position(|present| !*present)
@@ -5001,9 +5192,8 @@ fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, 
 /// as `start_frequency == stop_frequency == freq` with
 /// `points == 1`, `output_node` set to the caller's `measure`
 /// node -- the noise-experiments precedent, since only the
-/// measure node's density is defined -- and
-/// `trajectory_steps == 0` for the HB trajectory, the documented
-/// experiments bound), else
+/// measure node's density is defined -- and the selected
+/// `trajectory_steps`), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
@@ -5052,22 +5242,26 @@ fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, 
 /// other analysis does, so the existing temperature threading
 /// applies unchanged: the density is temperature-dependent through
 /// both the operating point and the `4 k T` noise terms); PAC
-/// takes the supplied period/harmonics/start/stop/points and the
-/// typed input source verbatim (the spice layer's sine-only LO
-/// rejections, unknown input source, the graded work cap, and the
-/// DC-crossing rejection apply unchanged -- the work cap and
-/// DC-crossing are core-only constraints enforced by the core at
-/// run time, not pre-checked by this surface, so they surface by
-/// name at run through each arm's usual failure routing exactly
-/// like an extraction failure, with nothing persisted for a
-/// failed evaluation; the HB trajectory and PAC linearization
+/// takes the supplied period/harmonics/start/stop/points, the
+/// typed input source, and the trajectory steps verbatim (the
+/// spice layer's per-trajectory LO rejections -- sine-only on
+/// HB, the driven-PSS source rules on PSS, so a pulse LO is
+/// admissible only with `--pac-steps N > 0` -- unknown input
+/// source, the graded work cap, and the DC-crossing rejection
+/// apply unchanged -- the work cap and DC-crossing are
+/// core-only constraints enforced by the core at run time, not
+/// pre-checked by this surface, so they surface by name at run
+/// through each arm's usual failure routing exactly like an
+/// extraction failure, with nothing persisted for a failed
+/// evaluation; the selected trajectory and PAC linearization
 /// solve at a requested temperature exactly as every other
 /// analysis does, so the existing temperature threading applies
 /// unchanged); PXF takes the supplied period/harmonics/start/
-/// stop/points and the typed input sources verbatim (the spice
-/// layer's sine-only LO rejections, unknown resolved probe, a
-/// duplicate that only appears after bound resolution, and the
-/// graded TOTAL work cap apply unchanged -- the work cap needs
+/// stop/points, the typed input sources, and the trajectory
+/// steps verbatim (the spice layer's per-trajectory LO
+/// rejections -- the PAC arm's rule -- unknown resolved probe,
+/// a duplicate that only appears after bound resolution, and
+/// the graded TOTAL work cap apply unchanged -- the work cap needs
 /// the circuit unknown count and the resolved probe count, so it
 /// is a core-only constraint enforced by the core at run time,
 /// not pre-checked by this surface, and surfaces by name at run
@@ -5075,7 +5269,7 @@ fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, 
 /// extraction failure, with nothing persisted for a failed
 /// evaluation; the pure-value blank/count/duplicate/DC-crossing
 /// rules are pre-checked at parse time in [`optional_pss`],
-/// mirroring the landed validator; the HB trajectory and PXF
+/// mirroring the landed validator; the selected trajectory and PXF
 /// linearization solve at a requested temperature exactly as
 /// every other analysis does, so the existing temperature
 /// threading applies unchanged); PNoise takes the supplied
@@ -5095,10 +5289,12 @@ fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, 
 /// exactly as every other analysis does, so the existing
 /// temperature threading applies unchanged: the density is
 /// temperature-dependent through both the trajectory/operating
-/// point and the `4 k T` noise terms; experiments are
-/// HB-trajectory only -- no PSS-trajectory PNoise experiment
-/// flag exists on any arm (documented deferred, exactly as for
-/// PAC/PXF)).
+/// point and the `4 k T` noise terms; the trajectory is the
+/// selected one (`--pnoise-steps N > 0` is the PSS trajectory,
+/// exactly as for PAC/PXF) and the core's trajectory caps
+/// surface by name at run time through each arm's usual
+/// failure routing, with nothing persisted for a failed
+/// evaluation).
 fn experiment_measure_analysis(
     pss: Option<ExperimentPssMeasure>,
     measure: &str,
@@ -5155,6 +5351,7 @@ fn experiment_measure_analysis(
             start,
             stop,
             points,
+            trajectory_steps,
         }) => icstudio_spice::Analysis::Pac {
             period,
             harmonics,
@@ -5162,9 +5359,12 @@ fn experiment_measure_analysis(
             start_frequency: start,
             stop_frequency: stop,
             points,
-            // Experiments are HB-trajectory only: no trajectory
-            // flags on any experiment arm (documented deferred).
-            trajectory_steps: 0,
+            // Trajectory selection threaded verbatim: `0` (absent
+            // or explicit) is the HB trajectory, byte-identical
+            // legacy; `> 0` is the PSS shooting trajectory. The
+            // floor/cap range was mirrored at parse time in
+            // [`optional_pss`]; the core re-validates at run time.
+            trajectory_steps,
         },
         Some(ExperimentPssMeasure::Pxf {
             period,
@@ -5173,6 +5373,7 @@ fn experiment_measure_analysis(
             start,
             stop,
             points,
+            trajectory_steps,
         }) => icstudio_spice::Analysis::Pxf {
             period,
             harmonics,
@@ -5180,14 +5381,16 @@ fn experiment_measure_analysis(
             start_frequency: start,
             stop_frequency: stop,
             points,
-            // Experiments are HB-trajectory only: no trajectory
-            // flags on any experiment arm (documented deferred).
-            trajectory_steps: 0,
+            // Trajectory selection threaded verbatim (the PAC
+            // arm's rule): one PSS trajectory shared by every
+            // probe column when `> 0`.
+            trajectory_steps,
         },
         Some(ExperimentPssMeasure::Pnoise {
             period,
             harmonics,
             freq,
+            trajectory_steps,
         }) => icstudio_spice::Analysis::Pnoise {
             period,
             harmonics,
@@ -5198,9 +5401,9 @@ fn experiment_measure_analysis(
             start_frequency: freq,
             stop_frequency: freq,
             points: 1,
-            // Experiments are HB-trajectory only: no trajectory
-            // flags on any experiment arm (documented deferred).
-            trajectory_steps: 0,
+            // Trajectory selection threaded verbatim (the PAC
+            // arm's rule).
+            trajectory_steps,
         },
         None => icstudio_spice::Analysis::Op,
     }
@@ -5388,16 +5591,20 @@ fn experiment_measure_voltage(
 /// same position (the hertz value at its shared [`json_number`]
 /// spelling -- keyed on flag presence, after the AC flag's
 /// position). When the PAC quintet was present it gains
-/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS[,"pacSteps":STEPS]`
 /// appended LAST in the same position (period/start/stop at their
 /// shared [`json_number`] spellings, harmonics/points as plain
 /// integers, the typed source through [`json_string`] exactly as
 /// given -- keyed on quintet presence, after the Noise flag's
 /// position; the `pacInputSource` member is present only when the
 /// typed source is non-empty, so an absent source and an explicit
-/// empty one produce the identical descriptor and hash). When the
+/// empty one produce the identical descriptor and hash; the
+/// `pacSteps` member is present only when the trajectory steps
+/// are positive, appended after the fragment's last existing key
+/// (`pacPoints`) -- absent and explicit `0` are the HB trajectory
+/// and produce the identical legacy descriptor and hash). When the
 /// PXF sextet was present it gains
-/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS[,"pxfSteps":STEPS]`
 /// appended LAST in the same position (period/start/stop at their
 /// shared [`json_number`] spellings, harmonics/points as plain
 /// integers, each typed source through [`json_string`] exactly as
@@ -5405,13 +5612,15 @@ fn experiment_measure_voltage(
 /// array -- keyed on sextet presence, after the PAC quintet's
 /// position; this spelling mirrors the landed MCP fragment
 /// (`with_optional_pss_descriptor` in icstudio-mcp): validator key
-/// order, typed names verbatim like the DC source). When the
-/// PNoise trio was present it gains
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// order, typed names verbatim like the DC source, and the
+/// `pxfSteps` member only when positive, after `pxfPoints`).
+/// When the PNoise trio was present it gains
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
 /// appended LAST in the same position (period/freq at their
 /// shared [`json_number`] spellings, harmonics as a plain
 /// integer -- keyed on trio presence, after the PXF sextet's
-/// position), so absent PNoise is byte-identical to the legacy
+/// position; the `pnoiseSteps` member only when positive, after
+/// `pnoiseFreq`), so absent PNoise is byte-identical to the legacy
 /// descriptor and every prior hash keeps its continuity.
 /// The
 /// structural `devicePackage` selection is validation-only and never
@@ -5478,6 +5687,7 @@ fn append_pss_to_history_descriptor(
             start,
             stop,
             points,
+            trajectory_steps,
         } => {
             // Fragment order (no landed core fragment defines one;
             // decided here and documented): period, harmonics,
@@ -5485,15 +5695,25 @@ fn append_pss_to_history_descriptor(
             // non-empty -- an absent or explicit-empty source is
             // the core default and folds nothing, so omission and
             // explicit empty hash identically), start, stop,
-            // points. The typed source is spelled through
-            // `json_string` exactly as given, like the DC source.
+            // points, then steps (only when `> 0` -- absent and
+            // explicit `0` are the HB trajectory and fold nothing,
+            // so they hash byte-identically to the legacy PAC
+            // descriptor; the member is presence-keyed on the
+            // value after the mode's last existing key). The
+            // typed source is spelled through `json_string`
+            // exactly as given, like the DC source.
             let input = if input_source.is_empty() {
                 String::new()
             } else {
                 format!(",\"pacInputSource\":{}", json_string(&input_source))
             };
+            let steps = if trajectory_steps > 0 {
+                format!(",\"pacSteps\":{trajectory_steps}")
+            } else {
+                String::new()
+            };
             format!(
-                "{base},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                "{base},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{steps}}}",
                 json_number(period),
                 json_number(start),
                 json_number(stop)
@@ -5506,20 +5726,27 @@ fn append_pss_to_history_descriptor(
             start,
             stop,
             points,
+            trajectory_steps,
         } => {
             // Fragment order (mirroring the landed MCP fragment in
             // `with_optional_pss_descriptor`): period, harmonics,
             // inputSources (the typed names
             // through `json_string` exactly as given, in argv
             // order, comma-joined with no spaces -- like the DC
-            // source), start, stop, points.
+            // source), start, stop, points, then steps (only
+            // when `> 0`, the PAC arm's presence-keyed rule).
             let sources = input_sources
                 .iter()
                 .map(|source| json_string(source))
                 .collect::<Vec<_>>()
                 .join(",");
+            let steps = if trajectory_steps > 0 {
+                format!(",\"pxfSteps\":{trajectory_steps}")
+            } else {
+                String::new()
+            };
             format!(
-                "{base},\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\"pxfStopFrequency\":{},\"pxfPoints\":{points}}}",
+                "{base},\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\"pxfStopFrequency\":{},\"pxfPoints\":{points}{steps}}}",
                 json_number(period),
                 json_number(start),
                 json_number(stop)
@@ -5529,11 +5756,22 @@ fn append_pss_to_history_descriptor(
             period,
             harmonics,
             freq,
-        } => format!(
-            "{base},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}}}",
-            json_number(period),
-            json_number(freq)
-        ),
+            trajectory_steps,
+        } => {
+            // Fragment order: period, harmonics, freq, then steps
+            // (only when `> 0`, the PAC arm's presence-keyed
+            // rule -- after the trio's last existing key).
+            let steps = if trajectory_steps > 0 {
+                format!(",\"pnoiseSteps\":{trajectory_steps}")
+            } else {
+                String::new()
+            };
+            format!(
+                "{base},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}{steps}}}",
+                json_number(period),
+                json_number(freq)
+            )
+        }
     }
 }
 
@@ -5671,7 +5909,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -5963,6 +6201,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
 /// N --pac-start-frequency HZ --pac-stop-frequency HZ
 /// --pac-points K` with the optional `--pac-input-source NAME`
+/// and the optional `--pac-steps N`
 /// (mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, and the Noise flag, decided
 /// after the driven, autonomous, HB, DC, Tran, AC, and Noise
@@ -5977,8 +6216,15 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// first input frequency, never an interpolation between swept
 /// frequencies and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal sideband response about the HB trajectory at the
-/// LO period instead of its operating point, and the quintet
+/// small-signal sideband response about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; the driven-PSS shooting trajectory when
+/// `--pac-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- and the `4*H + 1..=20000`
+/// floor/cap is mirrored at parse time and re-validated by
+/// the core at run time through this arm's usual failure
+/// routing, with nothing persisted for a failed evaluation)
+/// instead of its operating point, and the quintet
 /// folds into the persisted run identity (manifest analysis
 /// `pac`). The typed `--pac-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
@@ -6001,7 +6247,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS[,"pacSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
@@ -6009,7 +6255,8 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
 /// N --pxf-input-source NAME... --pxf-start-frequency HZ
 /// --pxf-stop-frequency HZ --pxf-points K` (repeatable
-/// `--pxf-input-source`, at least one occurrence required;
+/// `--pxf-input-source`, at least one occurrence required, plus
+/// the optional `--pxf-steps N`;
 /// mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
 /// quintet, decided after the driven, autonomous, HB, DC, Tran,
@@ -6026,10 +6273,16 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// interpolation between swept frequencies, never another
 /// probe's column, and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal periodic transfer about the HB trajectory at the
-/// LO period instead of its operating point, and the sextet
-/// folds into the persisted run identity (manifest analysis
-/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// small-signal periodic transfer about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; one shared driven-PSS trajectory when
+/// `--pxf-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- with the parse-time floor/cap
+/// mirror and the core's run-time re-validation through
+/// this arm's usual failure routing, nothing persisted for a
+/// failed evaluation) instead of its operating point, and
+/// the sextet folds into the persisted run identity
+/// (manifest analysis `pxf`). Each typed `--pxf-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
 /// as the DC quad's source does
 /// ([`bound_experiment_dc_analysis`]), in argv order with the
@@ -6053,7 +6306,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS[,"pxfSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
@@ -6067,9 +6320,11 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// [`icstudio_spice::pnoise_node_density`] from a
 /// single-frequency PNoise run (`start_frequency ==
 /// stop_frequency == pnoiseFreq`, one point, `output_node` set
-/// to the measure node) about the HB trajectory: experiments
-/// are HB-trajectory only (a PSS-trajectory PNoise experiment
-/// is deferred, documented here and in [`optional_pss`]).
+/// to the measure node) about the selected trajectory: the
+/// optional `--pnoise-steps N > 0` selects the PSS shooting
+/// trajectory at `N` steps per period (a pulse LO is
+/// admissible only there), absent/`0` the HB trajectory
+/// byte-identically (see [`optional_pss`]).
 /// At parse time the period/freq must be finite and strictly
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
@@ -6095,7 +6350,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -6669,7 +6924,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -6969,6 +7224,7 @@ fn experiment_montecarlo_json(
 /// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
 /// N --pac-start-frequency HZ --pac-stop-frequency HZ
 /// --pac-points K` with the optional `--pac-input-source NAME`
+/// and the optional `--pac-steps N`
 /// (mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, and the Noise flag, decided
 /// after the driven, autonomous, HB, DC, Tran, AC, and Noise
@@ -6983,8 +7239,15 @@ fn experiment_montecarlo_json(
 /// first input frequency, never an interpolation between swept
 /// frequencies and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal sideband response about the HB trajectory at the
-/// LO period instead of its operating point, and the quintet
+/// small-signal sideband response about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; the driven-PSS shooting trajectory when
+/// `--pac-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- and the `4*H + 1..=20000`
+/// floor/cap is mirrored at parse time and re-validated by
+/// the core at run time through this arm's usual failure
+/// routing, with nothing persisted for a failed evaluation)
+/// instead of its operating point, and the quintet
 /// folds into the persisted run identity (manifest analysis
 /// `pac`). The typed `--pac-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
@@ -7007,7 +7270,7 @@ fn experiment_montecarlo_json(
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS[,"pacSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
@@ -7015,7 +7278,8 @@ fn experiment_montecarlo_json(
 /// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
 /// N --pxf-input-source NAME... --pxf-start-frequency HZ
 /// --pxf-stop-frequency HZ --pxf-points K` (repeatable
-/// `--pxf-input-source`, at least one occurrence required;
+/// `--pxf-input-source`, at least one occurrence required, plus
+/// the optional `--pxf-steps N`;
 /// mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
 /// quintet, decided after the driven, autonomous, HB, DC, Tran,
@@ -7032,10 +7296,16 @@ fn experiment_montecarlo_json(
 /// interpolation between swept frequencies, never another
 /// probe's column, and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal periodic transfer about the HB trajectory at the
-/// LO period instead of its operating point, and the sextet
-/// folds into the persisted run identity (manifest analysis
-/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// small-signal periodic transfer about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; one shared driven-PSS trajectory when
+/// `--pxf-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- with the parse-time floor/cap
+/// mirror and the core's run-time re-validation through
+/// this arm's usual failure routing, nothing persisted for a
+/// failed evaluation) instead of its operating point, and
+/// the sextet folds into the persisted run identity
+/// (manifest analysis `pxf`). Each typed `--pxf-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
 /// as the DC quad's source does
 /// ([`bound_experiment_dc_analysis`]), in argv order with the
@@ -7059,7 +7329,7 @@ fn experiment_montecarlo_json(
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS[,"pxfSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
@@ -7073,9 +7343,11 @@ fn experiment_montecarlo_json(
 /// [`icstudio_spice::pnoise_node_density`] from a
 /// single-frequency PNoise run (`start_frequency ==
 /// stop_frequency == pnoiseFreq`, one point, `output_node` set
-/// to the measure node) about the HB trajectory: experiments
-/// are HB-trajectory only (a PSS-trajectory PNoise experiment
-/// is deferred, documented here and in [`optional_pss`]).
+/// to the measure node) about the selected trajectory: the
+/// optional `--pnoise-steps N > 0` selects the PSS shooting
+/// trajectory at `N` steps per period (a pulse LO is
+/// admissible only there), absent/`0` the HB trajectory
+/// byte-identically (see [`optional_pss`]).
 /// At parse time the period/freq must be finite and strictly
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
@@ -7101,7 +7373,7 @@ fn experiment_montecarlo_json(
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -7664,7 +7936,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -7967,6 +8239,7 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
 /// N --pac-start-frequency HZ --pac-stop-frequency HZ
 /// --pac-points K` with the optional `--pac-input-source NAME`
+/// and the optional `--pac-steps N`
 /// (mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, and the Noise flag, decided
 /// after the driven, autonomous, HB, DC, Tran, AC, and Noise
@@ -7981,8 +8254,15 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// first input frequency, never an interpolation between swept
 /// frequencies and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal sideband response about the HB trajectory at the
-/// LO period instead of its operating point, and the quintet
+/// small-signal sideband response about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; the driven-PSS shooting trajectory when
+/// `--pac-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- and the `4*H + 1..=20000`
+/// floor/cap is mirrored at parse time and re-validated by
+/// the core at run time through this arm's usual failure
+/// routing, with nothing persisted for a failed evaluation)
+/// instead of its operating point, and the quintet
 /// folds into the persisted run identity (manifest analysis
 /// `pac`). The typed `--pac-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
@@ -8005,7 +8285,7 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS[,"pacSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
@@ -8013,7 +8293,8 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
 /// N --pxf-input-source NAME... --pxf-start-frequency HZ
 /// --pxf-stop-frequency HZ --pxf-points K` (repeatable
-/// `--pxf-input-source`, at least one occurrence required;
+/// `--pxf-input-source`, at least one occurrence required, plus
+/// the optional `--pxf-steps N`;
 /// mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
 /// quintet, decided after the driven, autonomous, HB, DC, Tran,
@@ -8030,10 +8311,16 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// interpolation between swept frequencies, never another
 /// probe's column, and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal periodic transfer about the HB trajectory at the
-/// LO period instead of its operating point, and the sextet
-/// folds into the persisted run identity (manifest analysis
-/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// small-signal periodic transfer about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; one shared driven-PSS trajectory when
+/// `--pxf-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- with the parse-time floor/cap
+/// mirror and the core's run-time re-validation through
+/// this arm's usual failure routing, nothing persisted for a
+/// failed evaluation) instead of its operating point, and
+/// the sextet folds into the persisted run identity
+/// (manifest analysis `pxf`). Each typed `--pxf-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
 /// as the DC quad's source does
 /// ([`bound_experiment_dc_analysis`]), in argv order with the
@@ -8057,7 +8344,7 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS[,"pxfSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
@@ -8071,9 +8358,11 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// [`icstudio_spice::pnoise_node_density`] from a
 /// single-frequency PNoise run (`start_frequency ==
 /// stop_frequency == pnoiseFreq`, one point, `output_node` set
-/// to the measure node) about the HB trajectory: experiments
-/// are HB-trajectory only (a PSS-trajectory PNoise experiment
-/// is deferred, documented here and in [`optional_pss`]).
+/// to the measure node) about the selected trajectory: the
+/// optional `--pnoise-steps N > 0` selects the PSS shooting
+/// trajectory at `N` steps per period (a pulse LO is
+/// admissible only there), absent/`0` the HB trajectory
+/// byte-identically (see [`optional_pss`]).
 /// At parse time the period/freq must be finite and strictly
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
@@ -8099,7 +8388,7 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -8759,7 +9048,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -9066,6 +9355,7 @@ fn experiment_optimize_json(
 /// Alternatively, the PAC quintet `--pac-period S --pac-harmonics
 /// N --pac-start-frequency HZ --pac-stop-frequency HZ
 /// --pac-points K` with the optional `--pac-input-source NAME`
+/// and the optional `--pac-steps N`
 /// (mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, and the Noise flag, decided
 /// after the driven, autonomous, HB, DC, Tran, AC, and Noise
@@ -9080,8 +9370,15 @@ fn experiment_optimize_json(
 /// first input frequency, never an interpolation between swept
 /// frequencies and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal sideband response about the HB trajectory at the
-/// LO period instead of its operating point, and the quintet
+/// small-signal sideband response about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; the driven-PSS shooting trajectory when
+/// `--pac-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- and the `4*H + 1..=20000`
+/// floor/cap is mirrored at parse time and re-validated by
+/// the core at run time through this arm's usual failure
+/// routing, with nothing persisted for a failed evaluation)
+/// instead of its operating point, and the quintet
 /// folds into the persisted run identity (manifest analysis
 /// `pac`). The typed `--pac-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
@@ -9104,7 +9401,7 @@ fn experiment_optimize_json(
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS`
+/// `,"pacPeriod":PERIOD,"pacHarmonics":HARMONICS[,"pacInputSource":NAME],"pacStartFrequency":START,"pacStopFrequency":STOP,"pacPoints":POINTS[,"pacSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise positions; see
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
@@ -9112,7 +9409,8 @@ fn experiment_optimize_json(
 /// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
 /// N --pxf-input-source NAME... --pxf-start-frequency HZ
 /// --pxf-stop-frequency HZ --pxf-points K` (repeatable
-/// `--pxf-input-source`, at least one occurrence required;
+/// `--pxf-input-source`, at least one occurrence required, plus
+/// the optional `--pxf-steps N`;
 /// mutually exclusive with either PSS pair, the HB pair, the DC
 /// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
 /// quintet, decided after the driven, autonomous, HB, DC, Tran,
@@ -9129,10 +9427,16 @@ fn experiment_optimize_json(
 /// interpolation between swept frequencies, never another
 /// probe's column, and never a fallback to another sideband or
 /// another analysis), so the circuit is measured by its
-/// small-signal periodic transfer about the HB trajectory at the
-/// LO period instead of its operating point, and the sextet
-/// folds into the persisted run identity (manifest analysis
-/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// small-signal periodic transfer about the selected
+/// trajectory at the LO period (HB absent/`0` steps,
+/// byte-identically; one shared driven-PSS trajectory when
+/// `--pxf-steps N > 0`, where a pulse LO is admissible --
+/// refused by name on HB -- with the parse-time floor/cap
+/// mirror and the core's run-time re-validation through
+/// this arm's usual failure routing, nothing persisted for a
+/// failed evaluation) instead of its operating point, and
+/// the sextet folds into the persisted run identity
+/// (manifest analysis `pxf`). Each typed `--pxf-input-source` (schematic instance
 /// name or flattened bound name) resolves per evaluation exactly
 /// as the DC quad's source does
 /// ([`bound_experiment_dc_analysis`]), in argv order with the
@@ -9156,7 +9460,7 @@ fn experiment_optimize_json(
 /// every other analysis does. Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS[,"pxfSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
@@ -9170,9 +9474,11 @@ fn experiment_optimize_json(
 /// [`icstudio_spice::pnoise_node_density`] from a
 /// single-frequency PNoise run (`start_frequency ==
 /// stop_frequency == pnoiseFreq`, one point, `output_node` set
-/// to the measure node) about the HB trajectory: experiments
-/// are HB-trajectory only (a PSS-trajectory PNoise experiment
-/// is deferred, documented here and in [`optional_pss`]).
+/// to the measure node) about the selected trajectory: the
+/// optional `--pnoise-steps N > 0` selects the PSS shooting
+/// trajectory at `N` steps per period (a pulse LO is
+/// admissible only there), absent/`0` the HB trajectory
+/// byte-identically (see [`optional_pss`]).
 /// At parse time the period/freq must be finite and strictly
 /// positive, the harmonics are in `1..=10`, and the output
 /// frequency must not cross DC at a sideband -- the store
@@ -9198,7 +9504,7 @@ fn experiment_optimize_json(
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
 /// positions; see [`append_pss_to_history_descriptor`]); the
 /// printed output gains no PNoise member.
@@ -10716,10 +11022,73 @@ fn experiment_setup_noise_arg(spec: &JsonValue) -> Result<Option<String>, String
 /// returned input source is `Some` only for a present non-empty
 /// stored text: an absent or empty stored source synthesizes
 /// no `--pac-input-source` flag (the descriptor decision in
-/// [`append_pss_to_history_descriptor`]). The store validator
+/// [`append_pss_to_history_descriptor`]). The optional
+/// `pacSteps` key counts as PAC presence for grouping and
+/// mutuals, does not join the required-together group, and is
+/// validated last (after the progression bound) through
+/// [`experiment_setup_steps_arg`]; its canonical text is
+/// returned whenever the key is present -- explicit `0`
+/// included -- so synthesis emits `--pac-steps` after
+/// `--pac-points`. The store validator
 /// applies the same named refusals at save and at open on
 /// every kind, so this is the same refusal if a spec ever
 /// reaches synthesis unvalidated; the CLI never drops any key.
+/// The stored trajectory-step count of a saved PAC/PXF/PNoise
+/// spec (`pacSteps`/`pxfSteps`/`pnoiseSteps`), when the key is
+/// present: the canonical integer text synthesized as the
+/// `--pac-steps`/`--pxf-steps`/`--pnoise-steps` flag value. The
+/// key is emitted whenever present -- explicit `0` included --
+/// so a saved spec round-trips flag-for-flag (the direct arm
+/// folds `0` away in its descriptor, so the hash is still the
+/// legacy one). Absent is `None` (no flag synthesized).
+/// Validation mirrors the store validator's pure-value bounds
+/// with its wording: a wrong-typed value is `'pacSteps' must be
+/// an unsigned 64-bit integer` (via [`experiment_integer_value`]);
+/// a value above the `20000` cap is `'<key>' must be between 0
+/// and 20000, found '<text>'`, and a non-zero value below the
+/// `4*harmonics + 1` floor (computed from the same mode's
+/// stored harmonics) is `'<key>' must be 0 or at least
+/// <minimum> (4*<harmonics label> + 1), found '<text>'` --
+/// the landed validator's two refusals, cap first -- echoing
+/// the stored number text. A present `null`
+/// counts as present for grouping/mutuals and is then
+/// wrong-typed here.
+fn experiment_setup_steps_arg(
+    spec: &JsonValue,
+    key: &str,
+    harmonics_label: &str,
+    harmonics_value: u64,
+) -> Result<Option<String>, String> {
+    let Some(value) = spec.get(key) else {
+        return Ok(None);
+    };
+    let steps = experiment_integer_value(value, key)?;
+    // `experiment_integer_value` already proved the value is a
+    // JSON number, so its stored text is available for the named
+    // refusals (the validator's precedent).
+    let found = match value {
+        JsonValue::Number(raw) => raw.as_str(),
+        _ => return Err(format!("'{key}' must be an unsigned 64-bit integer")),
+    };
+    // The landed validator's two refusals, cap first, then floor
+    // (`experiment_validate_trajectory_steps` in icstudio-project).
+    if steps > 20000 {
+        return Err(format!(
+            "'{key}' must be between 0 and 20000, found '{found}'"
+        ));
+    }
+    if steps > 0 {
+        let minimum = 4 * harmonics_value + 1;
+        if steps < minimum {
+            return Err(format!(
+                "'{key}' must be 0 or at least {minimum} \
+                 (4*{harmonics_label} + 1), found '{found}'"
+            ));
+        }
+    }
+    Ok(Some(steps.to_string()))
+}
+
 fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPacArg>, String> {
     let required_keys = [
         "pacPeriod",
@@ -10733,7 +11102,14 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
         .map(|key| spec.get(key).is_some())
         .collect();
     let input_source_value = spec.get("pacInputSource");
-    if required_present.iter().all(|present| !*present) && input_source_value.is_none() {
+    // `pacSteps` alone counts as present exactly like
+    // `pacInputSource` does (the grouping refusal below), and a
+    // present `null` counts as present, then wrong-typed.
+    let steps_value = spec.get("pacSteps");
+    if required_present.iter().all(|present| !*present)
+        && input_source_value.is_none()
+        && steps_value.is_none()
+    {
         return Ok(None);
     }
     if required_present.iter().any(|present| !*present) {
@@ -10742,7 +11118,11 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
             .zip(required_present.iter())
             .find(|(_, present)| **present)
             .map(|(key, _)| *key)
-            .unwrap_or("pacInputSource");
+            .unwrap_or(if input_source_value.is_some() {
+                "pacInputSource"
+            } else {
+                "pacSteps"
+            });
         let missing = required_keys[required_present
             .iter()
             .position(|present| !*present)
@@ -10827,6 +11207,9 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
              and pacStopFrequency '{stop_text}'"
         ));
     }
+    // The optional trajectory-steps key, last within the PAC
+    // group (the validator's sub-stage order).
+    let steps = experiment_setup_steps_arg(spec, "pacSteps", "pacHarmonics", harmonics_value)?;
     Ok(Some((
         period_text.to_string(),
         harmonics_value.to_string(),
@@ -10834,6 +11217,7 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
         start_text.to_string(),
         stop_text.to_string(),
         points_value.to_string(),
+        steps,
     )))
 }
 
@@ -10886,7 +11270,13 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
 /// of [`pxf_input_frequencies`] refused when any lands on
 /// `f_in + k*f0 = 0` within relative tolerance `1e-9`, through
 /// [`pxf_dc_crossing`], with the validator's wording naming the
-/// stored texts). The core-only graded TOTAL work cap is not
+/// stored texts). The optional `pxfSteps` key counts as PXF
+/// presence, does not join the required-together group, and is
+/// validated last (after the DC-crossing rejection) through
+/// [`experiment_setup_steps_arg`]; its canonical text is
+/// returned whenever present (explicit `0` included) so
+/// synthesis emits `--pxf-steps` after `--pxf-points`. The
+/// core-only graded TOTAL work cap is not
 /// mirrored here: it needs the circuit unknown count and surfaces
 /// by name at run time (see [`optional_pss`]). The store validator
 /// applies the same named refusals at save and at open on every
@@ -10902,14 +11292,23 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
         "pxfPoints",
     ];
     let present: Vec<bool> = keys.iter().map(|key| spec.get(key).is_some()).collect();
-    if present.iter().all(|present| !*present) {
+    // `pxfSteps` alone counts as present (the grouping refusal
+    // below names it): extend the peeked presence with the
+    // optional steps key, whose own value is checked last among
+    // the mode's values.
+    let steps_present = spec.get("pxfSteps").is_some();
+    if present.iter().all(|present| !*present) && !steps_present {
         return Ok(None);
     }
     if present.iter().any(|present| !*present) {
-        let first_present = keys[present
-            .iter()
-            .position(|present| *present)
-            .expect("some PXF key present")];
+        let first_present = if steps_present && present.iter().all(|present| !*present) {
+            "pxfSteps"
+        } else {
+            keys[present
+                .iter()
+                .position(|present| *present)
+                .expect("some PXF key present")]
+        };
         let first_missing = keys[present
             .iter()
             .position(|present| !*present)
@@ -11031,6 +11430,9 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
              harmonics = {harmonics_value})"
         ));
     }
+    // The optional trajectory-steps key, last within the PXF
+    // group (the validator's sub-stage order).
+    let steps = experiment_setup_steps_arg(spec, "pxfSteps", "pxfHarmonics", harmonics_value)?;
     Ok(Some((
         period_text.to_string(),
         harmonics_value.to_string(),
@@ -11038,6 +11440,7 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
         start_text.to_string(),
         stop_text.to_string(),
         points_value.to_string(),
+        steps,
     )))
 }
 
@@ -11070,7 +11473,13 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
 /// the stored values (the single output frequency refused when
 /// it lands on `f + k*f0 = 0` within relative tolerance `1e-9`,
 /// through [`pnoise_dc_crossing`], with the validator's wording
-/// naming the stored texts and saying "output frequency"). The
+/// naming the stored texts and saying "output frequency").
+/// The optional `pnoiseSteps` key counts as PNoise presence,
+/// does not join the required-together group, and is
+/// validated last (after the DC-crossing rejection) through
+/// [`experiment_setup_steps_arg`]; its canonical text is
+/// returned whenever present (explicit `0` included) so
+/// synthesis emits `--pnoise-steps` after `--pnoise-freq`. The
 /// core-only graded work cap is not mirrored here: it needs the
 /// circuit unknown count and surfaces by name at run time (see
 /// [`optional_pss`]). The store validator applies the same named
@@ -11082,14 +11491,21 @@ fn experiment_setup_pnoise_arg(
 ) -> Result<Option<ExperimentSetupPnoiseArg>, String> {
     let keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
     let present: Vec<bool> = keys.iter().map(|key| spec.get(key).is_some()).collect();
-    if present.iter().all(|present| !*present) {
+    // `pnoiseSteps` alone counts as present (the grouping
+    // refusal below names it), the PXF precedent.
+    let steps_present = spec.get("pnoiseSteps").is_some();
+    if present.iter().all(|present| !*present) && !steps_present {
         return Ok(None);
     }
     if present.iter().any(|present| !*present) {
-        let first_present = keys[present
-            .iter()
-            .position(|present| *present)
-            .expect("some PNoise key present")];
+        let first_present = if steps_present && present.iter().all(|present| !*present) {
+            "pnoiseSteps"
+        } else {
+            keys[present
+                .iter()
+                .position(|present| *present)
+                .expect("some PNoise key present")]
+        };
         let first_missing = keys[present
             .iter()
             .position(|present| !*present)
@@ -11141,10 +11557,15 @@ fn experiment_setup_pnoise_arg(
              f0 = {f0:e} Hz, harmonics = {harmonics_value})"
         ));
     }
+    // The optional trajectory-steps key, last within the PNoise
+    // group (the validator's sub-stage order).
+    let steps =
+        experiment_setup_steps_arg(spec, "pnoiseSteps", "pnoiseHarmonics", harmonics_value)?;
     Ok(Some((
         period_text.to_string(),
         harmonics_value.to_string(),
         freq_text.to_string(),
+        steps,
     )))
 }
 
@@ -11226,19 +11647,39 @@ type ExperimentSetupMeasurePair = (
 /// The PAC synthesis selection of a saved spec, in synthesis
 /// order (see [`experiment_setup_pac_arg`]): period text,
 /// canonical harmonics text, optional non-empty input-source
-/// text, start/stop texts, canonical points text.
-type ExperimentSetupPacArg = (String, String, Option<String>, String, String, String);
+/// text, start/stop texts, canonical points text, canonical
+/// `pacSteps` integer text when the key is present (explicit
+/// `0` included, so the flag round-trips).
+type ExperimentSetupPacArg = (
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    Option<String>,
+);
 
 /// The PXF synthesis selection of a saved spec, in synthesis
 /// order (see [`experiment_setup_pxf_arg`]): period text,
 /// canonical harmonics text, the stored input-source texts in
-/// stored order, start/stop texts, canonical points text.
-type ExperimentSetupPxfArg = (String, String, Vec<String>, String, String, String);
+/// stored order, start/stop texts, canonical points text,
+/// canonical `pxfSteps` integer text when present.
+type ExperimentSetupPxfArg = (
+    String,
+    String,
+    Vec<String>,
+    String,
+    String,
+    String,
+    Option<String>,
+);
 
 /// The PNoise synthesis selection of a saved spec, in synthesis
 /// order (see [`experiment_setup_pnoise_arg`]): period text,
-/// canonical harmonics text, freq text.
-type ExperimentSetupPnoiseArg = (String, String, String);
+/// canonical harmonics text, freq text, canonical `pnoiseSteps`
+/// integer text when present.
+type ExperimentSetupPnoiseArg = (String, String, String, Option<String>);
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
     let driven = experiment_setup_pss_arg(spec)?;
@@ -11387,49 +11828,57 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         || spec.get("pacStopFrequency").is_some()
         || spec.get("pacPoints").is_some()
         || spec.get("pacInputSource").is_some()
+        || spec.get("pacSteps").is_some()
     {
         const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
                                 pacPoints/pacInputSource";
+        const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+             pacPoints/pacInputSource/pacSteps";
+        let pac_keys = if spec.get("pacSteps").is_some() {
+            PAC_KEYS_WITH_STEPS
+        } else {
+            PAC_KEYS
+        };
         if driven.is_some() {
             return Err(format!(
                 "'pssPeriod'/'pacPeriod' are mutually exclusive; \
-                 pssPeriod/pssTimeStep and {PAC_KEYS} must not be given together"
+                 pssPeriod/pssTimeStep and {pac_keys} must not be given together"
             ));
         }
         if autonomous.is_some() {
             return Err(format!(
                 "'pssAutoPeriod'/'pacPeriod' are mutually exclusive; \
-                 pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS} must not be given together"
+                 pssAutoPeriod/pssAutoTimeStep and {pac_keys} must not be given together"
             ));
         }
         if hb.is_some() {
             return Err(format!(
                 "'hbPeriod'/'pacPeriod' are mutually exclusive; \
-                 hbPeriod/hbHarmonics and {PAC_KEYS} must not be given together"
+                 hbPeriod/hbHarmonics and {pac_keys} must not be given together"
             ));
         }
         if dc.is_some() {
             return Err(format!(
                 "'dcSource'/'pacPeriod' are mutually exclusive; \
-                 dcSource/dcStart/dcStop/dcStep and {PAC_KEYS} must not be given together"
+                 dcSource/dcStart/dcStop/dcStep and {pac_keys} must not be given together"
             ));
         }
         if tran.is_some() {
             return Err(format!(
                 "'tranStop'/'pacPeriod' are mutually exclusive; \
-                 tranStop/tranStep and {PAC_KEYS} must not be given together"
+                 tranStop/tranStep and {pac_keys} must not be given together"
             ));
         }
         if ac.is_some() {
             return Err(format!(
                 "'acFreq'/'pacPeriod' are mutually exclusive; \
-                 acFreq and {PAC_KEYS} must not be given together"
+                 acFreq and {pac_keys} must not be given together"
             ));
         }
         if noise.is_some() {
             return Err(format!(
                 "'noiseFreq'/'pacPeriod' are mutually exclusive; \
-                 noiseFreq and {PAC_KEYS} must not be given together"
+                 noiseFreq and {pac_keys} must not be given together"
             ));
         }
     }
@@ -11440,56 +11889,69 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         || spec.get("pxfStartFrequency").is_some()
         || spec.get("pxfStopFrequency").is_some()
         || spec.get("pxfPoints").is_some()
+        || spec.get("pxfSteps").is_some()
     {
         const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
                                 pxfStopFrequency/pxfPoints";
+        const PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+             pxfStopFrequency/pxfPoints/pxfSteps";
+        let pxf_keys = if spec.get("pxfSteps").is_some() {
+            PXF_KEYS_WITH_STEPS
+        } else {
+            PXF_KEYS
+        };
         if driven.is_some() {
             return Err(format!(
                 "'pssPeriod'/'pxfPeriod' are mutually exclusive; \
-                 pssPeriod/pssTimeStep and {PXF_KEYS} must not be given together"
+                 pssPeriod/pssTimeStep and {pxf_keys} must not be given together"
             ));
         }
         if autonomous.is_some() {
             return Err(format!(
                 "'pssAutoPeriod'/'pxfPeriod' are mutually exclusive; \
-                 pssAutoPeriod/pssAutoTimeStep and {PXF_KEYS} must not be given together"
+                 pssAutoPeriod/pssAutoTimeStep and {pxf_keys} must not be given together"
             ));
         }
         if hb.is_some() {
             return Err(format!(
                 "'hbPeriod'/'pxfPeriod' are mutually exclusive; \
-                 hbPeriod/hbHarmonics and {PXF_KEYS} must not be given together"
+                 hbPeriod/hbHarmonics and {pxf_keys} must not be given together"
             ));
         }
         if dc.is_some() {
             return Err(format!(
                 "'dcSource'/'pxfPeriod' are mutually exclusive; \
-                 dcSource/dcStart/dcStop/dcStep and {PXF_KEYS} must not be given together"
+                 dcSource/dcStart/dcStop/dcStep and {pxf_keys} must not be given together"
             ));
         }
         if tran.is_some() {
             return Err(format!(
                 "'tranStop'/'pxfPeriod' are mutually exclusive; \
-                 tranStop/tranStep and {PXF_KEYS} must not be given together"
+                 tranStop/tranStep and {pxf_keys} must not be given together"
             ));
         }
         if ac.is_some() {
             return Err(format!(
                 "'acFreq'/'pxfPeriod' are mutually exclusive; \
-                 acFreq and {PXF_KEYS} must not be given together"
+                 acFreq and {pxf_keys} must not be given together"
             ));
         }
         if noise.is_some() {
             return Err(format!(
                 "'noiseFreq'/'pxfPeriod' are mutually exclusive; \
-                 noiseFreq and {PXF_KEYS} must not be given together"
+                 noiseFreq and {pxf_keys} must not be given together"
             ));
         }
         if pac.is_some() {
+            let pac_steps_suffix = if spec.get("pacSteps").is_some() {
+                "/pacSteps"
+            } else {
+                ""
+            };
             return Err(format!(
                 "'pacPeriod'/'pxfPeriod' are mutually exclusive; \
                  pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-                 pacPoints/pacInputSource and {PXF_KEYS} must not be given together"
+                 pacPoints/pacInputSource{pac_steps_suffix} and {pxf_keys} must not be given together"
             ));
         }
     }
@@ -11497,62 +11959,79 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
     if spec.get("pnoisePeriod").is_some()
         || spec.get("pnoiseHarmonics").is_some()
         || spec.get("pnoiseFreq").is_some()
+        || spec.get("pnoiseSteps").is_some()
     {
         const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+        const PNOISE_KEYS_WITH_STEPS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps";
+        let pnoise_keys = if spec.get("pnoiseSteps").is_some() {
+            PNOISE_KEYS_WITH_STEPS
+        } else {
+            PNOISE_KEYS
+        };
         if driven.is_some() {
             return Err(format!(
                 "'pssPeriod'/'pnoisePeriod' are mutually exclusive; \
-                 pssPeriod/pssTimeStep and {PNOISE_KEYS} must not be given together"
+                 pssPeriod/pssTimeStep and {pnoise_keys} must not be given together"
             ));
         }
         if autonomous.is_some() {
             return Err(format!(
                 "'pssAutoPeriod'/'pnoisePeriod' are mutually exclusive; \
-                 pssAutoPeriod/pssAutoTimeStep and {PNOISE_KEYS} must not be given together"
+                 pssAutoPeriod/pssAutoTimeStep and {pnoise_keys} must not be given together"
             ));
         }
         if hb.is_some() {
             return Err(format!(
                 "'hbPeriod'/'pnoisePeriod' are mutually exclusive; \
-                 hbPeriod/hbHarmonics and {PNOISE_KEYS} must not be given together"
+                 hbPeriod/hbHarmonics and {pnoise_keys} must not be given together"
             ));
         }
         if dc.is_some() {
             return Err(format!(
                 "'dcSource'/'pnoisePeriod' are mutually exclusive; \
-                 dcSource/dcStart/dcStop/dcStep and {PNOISE_KEYS} must not be given together"
+                 dcSource/dcStart/dcStop/dcStep and {pnoise_keys} must not be given together"
             ));
         }
         if tran.is_some() {
             return Err(format!(
                 "'tranStop'/'pnoisePeriod' are mutually exclusive; \
-                 tranStop/tranStep and {PNOISE_KEYS} must not be given together"
+                 tranStop/tranStep and {pnoise_keys} must not be given together"
             ));
         }
         if ac.is_some() {
             return Err(format!(
                 "'acFreq'/'pnoisePeriod' are mutually exclusive; \
-                 acFreq and {PNOISE_KEYS} must not be given together"
+                 acFreq and {pnoise_keys} must not be given together"
             ));
         }
         if noise.is_some() {
             return Err(format!(
                 "'noiseFreq'/'pnoisePeriod' are mutually exclusive; \
-                 noiseFreq and {PNOISE_KEYS} must not be given together"
+                 noiseFreq and {pnoise_keys} must not be given together"
             ));
         }
         if pac.is_some() {
+            let pac_steps_suffix = if spec.get("pacSteps").is_some() {
+                "/pacSteps"
+            } else {
+                ""
+            };
             return Err(format!(
                 "'pacPeriod'/'pnoisePeriod' are mutually exclusive; \
                  pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-                 pacPoints/pacInputSource and {PNOISE_KEYS} must not be given together"
+                 pacPoints/pacInputSource{pac_steps_suffix} and {pnoise_keys} must not be given together"
             ));
         }
         if pxf.is_some() {
+            let pxf_steps_suffix = if spec.get("pxfSteps").is_some() {
+                "/pxfSteps"
+            } else {
+                ""
+            };
             return Err(format!(
                 "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
                  pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
-                 pxfStopFrequency/pxfPoints and {PNOISE_KEYS} must not be given together"
+                 pxfStopFrequency/pxfPoints{pxf_steps_suffix} and {pnoise_keys} must not be given together"
             ));
         }
     }
@@ -11695,8 +12174,15 @@ fn experiment_setup_argv(
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
             }
-            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
-                pss_pac
+            if let Some((
+                pac_period,
+                pac_harmonics,
+                pac_input,
+                pac_start,
+                pac_stop,
+                pac_points,
+                pac_steps,
+            )) = pss_pac
             {
                 experiment_push_arg(&mut argv, "--pac-period", pac_period);
                 experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
@@ -11706,9 +12192,23 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+                // `--pac-steps` after the mode's last existing
+                // flag, only when `pacSteps` was present in the
+                // spec (explicit `0` included -- it round-trips;
+                // the direct arm folds `0` in its descriptor).
+                if let Some(pac_steps) = pac_steps {
+                    experiment_push_arg(&mut argv, "--pac-steps", pac_steps);
+                }
             }
-            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
-                pss_pxf
+            if let Some((
+                pxf_period,
+                pxf_harmonics,
+                pxf_sources,
+                pxf_start,
+                pxf_stop,
+                pxf_points,
+                pxf_steps,
+            )) = pss_pxf
             {
                 experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
                 experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
@@ -11718,11 +12218,17 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+                if let Some(pxf_steps) = pxf_steps {
+                    experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
+                }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                if let Some(pnoise_steps) = pnoise_steps {
+                    experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
+                }
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -11812,8 +12318,15 @@ fn experiment_setup_argv(
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
             }
-            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
-                pss_pac
+            if let Some((
+                pac_period,
+                pac_harmonics,
+                pac_input,
+                pac_start,
+                pac_stop,
+                pac_points,
+                pac_steps,
+            )) = pss_pac
             {
                 experiment_push_arg(&mut argv, "--pac-period", pac_period);
                 experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
@@ -11823,9 +12336,23 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+                // `--pac-steps` after the mode's last existing
+                // flag, only when `pacSteps` was present in the
+                // spec (explicit `0` included -- it round-trips;
+                // the direct arm folds `0` in its descriptor).
+                if let Some(pac_steps) = pac_steps {
+                    experiment_push_arg(&mut argv, "--pac-steps", pac_steps);
+                }
             }
-            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
-                pss_pxf
+            if let Some((
+                pxf_period,
+                pxf_harmonics,
+                pxf_sources,
+                pxf_start,
+                pxf_stop,
+                pxf_points,
+                pxf_steps,
+            )) = pss_pxf
             {
                 experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
                 experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
@@ -11835,11 +12362,17 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+                if let Some(pxf_steps) = pxf_steps {
+                    experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
+                }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                if let Some(pnoise_steps) = pnoise_steps {
+                    experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
+                }
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -11977,8 +12510,15 @@ fn experiment_setup_argv(
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
             }
-            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
-                pss_pac
+            if let Some((
+                pac_period,
+                pac_harmonics,
+                pac_input,
+                pac_start,
+                pac_stop,
+                pac_points,
+                pac_steps,
+            )) = pss_pac
             {
                 experiment_push_arg(&mut argv, "--pac-period", pac_period);
                 experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
@@ -11988,9 +12528,23 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+                // `--pac-steps` after the mode's last existing
+                // flag, only when `pacSteps` was present in the
+                // spec (explicit `0` included -- it round-trips;
+                // the direct arm folds `0` in its descriptor).
+                if let Some(pac_steps) = pac_steps {
+                    experiment_push_arg(&mut argv, "--pac-steps", pac_steps);
+                }
             }
-            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
-                pss_pxf
+            if let Some((
+                pxf_period,
+                pxf_harmonics,
+                pxf_sources,
+                pxf_start,
+                pxf_stop,
+                pxf_points,
+                pxf_steps,
+            )) = pss_pxf
             {
                 experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
                 experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
@@ -12000,11 +12554,17 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+                if let Some(pxf_steps) = pxf_steps {
+                    experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
+                }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                if let Some(pnoise_steps) = pnoise_steps {
+                    experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
+                }
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -12098,8 +12658,15 @@ fn experiment_setup_argv(
             if let Some(noise_freq) = pss_noise {
                 experiment_push_arg(&mut argv, "--noise-freq", noise_freq);
             }
-            if let Some((pac_period, pac_harmonics, pac_input, pac_start, pac_stop, pac_points)) =
-                pss_pac
+            if let Some((
+                pac_period,
+                pac_harmonics,
+                pac_input,
+                pac_start,
+                pac_stop,
+                pac_points,
+                pac_steps,
+            )) = pss_pac
             {
                 experiment_push_arg(&mut argv, "--pac-period", pac_period);
                 experiment_push_arg(&mut argv, "--pac-harmonics", pac_harmonics);
@@ -12109,9 +12676,23 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+                // `--pac-steps` after the mode's last existing
+                // flag, only when `pacSteps` was present in the
+                // spec (explicit `0` included -- it round-trips;
+                // the direct arm folds `0` in its descriptor).
+                if let Some(pac_steps) = pac_steps {
+                    experiment_push_arg(&mut argv, "--pac-steps", pac_steps);
+                }
             }
-            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
-                pss_pxf
+            if let Some((
+                pxf_period,
+                pxf_harmonics,
+                pxf_sources,
+                pxf_start,
+                pxf_stop,
+                pxf_points,
+                pxf_steps,
+            )) = pss_pxf
             {
                 experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
                 experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
@@ -12121,11 +12702,17 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+                if let Some(pxf_steps) = pxf_steps {
+                    experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
+                }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                if let Some(pnoise_steps) = pnoise_steps {
+                    experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
+                }
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -20938,6 +21525,46 @@ fn required_pac_points(args: &mut Vec<String>, name: &str) -> Result<usize, CliE
     Ok(value)
 }
 
+/// The trajectory-step range of an experiment PAC/PXF/PNoise
+/// measure (`--pac-steps` / `--pxf-steps` / `--pnoise-steps`): `0`
+/// (the HB trajectory, byte-identical legacy) or an integer in
+/// `4*harmonics + 1..=20000` (the PSS shooting trajectory) -- the
+/// pure-value mirror of the store validator's
+/// `pacSteps`/`pxfSteps`/`pnoiseSteps` bounds and of the core
+/// trajectory validation (`PacTrajectory::Pss`), refused by name
+/// before any schematic is loaded or run starts exactly as the
+/// PAC/PXF/PNoise value bounds are. `harmonics` is the same
+/// stage's parsed harmonic count, so the floor is computed from
+/// the parsed value, never a second copy. The flag shape itself
+/// (non-negative integer text, a valueless occurrence) is the
+/// shared [`optional_usize`] parser's, applied by the caller.
+fn validate_experiment_trajectory_steps(
+    flag: &str,
+    harmonics_flag: &str,
+    harmonics: usize,
+    trajectory_steps: usize,
+) -> Result<(), CliError> {
+    // The landed validator's two refusals, in this surface's flag
+    // voice (`--pac-harmonics requires an integer between 1 and
+    // 10, found '<text>'` precedent): cap first, then floor.
+    if trajectory_steps > 20000 {
+        return Err(usage(format!(
+            "{flag} requires an integer between 0 and 20000, \
+             found '{trajectory_steps}'"
+        )));
+    }
+    if trajectory_steps > 0 {
+        let floor = 4 * harmonics + 1;
+        if trajectory_steps < floor {
+            return Err(usage(format!(
+                "{flag} requires 0 or at least {floor} \
+                 (4*{harmonics_flag} + 1), found '{trajectory_steps}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A non-negative integer option value.
 fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
     let text =
@@ -20961,7 +21588,12 @@ fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError>
 /// semantic range is deliberately NOT pre-validated here -- on the
 /// PSS trajectory the core's trajectory validation
 /// (`[4*H+1, 20000]`) refuses out-of-range counts by name at run
-/// time, exactly as `--points` leaves its caps to the core.
+/// time, exactly as `--points` leaves its caps to the core. (The
+/// experiment stages DO pre-validate that range against their
+/// parsed harmonics through
+/// [`validate_experiment_trajectory_steps`], mirroring the store
+/// validator, because their PAC/PXF/PNoise stages mirror the
+/// validator's pure-value bounds throughout.)
 fn optional_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
     let Some(text) = take_option(args, name)? else {
         return Ok(0);
@@ -21180,11 +21812,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -22789,6 +23421,71 @@ mod tests {
                 Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
                     .unwrap()
                     .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "IPROBE",
+                    DeviceKind::CurrentSource,
+                    nets(&["out", "0"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// [`pac_experiment_project`] with the LO `V1` a periodic
+    /// pulse instead of a sine (`pulse:0,1,0,10u,10u,480u,1m`:
+    /// 0 to 1 V, 10 us edges, at the 1 ms period the PAC tests
+    /// use): the HB trajectory refuses a pulse LO by name per
+    /// corner, while the PSS trajectory (`--pac-steps N > 0`)
+    /// admits it under the driven-PSS source rules. The circuit
+    /// stays LTI, so the PSS `k = 0` magnitude is the same
+    /// closed form as the sine fixture's
+    /// ([`pac_k0_probe_analytic`], the omitted-source default).
+    fn pac_pulse_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pac-pulse-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pac-pulse-experiment-demo",
+            icstudio_project::ObjectId::new(0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0012),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rpac")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "pulse:0,1,0,10u,10u,480u,1m")
                     .unwrap(),
             )
             .unwrap()
@@ -42446,6 +43143,7 @@ mod tests {
                     start: 1200.0,
                     stop: 1800.0,
                     points: 2,
+                    trajectory_steps: 0,
                 }),
             ),
             pac_desc
@@ -42455,6 +43153,746 @@ mod tests {
         let missing_pac_desc = extended_pac_descriptor(&missing_legacy, PAC_FRAGMENT_NO_SOURCE);
         assert_history_hashes(&root, &[pac_desc.clone(), pac_desc, missing_pac_desc]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pac_pss_trajectory_steps_measure_and_persist() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pac_flags = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+
+        // The PSS shooting trajectory (`--pac-steps 100`) measures
+        // the same LTI closed form as HB (the `k = 0` block is
+        // trajectory-independent for this linear fixture; the
+        // shooting solve agrees within the band below, far above
+        // its converged error at these steps and far below the
+        // separation from the 0 V operating point).
+        let base = experiment_corners_args(&path, "rpac", "rval", "1k,2k,3k", "out");
+        let mut pss_args = base.clone();
+        pss_args.extend(pac_flags.iter().copied());
+        pss_args.extend(["--pac-steps", "100"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_parsed = summary(&pss_out);
+        assert_eq!(
+            pss_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        let pss_values = corners_values(&pss_out);
+        for (actual, r_ohms) in pss_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pac_k0_probe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.02 * expected,
+                "rval={r_ohms}: PSS pac k0 {actual} vs analytic {expected} (2% band)"
+            );
+            assert!(
+                *actual > 1e-3,
+                "PSS pac k0 {actual} must differ from the 0 V operating point"
+            );
+        }
+
+        // Persisted PSS PAC corners store `pac` runs (the run
+        // identity folds the trajectory steps through the core
+        // analysis), distinct per corner.
+        let mut persist_args = pss_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), pss_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpac-pac-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted pac manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+
+        // Absent steps and explicit `--pac-steps 0` are the HB
+        // trajectory: byte-identical outputs to each other (and
+        // the values agree with the analytic band above).
+        let mut hb_args = base.clone();
+        hb_args.extend(pac_flags.iter().copied());
+        let (status, hb_out, err) = run_capture(&hb_args);
+        assert_eq!(status, 0, "{err}");
+        let mut zero_args = hb_args.clone();
+        zero_args.extend(["--pac-steps", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(zero_out, hb_out, "--pac-steps 0 must equal absent HB");
+
+        // Descriptors: the PSS runs fold `,"pacSteps":100` after
+        // `pacPoints`; the HB and explicit-0 runs hash the legacy
+        // fragment byte-identically.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpac", "rval", &values, "out");
+        let pss_fragment = format!("{PAC_FRAGMENT_NO_SOURCE},\"pacSteps\":100");
+        let pss_desc = extended_pac_descriptor(&legacy, &pss_fragment);
+        let hb_desc = extended_pac_descriptor(&legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_ne!(pss_desc, hb_desc);
+        assert_history_hashes(
+            &root,
+            &[pss_desc.clone(), pss_desc, hb_desc.clone(), hb_desc],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pac_pulse_lo_pss_finite_hb_refused_per_corner() {
+        let root = pac_pulse_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pac_flags = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+        let base = experiment_corners_args(&path, "rpac", "rval", "1k", "out");
+
+        // HB trajectory: the sine-only LO rule refuses the pulse
+        // LO by name at every corner (structured per-corner
+        // failure, exit 0, nothing persisted).
+        let mut hb_args = base.clone();
+        hb_args.extend(pac_flags.iter().copied());
+        let (status, hb_out, err) = run_capture(&hb_args);
+        assert_eq!(status, 0, "{err}");
+        let hb_parsed = summary(&hb_out);
+        assert_eq!(
+            hb_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(1),
+            "{hb_out}"
+        );
+        let hb_error = hb_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")[0]
+            .get("error")
+            .and_then(|value| value.as_str())
+            .expect("corner error")
+            .to_string();
+        assert!(
+            hb_error.to_lowercase().contains("pulse"),
+            "HB pulse-LO refusal must name the pulse LO: {hb_error}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // PSS trajectory (`--pac-steps 1000`: every pulse edge
+        // on its 1 us grid): admitted under the driven-PSS
+        // source rules, finite `k = 0` magnitude at the same
+        // LTI closed form, persisted as a `pac` run.
+        let mut pss_args = base.clone();
+        pss_args.extend(pac_flags.iter().copied());
+        pss_args.extend(["--pac-steps", "1000", "--persist"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_parsed = summary(&pss_out);
+        assert_eq!(
+            pss_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        let pss_values = corners_values(&pss_out);
+        assert_eq!(pss_values.len(), 1, "{pss_out}");
+        let expected = pac_k0_probe_analytic(1000.0);
+        assert!(pss_values[0].is_finite(), "PSS pulse k0 {}", pss_values[0]);
+        assert!(
+            (pss_values[0] - expected).abs() <= 0.05 * expected,
+            "PSS pulse k0 {} vs analytic {expected} (5% band)",
+            pss_values[0]
+        );
+        let persisted = pss_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        let run_id = persisted[0].as_str().expect("persisted run id");
+        assert!(run_id.starts_with("rpac-pac-"), "{run_id}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_id))
+                .expect("persisted pac manifest");
+        assert_eq!(stored.manifest().analysis, "pac");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_trajectory_steps_precedence_refusals_store_nothing() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpac", "rval", "1k", "out");
+        let pac_quintet = [
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ];
+        let pxf_sextet = [
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ];
+        let pnoise_trio = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+        let pac_grouping_tail = "--pac-period, --pac-harmonics, \
+            --pac-start-frequency, --pac-stop-frequency and --pac-points \
+            must be given together";
+
+        // (label, extra flags appended to the corners base, required
+        // stderr needle). Every case is refused at parse time,
+        // before any load or run: status 1, empty stdout.
+        let mut cases: Vec<(String, Vec<&str>, String)> = vec![
+            // Steps alone with a prior mode: the mutual exclusion
+            // (steps presence counts as mode presence), with the
+            // conditional steps suffix in the key-group spelling.
+            (
+                "pac-steps + driven PSS".to_string(),
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pac-steps",
+                    "100",
+                ],
+                "experiment corners --pss-period/--pac-period are mutually exclusive; \
+                 --pss-period/--pss-time-step and --pac-period/--pac-harmonics/\
+                 --pac-start-frequency/--pac-stop-frequency/--pac-points/\
+                 --pac-input-source/--pac-steps must not be given together"
+                    .to_string(),
+            ),
+            (
+                "pxf-steps + AC".to_string(),
+                vec!["--ac-freq", "1000", "--pxf-steps", "100"],
+                "--ac-freq/--pxf-period are mutually exclusive".to_string(),
+            ),
+            (
+                "pnoise-steps + HB".to_string(),
+                vec![
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "2",
+                    "--pnoise-steps",
+                    "100",
+                ],
+                "--hb-period/--pnoise-period are mutually exclusive".to_string(),
+            ),
+            // Steps alone, no mode group: the grouping refusal
+            // naming the steps flag against the mode's first flag.
+            (
+                "pac-steps alone".to_string(),
+                vec!["--pac-steps", "100"],
+                format!("--pac-steps requires --pac-period; {pac_grouping_tail}"),
+            ),
+            (
+                "pxf-steps alone".to_string(),
+                vec!["--pxf-steps", "100"],
+                "--pxf-steps requires --pxf-period; --pxf-period, --pxf-harmonics, \
+                 --pxf-input-source, --pxf-start-frequency, --pxf-stop-frequency \
+                 and --pxf-points must be given together"
+                    .to_string(),
+            ),
+            (
+                "pnoise-steps alone".to_string(),
+                vec!["--pnoise-steps", "100"],
+                "--pnoise-steps requires --pnoise-period; --pnoise-period, \
+                 --pnoise-harmonics and --pnoise-freq must be given together"
+                    .to_string(),
+            ),
+        ];
+        // Floor (H = 2, floor 9) and cap refusals per mode, named
+        // before any load; plus the shared shape errors.
+        cases.push((
+            "pac floor".to_string(),
+            {
+                let mut flags = pac_quintet.to_vec();
+                flags.extend(["--pac-steps", "4"]);
+                flags
+            },
+            "--pac-steps requires 0 or at least 9 (4*--pac-harmonics + 1), found '4'".to_string(),
+        ));
+        cases.push((
+            "pac cap".to_string(),
+            {
+                let mut flags = pac_quintet.to_vec();
+                flags.extend(["--pac-steps", "20001"]);
+                flags
+            },
+            "--pac-steps requires an integer between 0 and 20000, found '20001'".to_string(),
+        ));
+        cases.push((
+            "pxf floor".to_string(),
+            {
+                let mut flags = pxf_sextet.to_vec();
+                flags.extend(["--pxf-steps", "1"]);
+                flags
+            },
+            "--pxf-steps requires 0 or at least 9 (4*--pxf-harmonics + 1), found '1'".to_string(),
+        ));
+        cases.push((
+            "pnoise cap".to_string(),
+            {
+                let mut flags = pnoise_trio.to_vec();
+                flags.extend(["--pnoise-steps", "20001"]);
+                flags
+            },
+            "--pnoise-steps requires an integer between 0 and 20000, found '20001'".to_string(),
+        ));
+        cases.push((
+            "pac steps non-integer".to_string(),
+            {
+                let mut flags = pac_quintet.to_vec();
+                flags.extend(["--pac-steps", "abc"]);
+                flags
+            },
+            "--pac-steps requires a non-negative integer, found 'abc'".to_string(),
+        ));
+        cases.push((
+            "pnoise steps valueless".to_string(),
+            {
+                let mut flags = pnoise_trio.to_vec();
+                flags.push("--pnoise-steps");
+                flags
+            },
+            "--pnoise-steps requires a value".to_string(),
+        ));
+
+        for (label, extra, needle) in cases {
+            let mut args = base.clone();
+            args.extend(extra);
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}: {err}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(
+                err.contains(&needle),
+                "{label}: expected {needle:?} in {err:?}"
+            );
+        }
+        // Nothing was loaded, run, persisted, or recorded.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_trajectory_steps_runs_like_direct() {
+        // E2E saved PAC with `pacSteps:100`: stored verbatim,
+        // synthesized after `--pac-points` before `--persist`
+        // on every kind, and the saved run is byte-identical to
+        // the direct `--pac-steps 100` run (output and hashes).
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pac-steps-spec.json",
+            r#"{"schematic":"rpac","param":"rval","values":["1k","2k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":100,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pac-steps-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text = std::fs::read_to_string(experiment_setup_stored_file(
+            &root,
+            "corners-pac-steps-setup",
+        ))
+        .expect("stored setup text");
+        assert!(
+            stored_text.contains("\"pacSteps\":100"),
+            "stored text lost pacSteps: {stored_text}"
+        );
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pac-steps-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rpac", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--pac-period",
+            "0.001",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+            "--pac-steps",
+            "100",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let first_id = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array")[0]
+            .as_str()
+            .expect("persisted run id");
+        assert!(first_id.starts_with("rpac-pac-"), "{first_id}");
+        let stored_manifest =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted pac-steps manifest");
+        assert_eq!(stored_manifest.manifest().analysis, "pac");
+
+        // E2E saved PAC with explicit `pacSteps:0`: the flag
+        // round-trips through synthesis, and the run is
+        // byte-identical to the absent-steps direct run
+        // (descriptor folds nothing for 0).
+        let spec0 = experiment_setup_spec_file(
+            &root,
+            "corners-pac-steps0-spec.json",
+            r#"{"schematic":"rpac","param":"rval","values":["1k","2k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":0,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pac-steps0-setup",
+            "corners",
+            &spec0,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved0_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pac-steps0-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut absent_args = experiment_corners_args(&path, "rpac", "rval", "1k,2k", "out");
+        absent_args.extend([
+            "--pac-period",
+            "0.001",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+            "--persist",
+        ]);
+        let (status, absent_out, err) = run_capture(&absent_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved0_out, absent_out);
+
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpac", "rval", &values, "out");
+        let pss_desc = extended_pac_descriptor(
+            &legacy,
+            &format!("{PAC_FRAGMENT_NO_SOURCE},\"pacSteps\":100"),
+        );
+        let hb_desc = extended_pac_descriptor(&legacy, PAC_FRAGMENT_NO_SOURCE);
+        assert_history_hashes(
+            &root,
+            &[pss_desc.clone(), pss_desc, hb_desc.clone(), hb_desc],
+        );
+
+        // Synthesis-level matrix (specs that never reach the
+        // store validator): `--pac-steps` after `--pac-points`
+        // before `--persist` on every kind, present iff the key
+        // is present (explicit 0 included); PXF/PNoise spots in
+        // the same positions; steps-alone grouping, cross-mode
+        // mutuals (conditional suffix), floor, cap, and
+        // wrong-type refusals in the validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "steps-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        const PAC_SPEC_STEPS: &str = "\"pacPeriod\":0.001,\"pacHarmonics\":2,\"pacStartFrequency\":1200,\"pacStopFrequency\":1800,\"pacPoints\":2,\"pacSteps\":100";
+        for (kind, text) in [
+            (
+                "corners",
+                format!(
+                    r#"{{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out",{PAC_SPEC_STEPS},"persist":true}}"#
+                ),
+            ),
+            (
+                "montecarlo",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PAC_SPEC_STEPS},"persist":true}}"#
+                ),
+            ),
+            (
+                "yield",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PAC_SPEC_STEPS},"spec":{{"low":0,"high":1}},"persist":true}}"#
+                ),
+            ),
+            (
+                "optimize",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","target":0.5,"parameters":[{{"name":"rval","low":500,"high":3000,"start":1000}}],{PAC_SPEC_STEPS},"persist":true}}"#
+                ),
+            ),
+            (
+                "sensitivity",
+                format!(
+                    r#"{{"schematic":"rpac","measure":"out","parameters":["rval"],{PAC_SPEC_STEPS},"persist":true}}"#
+                ),
+            ),
+        ] {
+            let argv = experiment_setup_argv(&root, "steps-setup", &argv_spec(kind, &text))
+                .unwrap_or_else(|error| panic!("{kind} pac-steps spec synthesizes: {error:?}"));
+            let index_of = |flag: &str| {
+                argv.iter()
+                    .position(|arg| arg == flag)
+                    .unwrap_or_else(|| panic!("{kind} synthesized {flag}: {argv:?}"))
+            };
+            assert_eq!(argv[index_of("--pac-steps") + 1], "100", "{kind}: {argv:?}");
+            assert!(
+                index_of("--pac-points") < index_of("--pac-steps")
+                    && index_of("--pac-steps") < index_of("--persist"),
+                "{kind}: pac-steps out of position: {argv:?}"
+            );
+        }
+        // PXF/PNoise synthesis positions (corners kind spot).
+        let pxf_argv = experiment_setup_argv(
+            &root,
+            "steps-setup",
+            &argv_spec(
+                "corners",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2,"pxfSteps":0,"persist":true}"#,
+            ),
+        )
+        .unwrap_or_else(|error| panic!("pxf-steps0 spec synthesizes: {error:?}"));
+        let pxf_pos = |flag: &str| pxf_argv.iter().position(|arg| arg == flag).expect(flag);
+        assert_eq!(pxf_argv[pxf_pos("--pxf-steps") + 1], "0", "{pxf_argv:?}");
+        assert!(
+            pxf_pos("--pxf-points") < pxf_pos("--pxf-steps")
+                && pxf_pos("--pxf-steps") < pxf_pos("--persist"),
+            "pxf-steps out of position: {pxf_argv:?}"
+        );
+        let pnoise_argv = experiment_setup_argv(
+            &root,
+            "steps-setup",
+            &argv_spec(
+                "corners",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseSteps":100,"persist":true}"#,
+            ),
+        )
+        .unwrap_or_else(|error| panic!("pnoise-steps spec synthesizes: {error:?}"));
+        let pnoise_pos = |flag: &str| pnoise_argv.iter().position(|arg| arg == flag).expect(flag);
+        assert_eq!(
+            pnoise_argv[pnoise_pos("--pnoise-steps") + 1],
+            "100",
+            "{pnoise_argv:?}"
+        );
+        assert!(
+            pnoise_pos("--pnoise-freq") < pnoise_pos("--pnoise-steps")
+                && pnoise_pos("--pnoise-steps") < pnoise_pos("--persist"),
+            "pnoise-steps out of position: {pnoise_argv:?}"
+        );
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        for (label, text, needle) in [
+            (
+                "pacSteps alone",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacSteps":100}"#.to_string(),
+                "'pacSteps' requires 'pacPeriod'; pacPeriod, pacHarmonics, pacStartFrequency, pacStopFrequency and pacPoints must be given together".to_string(),
+            ),
+            (
+                "pxfSteps alone",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfSteps":100}"#.to_string(),
+                "'pxfSteps' requires 'pxfPeriod'; pxfPeriod, pxfHarmonics, pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints must be given together".to_string(),
+            ),
+            (
+                "pnoiseSteps alone",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoiseSteps":100}"#.to_string(),
+                "'pnoiseSteps' requires 'pnoisePeriod'; pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together".to_string(),
+            ),
+            (
+                "noiseFreq + pacSteps",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"pacSteps":100}"#.to_string(),
+                "'noiseFreq'/'pacPeriod' are mutually exclusive; noiseFreq and pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacSteps must not be given together".to_string(),
+            ),
+            (
+                "pacSteps floor",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":4}"#.to_string(),
+                "'pacSteps' must be 0 or at least 9 (4*pacHarmonics + 1), found '4'".to_string(),
+            ),
+            (
+                "pacSteps cap",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":20001}"#.to_string(),
+                "'pacSteps' must be between 0 and 20000, found '20001'".to_string(),
+            ),
+            (
+                "pacSteps wrong-typed",
+                r#"{"schematic":"rpac","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":"100"}"#.to_string(),
+                "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                "pxfSteps floor",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2,"pxfSteps":8}"#.to_string(),
+                "'pxfSteps' must be 0 or at least 9 (4*pxfHarmonics + 1), found '8'".to_string(),
+            ),
+            (
+                "pnoiseSteps cap",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseSteps":20001}"#.to_string(),
+                "'pnoiseSteps' must be between 0 and 20000, found '20001'".to_string(),
+            ),
+        ] {
+            let message = failure_text(
+                experiment_setup_argv(&root, "steps-setup", &argv_spec("corners", &text))
+                    .unwrap_err(),
+            );
+            assert!(message.contains(&needle), "{label}: {message}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        // E2E saved PXF/PNoise steps round-trips (byte-identical
+        // to their direct twins) on their own fixtures.
+        let pxf_root = pxf_experiment_project();
+        let pxf_path = pxf_root.to_string_lossy().to_string();
+        let pxf_spec = experiment_setup_spec_file(
+            &pxf_root,
+            "corners-pxf-steps-spec.json",
+            r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE","IPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2,"pxfSteps":100,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &pxf_path,
+            "corners-pxf-steps-setup",
+            "corners",
+            &pxf_spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &pxf_path,
+            "--name",
+            "corners-pxf-steps-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&pxf_path, "rpxf", "rval", "1k", "out");
+        direct_args.extend([
+            "--pxf-period",
+            "0.001",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+            "--pxf-steps",
+            "100",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(pxf_root);
+
+        let pnoise_root = pnoise_experiment_project();
+        let pnoise_path = pnoise_root.to_string_lossy().to_string();
+        let pnoise_spec = experiment_setup_spec_file(
+            &pnoise_root,
+            "corners-pnoise-steps-spec.json",
+            r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseSteps":100,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &pnoise_path,
+            "corners-pnoise-steps-setup",
+            "corners",
+            &pnoise_spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &pnoise_path,
+            "--name",
+            "corners-pnoise-steps-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&pnoise_path, "rpnoise", "rval", "1k", "out");
+        direct_args.extend([
+            "--pnoise-period",
+            "0.001",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+            "--pnoise-steps",
+            "100",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(pnoise_root);
     }
 
     #[test]
@@ -43863,6 +45301,7 @@ mod tests {
                     start: 1200.0,
                     stop: 1800.0,
                     points: 2,
+                    trajectory_steps: 0,
                 }),
             ),
             pxf_desc
@@ -43872,6 +45311,97 @@ mod tests {
         let missing_pxf_desc =
             extended_pxf_descriptor(&missing_legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
         assert_history_hashes(&root, &[pxf_desc.clone(), pxf_desc, missing_pxf_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pxf_pss_trajectory_steps_measure_and_persist() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pxf_flags = [
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ];
+
+        // One PSS trajectory shared by both probe columns
+        // (`--pxf-steps 100`): the first probe's `k = 0`
+        // magnitude is the same LTI closed form as HB, within
+        // the converged shooting band.
+        let base = experiment_corners_args(&path, "rpxf", "rval", "1k,2k,3k", "out");
+        let mut pss_args = base.clone();
+        pss_args.extend(pxf_flags.iter().copied());
+        pss_args.extend(["--pxf-steps", "100"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_parsed = summary(&pss_out);
+        assert_eq!(
+            pss_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        let pss_values = corners_values(&pss_out);
+        for (actual, r_ohms) in pss_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pxf_first_vprobe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.02 * expected,
+                "rval={r_ohms}: PSS pxf first k0 {actual} vs analytic {expected} (2% band)"
+            );
+        }
+
+        // Persisted PSS PXF corners store `pxf` runs.
+        let mut persist_args = pss_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), pss_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        assert!(first_id.starts_with("rpxf-pxf-"), "{first_id}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted pxf manifest");
+        assert_eq!(stored.manifest().analysis, "pxf");
+
+        // Explicit `--pxf-steps 0` is byte-identical to absent HB.
+        let mut hb_args = base.clone();
+        hb_args.extend(pxf_flags.iter().copied());
+        let (status, hb_out, err) = run_capture(&hb_args);
+        assert_eq!(status, 0, "{err}");
+        let mut zero_args = hb_args.clone();
+        zero_args.extend(["--pxf-steps", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(zero_out, hb_out, "--pxf-steps 0 must equal absent HB");
+
+        // Descriptors: PSS folds `,"pxfSteps":100` after
+        // `pxfPoints`; HB and explicit-0 hash the legacy fragment.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpxf", "rval", &values, "out");
+        let hb_desc = extended_pxf_descriptor(&legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        let pss_fragment = format!("{},\"pxfSteps\":100", pxf_fragment(&["VPROBE", "IPROBE"]));
+        let pss_desc = extended_pxf_descriptor(&legacy, &pss_fragment);
+        assert_ne!(pss_desc, hb_desc);
+        assert_history_hashes(
+            &root,
+            &[pss_desc.clone(), pss_desc, hb_desc.clone(), hb_desc],
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -45387,6 +46917,7 @@ mod tests {
                     period: 1e-3,
                     harmonics: 2,
                     freq: 1200.0,
+                    trajectory_steps: 0,
                 }),
             ),
             pnoise_desc
@@ -45403,6 +46934,94 @@ mod tests {
                 pnoise_desc,
                 missing_pnoise_desc,
             ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pnoise_pss_trajectory_steps_measure_and_persist() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pnoise_flags = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+
+        // The PSS trajectory (`--pnoise-steps 100`) density
+        // about the shooting trajectory: for this LTI fixture
+        // the periodic density is still the thermal closed form
+        // (`sqrt(4 k T Rth)`), within the converged band.
+        let base = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k,3k", "out");
+        let mut pss_args = base.clone();
+        pss_args.extend(pnoise_flags.iter().copied());
+        pss_args.extend(["--pnoise-steps", "100"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_parsed = summary(&pss_out);
+        assert_eq!(
+            pss_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        let pss_values = corners_values(&pss_out);
+        for (actual, r_ohms) in pss_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pnoise_density_analytic(r_ohms);
+            assert!(actual.is_finite(), "rval={r_ohms}: density {actual}");
+            assert!(
+                (actual - expected).abs() <= 0.02 * expected,
+                "rval={r_ohms}: PSS periodic density {actual} vs analytic {expected} (2% band)"
+            );
+            assert!(
+                *actual < 1e-7,
+                "PSS density {actual} must differ from the ~0.25-0.5 V OP values"
+            );
+        }
+
+        // Persisted PSS PNoise corners store `pnoise` runs.
+        let mut persist_args = pss_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), pss_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        assert!(first_id.starts_with("rpnoise-pnoise-"), "{first_id}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+
+        // Explicit `--pnoise-steps 0` is byte-identical to absent HB.
+        let mut hb_args = base.clone();
+        hb_args.extend(pnoise_flags.iter().copied());
+        let (status, hb_out, err) = run_capture(&hb_args);
+        assert_eq!(status, 0, "{err}");
+        let mut zero_args = hb_args.clone();
+        zero_args.extend(["--pnoise-steps", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(zero_out, hb_out, "--pnoise-steps 0 must equal absent HB");
+
+        // Descriptors: PSS folds `,"pnoiseSteps":100` after
+        // `pnoiseFreq`; HB and explicit-0 hash the legacy trio.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpnoise", "rval", &values, "out");
+        let hb_desc = extended_pnoise_descriptor(&legacy, PNOISE_FRAGMENT);
+        let pss_fragment = format!("{PNOISE_FRAGMENT},\"pnoiseSteps\":100");
+        let pss_desc = extended_pnoise_descriptor(&legacy, &pss_fragment);
+        assert_ne!(pss_desc, hb_desc);
+        assert_history_hashes(
+            &root,
+            &[pss_desc.clone(), pss_desc, hb_desc.clone(), hb_desc],
         );
         let _ = std::fs::remove_dir_all(root);
     }
