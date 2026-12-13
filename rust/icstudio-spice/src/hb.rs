@@ -803,20 +803,22 @@ pub(crate) fn sample_device_terms(
     (current, jm, cm, charge_samples, charge_minus_cx)
 }
 
-/// One independent white-noise current source in parallel with a
+/// One independent noise current source in parallel with a
 /// device at one time sample (the periodic-noise intensity seam):
 /// a current injected from node `from` to node `to` (ground is
 /// `0`; the [`crate::noise`] stamp convention -- `from` receives
 /// `+1`, `to` receives `-1` on the right-hand side), with
 /// instantaneous one-sided white intensity `white_t` in A^2/Hz at
-/// that sample. There is deliberately no flicker field: the
-/// periodic-noise spike is thermal-only (see
-/// [`sample_noise_intensities`]).
+/// that sample and flicker modulation intensity `flicker_t` in A^2
+/// at that sample (the numerator `s(t) = KF |Id(t)|^AF / (Cox L^2)`
+/// of the POST convention in [`crate::pnoise`]; identically `0.0`
+/// for resistors and diodes, and for every element when `KF == 0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct NoiseIntensity {
     pub(crate) from: usize,
     pub(crate) to: usize,
     pub(crate) white_t: f64,
+    pub(crate) flicker_t: f64,
 }
 
 /// Per-sample white-noise intensities at one time sample `xm`
@@ -828,7 +830,8 @@ pub(crate) struct NoiseIntensity {
 /// MOSFETs, Shockley diodes), so position `i` of the returned vector
 /// names the same element at every sample of a trajectory.
 ///
-/// Intensities (thermal only, one-sided A^2/Hz):
+/// Intensities (white, one-sided A^2/Hz, plus the MOSFET flicker
+/// modulation numerator described below):
 ///
 /// - resistor: `4 k T / R`, constant along the trajectory;
 /// - Level-1 MOSFET: `4 k T gamma gm(t)`, from drain to source,
@@ -858,14 +861,25 @@ pub(crate) struct NoiseIntensity {
 ///   returned-conductance choice) as the OP noise diode arm. No
 ///   flicker term exists for the diode (none is modeled anywhere).
 ///
+/// Alongside the white intensity each MOSFET also carries its
+/// flicker modulation intensity `flicker_t = KF |Id(t)|^AF /
+/// (Cox L^2)` (A^2), from the same retained per-sample operating
+/// point (`point.current`, so no extra device evaluation): for a
+/// Level-1 MOSFET `Cox` is the global
+/// [`NoiseParameters::oxide_capacitance`] and `L` the element
+/// length (the OP-noise precedent, [`crate::noise`]); for a
+/// BSIM4-subset MOSFET `Cox`/`L` are the temperature-adjusted
+/// card's (`oxide_capacitance()`/`length`). Resistors and diodes
+/// carry `flicker_t = 0.0` (no flicker is modeled for them
+/// anywhere), and `KF == 0` makes every `flicker_t` exactly `0.0`
+/// via [`crate::noise::flicker_density`].
+///
 /// `T` is the HB context temperature
 /// ([`HbContext::temperature_k`], the circuit effective
 /// temperature) for every `4 k T` prefactor, and `gamma` is
 /// [`NoiseParameters::gamma`]. `NoiseParameters::temperature_k`
-/// is not consulted by this seam in the spike (it is validated
-/// by the caller), and the flicker fields (`flicker_kf`,
-/// `flicker_af`, `oxide_capacitance`) are ignored entirely:
-/// flicker is excluded from the spike's thermal-only slice.
+/// is not consulted by this seam (it is validated by the caller;
+/// the flicker numerator carries no `T` prefactor).
 /// Capacitors, inductors, independent sources, and
 /// Verilog-A instances contribute no intensity here (they are
 /// noiseless in the [`crate::noise`] model as well). The signed
@@ -889,6 +903,7 @@ pub(crate) fn sample_noise_intensities(
                 from: *a,
                 to: *b,
                 white_t: four_kt / resistance,
+                flicker_t: 0.0,
             }),
             Element::Mosfet {
                 drain,
@@ -918,6 +933,12 @@ pub(crate) fn sample_noise_intensities(
                     from: *drain,
                     to: *source,
                     white_t: four_kt * noise.gamma * point.gm,
+                    flicker_t: crate::noise::flicker_density(
+                        noise,
+                        point.current,
+                        noise.oxide_capacitance,
+                        *length,
+                    ),
                 });
             }
             Element::Bsim4Mosfet {
@@ -938,6 +959,12 @@ pub(crate) fn sample_noise_intensities(
                     from: *drain,
                     to: *source,
                     white_t: four_kt * noise.gamma * point.gm,
+                    flicker_t: crate::noise::flicker_density(
+                        noise,
+                        point.current,
+                        card.oxide_capacitance(),
+                        card.length,
+                    ),
                 });
             }
             Element::Diode {
@@ -958,6 +985,7 @@ pub(crate) fn sample_noise_intensities(
                         conductance,
                         context.temperature_k,
                     ),
+                    flicker_t: 0.0,
                 });
             }
             _ => {}

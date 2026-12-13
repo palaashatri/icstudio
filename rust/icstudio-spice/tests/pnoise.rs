@@ -23,6 +23,13 @@
 //! WG: transient Welch PSD (seeded PWL pseudo-noise injection
 //! at the MOSFET terminals, gamma-isolated predictions)
 //! discriminates FULL from DIAG where they differ by ~2.9x.
+//! F1/F2/G2F: flicker gates (POST convention; F1 zero-LO flicker
+//! vs flicker-inclusive OP quadratically, F2 isolated-LO constant
+//! -Id collapse to OP for both Cox variants, G2F sample-doubling
+//! of the a(t) stream on the switching fixture), plus the KF=0
+//! bit-identical regression gate and the AF<0 named rejection.
+//! The F3 synthetic-kernel gate lives in `src/pnoise.rs` unit
+//! tests (the kernel is crate-private).
 
 use std::time::Instant;
 
@@ -42,6 +49,33 @@ fn thermal_noise() -> NoiseParameters {
     NoiseParameters {
         flicker_kf: 0.0,
         ..NoiseParameters::default()
+    }
+}
+
+/// Flicker-ON noise parameters (explicit KF/AF, defaults otherwise):
+/// the POST flicker gates F1/F2 pass these to BOTH PNoise and the
+/// OP `Circuit::noise` reference.
+fn flicker_noise() -> NoiseParameters {
+    NoiseParameters {
+        flicker_kf: 1.0e-25,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    }
+}
+
+fn pnoise_options_with(
+    period: f64,
+    harmonics: usize,
+    output_node: &str,
+    frequencies: &[f64],
+    noise: NoiseParameters,
+) -> PnoiseOptions {
+    PnoiseOptions {
+        period,
+        harmonics,
+        output_node: output_node.to_string(),
+        output_frequencies: frequencies.to_vec(),
+        noise,
     }
 }
 
@@ -139,6 +173,83 @@ fn switching_stage(rs: f64) -> (Circuit, f64) {
     };
     circuit.mosfet("M1", output, input, src, ground, 1.0e-3, 1.0e-6, model);
     (circuit, 1.0e-6)
+}
+
+/// F2 fixture (Level-1): a DC-biased saturation MOSFET (gate DC
+/// source `VG` = 1.0 V) plus a sine LO on an ISOLATED branch
+/// (`VLO` -> `RLO` -> ground, sharing only ground with the MOSFET
+/// branch), so `Id(t)`, `gm(t)` and every intensity are constant
+/// along the trajectory while the circuit is genuinely periodic
+/// (HB still carries the LO fundamental on the isolated node).
+fn isolated_lo_level1_stage() -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let gate = circuit.node("gate");
+    let output = circuit.node("out");
+    let lo = circuit.node("lo");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 3.3);
+    circuit.voltage_source("VG", gate, ground, 1.0);
+    circuit.voltage_waveform(
+        "VLO",
+        lo,
+        ground,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 0.5,
+            frequency: 1.0e6,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RLO", lo, ground, 1_000.0);
+    circuit.resistor("RD", vdd, output, 1_000.0);
+    let model = MosfetModel {
+        lambda: 0.02,
+        gamma: 0.0,
+        kt1: 0.0,
+        ute: 0.0,
+        ..MosfetModel::nmos(0.4, 2.0e-6)
+    };
+    circuit.mosfet("M1", output, gate, ground, ground, 1.0e-3, 1.0e-6, model);
+    (circuit, 1.0e-6)
+}
+
+/// F2 fixture (BSIM4): the BSIM smoke card/bias of
+/// `bsim_intensity_path_smoke` (gate DC 0.9 V instead of a gate
+/// LO) plus the same isolated sine branch, at a 10 MHz LO.
+fn isolated_lo_bsim_stage() -> (Circuit, f64) {
+    let mut card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
+        Some(DeviceModel::Bsim4(card)) => *card,
+        other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
+    };
+    card.width = 1.0e-3;
+    card.u0 = 0.8;
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let gate = circuit.node("gate");
+    let output = circuit.node("out");
+    let lo = circuit.node("lo");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 1.8);
+    circuit.voltage_source("VG", gate, ground, 0.9);
+    circuit.voltage_waveform(
+        "VLO",
+        lo,
+        ground,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: 0.5,
+            frequency: 1.0e7,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("RLO", lo, ground, 1_000.0);
+    circuit.resistor("RD", vdd, output, 2_000.0);
+    circuit.capacitor("CL", output, ground, 5.0e-12);
+    circuit.bsim4_mosfet("M1", output, gate, ground, ground, card);
+    (circuit, 1.0e-7)
 }
 
 #[test]
@@ -1053,4 +1164,465 @@ fn pnoise_named_rejections() {
             .expect_err("bad frequency must be rejected");
         assert!(error.to_string().contains("finite and positive"), "{error}");
     }
+}
+
+#[test]
+fn f1_flicker_zero_lo_limit_approaches_op_noise_quadratically() {
+    // F1 (flicker analogue of G1a): same saturation stage and
+    // eps-halving ladder, extended down to eps = 3.9e-5, with
+    // flicker ON (explicit KF/AF) on BOTH sides -- PNoise (POST)
+    // against the flicker-inclusive OP `Circuit::noise` density.
+    // Nominal T, kt1 = ute = 0 cards, so the at-temperature and
+    // nominal evaluators coincide. The deviation is even in eps,
+    // hence quadratic (ratio ~4 per halving, asserted in [2, 8]
+    // as in G1a; at the smallest eps the quadratic term reaches
+    // the GMIN floor scale and the last ratio prints 6.14, still
+    // inside the band). Smallest-eps agreement band: the G1b
+    // GMIN-derived 5e-9 (1e-12 S shunt against ~1e-3 S branches
+    // perturbs a transfer by ~1e-9 relative, a density by ~2e-9,
+    // band 5e-9 covers both -- see G1b). Flicker dominates this
+    // fixture by ~50x over thermal at the probe (printed), so
+    // the gate really exercises the POST kernel, not the white
+    // slice already pinned by G1a.
+    const GMIN_BAND: f64 = 5.0e-9;
+    let frequency = 1.3e6;
+    let amplitudes = [
+        0.08,
+        0.04,
+        0.02,
+        0.01,
+        0.005,
+        0.0025,
+        0.00125,
+        0.000625,
+        0.0003125,
+        0.00015625,
+        0.000078125,
+        3.90625e-5,
+    ];
+    let mut deviations: Vec<f64> = Vec::new();
+    for &eps in &amplitudes {
+        let (circuit, period) = mosfet_stage(eps);
+        let noise = flicker_noise();
+        let solution = circuit
+            .periodic_noise(
+                &pnoise_options_with(period, 5, "out", &[frequency], noise),
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+        let op = circuit
+            .noise_with_parameters("out", "VIN", frequency, frequency, 1, &noise)
+            .unwrap();
+        let op_density = op.output_density[0];
+        let deviation = (solution.output_density[0] - op_density) / op_density;
+        deviations.push(deviation);
+        println!(
+            "F1 eps={eps:e}: pnoise={:e} diag={:e} cross={:e} op={op_density:e} \
+             rel_dev={deviation:e} residual={:e} tail={:e} hb_residual={:e} classes={:?}",
+            solution.output_density[0],
+            solution.diagonal_density[0],
+            solution.cross_term_fraction[0],
+            solution.residual_ratio,
+            solution.tail_ratio,
+            solution.hb_residual_ratio,
+            solution.included_source_classes,
+        );
+        assert!(solution.residual_ratio <= 1.0);
+        assert!(op_density > 0.0);
+        assert_eq!(
+            solution.included_source_classes,
+            vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"],
+            "KF>0 must switch the MOSFET class to thermal+flicker"
+        );
+    }
+    for pair in deviations.windows(2) {
+        let ratio = pair[0].abs() / pair[1].abs();
+        println!(
+            "F1 shrink ratio: {:e} -> {:e} = {:e} (quadratic theory 4)",
+            pair[0].abs(),
+            pair[1].abs(),
+            ratio
+        );
+        assert!(
+            (2.0..=8.0).contains(&ratio),
+            "F1 deviation shrink ratio {ratio:e} outside factor-2 band around quadratic 4"
+        );
+    }
+    let cumulative = deviations[0].abs() / deviations[11].abs();
+    println!(
+        "F1 cumulative shrink eps=0.08 -> 3.90625e-5: {cumulative:e}; \
+         smallest-eps deviation = {:e} (GMIN band {GMIN_BAND:e})",
+        deviations[11].abs()
+    );
+    assert!(
+        cumulative >= 32.0,
+        "F1 cumulative shrink {cumulative:e} below half the quadratic 64 \
+         of the first three halvings (full ladder is far larger)"
+    );
+    assert!(
+        deviations[11].abs() <= GMIN_BAND,
+        "F1 smallest-eps deviation {:e} over the GMIN-derived band {GMIN_BAND:e}",
+        deviations[11].abs()
+    );
+}
+
+#[test]
+fn f2_flicker_isolated_lo_matches_op_noise() {
+    // F2: LTI + isolated LO. The MOSFET is DC-biased and the sine
+    // LO sits on a branch sharing only ground, so Id/gm/intensities
+    // are constant along the trajectory: the POST kernel collapses
+    // to its r = 0 term |Z(f)|^2 s/f and must reproduce the OP
+    // flicker-inclusive density. Level-1 band: the G1b
+    // GMIN-derived 5e-9, Conservative accuracy. The Level-1
+    // fixture uses an explicit non-default global Cox (0.008
+    // F/m^2, both sides) so the match pins the global-Cox path;
+    // the BSIM4 fixture below pins the card-Cox path. Each
+    // variant also asserts flicker dominance over the KF=0 OP
+    // density at the lowest probe (printed ratio > 100), so the
+    // matched quantity really is flicker, not thermal.
+    const GMIN_BAND: f64 = 5.0e-9;
+    let frequencies = [2_000.0, 17_000.0, 1.3e6];
+    let (circuit, period) = isolated_lo_level1_stage();
+    let mut noise = flicker_noise();
+    noise.oxide_capacitance = 0.008;
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &frequencies, noise),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    println!(
+        "F2-L1: residual={:e} tail={:e} hb_res={:e} classes={:?} included={:?}",
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.hb_residual_ratio,
+        solution.included_source_classes,
+        solution.included_sources,
+    );
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"]
+    );
+    assert!(solution.residual_ratio <= 1.0);
+    for (i, &f) in frequencies.iter().enumerate() {
+        let op = circuit
+            .noise_with_parameters("out", "VG", f, f, 1, &noise)
+            .unwrap();
+        let opd = op.output_density[0];
+        let rel = (solution.output_density[i] - opd).abs() / opd;
+        let rel_diag = (solution.diagonal_density[i] - solution.output_density[i]).abs()
+            / solution.output_density[i];
+        println!(
+            "F2-L1 f={f}: pnoise={:e} diag={:e} op={opd:e} rel={rel:e} \
+             |diag-full|/full={rel_diag:e} cross={:e}",
+            solution.output_density[i],
+            solution.diagonal_density[i],
+            solution.cross_term_fraction[i],
+        );
+        assert!(opd > 0.0);
+        assert!(
+            rel <= GMIN_BAND,
+            "F2-L1 f={f}: rel dev {rel:e} over GMIN band {GMIN_BAND:e}"
+        );
+        assert!(
+            rel_diag <= 1.0e-12,
+            "F2-L1: constant a/J must give diag == full, rel {rel_diag:e}"
+        );
+    }
+    let op_thermal = circuit
+        .noise_with_parameters(
+            "out",
+            "VG",
+            frequencies[0],
+            frequencies[0],
+            1,
+            &thermal_noise(),
+        )
+        .unwrap();
+    let dominance = solution.output_density[0] / op_thermal.output_density[0];
+    println!(
+        "F2-L1 flicker dominance at {} Hz: flicker-on {:e} / KF=0 OP {:e} = {dominance:e}",
+        frequencies[0], solution.output_density[0], op_thermal.output_density[0]
+    );
+    assert!(
+        dominance > 100.0,
+        "F2-L1 must exercise flicker, ratio {dominance:e}"
+    );
+    // BSIM variant. Band 1e-8: the GMIN-derived 5e-9 of G1b
+    // widened 2x for the BSIM intrinsic-charge displacement
+    // stamped in the HB/PAC block matrix but absent from the
+    // conductive-only OP AC matrix (documented in lib.rs
+    // `complex_matrix`), plus the OP Moderate operating-point
+    // tolerance. Probes are at 100/1000 Hz, where flicker
+    // dominates by orders of magnitude (printed) and the charge
+    // susceptance is negligible; at 12.5 MHz the same OP-vs-core
+    // relative deviation measures 8.45e-2 IDENTICALLY at KF=0
+    // (control at the end of this test) and with flicker on --
+    // a pre-existing charge-stamp difference, not a flicker
+    // kernel effect, investigated and recorded here.
+    const BSIM_BAND: f64 = 1.0e-8;
+    let frequencies = [100.0, 1_000.0];
+    let (circuit, period) = isolated_lo_bsim_stage();
+    let noise = flicker_noise();
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &frequencies, noise),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    println!(
+        "F2-BSIM: residual={:e} tail={:e} hb_res={:e} classes={:?} included={:?}",
+        solution.residual_ratio,
+        solution.tail_ratio,
+        solution.hb_residual_ratio,
+        solution.included_source_classes,
+        solution.included_sources,
+    );
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "BSIM4 MOSFET thermal+flicker"]
+    );
+    assert!(solution.residual_ratio <= 1.0);
+    for (i, &f) in frequencies.iter().enumerate() {
+        let op = circuit
+            .noise_with_parameters("out", "VG", f, f, 1, &noise)
+            .unwrap();
+        let opd = op.output_density[0];
+        let rel = (solution.output_density[i] - opd).abs() / opd;
+        println!(
+            "F2-BSIM f={f}: pnoise={:e} diag={:e} op={opd:e} rel={rel:e} cross={:e}",
+            solution.output_density[i],
+            solution.diagonal_density[i],
+            solution.cross_term_fraction[i],
+        );
+        assert!(opd > 0.0);
+        assert!(
+            rel <= BSIM_BAND,
+            "F2-BSIM f={f}: rel dev {rel:e} over band {BSIM_BAND:e}"
+        );
+    }
+    let op_thermal = circuit
+        .noise_with_parameters(
+            "out",
+            "VG",
+            frequencies[0],
+            frequencies[0],
+            1,
+            &thermal_noise(),
+        )
+        .unwrap();
+    let dominance = solution.output_density[0] / op_thermal.output_density[0];
+    println!(
+        "F2-BSIM flicker dominance at {} Hz: flicker-on {:e} / KF=0 OP {:e} = {dominance:e}",
+        frequencies[0], solution.output_density[0], op_thermal.output_density[0]
+    );
+    assert!(
+        dominance > 100.0,
+        "F2-BSIM must exercise flicker, ratio {dominance:e}"
+    );
+    // KF=0 control at the high frequency: the OP-vs-core
+    // deviation there is the pre-existing charge-stamp
+    // difference (see the band comment above), present with
+    // flicker off exactly as on. Asserting it stays large pins
+    // that attribution; if the OP AC matrix ever gains the
+    // charge stamps this control fails and the probe set above
+    // should be revisited.
+    let sol0 = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.25e7], thermal_noise()),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let op0 = circuit
+        .noise_with_parameters("out", "VG", 1.25e7, 1.25e7, 1, &thermal_noise())
+        .unwrap();
+    let rel0 = (sol0.output_density[0] - op0.output_density[0]).abs() / op0.output_density[0];
+    println!(
+        "F2-BSIM KF0 control f=1.25e7: pnoise={:e} op={:e} rel={rel0:e} \
+         (pre-existing charge-stamp difference, flicker-independent)",
+        sol0.output_density[0], op0.output_density[0]
+    );
+    assert!(
+        rel0 > 5.0e-2,
+        "F2-BSIM KF0 high-frequency control rel {rel0:e}: expected the \
+         documented charge-stamp OP-vs-core difference to remain"
+    );
+}
+
+#[test]
+fn g2_analogue_flicker_sampling_pss_sample_doubling() {
+    // G2 analogue with flicker ON (the a(t) = sqrt(s(t)) stream
+    // DFT'd on the same grids): switching_stage RS = 500, H = 10,
+    // PSS 132/264/528 plus the HB trajectory, exactly the G2
+    // pattern and band (PAC S4 Liberal 1e-3 per doubling, changes
+    // shrinking, HB vs PSS528 within band). On this fixture Id(t)
+    // crosses zero every period, so a(t) = sqrt(KF|Id|/(Cox L^2))
+    // has a square-root kink at cutoff and its harmonics decay
+    // only algebraically -- the sampling error this gate bounds
+    // is dominated by that stream together with S~/J~ at the
+    // gm kink.
+    let frequency = 1.3e6;
+    let (circuit, period) = switching_stage(500.0);
+    let options = pnoise_options_with(period, 10, "out", &[frequency], flicker_noise());
+    let hb = circuit
+        .periodic_noise(&options, AccuracyMode::Liberal)
+        .unwrap();
+    let run_pss = |steps: usize| {
+        circuit
+            .periodic_noise_with_trajectory(
+                &options,
+                PacTrajectory::Pss {
+                    steps_per_period: steps,
+                },
+                AccuracyMode::Moderate,
+            )
+            .unwrap()
+    };
+    let p1 = run_pss(132);
+    let p2 = run_pss(264);
+    let p3 = run_pss(528);
+    for (label, sol) in [
+        ("HB", &hb),
+        ("PSS132", &p1),
+        ("PSS264", &p2),
+        ("PSS528", &p3),
+    ] {
+        println!(
+            "G2F {label}: samples={} full={:e} diag={:e} cross={:e} classes={:?}",
+            sol.samples_per_period,
+            sol.output_density[0],
+            sol.diagonal_density[0],
+            sol.cross_term_fraction[0],
+            sol.included_source_classes,
+        );
+    }
+    assert_eq!(
+        hb.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"]
+    );
+    let change1 = (p2.output_density[0] - p1.output_density[0]).abs() / p2.output_density[0];
+    let change2 = (p3.output_density[0] - p2.output_density[0]).abs() / p3.output_density[0];
+    let hb_change = (p3.output_density[0] - hb.output_density[0]).abs() / p3.output_density[0];
+    println!(
+        "G2F changes: 132->264={change1:e} 264->528={change2:e} (band 1e-3 each); \
+         HB->528={hb_change:e}",
+    );
+    assert!(
+        change1 <= 1.0e-3 && change2 <= 1.0e-3,
+        "G2F PSS sample-doubling changes {change1:e}/{change2:e} over S4 band 1e-3"
+    );
+    assert!(
+        change2 <= change1,
+        "G2F sampling change must shrink under doubling: {change2:e} > {change1:e}"
+    );
+    assert!(
+        hb_change <= 1.0e-3,
+        "G2F HB(M=63) vs PSS528 change {hb_change:e} over S4 band 1e-3"
+    );
+}
+
+#[test]
+fn kf0_regression_switching_detector_density_bit_identical() {
+    // KF=0 regression gate: the exact G3 switching-diode detector
+    // fixture/options (Liberal, H = 5, f = 1125 Hz, thermal_noise)
+    // must reproduce the pre-flicker density BIT-IDENTICALLY.
+    // Recorded pre-change value (spike run, reproduced in the G3
+    // probe above before this change): full =
+    // 6.330208193197779e-18. Mechanism: KF=0 makes every
+    // flicker_t exactly 0.0, the a~ DFT stream is exactly zero,
+    // and each flicker contribution adds an exact 0.0 to the
+    // legacy sums in unchanged loop order -- hence exact float
+    // equality (==), not a tolerance. The diagonal recorded
+    // pre-change was 8.858915799123063e-18 (printed for reference).
+    let mut detector = Circuit::new();
+    let input = detector.node("in");
+    let output = detector.node("out");
+    let ground = detector.ground();
+    detector.voltage_waveform(
+        "V1",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude: 0.3,
+            frequency: 1.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    detector.resistor("R1", input, output, 1_000.0);
+    detector.diode("D1", output, ground, DiodeModel::default());
+    detector.resistor("R2", output, ground, 1_000.0);
+    detector.capacitor("C1", output, ground, 1.0e-7);
+    let solution = detector
+        .periodic_noise(
+            &pnoise_options(1.0e-3, 5, "out", &[1_125.0]),
+            AccuracyMode::Liberal,
+        )
+        .unwrap();
+    let recorded_full = 6.330208193197779e-18_f64;
+    println!(
+        "KF0 regression detector: full={:e} (recorded pre-change {recorded_full:e}, \
+         exact-equal={}) diag={:e} (recorded 8.858915799123063e-18) cross={:e} \
+         classes={:?}",
+        solution.output_density[0],
+        solution.output_density[0] == recorded_full,
+        solution.diagonal_density[0],
+        solution.cross_term_fraction[0],
+        solution.included_source_classes,
+    );
+    assert_eq!(
+        solution.output_density[0], recorded_full,
+        "KF=0 flicker stream must add exact zeros: full density changed"
+    );
+    assert_eq!(
+        solution.diagonal_density[0], 8.858915799123063e-18_f64,
+        "KF=0 flicker stream must add exact zeros: diagonal density changed"
+    );
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "diode shot+thermal"]
+    );
+}
+
+#[test]
+fn af_negative_rejected_with_kf_admitted_with_kf0() {
+    // AF < 0 with KF > 0: named PNoise rejection (singular
+    // |Id|^AF at Id = 0 crossings). AF < 0 with KF = 0: admitted,
+    // exact legacy flicker-off behaviour (flicker_density returns
+    // 0.0 before any powf), legacy thermal class strings.
+    let (circuit, period) = mosfet_stage(0.05);
+    let mut bad = flicker_noise();
+    bad.flicker_af = -1.0;
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], bad),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("AF<0 with KF>0 must be refused by name");
+    let message = error.to_string();
+    println!("AF<0+KF>0 rejection: {message}");
+    assert!(
+        message.contains("PNoise flicker AF is negative"),
+        "{message}"
+    );
+    assert!(message.contains("KF*|Id|^AF"), "{message}");
+
+    let mut off = thermal_noise();
+    off.flicker_af = -1.0;
+    let solution = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], off),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    println!(
+        "AF<0+KF=0 admitted: full={:e} diag={:e} classes={:?}",
+        solution.output_density[0], solution.diagonal_density[0], solution.included_source_classes,
+    );
+    assert!(solution.output_density[0] > 0.0 && solution.output_density[0].is_finite());
+    assert_eq!(
+        solution.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal"]
+    );
 }

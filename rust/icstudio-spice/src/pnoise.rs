@@ -1,6 +1,6 @@
 //! Periodic noise (PNoise) analysis: output noise density about a
-//! periodic steady-state trajectory, phase-0 spike, thermal-only
-//! slice, ADJOINT formulation.
+//! periodic steady-state trajectory, phase-0 spike, white plus
+//! periodic flicker (POST convention, below), ADJOINT formulation.
 //!
 //! [`Circuit::periodic_noise`] linearizes the circuit about the
 //! single-tone HB trajectory exactly as PAC does
@@ -148,6 +148,91 @@
 //! `|Z_i(f)|^2 S~_{i,0}` with `Z_i(f) = T_{i,0}`, i.e. OP
 //! [`Circuit::noise`] -- gates G1a/G1b pin exactly this limit.
 //!
+//! ### Flicker (POST convention, normative)
+//!
+//! Periodic flicker noise uses the POST (shape-then-modulate /
+//! sensitivity-modulation) convention, which is THE engine
+//! definition here (integrator stipulation following the
+//! feasibility investigation). Generative definition: the flicker
+//! current of source `i` is
+//!
+//! ```text
+//! n_i(t) = a_i(t) * y_i(t),
+//! ```
+//!
+//! where `y_i` is a stationary process with one-sided PSD
+//! `1/|xi|` (two-sided `1/(2|xi|)`), `a_i(t) = sqrt(s_i(t))`, and
+//! `s_i(t) = KF * |Id_i(t)|^AF / (Cox_i * L_i^2)` is the periodic
+//! flicker numerator along the trajectory (the Level-1 `Cox` is
+//! the global [`NoiseParameters::oxide_capacitance`] and `L` the
+//! element length, the OP-noise precedent; a BSIM4 device uses its
+//! temperature-adjusted card `oxide_capacitance()`/`length`;
+//! resistor and diode flicker numerators are identically `0`).
+//! Let `a~_{i,q}`, `q = -2H..=2H`, be the complex Fourier
+//! coefficients of `a_i(t)` in the PAC convention (same
+//! `DftTables`/`complex_coefficients` machinery as `S~`), and
+//! `nu_r = f + r*f0`. Modulation convolves: the stationary
+//! component of `y_i` at `nu_r` is shifted by `q*f0` to sideband
+//! `m = r + q`, so at output frequency `f` the component arriving
+//! via `nu_r` carries transfer/convolution weight
+//! `U_{i,r} = sum_m T_{i,m} * a~_{i,m-r}`. Distinct `r` are
+//! distinct (uncorrelated) stationary frequencies of `y_i`, so
+//! powers add and the one-sided flicker density at `f` is
+//!
+//! ```text
+//! S_POST,i(f) = sum_r |U_{i,r}|^2 / |nu_r|,   r = -H..=H,
+//! ```
+//!
+//! the `|r| <= H` truncation being the same block truncation as
+//! the transfers (the `a~` stream itself is kept to
+//! `q = -2H..=2H`, exactly what `m - r` ranges over). Sources are
+//! independent, so totals add: `full = white_full + sum_i
+//! S_POST,i` and the reported `output_density` is that total.
+//! Sanity anchor: constant `a_i` (`a~_{i,q} = 0` for `q != 0`) and
+//! an LTI circuit (`T_{i,m} = 0` for `m != 0`) leave only `r = 0`:
+//! `|T_{i,0}|^2 * a_i^2 / f = |Z_i(f)|^2 * s_i / f`, the OP-noise
+//! flicker density -- gates F1/F2 pin exactly this limit with
+//! flicker on.
+//!
+//! There is no per-`m` diagonal decomposition inside the POST sum
+//! (`U_{i,r}` already mixes every `m`), so the reported diagonal
+//! is the following explicitly DIAGNOSTIC decomposition, not a
+//! physical mode: `diagonal_density = white_diag +
+//! flicker_diag_POST` with
+//!
+//! ```text
+//! flicker_diag_POST,i(f) =
+//!   sum_r |T_{i,r}|^2 * |a~_{i,0}|^2 / |nu_r|,   r = -H..=H,
+//! ```
+//!
+//! i.e. the POST kernel restricted to the `m = r` terms of
+//! `U_{i,r}` (`U^diag_{i,r} = T_{i,r} a~_{i,0}`; note `a~_{i,0}` is
+//! the time mean of `sqrt(s_i)`, so `|a~_{i,0}|^2` is the square of
+//! that mean, not the mean of `s_i`). `cross_term_fraction =
+//! (full - diag) / full` is taken on the totals above.
+//!
+//! Convention ambiguity (honest note): a rival PRE-family
+//! convention (modulate-then-shape, treating the flicker source
+//! as already shaped by the time-varying operating point -- the
+//! `GM0` rival of the feasibility investigation) is a different
+//! definition and gives materially different numbers on a
+//! switching fixture: the investigation quantified the
+//! POST-vs-GM0 ratio there at `0.23..2.88` (at `AF = 1`), an
+//! O(1)-factor ambiguity that POST-vs-PRE choice cannot reduce.
+//! POST is used here by stipulation as the engine definition;
+//! results under the rival convention are not interchangeable
+//! with these.
+//!
+//! `KF == 0` makes every `s_i(t)` (hence every `a~_{i,q}` and
+//! both flicker contributions) identically `0.0`, so the legacy
+//! thermal-only densities are reproduced bit-for-bit (regression
+//! gate in `tests/pnoise.rs`). `AF < 0` with `KF > 0` is refused
+//! by name in [`PnoiseOptions::validate`]: `|Id|^AF` is singular at
+//! the `Id = 0` crossings every switching trajectory makes (the
+//! same latent issue exists on the OP path, where it is flagged
+//! here but not fixed -- `AF < 0` with `KF == 0` stays admitted
+//! and is the exact legacy flicker-off behaviour).
+//!
 //! ### Positivity
 //!
 //! The full density is a true power density and must not be
@@ -158,9 +243,17 @@
 //! negative-intensity device, never a value to clamp). A
 //! negative inside that band is rounding noise around a true
 //! zero and is reported as `0.0`; material negatives are never
-//! clamped. The diagonal density is a sum of `|T|^2 S~_{i,0}`
-//! terms (`>= 0` whenever the averaged intensities are) and gets
-//! the same beyond-band named-error treatment.
+//! clamped. The diagonal density is a sum of white
+//! `|T|^2 S~_{i,0}` terms plus the POST-diagonal
+//! `sum_r |T_{i,r}|^2 |a~_{i,0}|^2 / |nu_r|` terms (`>= 0`
+//! whenever the averaged intensities are) and gets the same
+//! beyond-band named-error treatment. The flicker POST terms are
+//! Gram sums (`sum_r |U_{i,r}|^2 / |nu_r| >= 0`) by construction,
+//! so the gate applies to the totals (white + flicker): a
+//! material negative total is still a named error, never a
+//! clamp -- POST itself should never trigger it, and if it does
+//! that is a bug to report, not a value to clamp. The rounding
+//! band scale includes the positive flicker terms.
 //!
 //! ### Acceptance
 //!
@@ -176,16 +269,18 @@
 //!
 //! ## Scope and named rejections
 //!
-//! White noise only (resistor/MOSFET thermal, diode shot+thermal).
-//! Flicker is EXCLUDED in this spike:
-//! [`NoiseParameters::flicker_kf`], [`NoiseParameters::flicker_af`]
-//! and [`NoiseParameters::oxide_capacitance`] are validated but
-//! ignored, and `NoiseParameters::temperature_k` is validated but
-//! superseded by the HB context temperature for every `4 k T`
-//! prefactor (see `sample_noise_intensities`); only
-//! `gamma` is consumed. Included source classes: resistors,
-//! Level-1 MOSFETs, BSIM4-subset MOSFETs (thermal), Shockley diodes
-//! (shot+thermal). Excluded BY
+//! White noise (resistor/MOSFET thermal, diode shot+thermal) plus
+//! MOSFET flicker under the POST convention above, driven by
+//! [`NoiseParameters::flicker_kf`]/[`NoiseParameters::flicker_af`]
+//! and (Level-1) [`NoiseParameters::oxide_capacitance`];
+//! `KF == 0` disables flicker exactly (legacy thermal-only
+//! behaviour, bit-identical). `NoiseParameters::temperature_k` is
+//! validated but superseded by the HB context temperature for
+//! every `4 k T` prefactor (see `sample_noise_intensities`); the
+//! flicker numerator carries no `T` prefactor. Included source
+//! classes: resistors, Level-1 MOSFETs, BSIM4-subset MOSFETs
+//! (thermal, plus flicker when `KF > 0`), Shockley diodes
+//! (shot+thermal, no flicker modeled). Excluded BY
 //! NAME classes: capacitors, inductors, and
 //! Verilog-A instances are noiseless here exactly as in
 //! [`crate::noise`]; independent voltage/current sources are
@@ -260,11 +355,13 @@ pub struct PnoiseOptions {
     /// finite and positive and clear of every DC crossing
     /// `f + k*f0 = 0`, `|k| <= H`.
     pub output_frequencies: Vec<f64>,
-    /// Noise-model parameters. Only `gamma` is consumed by this
-    /// thermal-only spike; the flicker fields and
-    /// `temperature_k` are validated but ignored (the `4 k T`
-    /// prefactors use the HB context temperature) -- see the
-    /// module docs.
+    /// Noise-model parameters: `gamma` drives the white MOSFET
+    /// term, `flicker_kf`/`flicker_af`/`oxide_capacitance` drive
+    /// the POST flicker term (`KF == 0` disables flicker exactly,
+    /// the legacy thermal-only behaviour; `AF < 0` with `KF > 0`
+    /// is refused by name), and `temperature_k` is validated but
+    /// superseded by the HB context temperature for the `4 k T`
+    /// prefactors -- see the module docs.
     pub noise: NoiseParameters,
 }
 
@@ -290,6 +387,21 @@ impl PnoiseOptions {
         };
         hb.validate(unknowns)?;
         self.noise.validate()?;
+        // PNoise-specific flicker guard (module docs): with
+        // KF > 0 the POST numerator KF*|Id|^AF is singular at
+        // Id = 0 crossings when AF < 0. NoiseParameters itself
+        // admits any finite AF (the OP latent issue, flagged not
+        // fixed); KF == 0 keeps AF < 0 admitted (legacy off).
+        if self.noise.flicker_kf > 0.0 && self.noise.flicker_af < 0.0 {
+            return Err(invalid(format!(
+                "PNoise flicker AF is negative ({}) with KF > 0 ({}): the POST \
+                 flicker numerator KF*|Id|^AF is singular at Id = 0 crossings \
+                 on a periodic trajectory; refusing AF < 0 with KF > 0 in \
+                 PNoise (set KF = 0 for the flicker-off legacy behaviour, or \
+                 use AF >= 0)",
+                self.noise.flicker_af, self.noise.flicker_kf
+            )));
+        }
         if self.output_frequencies.is_empty() {
             return Err(invalid(
                 "PNoise output_frequencies must contain at least one frequency (Hz)",
@@ -344,7 +456,7 @@ impl PnoiseOptions {
 /// the module docs).
 ///
 /// Metadata: `included_sources`/`excluded_sources` are the
-/// element names of the included (white-noise) classes --
+/// element names of the included noise classes --
 /// resistors, Level-1 MOSFETs, BSIM4-subset MOSFETs, Shockley
 /// diodes (shot+thermal) -- and of
 /// the excluded-by-name classes -- capacitors,
@@ -353,8 +465,14 @@ impl PnoiseOptions {
 /// `*_source_classes` the class names actually present, in
 /// first-appearance order (a class with no instance in the
 /// circuit is absent from its list; the excluded classes are
-/// noiseless in this spike whether present or not, see the
-/// module docs). Independent sources are drives and appear in
+/// noiseless whether present or not, see the module docs).
+/// MOSFET class names read `Level-1 MOSFET thermal` /
+/// `BSIM4 MOSFET thermal` at `KF == 0` and
+/// `Level-1 MOSFET thermal+flicker` /
+/// `BSIM4 MOSFET thermal+flicker` when `KF > 0`; resistor and
+/// diode class names are `resistor thermal` /
+/// `diode shot+thermal` regardless. Independent sources are
+/// drives and appear in
 /// neither list.
 ///
 /// The `hb_*` fields describe the trajectory that was
@@ -414,8 +532,16 @@ impl PnoiseSolution {
 
 /// Included/excluded noise-source metadata (names, counts derived
 /// from the name lists by the caller, class names present in
-/// first-appearance order). See [`PnoiseSolution`].
-fn source_metadata(circuit: &Circuit) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+/// first-appearance order). See [`PnoiseSolution`]. MOSFET class
+/// names carry `thermal+flicker` exactly when flicker is active
+/// (`KF > 0`) and a MOSFET class is present; at `KF == 0` they
+/// keep the legacy `thermal` strings (existing tests assert
+/// those verbatim). Resistor/diode classes never change (their
+/// flicker numerator is identically zero).
+fn source_metadata(
+    circuit: &Circuit,
+    flicker_active: bool,
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut included_sources = Vec::new();
     let mut included_classes: Vec<String> = Vec::new();
     let mut excluded_sources = Vec::new();
@@ -428,8 +554,24 @@ fn source_metadata(circuit: &Circuit) -> (Vec<String>, Vec<String>, Vec<String>,
     for element in circuit.elements() {
         let (name, included, class) = match element {
             Element::Resistor { name, .. } => (name.clone(), true, "resistor thermal"),
-            Element::Mosfet { name, .. } => (name.clone(), true, "Level-1 MOSFET thermal"),
-            Element::Bsim4Mosfet { name, .. } => (name.clone(), true, "BSIM4 MOSFET thermal"),
+            Element::Mosfet { name, .. } => (
+                name.clone(),
+                true,
+                if flicker_active {
+                    "Level-1 MOSFET thermal+flicker"
+                } else {
+                    "Level-1 MOSFET thermal"
+                },
+            ),
+            Element::Bsim4Mosfet { name, .. } => (
+                name.clone(),
+                true,
+                if flicker_active {
+                    "BSIM4 MOSFET thermal+flicker"
+                } else {
+                    "BSIM4 MOSFET thermal"
+                },
+            ),
             Element::Diode { name, .. } => (name.clone(), true, "diode shot+thermal"),
             Element::Capacitor { name, .. } => (name.clone(), false, "capacitor"),
             Element::Inductor { name, .. } => (name.clone(), false, "inductor"),
@@ -454,18 +596,24 @@ fn source_metadata(circuit: &Circuit) -> (Vec<String>, Vec<String>, Vec<String>,
     )
 }
 
-/// Per-source `(from, to)` terminals plus the `S~_{i,q}`
-/// coefficient rows (indexed by `q + 2H`).
-type IntensityTilde = (Vec<(usize, usize)>, Vec<Vec<Complex>>);
+/// Per-source `(from, to)` terminals plus the `S~_{i,q}` white
+/// coefficient rows and the `a~_{i,q}` flicker-modulation
+/// coefficient rows (both indexed by `q + 2H`).
+type IntensityTilde = (Vec<(usize, usize)>, Vec<Vec<Complex>>, Vec<Vec<Complex>>);
 
 /// Complex Fourier coefficients `S~_{i,q}`, `q = -2H..=2H`, of the
-/// per-source white intensities along `samples`, plus the
+/// per-source white intensities along `samples`, the coefficients
+/// `a~_{i,q}` of the flicker modulation streams
+/// `a_i(t) = sqrt(flicker_t)` sampled at the same points, plus the
 /// per-source `(from, to)` terminals. Uses the PAC machinery
 /// (`DftTables::new(sample_count, 2H)` +
 /// `dft_from_samples` + `complex_coefficients`, the same helpers
-/// as `J~`/`C~`). Source order is the
+/// as `J~`/`C~`) for both streams. Source order is the
 /// `sample_noise_intensities` element order, verified
 /// stable (same count and terminals) at every sample by name.
+/// At `KF == 0` every `flicker_t` is `0.0`, so the `a~` stream is
+/// exactly zero and the flicker contributions below add exact
+/// `0.0`s (the bit-identical legacy regression gate).
 fn intensity_tilde_coefficients(
     circuit: &Circuit,
     context: &HbContext,
@@ -483,6 +631,7 @@ fn intensity_tilde_coefficients(
     let source_count = terminals.len();
     let sample_count = samples.len();
     let mut flat = vec![0.0; sample_count * source_count];
+    let mut flat_a = vec![0.0; sample_count * source_count];
     for (m, xm) in samples.iter().enumerate() {
         let intensities = sample_noise_intensities(circuit, context, xm, noise);
         if intensities.len() != source_count {
@@ -508,22 +657,90 @@ fn intensity_tilde_coefficients(
                     i, intensity.from, intensity.to, intensity.white_t
                 )));
             }
+            if !intensity.flicker_t.is_finite() || intensity.flicker_t < 0.0 {
+                return Err(invalid(format!(
+                    "PNoise flicker intensity of source {} ({}->{}) at sample {m} \
+                     is not finite and non-negative: {} (sqrt(s(t)) would be \
+                     undefined; check KF/AF and the device operating point)",
+                    i, intensity.from, intensity.to, intensity.flicker_t
+                )));
+            }
             flat[m * source_count + i] = intensity.white_t;
+            flat_a[m * source_count + i] = intensity.flicker_t.sqrt();
         }
     }
     let max_q = 2 * harmonics;
     let tables = DftTables::new(sample_count, max_q);
     let real = dft_from_samples(&flat, max_q, source_count, &tables);
     let complex_flat = complex_coefficients(&real, max_q, source_count);
+    let real_a = dft_from_samples(&flat_a, max_q, source_count, &tables);
+    let complex_flat_a = complex_coefficients(&real_a, max_q, source_count);
     // Per source: coefficients indexed by q + 2H, q = -2H..=2H.
-    let tilde: Vec<Vec<Complex>> = (0..source_count)
-        .map(|i| {
-            (0..2 * max_q + 1)
-                .map(|block| complex_flat[block * source_count + i])
-                .collect()
-        })
-        .collect();
-    Ok((terminals, tilde))
+    let rows = |complex_flat: &[Complex]| -> Vec<Vec<Complex>> {
+        (0..source_count)
+            .map(|i| {
+                (0..2 * max_q + 1)
+                    .map(|block| complex_flat[block * source_count + i])
+                    .collect()
+            })
+            .collect()
+    };
+    Ok((terminals, rows(&complex_flat), rows(&complex_flat_a)))
+}
+
+/// POST flicker kernel for one source (module docs): with
+/// transfers `T_{i,m}` indexed by block `m + H` (`m = -H..=H`) and
+/// modulation coefficients `a~_{i,q}` indexed by `q + 2H`
+/// (`q = -2H..=2H`), returns
+/// `sum_{r=-H..=H} |U_r|^2 / |f + r*f0|` with
+/// `U_r = sum_m T_m * a~_{m-r}` (truncation `|r| <= H`). A
+/// `nu_r == 0` term is a division by zero (the validated main
+/// path clears every DC crossing for `|r| <= H`, so this only
+/// arises for direct synthetic calls). `pub(crate)` for the F3
+/// unit gate.
+pub(crate) fn flicker_post_density(
+    transfers: &[Complex],
+    a_tilde: &[Complex],
+    harmonics: usize,
+    frequency: f64,
+    f0: f64,
+) -> f64 {
+    let h = harmonics as i64;
+    let mut total = 0.0f64;
+    for r in -h..=h {
+        let mut u = Complex::ZERO;
+        for (block, t) in transfers.iter().enumerate() {
+            let m = block as i64 - h;
+            let q = m - r;
+            u = u + *t * a_tilde[(q + 2 * h) as usize];
+        }
+        let nu = frequency + r as f64 * f0;
+        total += u.abs_squared() / nu.abs();
+    }
+    total
+}
+
+/// POST flicker DIAGNOSTIC diagonal for one source (module docs):
+/// `sum_r |T_r|^2 |a~_0|^2 / |f + r*f0|`, `r = -H..=H`, with `a~_0`
+/// the `q = 0` modulation coefficient. `pub(crate)` for the F3
+/// unit gate.
+pub(crate) fn flicker_diag_density(
+    transfers: &[Complex],
+    a_tilde: &[Complex],
+    harmonics: usize,
+    frequency: f64,
+    f0: f64,
+) -> f64 {
+    let h = harmonics as i64;
+    let a0 = a_tilde[(2 * h) as usize];
+    let a0_sq = a0.abs_squared();
+    let mut total = 0.0f64;
+    for (block, t) in transfers.iter().enumerate() {
+        let r = block as i64 - h;
+        let nu = frequency + r as f64 * f0;
+        total += t.abs_squared() * a0_sq / nu.abs();
+    }
+    total
 }
 
 /// Conjugate transpose of a dense complex matrix.
@@ -592,10 +809,10 @@ impl Circuit {
         let samples = trajectory_data.samples;
 
         let (j_tilde, c_tilde) = pac_conversion_coefficients(self, &context, &samples, harmonics);
-        let (terminals, intensity_tilde) =
+        let (terminals, intensity_tilde, flicker_tilde) =
             intensity_tilde_coefficients(self, &context, &samples, harmonics, &options.noise)?;
         let (included_sources, included_source_classes, excluded_sources, excluded_source_classes) =
-            source_metadata(self);
+            source_metadata(self, options.noise.flicker_kf > 0.0);
         let included_source_count = included_sources.len();
         let excluded_source_count = excluded_sources.len();
 
@@ -690,6 +907,29 @@ impl Circuit {
                     }
                 }
                 full_total += full_i.re;
+                // Flicker POST (module docs): independent of the
+                // white source, densities add. At KF == 0 the
+                // a~ stream is exactly zero, both terms are exact
+                // 0.0, and the totals above are bit-identical to
+                // the legacy thermal-only sums (loop order kept).
+                let flicker_full_i = flicker_post_density(
+                    source_transfers,
+                    &flicker_tilde[i],
+                    harmonics,
+                    *frequency,
+                    1.0 / options.period,
+                );
+                let flicker_diag_i = flicker_diag_density(
+                    source_transfers,
+                    &flicker_tilde[i],
+                    harmonics,
+                    *frequency,
+                    1.0 / options.period,
+                );
+                diag_total += flicker_diag_i;
+                diag_scale += flicker_diag_i;
+                full_total += flicker_full_i;
+                full_scale += flicker_full_i;
             }
             if !full_total.is_finite() || !diag_total.is_finite() {
                 return Err(invalid(format!(
@@ -859,7 +1099,7 @@ mod tests {
             flicker_kf: 0.0,
             ..NoiseParameters::default()
         };
-        let (terminals, _) =
+        let (terminals, _, _) =
             intensity_tilde_coefficients(&circuit, &context, &samples, harmonics, &noise).unwrap();
         assert_eq!(terminals.len(), 2, "RD resistor + M1 MOSFET sources");
 
@@ -1024,6 +1264,116 @@ mod tests {
         options.noise.gamma = -1.0;
         let error = options.validate(3).expect_err("negative gamma refused");
         assert!(error.0.contains("gamma"), "{}", error.0);
+        // Flicker guard: AF < 0 with KF > 0 refused by name;
+        // AF < 0 with KF == 0 admitted (legacy flicker-off).
+        let mut options = make(1, 5);
+        options.noise.flicker_kf = 1.0e-25;
+        options.noise.flicker_af = -1.0;
+        let error = options.validate(3).expect_err("AF<0 with KF>0 refused");
+        assert!(
+            error.0.contains("PNoise flicker AF is negative") && error.0.contains("KF*|Id|^AF"),
+            "{}",
+            error.0
+        );
+        let mut options = make(1, 5);
+        options.noise.flicker_kf = 0.0;
+        options.noise.flicker_af = -1.0;
+        options
+            .validate(3)
+            .expect("AF<0 with KF=0 admitted (legacy flicker-off)");
         println!("PNoise validate unit gate: all named refusals fired");
+    }
+
+    /// F3 (in-crate unit gate, synthetic kernel): hand-derived
+    /// POST sums against `flicker_post_density` /
+    /// `flicker_diag_density` at H = 1, including a near-DC
+    /// crossing (`f = f0 + 1000`, so `nu_-1 = 1000` Hz) and the
+    /// `|r| <= H` truncation. Transfers are indexed by block
+    /// `m + H`; modulation coefficients by `q + 2H`. Expected
+    /// values below are written out term-by-term from the module
+    /// formula `U_r = sum_m T_m a~_{m-r}`, NOT by re-running the
+    /// kernel loop, so an index/conjugation defect (e.g. `m+r`)
+    /// shows up as an O(1) mismatch. Band 1e-12 relative: the two
+    /// evaluations differ only in summation order of the same
+    /// few complex products.
+    #[test]
+    fn f3_post_kernel_matches_hand_derived_sums() {
+        let h = 1usize;
+        // T_-1, T_0, T_+1 (deliberately non-conjugate-symmetric
+        // synthetic values: the kernel must not assume a~-q =
+        // conj(a~_q)).
+        let tm = Complex::new(1.0, 2.0);
+        let t0 = Complex::new(3.0, -1.0);
+        let tp = Complex::new(-0.5, 0.25);
+        let transfers = vec![tm, t0, tp];
+        // a~_-2, a~_-1, a~_0, a~_+1, a~_+2.
+        let am2 = Complex::new(0.30, -0.10);
+        let am1 = Complex::new(0.20, 0.40);
+        let a0 = Complex::new(1.50, 0.0);
+        let ap1 = Complex::new(-0.10, 0.20);
+        let ap2 = Complex::new(0.05, 0.35);
+        let a_tilde = vec![am2, am1, a0, ap1, ap2];
+        let f0 = 1.0e6_f64;
+        let frequency = 1.001e6_f64; // nu_-1 = 1000 (near-DC), nu_0 = f, nu_+1 = f+f0
+
+        // Hand-derived U_r:
+        //   U_-1 = T_-1 a~_0 + T_0 a~_+1 + T_+1 a~_+2
+        //   U_0  = T_-1 a~_-1 + T_0 a~_0 + T_+1 a~_+1
+        //   U_+1 = T_-1 a~_-2 + T_0 a~_-1 + T_+1 a~_0
+        let u_m1 = tm * a0 + t0 * ap1 + tp * ap2;
+        let u_0 = tm * am1 + t0 * a0 + tp * ap1;
+        let u_p1 = tm * am2 + t0 * am1 + tp * a0;
+        let expected_full = u_m1.abs_squared() / (frequency - f0).abs()
+            + u_0.abs_squared() / frequency.abs()
+            + u_p1.abs_squared() / (frequency + f0).abs();
+        let expected_diag = a0.abs_squared()
+            * (tm.abs_squared() / (frequency - f0).abs()
+                + t0.abs_squared() / frequency.abs()
+                + tp.abs_squared() / (frequency + f0).abs());
+
+        let full = flicker_post_density(&transfers, &a_tilde, h, frequency, f0);
+        let diag = flicker_diag_density(&transfers, &a_tilde, h, frequency, f0);
+        println!(
+            "F3 kernel: full={full:e} expected={expected_full:e} rel={:e}; \
+             diag={diag:e} expected={expected_diag:e} rel={:e}; \
+             U_-1={u_m1:?} U_0={u_0:?} U_+1={u_p1:?}",
+            (full - expected_full).abs() / expected_full,
+            (diag - expected_diag).abs() / expected_diag,
+        );
+        assert!(
+            (full - expected_full).abs() <= 1.0e-12 * expected_full,
+            "POST full {full:e} vs hand-derived {expected_full:e}"
+        );
+        assert!(
+            (diag - expected_diag).abs() <= 1.0e-12 * expected_diag,
+            "POST diag {diag:e} vs hand-derived {expected_diag:e}"
+        );
+
+        // Constant-a LTI anchor: only T_0 and a~_0 nonzero ->
+        // |T_0|^2 a_0^2 / f (the OP flicker density).
+        let zero = Complex::ZERO;
+        let t_lti = vec![zero, t0, zero];
+        let a_const = vec![zero, zero, a0, zero, zero];
+        let lti = flicker_post_density(&t_lti, &a_const, h, frequency, f0);
+        let lti_expected = t0.abs_squared() * a0.abs_squared() / frequency;
+        println!("F3 LTI anchor: post={lti:e} expected={lti_expected:e}");
+        assert!((lti - lti_expected).abs() <= 1.0e-12 * lti_expected);
+
+        // Truncation |r| <= H: with only T_0 present, a~_+2 would
+        // feed U_-2 (outside the truncation) and must NOT appear;
+        // a~_+1 feeds U_-1 and must. Expected:
+        // |T_0|^2 (|a~_+1|^2/|f-f0| + |a~_0|^2/f + |a~_-1|^2/|f+f0|).
+        let a_full = vec![am2, am1, a0, ap1, ap2];
+        let trunc = flicker_post_density(&t_lti, &a_full, h, frequency, f0);
+        let trunc_expected = t0.abs_squared()
+            * (ap1.abs_squared() / (frequency - f0).abs()
+                + a0.abs_squared() / frequency
+                + am1.abs_squared() / (frequency + f0).abs());
+        println!("F3 truncation: post={trunc:e} expected={trunc_expected:e}");
+        assert!(
+            (trunc - trunc_expected).abs() <= 1.0e-12 * trunc_expected,
+            "truncated POST {trunc:e} vs hand-derived {trunc_expected:e} \
+             (a~_+2 must not contribute)"
+        );
     }
 }

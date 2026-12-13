@@ -440,8 +440,15 @@ pub(crate) fn diode_noise_psd(current_a: f64, conductance_s: f64, temperature_k:
 
 /// Flicker-noise current density numerator `KF |Id|^AF / (Cox L^2)` (A^2).
 ///
-/// The returned value is multiplied by `1/f` at each frequency.
-fn flicker_density(
+/// The returned value is multiplied by `1/f` at each frequency in the
+/// OP model. The periodic-noise seam
+/// ([`crate::hb::sample_noise_intensities`]) reuses this exact
+/// numerator as the per-sample modulation intensity `s(t)` of the
+/// POST flicker convention (the `a(t) = sqrt(s(t))` stream DFT'd in
+/// [`crate::pnoise`]), so the OP and periodic-noise flicker numerators
+/// cannot drift. Returns exactly `0.0` when `KF == 0` (including at
+/// `Id == 0`, where a negative `AF` would otherwise be singular).
+pub(crate) fn flicker_density(
     parameters: &NoiseParameters,
     drain_current: f64,
     oxide_capacitance: f64,

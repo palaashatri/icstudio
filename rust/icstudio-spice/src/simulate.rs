@@ -302,7 +302,10 @@ pub enum Analysis {
     /// classes are resistors and MOSFETs (Level-1 and
     /// BSIM4-subset thermal) and Shockley diodes
     /// (shot+thermal). The core is handed
-    /// `NoiseParameters::default()`; its `temperature_k` is
+    /// `NoiseParameters::default()` with `flicker_kf` pinned to
+    /// `0.0` (surface pin: flicker surfaces deferred until
+    /// identity folding of noise parameters lands, so persisted
+    /// surface results stay byte-identical); its `temperature_k` is
     /// validated but superseded inside the core by the circuit's
     /// effective (HB-context) temperature for every `4 k T`
     /// prefactor (the documented spike semantics), so a circuit
@@ -4293,13 +4296,22 @@ fn run_bound(
             // the core entry, and the PSS step caps
             // (`4H + 1..=20_000`) from `PacTrajectory::validate`,
             // all surfacing by name as runtime simulation errors.
-            // Noise parameters are the library defaults: only
-            // `gamma` is consumed by the thermal-only core, its
-            // flicker fields are validated but ignored (flicker
-            // excluded), and its `temperature_k` is validated but
-            // superseded inside the core by the circuit effective
-            // (HB-context) temperature — the documented spike
-            // semantics, so a circuit temperature corner applies.
+            // Noise parameters are the library defaults EXCEPT
+            // `flicker_kf`, pinned to 0.0 here: the core now
+            // implements periodic flicker (POST convention), and
+            // the default KF is nonzero, so handing the core the
+            // unmodified defaults would silently change every
+            // persisted surface PNoise result under an unchanged
+            // run identity. Flicker surfaces are deferred until
+            // identity folding of noise parameters lands; the
+            // core spike proves the flicker physics with explicit
+            // KF in tests. With KF = 0 the core reproduces the
+            // legacy thermal-only densities bit-for-bit. Only
+            // `gamma` is otherwise consumed, `temperature_k` is
+            // validated but superseded inside the core by the
+            // circuit effective (HB-context) temperature — the
+            // documented spike semantics, so a circuit temperature
+            // corner applies.
             // Full mode (WG evidence): the summary sweep and the
             // persisted set carry the full `output_density` as the
             // single `outputDensity` signal (V^2/Hz, the noise
@@ -4318,7 +4330,10 @@ fn run_bound(
                 harmonics: *harmonics,
                 output_node: output_node.clone(),
                 output_frequencies,
-                noise: NoiseParameters::default(),
+                noise: NoiseParameters {
+                    flicker_kf: 0.0,
+                    ..NoiseParameters::default()
+                },
             };
             let solution = circuit.periodic_noise_with_trajectory(
                 &options,
@@ -10665,9 +10680,11 @@ mod tests {
     #[test]
     fn pnoise_run_bound_mosfet_matches_the_core_solution() {
         // The run_bound arm must reproduce a direct core run with
-        // the same options (defaults noise, HB trajectory) bit for
-        // bit in the carried fields: same deterministic HB solve,
-        // same adjoint solves, `integrate()` from the solution.
+        // the same options (KF=0-pinned defaults noise, HB
+        // trajectory -- the surface pin in the PNoise arm above)
+        // bit for bit in the carried fields: same deterministic
+        // HB solve, same adjoint solves, `integrate()` from the
+        // solution.
         let root = package_unique_temp();
         let (circuit, period) = pnoise_mosfet_circuit();
         let analysis = Analysis::Pnoise {
@@ -10693,7 +10710,10 @@ mod tests {
                     harmonics: 5,
                     output_node: "out".to_string(),
                     output_frequencies: frequencies,
-                    noise: NoiseParameters::default(),
+                    noise: NoiseParameters {
+                        flicker_kf: 0.0,
+                        ..NoiseParameters::default()
+                    },
                 },
                 PacTrajectory::Hb,
                 AccuracyMode::Moderate,
