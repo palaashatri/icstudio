@@ -12,13 +12,38 @@
 //!   `;` after these single-value statements is tolerated).
 //! - `UNITS DATABASE MICRONS n ; ... END UNITS`. Other unit categories inside
 //!   `UNITS` (for example `CAPACITANCE`, `TIME`) are skipped to their `;`.
-//! - `LAYER name TYPE ROUTING|CUT|MASTERSLICE ; WIDTH|SPACING|PITCH|
-//!   DIRECTION|RESISTANCE RPERSQ|CAPACITANCE CPERSQDIST x ; END name`.
-//!   Extra tokens on a known statement (for example a second `PITCH` value or
-//!   spacing modifiers such as `ENDOFLINE ...`) are skipped to the `;`.
-//!   `WIDTH`/`SPACING`/`PITCH` are stored in micrometres exactly as written.
-//! - `VIA name ... LAYER a ; RECT x1 y1 x2 y2 ; ... END name` plus an
-//!   optional `RESISTANCE x ;`. Rect coordinates are micrometres. `END VIA`
+//! - Top-level `SITE name ... END name`,
+//!   `VIARULE name GENERATE ... END name`, and
+//!   `PROPERTYDEFINITIONS ... END PROPERTYDEFINITIONS` blocks are consumed
+//!   to their matching `END` and record-skipped (censused as `"SITE"`,
+//!   `"VIARULE"` and `"PROPERTYDEFINITIONS"` respectively, with no model
+//!   retention in this slice). A `VIARULE` in any other form is consumed
+//!   the same way: the block is flat `;`-terminated statements in the
+//!   `GENERATE` grammar, and no via-rule model is retained yet — the
+//!   census is what makes that loss visible, and the `VIARULE` model is a
+//!   later slice. `END SITE` / `END VIARULE` are accepted as terminator
+//!   aliases for `END name`, mirroring `VIA`/`MACRO`. A mismatched `END`
+//!   inside one of these blocks is a named refusal.
+//! - `LAYER name TYPE ROUTING|CUT|MASTERSLICE|OVERLAP ; WIDTH|MINWIDTH|
+//!   SPACING|PITCH|DIRECTION|RESISTANCE RPERSQ|CAPACITANCE CPERSQDIST|
+//!   MINENCLOSEDAREA|ENCLOSURE BELOW x y|ENCLOSURE ABOVE x y x ; END name`,
+//!   plus `SPACINGTABLE PARALLELRUNLENGTH len (WIDTH w s)+
+//!   (PARALLELRUNLENGTH len (WIDTH w s)+)* ;` retained as a
+//!   [`LefSpacingTable`]. Extra tokens on a known statement (for example a
+//!   second `PITCH` value or spacing modifiers such as `ENDOFLINE ...`) are
+//!   skipped to the `;`.
+//!   `WIDTH`/`MINWIDTH`/`SPACING`/`PITCH` are stored in micrometres exactly
+//!   as written. `OVERLAP` layers are retained in the model (like
+//!   `MASTERSLICE`) but excluded before layer indexing everywhere a
+//!   `(i + 1, i)` numbering is formed, so existing numbering is unchanged
+//!   (see the conversion section below). Repeated `MINENCLOSEDAREA`
+//!   statements with an identical value are tolerated (the Sky130 hvl tech
+//!   LEF repeats it verbatim); a repeated statement with a different value
+//!   is a named refusal.
+//! - `VIA name [DEFAULT] ... LAYER a ; RECT x1 y1 x2 y2 ; ... END name`
+//!   plus an optional `RESISTANCE x ;`. The optional `DEFAULT` token after
+//!   the via name is retained ([`LefVia::is_default`]) and re-emitted.
+//!   Rect coordinates are micrometres. `END VIA`
 //!   is also accepted as a terminator (a lenient alias for `END name`).
 //! - `MACRO name CLASS ... SIZE w BY h ; ORIGIN x y ; SITE name ; PIN ...
 //!   END pin OBS ... END END name`: a bare `END` closes `OBS` (and a pin
@@ -81,29 +106,46 @@
 //! Policy: unknown statements *inside* the required sections (`LAYER`,
 //! `VIA`, macro `OBS`, `COMPONENTS`, `NETS` routing) and unsupported
 //! top-level sections are errors naming the construct, never silent drops
-//! of geometry. Only the harmless statements named above (header singletons
-//! `MANUFACTURINGGRID`, `USEMINSPACING`, `CLEARANCEMEASURE`,
-//! `NAMESCASESENSITIVE`, `NOWIREEXTENSIONATPIN`, `DIELECTRIC`, `MINFEATURE`
-//! in LEF; `NAMESCASESENSITIVE` in DEF; non-`DATABASE` `UNITS` categories;
-//! macro `SYMMETRY`; default-form macro `FOREIGN`; and skipped `+` metadata
-//! attributes in DEF entries) are ignored. Every skipped LEF statement kind
-//! is recorded (uppercased, one entry per occurrence, in file order) in
+//! of geometry. Tolerance is *enumerated only*: the harmless statements
+//! named above (header singletons `MANUFACTURINGGRID`, `USEMINSPACING`,
+//! `CLEARANCEMEASURE`, `NAMESCASESENSITIVE`, `NOWIREEXTENSIONATPIN`,
+//! `DIELECTRIC`, `MINFEATURE` in LEF; `NAMESCASESENSITIVE` in DEF;
+//! non-`DATABASE` `UNITS` categories; macro `SYMMETRY`; default-form macro
+//! `FOREIGN`; the top-level `SITE`/`VIARULE`/`PROPERTYDEFINITIONS` blocks
+//! consumed to their matching `END`; the enumerated `LAYER` statements
+//! `OFFSET`, `THICKNESS`, `EDGECAPACITANCE`, `AREA`, `DCCURRENTDENSITY`,
+//! `ACCURRENTDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`,
+//! `DENSITYCHECKSTEP`, `PROPERTY` and layer-level `ANTENNA*` (each kind
+//! censused separately, for example `ANTENNAMODEL` versus
+//! `ANTENNADIFFAREARATIO`); and skipped `+` metadata attributes in DEF
+//! entries) are ignored and censused. Unknown statements in a `LAYER`
+//! body *stay* named errors — the enumerated-skip set above is the whole
+//! reversal, there is no catch-all skip inside `LAYER` (nor in `VIA`,
+//! macro `OBS`, `COMPONENTS` or `NETS` routing). Retained `LAYER`
+//! statements are, besides the original `WIDTH`/`SPACING`/`PITCH`/
+//! `DIRECTION`/`RESISTANCE RPERSQ`/`CAPACITANCE CPERSQDIST` (the
+//! `CPERSQDIST` form is the layer form the parser already retained, so it
+//! stays retained rather than being reclassified as a skip),
+//! `MINWIDTH`, `SPACINGTABLE`, `MINENCLOSEDAREA` and `ENCLOSURE
+//! BELOW`/`ABOVE`. Every skipped LEF statement kind is recorded
+//! (uppercased, one entry per occurrence, in file order) in
 //! [`LefLibrary::skipped`]; see that field for why the census is excluded
 //! from equality and is not re-emitted by [`write_lef`].
 //!
-//! Rejected LEF constructs therefore include (among others): `SITE` and
-//! `VIARULE`/`GENERATE`/`NONDEFAULTRULE` top-level sections,
-//! `PROPERTYDEFINITIONS`, extension blocks, `VIA` inside a macro `OBS` or
-//! pin `PORT`, non-`ANTENNA*` pin statements this subset does not model
-//! (for example `MUSTJOIN`, `TAPERRULE`, `PROPERTY`), malformed or
-//! fewer-than-three-point `POLYGON`s, and any other unknown statement in a
-//! pin `PORT`,
+//! Rejected LEF constructs therefore include (among others):
+//! `NONDEFAULTRULE` top-level sections, extension blocks, `VIA` inside a
+//! macro `OBS` or pin `PORT`, non-`ANTENNA*` pin statements this subset
+//! does not model (for example `MUSTJOIN`, `TAPERRULE`, `PROPERTY`),
+//! malformed or fewer-than-three-point `POLYGON`s, and any other unknown
+//! statement in a pin `PORT`,
 //! non-default macro `FOREIGN` (a non-zero point or non-`N` orientation is
 //! the macro-to-foreign-cell placement correspondence — geometry-affecting
 //! for any consumer that resolves the foreign cell — and this subset does
-//! not model it), `PROPERTY` statements in `LAYER`/`VIA`/`MACRO`, layer
-//! types other than `ROUTING`/`CUT`/`MASTERSLICE`, and any other unknown
-//! statement in a `LAYER`/`VIA`/`MACRO` body.
+//! not model it), `PROPERTY` statements in `VIA`/`MACRO` (in `LAYER` a
+//! `PROPERTY` is enumerated-skip, above), layer types other than
+//! `ROUTING`/`CUT`/`MASTERSLICE`/`OVERLAP`, a bare (non-`BELOW`/`ABOVE`)
+//! `ENCLOSURE` in a `LAYER`, malformed `SPACINGTABLE`s, and any other
+//! unknown statement in a `LAYER`/`VIA`/`MACRO` body.
 //!
 //! Rejected DEF constructs therefore include (among others): `TRACKS`,
 //! `GCELLGRID`, `ROWS`, `PINS`, `SPECIALNETS`, `VIAS`, `GROUPS`, `REGIONS`,
@@ -140,9 +182,15 @@
 //!
 //! [`write_lef`] emits exactly the subset [`parse_lef`] accepts: `VERSION`
 //! (only when `Some`), quoted `BUSBITCHARS`/`DIVIDERCHAR`, `UNITS DATABASE
-//! MICRONS`, each `LAYER` (`TYPE` plus `WIDTH`/`SPACING`/`PITCH`/`DIRECTION`/
-//! `RESISTANCE RPERSQ`/`CAPACITANCE CPERSQDIST` only when present), each
-//! `VIA` (`LAYER`/`RECT` groups in stored order, preceded by a restated
+//! MICRONS`, each `LAYER` (`TYPE` plus `WIDTH`/`MINWIDTH`/`SPACING`/
+//! `SPACINGTABLE`/`PITCH`/`DIRECTION`/`MINENCLOSEDAREA`/`ENCLOSURE BELOW`/
+//! `ENCLOSURE ABOVE`/`RESISTANCE RPERSQ`/`CAPACITANCE CPERSQDIST` only when
+//! present, in that order — the pre-existing statements keep their relative
+//! order, so a layer without the new fields emits byte-identically to
+//! before; a `SPACINGTABLE` is emitted on one line as its
+//! `PARALLELRUNLENGTH`/`WIDTH` rows and re-parses to the same table), each
+//! `VIA` (`DEFAULT` after the name only when [`LefVia::is_default`], then
+//! `LAYER`/`RECT` groups in stored order, preceded by a restated
 //! `LAYER` whenever the rect layer changes, plus `RESISTANCE` when present),
 //! each `MACRO` (`CLASS`/`SIZE`/`SITE` only when present, `ORIGIN` always —
 //! an undeclared origin defaults to `(0, 0)` when parsed, so it cannot be
@@ -184,8 +232,11 @@
 //! split the token in the lexer (`(`, `)`, `;`, `,`, `#`, `"`), empty
 //! tokens, and bare or non-digit-signed `+`/`-` tokens — are rejected with a
 //! named [`LefDefError`], as are values the parser itself rejects on
-//! re-read: non-positive DBU-per-micron, negative `WIDTH`/`SPACING`/`PITCH`/
-//! layer or via `RESISTANCE`/`CAPACITANCE` in LEF, non-finite numbers,
+//! re-read: non-positive DBU-per-micron, negative `WIDTH`/`MINWIDTH`/
+//! `SPACING`/`PITCH`/`MINENCLOSEDAREA`/`ENCLOSURE` values, `SPACINGTABLE`
+//! run lengths/widths/spacings, or layer or via
+//! `RESISTANCE`/`CAPACITANCE` in LEF, an empty `SPACINGTABLE` (no rows, or
+//! a row with no `WIDTH` pair), non-finite numbers,
 //! duplicate layer/via/macro/component/net names, `VIA`/`OBS` layers not
 //! declared in the library, an inverted DEF die area, and `END` as a LEF
 //! section name. A model those checks accept re-parses to an equal model.
@@ -199,8 +250,10 @@
 //! optional routing-attribute fields (`preferred_direction`,
 //! `width_um`, `spacing_um`, `pitch_um`) now present on both
 //! [`TechnologyLayer`] and `icstudio_pdk::Layer`. Routing layers get
-//! purpose `"drawing"` and cut layers `"cut"`; `MASTERSLICE` layers are
-//! excluded. Included layers are numbered in LEF file order: the first
+//! purpose `"drawing"` and cut layers `"cut"`; `MASTERSLICE` and
+//! `OVERLAP` layers are excluded (before indexing, so numbering of the
+//! remaining layers is unchanged by either). Included layers are numbered
+//! in LEF file order: the first
 //! included layer gets `gds_layer = 1`, the next `2`, and so on, with
 //! `gds_datatype` equal to the zero-based position in that order. Each
 //! included layer's routing attributes are copied from the parsed LEF
@@ -235,7 +288,8 @@
 //! [`LefLibrary::widths_for_stack`] and
 //! [`LefLibrary::clearances_for_stack`] map each stack `(gds_layer,
 //! gds_datatype)` pair to a LEF layer by the same included-order numbering
-//! (MASTERSLICE layers excluded before indexing), requiring an exact pair
+//! (MASTERSLICE and OVERLAP layers excluded before indexing), requiring an
+//! exact pair
 //! match. Results are aligned with the stack (directions, widths and
 //! clearances) and with its adjacent `windows(2)` pairs (via sizes), with
 //! `None` wherever no LEF evidence applies so the surface keeps its
@@ -292,13 +346,15 @@
 //! only — `ROUTING` layers only, `min_width` from `WIDTH` and same-layer
 //! `min_spacing` from `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`.
 //! Layer numbers reuse the [`LefLibrary::to_technology`] included order
-//! (MASTERSLICE layers excluded before indexing; CUT layers counted in the
-//! index but emitting nothing): a routing layer at included index `i` is
+//! (MASTERSLICE and OVERLAP layers excluded before indexing; CUT layers
+//! counted in the index but emitting nothing): a routing layer at included
+//! index `i` is
 //! emitted as `(i + 1, i)` and only when at least one of its rules survives.
 //!
 //! This deck is partial by construction and is never complete signoff:
-//! there are no enclosure rules, no cross-layer spacing, no spacing tables
-//! or conditional/contextual spacing (for example end-of-line or
+//! there are no enclosure rules, no cross-layer spacing, no spacing-table
+//! rules (the table is retained in the model but the generator does not
+//! emit it) or conditional/contextual spacing (for example end-of-line or
 //! parallel-run conditions), and CUT layers are excluded entirely rather
 //! than given width/spacing rules. Modifiers that this parser already
 //! discards are lost before generation — extra tokens on a known
@@ -384,6 +440,8 @@ pub enum LefLayerType {
     Cut,
     /// `TYPE MASTERSLICE`.
     Masterslice,
+    /// `TYPE OVERLAP`.
+    Overlap,
 }
 
 impl LefLayerType {
@@ -393,8 +451,22 @@ impl LefLayerType {
             LefLayerType::Routing => "ROUTING",
             LefLayerType::Cut => "CUT",
             LefLayerType::Masterslice => "MASTERSLICE",
+            LefLayerType::Overlap => "OVERLAP",
         }
     }
+}
+
+/// One retained `SPACINGTABLE` statement of a LEF layer: rows in file
+/// order, each `PARALLELRUNLENGTH <run_length>` followed by its
+/// `(width, spacing)` pairs from the row's `WIDTH w s` entries (all
+/// micrometres as written). The Sky130 tech LEFs use single-row tables
+/// (`PARALLELRUNLENGTH 0` with one or two `WIDTH` pairs); multi-row tables
+/// parse the same way. A row with no `WIDTH` pair, a `WIDTH` before any
+/// `PARALLELRUNLENGTH`, or any other statement inside the table is a named
+/// refusal at parse time, and the writer refuses an empty table or row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefSpacingTable {
+    pub rows: Vec<(f64, Vec<(f64, f64)>)>,
 }
 
 /// One LEF `LAYER` section. Distances are micrometres as written in the file.
@@ -414,6 +486,18 @@ pub struct LefLayer {
     pub resistance_rpersq: Option<f64>,
     /// `CAPACITANCE CPERSQDIST` value.
     pub capacitance_cpersqdist: Option<f64>,
+    /// `MINWIDTH` value in micrometres.
+    pub min_width: Option<f64>,
+    /// Retained `SPACINGTABLE`, when declared.
+    pub spacing_table: Option<LefSpacingTable>,
+    /// `MINENCLOSEDAREA` value in square micrometres as written.
+    pub min_enclosed_area: Option<f64>,
+    /// `ENCLOSURE BELOW x y` values in micrometres, when declared.
+    /// Retention only in this slice: no generator rule consumes it yet.
+    pub enclosure_below: Option<(f64, f64)>,
+    /// `ENCLOSURE ABOVE x y` values in micrometres, when declared.
+    /// Retention only in this slice: no generator rule consumes it yet.
+    pub enclosure_above: Option<(f64, f64)>,
 }
 
 /// One `RECT` inside a LEF `VIA`, in micrometres `(x1, y1, x2, y2)`.
@@ -427,6 +511,10 @@ pub struct LefViaRect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LefVia {
     pub name: String,
+    /// Whether the declaration carried the `DEFAULT` token after the via
+    /// name (`VIA name DEFAULT`). `false` for vias declared without it, so
+    /// such vias serialize byte-identically to before this field existed.
+    pub is_default: bool,
     pub rects: Vec<LefViaRect>,
     /// `RESISTANCE` value when declared.
     pub resistance: Option<f64>,
@@ -541,8 +629,10 @@ pub struct LefLibrary {
     /// Census of statement kinds the parser consumed without retaining in
     /// the model: one uppercased entry per skipped occurrence, in file
     /// order (for example `"FOREIGN"` for a default-form macro `FOREIGN`,
-    /// `"SYMMETRY"`, or a top-level ignored singleton such as
-    /// `"NOWIREEXTENSIONATPIN"`). This is parse provenance, not model
+    /// `"SYMMETRY"`, a top-level ignored singleton such as
+    /// `"NOWIREEXTENSIONATPIN"`, a top-level `"SITE"`/`"VIARULE"`/
+    /// `"PROPERTYDEFINITIONS"` block, or an enumerated skipped `LAYER`
+    /// statement such as `"OFFSET"`). This is parse provenance, not model
     /// content: it is excluded from [`PartialEq`] (a canonical re-emission
     /// re-parses with an empty census yet remains the equal model, since
     /// [`write_lef`] never emits skipped statements), and hand-built
@@ -1051,12 +1141,32 @@ struct LayerRef {
 const LAYER_STOPS: &[&str] = &[
     "TYPE",
     "WIDTH",
+    "MINWIDTH",
     "SPACING",
+    "SPACINGTABLE",
     "PITCH",
     "DIRECTION",
     "RESISTANCE",
     "CAPACITANCE",
+    "MINENCLOSEDAREA",
+    "ENCLOSURE",
     "END",
+];
+
+/// `LAYER` statement kinds consumed without retention in this slice,
+/// censused as skipped (see the module docs). Layer-level `ANTENNA*`
+/// kinds are handled by prefix instead and censused under their full kind.
+const LAYER_SKIPPED_STATEMENTS: &[&str] = &[
+    "OFFSET",
+    "THICKNESS",
+    "EDGECAPACITANCE",
+    "AREA",
+    "DCCURRENTDENSITY",
+    "ACCURRENTDENSITY",
+    "MAXIMUMDENSITY",
+    "DENSITYCHECKWINDOW",
+    "DENSITYCHECKSTEP",
+    "PROPERTY",
 ];
 const VIA_STOPS: &[&str] = &["LAYER", "RECT", "RESISTANCE", "END"];
 const MACRO_STOPS: &[&str] = &[
@@ -1096,10 +1206,117 @@ fn ensure_not_duplicate<T>(slot: &Option<T>, token: &Token, what: &str) -> Resul
     Ok(())
 }
 
+/// Parse a `SPACINGTABLE` body (the `SPACINGTABLE` keyword is already
+/// consumed) up to and including its terminating `;`: one or more
+/// `PARALLELRUNLENGTH <len>` rows, each followed by one or more
+/// `WIDTH <w> <s>` pairs. Intermediate `WIDTH` lines carry no `;` of
+/// their own in the Sky130 form, so this consumes to the statement's own
+/// `;` directly rather than via `skip_to_statement_end(LAYER_STOPS)`
+/// (whose `WIDTH` stop would trip the duplicate-`WIDTH` check). Anything
+/// else — a `WIDTH` before any `PARALLELRUNLENGTH`, a row with no `WIDTH`
+/// pair, an unknown keyword, `END` or EOF before the `;` — is a named
+/// refusal.
+fn parse_lef_spacing_table(
+    parser: &mut Parser,
+    start_line: usize,
+    context: &str,
+) -> Result<LefSpacingTable, LefDefError> {
+    let mut rows: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
+    let mut current: Option<(f64, Vec<(f64, f64)>)> = None;
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated SPACINGTABLE in {context} started at line {start_line}: missing ';'"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            break;
+        }
+        if is_kw(&token, "END") {
+            return Err(err_line(
+                token.line,
+                format!(
+                    "unterminated SPACINGTABLE in {context} started at line {start_line}: missing ';' before END"
+                ),
+            ));
+        }
+        match token.text.to_ascii_uppercase().as_str() {
+            "PARALLELRUNLENGTH" if !token.quoted => {
+                if let Some((run_length, pairs)) = current.take() {
+                    if pairs.is_empty() {
+                        return Err(err_line(
+                            token.line,
+                            format!(
+                                "SPACINGTABLE in {context} has a PARALLELRUNLENGTH {run_length} row with no WIDTH pairs"
+                            ),
+                        ));
+                    }
+                    rows.push((run_length, pairs));
+                }
+                let (run_length, _) = parser.value_nonnegative_f64(
+                    &format!("PARALLELRUNLENGTH in SPACINGTABLE in {context}"),
+                    "PARALLELRUNLENGTH",
+                )?;
+                current = Some((run_length, Vec::new()));
+            }
+            "WIDTH" if !token.quoted => {
+                let Some((_, pairs)) = current.as_mut() else {
+                    return Err(err_line(
+                        token.line,
+                        format!(
+                            "WIDTH in SPACINGTABLE in {context} appears before any PARALLELRUNLENGTH"
+                        ),
+                    ));
+                };
+                let (width, _) = parser.value_nonnegative_f64(
+                    &format!("WIDTH in SPACINGTABLE in {context}"),
+                    "WIDTH",
+                )?;
+                let (spacing, _) = parser.value_nonnegative_f64(
+                    &format!("SPACING in SPACINGTABLE in {context}"),
+                    "SPACING",
+                )?;
+                pairs.push((width, spacing));
+            }
+            _ => {
+                return Err(err_line(
+                    token.line,
+                    format!(
+                        "unsupported SPACINGTABLE statement '{}' in {context}: only PARALLELRUNLENGTH rows of WIDTH pairs are supported",
+                        token.text
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some((run_length, pairs)) = current.take() {
+        if pairs.is_empty() {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "SPACINGTABLE in {context} has a PARALLELRUNLENGTH {run_length} row with no WIDTH pairs"
+                ),
+            ));
+        }
+        rows.push((run_length, pairs));
+    }
+    if rows.is_empty() {
+        return Err(err_line(
+            start_line,
+            format!("SPACINGTABLE in {context} must contain at least one PARALLELRUNLENGTH row"),
+        ));
+    }
+    Ok(LefSpacingTable { rows })
+}
+
 fn parse_lef_layer(
     parser: &mut Parser,
     start_line: usize,
     existing: &[LefLayer],
+    skipped: &mut Vec<String>,
 ) -> Result<LefLayer, LefDefError> {
     let name_token = parser.value_token(&format!("LAYER statement at line {start_line}"))?;
     if name_token.text == ";" || is_kw(&name_token, "END") {
@@ -1122,6 +1339,11 @@ fn parse_lef_layer(
     let mut direction: Option<String> = None;
     let mut resistance: Option<f64> = None;
     let mut capacitance: Option<f64> = None;
+    let mut min_width: Option<f64> = None;
+    let mut spacing_table: Option<LefSpacingTable> = None;
+    let mut min_enclosed_area: Option<f64> = None;
+    let mut enclosure_below: Option<(f64, f64)> = None;
+    let mut enclosure_above: Option<(f64, f64)> = None;
     loop {
         let Some(token) = parser.next_token() else {
             return Err(err_line(
@@ -1158,10 +1380,16 @@ fn parse_lef_layer(
                 direction,
                 resistance_rpersq: resistance,
                 capacitance_cpersqdist: capacitance,
+                min_width,
+                spacing_table,
+                min_enclosed_area,
+                enclosure_below,
+                enclosure_above,
             });
         }
         let context = format!("LAYER '{name}'");
-        match token.text.to_ascii_uppercase().as_str() {
+        let upper = token.text.to_ascii_uppercase();
+        match upper.as_str() {
             "TYPE" if !token.quoted => {
                 ensure_not_duplicate(&layer_type, &token, "TYPE")?;
                 let value = parser.value_token(&format!("TYPE in {context}"))?;
@@ -1169,11 +1397,12 @@ fn parse_lef_layer(
                     "ROUTING" => LefLayerType::Routing,
                     "CUT" => LefLayerType::Cut,
                     "MASTERSLICE" => LefLayerType::Masterslice,
+                    "OVERLAP" => LefLayerType::Overlap,
                     other => {
                         return Err(err_line(
                             value.line,
                             format!(
-                                "unsupported LAYER TYPE '{other}' in {context}: only ROUTING, CUT and MASTERSLICE are supported"
+                                "unsupported LAYER TYPE '{other}' in {context}: only ROUTING, CUT, MASTERSLICE and OVERLAP are supported"
                             ),
                         ));
                     }
@@ -1187,12 +1416,24 @@ fn parse_lef_layer(
                 width = Some(value);
                 parser.skip_to_statement_end(LAYER_STOPS);
             }
+            "MINWIDTH" if !token.quoted => {
+                ensure_not_duplicate(&min_width, &token, "MINWIDTH")?;
+                let (value, _) =
+                    parser.value_nonnegative_f64(&format!("MINWIDTH in {context}"), "MINWIDTH")?;
+                min_width = Some(value);
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
             "SPACING" if !token.quoted => {
                 ensure_not_duplicate(&spacing, &token, "SPACING")?;
                 let (value, _) =
                     parser.value_nonnegative_f64(&format!("SPACING in {context}"), "SPACING")?;
                 spacing = Some(value);
                 parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "SPACINGTABLE" if !token.quoted => {
+                ensure_not_duplicate(&spacing_table, &token, "SPACINGTABLE")?;
+                // Consumes its own terminating `;` (see the helper).
+                spacing_table = Some(parse_lef_spacing_table(parser, token.line, &context)?);
             }
             "PITCH" if !token.quoted => {
                 ensure_not_duplicate(&pitch, &token, "PITCH")?;
@@ -1227,6 +1468,66 @@ fn parse_lef_layer(
                 capacitance = Some(value);
                 parser.skip_to_statement_end(LAYER_STOPS);
             }
+            "MINENCLOSEDAREA" if !token.quoted => {
+                let (value, _) = parser.value_nonnegative_f64(
+                    &format!("MINENCLOSEDAREA in {context}"),
+                    "MINENCLOSEDAREA",
+                )?;
+                // The Sky130 hvl tech LEF repeats this statement verbatim
+                // on a layer; an identical repeat is tolerated, a
+                // differing repeat is a named refusal (see module docs).
+                match min_enclosed_area {
+                    Some(existing) if existing != value => {
+                        return Err(err_line(
+                            token.line,
+                            format!(
+                                "duplicate MINENCLOSEDAREA statement in {context} with a different value ({existing} vs {value})"
+                            ),
+                        ));
+                    }
+                    _ => min_enclosed_area = Some(value),
+                }
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "ENCLOSURE" if !token.quoted => {
+                let side = parser.value_token(&format!("ENCLOSURE in {context}"))?;
+                let slot = if side.text.eq_ignore_ascii_case("BELOW") {
+                    &mut enclosure_below
+                } else if side.text.eq_ignore_ascii_case("ABOVE") {
+                    &mut enclosure_above
+                } else {
+                    return Err(err_line(
+                        side.line,
+                        format!(
+                            "unsupported ENCLOSURE form '{}' in {context}: only ENCLOSURE BELOW and ENCLOSURE ABOVE are retained in a LAYER",
+                            side.text
+                        ),
+                    ));
+                };
+                ensure_not_duplicate(slot, &token, "ENCLOSURE")?;
+                let (across, _) = parser
+                    .value_nonnegative_f64(&format!("ENCLOSURE in {context}"), "ENCLOSURE")?;
+                let (along, _) = parser
+                    .value_nonnegative_f64(&format!("ENCLOSURE in {context}"), "ENCLOSURE")?;
+                *slot = Some((across, along));
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            _ if !token.quoted && LAYER_SKIPPED_STATEMENTS.contains(&upper.as_str()) => {
+                // Enumerated-skip only (see module docs): census the kind
+                // and consume to its `;` (stopping at END if the `;` is
+                // missing, so the layer's own END handling still runs).
+                // `&[]` stops, not LAYER_STOPS: inner tokens of a skipped
+                // statement must not be mistaken for layer statements.
+                skipped.push(upper.clone());
+                parser.skip_to_statement_end(&[]);
+            }
+            _ if !token.quoted && upper.starts_with("ANTENNA") && upper.len() > 7 => {
+                // Layer-level antenna statements (for example
+                // ANTENNAMODEL, ANTENNADIFFAREARATIO with a PWL table):
+                // enumerated-skip by kind, censused under the full kind.
+                skipped.push(upper.clone());
+                parser.skip_to_statement_end(&[]);
+            }
             _ => {
                 return Err(err_line(
                     token.line,
@@ -1254,6 +1555,13 @@ fn parse_lef_via(
     if existing.iter().any(|via| via.name == name) {
         return Err(err_line(start_line, format!("duplicate LEF via '{name}'")));
     }
+    // Optional `DEFAULT` token after the via name (`VIA name DEFAULT`).
+    let is_default = if parser.peek_is_kw("DEFAULT") {
+        parser.next_token();
+        true
+    } else {
+        false
+    };
     let mut rects: Vec<LefViaRect> = Vec::new();
     let mut resistance: Option<f64> = None;
     let mut current_layer: Option<String> = None;
@@ -1283,6 +1591,7 @@ fn parse_lef_via(
             parser.consume_optional_semicolon();
             return Ok(LefVia {
                 name,
+                is_default,
                 rects,
                 resistance,
             });
@@ -1939,6 +2248,66 @@ fn parse_lef_macro(
     }
 }
 
+/// Consume a record-skipped top-level block (`SITE`, `VIARULE`, or
+/// `PROPERTYDEFINITIONS`; see the module docs) to its matching `END`.
+///
+/// For the named kinds (`SITE name`, `VIARULE name ...`) the name is read
+/// first and the block is consumed until `END <name>` (or the lenient
+/// `END <kind>` alias, mirroring `VIA`/`MACRO`); the block bodies in these
+/// grammars are flat `;`-terminated statements (for `VIARULE ... GENERATE`
+/// that is `LAYER`/`ENCLOSURE`/`RECT`/`SPACING` statements), so consuming
+/// to the matching `END` — not to the first inner `;` — is the whole
+/// consumption. For `PROPERTYDEFINITIONS` there is no name and the block
+/// ends at `END PROPERTYDEFINITIONS`. An `END` naming anything else, or
+/// EOF before the matching `END`, is a named refusal. The caller records
+/// the census entry (`"SITE"` / `"VIARULE"` / `"PROPERTYDEFINITIONS"`).
+fn skip_top_level_skipped_block(
+    parser: &mut Parser,
+    kind: &str,
+    start_line: usize,
+    named: bool,
+) -> Result<(), LefDefError> {
+    let expected_end = if named {
+        let name_token = parser.value_token(&format!("{kind} statement at line {start_line}"))?;
+        if name_token.text == ";" || is_kw(&name_token, "END") {
+            return Err(err_line(
+                name_token.line,
+                format!("expected name after {kind} at line {start_line}"),
+            ));
+        }
+        name_token.text.clone()
+    } else {
+        kind.to_string()
+    };
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated {kind} '{expected_end}' started at line {start_line}: missing END {expected_end}"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            continue;
+        }
+        if is_kw(&token, "END") {
+            let end_token = parser.value_token(&format!("END of {kind} '{expected_end}'"))?;
+            if end_token.text == expected_end || end_token.text.eq_ignore_ascii_case(kind) {
+                parser.consume_optional_semicolon();
+                return Ok(());
+            }
+            return Err(err_line(
+                end_token.line,
+                format!(
+                    "mismatched END '{}' for {kind} '{expected_end}' started at line {start_line}: expected END {expected_end}",
+                    end_token.text
+                ),
+            ));
+        }
+    }
+}
+
 /// Parse LEF text in the bounded subset documented at the module level.
 pub fn parse_lef(text: &str) -> Result<LefLibrary, LefDefError> {
     LefLibrary::parse(text)
@@ -2034,8 +2403,37 @@ impl LefLibrary {
                     }
                 }
                 "LAYER" if !token.quoted => {
-                    let layer = parse_lef_layer(&mut parser, token.line, &library.layers)?;
+                    let layer = parse_lef_layer(
+                        &mut parser,
+                        token.line,
+                        &library.layers,
+                        &mut library.skipped,
+                    )?;
                     library.layers.push(layer);
+                }
+                "SITE" if !token.quoted => {
+                    // Top-level SITE section: record-skip (see module
+                    // docs). The `SITE name ;` statement inside a MACRO
+                    // is handled by the macro parser and unaffected.
+                    skip_top_level_skipped_block(&mut parser, "SITE", token.line, true)?;
+                    library.skipped.push("SITE".to_string());
+                }
+                "VIARULE" if !token.quoted => {
+                    // Record-skip for this slice: consume the flat
+                    // GENERATE block to its matching END; a VIARULE model
+                    // lands in a later slice and the census makes the
+                    // loss visible. Never emitted by write_lef.
+                    skip_top_level_skipped_block(&mut parser, "VIARULE", token.line, true)?;
+                    library.skipped.push("VIARULE".to_string());
+                }
+                "PROPERTYDEFINITIONS" if !token.quoted => {
+                    skip_top_level_skipped_block(
+                        &mut parser,
+                        "PROPERTYDEFINITIONS",
+                        token.line,
+                        false,
+                    )?;
+                    library.skipped.push("PROPERTYDEFINITIONS".to_string());
                 }
                 "VIA" if !token.quoted => {
                     let via = parse_lef_via(&mut parser, token.line, &library.vias, &mut refs)?;
@@ -2098,7 +2496,8 @@ impl LefLibrary {
     /// carries its parsed LEF routing attributes (`preferred_direction` as
     /// written, `width_um`/`spacing_um`/`pitch_um` in micrometres), with
     /// `None` where the source declared no such statement; MASTERSLICE
-    /// layers are excluded with their attributes, as before. A non-positive
+    /// and OVERLAP layers are excluded with their attributes, before
+    /// indexing, as before for MASTERSLICE. A non-positive
     /// `dbu_per_micron` is reported as [`DEFAULT_DBU_PER_MICRON`].
     pub fn to_technology(&self, name: impl Into<String>) -> Technology {
         let dbu_per_micron = if self.dbu_per_micron > 0 {
@@ -2111,7 +2510,9 @@ impl LefLibrary {
             let purpose = match layer.layer_type {
                 LefLayerType::Routing => "drawing",
                 LefLayerType::Cut => "cut",
-                LefLayerType::Masterslice => continue,
+                // Excluded before indexing, exactly like MASTERSLICE:
+                // neither consumes an included-order index.
+                LefLayerType::Masterslice | LefLayerType::Overlap => continue,
             };
             let index = layers.len();
             layers.push(TechnologyLayer {
@@ -2156,12 +2557,16 @@ impl LefLibrary {
     /// The included LEF layer numbered `(gds_layer, gds_datatype)` under the
     /// [`Self::to_technology`] convention, or `None` when no included layer
     /// has exactly that pair. Layers are iterated directly (identical
-    /// MASTERSLICE skip) rather than routed through the [`Technology`]
-    /// view, which is a lossy numbering projection of the same layers.
+    /// MASTERSLICE/OVERLAP skip, before indexing) rather than routed
+    /// through the [`Technology`] view, which is a lossy numbering
+    /// projection of the same layers.
     fn included_layer_for_gds_pair(&self, pair: (u16, u16)) -> Option<&LefLayer> {
         let mut index = 0usize;
         for layer in &self.layers {
-            if layer.layer_type == LefLayerType::Masterslice {
+            if matches!(
+                layer.layer_type,
+                LefLayerType::Masterslice | LefLayerType::Overlap
+            ) {
                 continue;
             }
             if index + 1 == usize::from(pair.0) && index == usize::from(pair.1) {
@@ -2176,8 +2581,9 @@ impl LefLibrary {
     /// `(gds_layer, gds_datatype)` pairs, aligned positionally with `stack`
     /// (duplicate pairs are resolved per position).
     ///
-    /// Numbering reuses [`Self::to_technology`]: MASTERSLICE layers are
-    /// excluded before indexing, so included index `i` denotes the pair
+    /// Numbering reuses [`Self::to_technology`]: MASTERSLICE and OVERLAP
+    /// layers are excluded before indexing, so included index `i` denotes
+    /// the pair
     /// `(i + 1, i)`, and a layout pair maps to a LEF layer only on an exact
     /// match of both numbers. The entry is `Some` only for a pair mapping to
     /// a `ROUTING` layer whose `DIRECTION` is `HORIZONTAL` or `VERTICAL`
@@ -2215,7 +2621,7 @@ impl LefLibrary {
     /// entries, so an empty or single-entry stack yields an empty vector.
     ///
     /// Endpoints are mapped by the [`Self::to_technology`] numbering (exact
-    /// pair match, MASTERSLICE excluded before indexing; see
+    /// pair match, MASTERSLICE/OVERLAP excluded before indexing; see
     /// [`Self::preferred_directions_for_stack`] for the mislabelling caveat,
     /// which applies identically here) and both must map to `ROUTING`
     /// layers. A [`LefVia`] then qualifies for the pair when its rects include
@@ -2261,8 +2667,9 @@ impl LefLibrary {
     /// empty vector).
     ///
     /// Numbering and the exact-pair caveat are those of
-    /// [`Self::preferred_directions_for_stack`] (MASTERSLICE excluded before
-    /// indexing, exact pair match; see that method for the mislabelling
+    /// [`Self::preferred_directions_for_stack`] (MASTERSLICE/OVERLAP
+    /// excluded before indexing, exact pair match; see that method for the
+    /// mislabelling
     /// caveat, which applies identically here). The entry is `Some` only
     /// for a pair mapping to a `ROUTING` layer with a present `WIDTH` that
     /// scales (nearest DBU, as `scale_microns`, at the caller-supplied
@@ -2302,8 +2709,9 @@ impl LefLibrary {
     /// empty vector).
     ///
     /// Numbering and the exact-pair caveat are those of
-    /// [`Self::preferred_directions_for_stack`] (MASTERSLICE excluded before
-    /// indexing, exact pair match; see that method for the mislabelling
+    /// [`Self::preferred_directions_for_stack`] (MASTERSLICE/OVERLAP
+    /// excluded before indexing, exact pair match; see that method for the
+    /// mislabelling
     /// caveat, which applies identically here). The entry is `Some` only
     /// for a pair mapping to a `ROUTING` layer with a present `SPACING`
     /// that scales (nearest DBU, as `scale_microns`, at the
@@ -2316,8 +2724,9 @@ impl LefLibrary {
     /// semantics, the same assertion as [`Self::drc_deck_text`]); using it
     /// as the router's edge-to-edge track clearance asserts that base
     /// minimum is the intended clearance, and the value retained here is
-    /// only that base minimum — spacing tables and conditional/contextual
-    /// spacing are not represented. A present field scaling to `0`
+    /// only that base minimum — spacing tables (retained on the layer) and
+    /// conditional/contextual spacing are not represented here. A present
+    /// field scaling to `0`
     /// (exactly zero or below half a DBU) yields `None`, not `Some(0)`, so
     /// the global fallback applies; likewise a negative (hand-built models
     /// only; the parser rejects them), a non-finite or out-of-`i64` scaled
@@ -2353,7 +2762,8 @@ impl LefLibrary {
     /// Emits the `ICSTUDIO_DRC\t1` header and, in LEF file order, one
     /// `layer` line `(i + 1, i)` per routing layer with at least one
     /// surviving rule (included index `i` counts CUT layers and excludes
-    /// MASTERSLICE layers, exactly as [`Self::to_technology`]), followed by
+    /// MASTERSLICE and OVERLAP layers, exactly as
+    /// [`Self::to_technology`]), followed by
     /// its `min_width` rule when `WIDTH` is present and scales to a
     /// positive DBU value and its same-layer `min_spacing` rule when
     /// `SPACING` does. CUT layers are counted but emit nothing.
@@ -2380,7 +2790,11 @@ impl LefLibrary {
         let mut rule_count = 0usize;
         let mut emitted_layer_names: BTreeSet<&str> = BTreeSet::new();
         for layer in &self.layers {
-            if layer.layer_type == LefLayerType::Masterslice {
+            // Excluded before indexing, exactly like MASTERSLICE.
+            if matches!(
+                layer.layer_type,
+                LefLayerType::Masterslice | LefLayerType::Overlap
+            ) {
                 continue;
             }
             let index = included_index;
@@ -3361,11 +3775,53 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
                 format_write_nonnegative_f64(width, &format!("WIDTH of {context}"))?
             ));
         }
+        if let Some(min_width) = layer.min_width {
+            out.push_str(&format!(
+                "  MINWIDTH {} ;\n",
+                format_write_nonnegative_f64(min_width, &format!("MINWIDTH of {context}"))?
+            ));
+        }
         if let Some(spacing) = layer.spacing {
             out.push_str(&format!(
                 "  SPACING {} ;\n",
                 format_write_nonnegative_f64(spacing, &format!("SPACING of {context}"))?
             ));
+        }
+        if let Some(table) = &layer.spacing_table {
+            if table.rows.is_empty() {
+                return Err(LefDefError::new(format!(
+                    "SPACINGTABLE of {context} has no PARALLELRUNLENGTH rows and would not re-parse"
+                )));
+            }
+            out.push_str("  SPACINGTABLE");
+            for (run_length, pairs) in &table.rows {
+                if pairs.is_empty() {
+                    return Err(LefDefError::new(format!(
+                        "SPACINGTABLE of {context} has a PARALLELRUNLENGTH row with no WIDTH pairs and would not re-parse"
+                    )));
+                }
+                out.push_str(&format!(
+                    " PARALLELRUNLENGTH {}",
+                    format_write_nonnegative_f64(
+                        *run_length,
+                        &format!("SPACINGTABLE PARALLELRUNLENGTH of {context}")
+                    )?
+                ));
+                for (width, spacing) in pairs {
+                    out.push_str(&format!(
+                        " WIDTH {} {}",
+                        format_write_nonnegative_f64(
+                            *width,
+                            &format!("SPACINGTABLE WIDTH of {context}")
+                        )?,
+                        format_write_nonnegative_f64(
+                            *spacing,
+                            &format!("SPACINGTABLE SPACING of {context}")
+                        )?
+                    ));
+                }
+            }
+            out.push_str(" ;\n");
         }
         if let Some(pitch) = layer.pitch {
             out.push_str(&format!(
@@ -3376,6 +3832,30 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
         if let Some(direction) = &layer.direction {
             validate_write_token(direction, &format!("DIRECTION of {context}"))?;
             out.push_str(&format!("  DIRECTION {direction} ;\n"));
+        }
+        if let Some(min_enclosed_area) = layer.min_enclosed_area {
+            out.push_str(&format!(
+                "  MINENCLOSEDAREA {} ;\n",
+                format_write_nonnegative_f64(
+                    min_enclosed_area,
+                    &format!("MINENCLOSEDAREA of {context}")
+                )?
+            ));
+        }
+        for (side, enclosure) in [
+            ("BELOW", layer.enclosure_below),
+            ("ABOVE", layer.enclosure_above),
+        ] {
+            if let Some((across, along)) = enclosure {
+                out.push_str(&format!(
+                    "  ENCLOSURE {side} {} {} ;\n",
+                    format_write_nonnegative_f64(
+                        across,
+                        &format!("ENCLOSURE {side} of {context}")
+                    )?,
+                    format_write_nonnegative_f64(along, &format!("ENCLOSURE {side} of {context}"))?
+                ));
+            }
         }
         if let Some(resistance) = layer.resistance_rpersq {
             out.push_str(&format!(
@@ -3393,7 +3873,11 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
     }
 
     for via in &library.vias {
-        out.push_str(&format!("VIA {}\n", via.name));
+        if via.is_default {
+            out.push_str(&format!("VIA {} DEFAULT\n", via.name));
+        } else {
+            out.push_str(&format!("VIA {}\n", via.name));
+        }
         let mut current_layer: Option<&str> = None;
         for rect in &via.rects {
             if current_layer != Some(rect.layer.as_str()) {
@@ -5533,14 +6017,24 @@ END metal2
 
     #[test]
     fn unsupported_constructs_are_named_errors() {
+        // Since the S0 tech-LEF widening, a `PROPERTY` inside a `LAYER`
+        // is an enumerated skip (censused), not a refusal; an unknown
+        // `LAYER` statement still refuses by name.
         let property =
             parse_lef("LAYER metal1\n TYPE ROUTING ;\n PROPERTY foo \"bar\" ;\nEND metal1\n")
+                .unwrap();
+        assert_eq!(property.skipped, ["PROPERTY"]);
+        let unknown_layer_statement =
+            parse_lef("LAYER metal1\n TYPE ROUTING ;\n BOGUSSTATEMENT 1 ;\nEND metal1\n")
                 .unwrap_err()
                 .to_string();
-        assert!(property.contains("line 3"), "{property}");
         assert!(
-            property.contains("unsupported LEF statement 'PROPERTY'"),
-            "{property}"
+            unknown_layer_statement.contains("line 3"),
+            "{unknown_layer_statement}"
+        );
+        assert!(
+            unknown_layer_statement.contains("unsupported LEF statement 'BOGUSSTATEMENT'"),
+            "{unknown_layer_statement}"
         );
 
         let tracks = parse_def(
@@ -5554,13 +6048,12 @@ END metal2
             "{tracks}"
         );
 
-        let site = parse_lef("SITE core\n SIZE 1 BY 1 ;\nEND core\n")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            site.contains("unsupported LEF statement/section 'SITE'"),
-            "{site}"
-        );
+        // A top-level SITE section is record-skipped since S0 (censused
+        // as "SITE"), not refused; asserted here so the inversion of the
+        // pre-S0 expectation is explicit.
+        let site = parse_lef("SITE core\n SIZE 1 BY 1 ;\nEND core\n").unwrap();
+        assert_eq!(site.skipped, ["SITE"]);
+        assert!(site.layers.is_empty() && site.macros.is_empty());
     }
 
     #[test]
@@ -5621,6 +6114,13 @@ END metal2
                     direction: Some("HORIZONTAL".to_string()),
                     resistance_rpersq: Some(0.07),
                     capacitance_cpersqdist: Some(0.2),
+                    min_width: Some(0.1),
+                    spacing_table: Some(LefSpacingTable {
+                        rows: vec![(0.0, vec![(0.1, 0.3), (3.0, 0.45)])],
+                    }),
+                    min_enclosed_area: Some(0.14),
+                    enclosure_below: Some((0.01, 0.02)),
+                    enclosure_above: Some((0.03, 0.04)),
                 },
                 LefLayer {
                     name: "via1".to_string(),
@@ -5631,6 +6131,11 @@ END metal2
                     direction: None,
                     resistance_rpersq: None,
                     capacitance_cpersqdist: None,
+                    min_width: None,
+                    spacing_table: None,
+                    min_enclosed_area: None,
+                    enclosure_below: None,
+                    enclosure_above: None,
                 },
                 LefLayer {
                     name: "OVERLAP".to_string(),
@@ -5641,11 +6146,17 @@ END metal2
                     direction: None,
                     resistance_rpersq: None,
                     capacitance_cpersqdist: None,
+                    min_width: None,
+                    spacing_table: None,
+                    min_enclosed_area: None,
+                    enclosure_below: None,
+                    enclosure_above: None,
                 },
             ],
             vias: vec![
                 LefVia {
                     name: "VIA12".to_string(),
+                    is_default: true,
                     rects: vec![
                         LefViaRect {
                             layer: "metal1".to_string(),
@@ -5664,6 +6175,7 @@ END metal2
                 },
                 LefVia {
                     name: "VIA_EMPTY".to_string(),
+                    is_default: false,
                     rects: Vec::new(),
                     resistance: None,
                 },
@@ -5832,6 +6344,11 @@ END metal2
                     direction: None,
                     resistance_rpersq: None,
                     capacitance_cpersqdist: None,
+                    min_width: None,
+                    spacing_table: None,
+                    min_enclosed_area: None,
+                    enclosure_below: None,
+                    enclosure_above: None,
                 }],
                 vias: Vec::new(),
                 macros: vec![LefMacro {

@@ -177,3 +177,120 @@ layers each stripped wrapper's OBS referenced. Those stripped wrappers
 imported/canonicalized/exported/attached at 1,187,647 / 4,859,461 bytes in
 and 1,017,592 / 3,169,687 bytes out, with 0 pins parsed by construction.
 That history is superseded by the prepend-only wrappers above.
+
+## S0 tolerance + retention — tech LEF exercise (measured)
+
+Slice: top-level `SITE` / `VIARULE ... GENERATE` / `PROPERTYDEFINITIONS`
+record-skips, `TYPE OVERLAP` (excluded before layer indexing like
+`MASTERSLICE`), retained `LAYER` statements (`MINWIDTH`, `SPACINGTABLE`,
+`MINENCLOSEDAREA`, `ENCLOSURE BELOW`/`ABOVE`), enumerated skip-recorded
+`LAYER` statements (unknown `LAYER` statements still refuse by name), and
+`VIA name DEFAULT` retention. New model fields:
+`LefLayer::{min_width, spacing_table, min_enclosed_area, enclosure_below,
+enclosure_above}`, `LefSpacingTable { rows: Vec<(f64, Vec<(f64, f64)>)> }`,
+`LefVia::is_default`. Canonical writer order per layer: `TYPE`, `WIDTH`,
+`MINWIDTH`, `SPACING`, `SPACINGTABLE`, `PITCH`, `DIRECTION`,
+`MINENCLOSEDAREA`, `ENCLOSURE BELOW`, `ENCLOSURE ABOVE`,
+`RESISTANCE RPERSQ`, `CAPACITANCE CPERSQDIST` (new statements only when
+present, so layers without them serialize byte-identically to before).
+
+Inputs (read in place from the external root only; nothing vendored):
+
+| File | bytes | lines | SHA-256 |
+|---|---:|---:|---|
+| `sky130_fd_sc_hd__nom.tlef` | 18,167 | 801 | `5de46c6f7c2cf82599b93d30a6459465f770f63c85b36182c672782219938519` |
+| `sky130_fd_sc_hvl__nom.tlef` | 17,764 | 781 | `f8a0b5c9a5c248f8fc64d041a93778093555fc151b94566a8582c6835b52c757` |
+
+Method: built `icstudio-cli`, ran `technology import` on each original
+`.tlef` into a scratch project (deleted on completion), then
+`canonicalize` + `export`, and re-imported each export (6750 / 6856 bytes,
+same counts) to prove the canonical bytes re-parse. Census kinds/counts
+below are the parser's `LefLibrary::skipped` census measured with a
+throwaway harness reading the files in place (harness deleted; not
+committed), cross-checked against structural statement counts in the
+files. Both files also round-trip in-process (`write_lef` → re-parse
+equals the original model, census empty on the canonical form).
+
+```text
+import hd   {"name":"sky130-hd-nom","layers":14,"vias":25,"macros":0,"dbuPerMicron":1000}
+import hvl  {"name":"sky130-hvl-nom","layers":14,"vias":25,"macros":0,"dbuPerMicron":1000}
+canonicalize hd   {"name":"sky130-hd-nom",…,"layers":12,"forced":false}
+canonicalize hvl  {"name":"sky130-hvl-nom",…,"layers":12,"forced":false}
+export hd   bytes=6750, layers=14, vias=25, macros=0
+export hvl  bytes=6856, layers=14, vias=25, macros=0
+```
+
+(canonicalize reports 12 because the 2 `MASTERSLICE` layers are excluded
+by the technology conversion; the stored LEF keeps all 14.)
+
+Parser census (skipped kinds, occurrences; `TIME`/`CAPACITANCE`/
+`RESISTANCE` are the pre-existing non-`DATABASE` `UNITS` categories):
+
+| Kind | hd | hvl | Kind | hd | hvl |
+|---|---:|---:|---|---:|---:|
+| `TIME` | 1 | 1 | `OFFSET` | 6 | 0 |
+| `CAPACITANCE` (UNITS) | 1 | 1 | `AREA` | 6 | 6 |
+| `RESISTANCE` (UNITS) | 1 | 1 | `THICKNESS` | 6 | 6 |
+| `MANUFACTURINGGRID` | 1 | 1 | `EDGECAPACITANCE` | 6 | 6 |
+| `USEMINSPACING` | 1 | 1 | `ANTENNAMODEL` | 6 | 0 |
+| `PROPERTYDEFINITIONS` | 1 | 1 | `ANTENNADIFFSIDEAREARATIO` | 6 | 6 |
+| `SITE` | 2 | 2 | `ANTENNADIFFAREARATIO` | 5 | 5 |
+| `PROPERTY` (in LAYER) | 2 | 2 | `DCCURRENTDENSITY` | 10 | 10 |
+| `ACCURRENTDENSITY` | 5 | 5 | `MAXIMUMDENSITY` | 4 | 0 |
+| `DENSITYCHECKWINDOW` | 4 | 0 | `DENSITYCHECKSTEP` | 4 | 0 |
+| `VIARULE` | 25 | 25 | **total skipped** | **103** | **79** |
+
+Retained on parse (layers carrying the statement):
+
+| Field | hd | hvl |
+|---|---:|---:|
+| layers (6 ROUTING / 6 CUT / 2 MASTERSLICE) | 14 | 14 |
+| `MINWIDTH` | 0 | 6 |
+| `SPACINGTABLE` (single-row `PARALLELRUNLENGTH 0`) | 6 | 6 |
+| `MINENCLOSEDAREA` (layers; statements) | 2 (2) | 2 (4) |
+| `ENCLOSURE BELOW` / `ENCLOSURE ABOVE` | 5 / 5 | 5 / 5 |
+| `CAPACITANCE CPERSQDIST` (retained, pre-existing form) | 6 | 6 |
+| `VIA … DEFAULT` (of 25 vias; macros 0) | 25 | 25 |
+
+Export counts confirm retention/drop: hd export has `SPACINGTABLE`=6,
+`MINENCLOSEDAREA`=2, `ENCLOSURE BELOW`/`ABOVE`=5/5, `VIA … DEFAULT`=25,
+and `VIARULE`/`PROPERTYDEFINITIONS`/`SITE`/`OFFSET`/`ANTENNA`=0; hvl
+export is the same plus `MINWIDTH`=6.
+
+Measured corrections to the research brief this slice was given:
+
+- Neither `__nom` file contains a `TYPE OVERLAP` layer (types are
+  6 ROUTING / 6 CUT / 2 MASTERSLICE in both). `OVERLAP` is implemented
+  and synthetic-tested (excluded before indexing; inserting OVERLAP
+  layers does not renumber existing layers), but it is **not** exercised
+  by these two files.
+- `MINWIDTH` occurs only in hvl (6 routing layers), not in hd and not 7.
+- `ENCLOSURE BELOW`/`ABOVE` values are mostly non-zero (only mcon
+  `BELOW 0 0` is zero); they are retained verbatim, consumed by no
+  generator rule in this slice.
+- hvl repeats `MINENCLOSEDAREA 0.14` verbatim on met1/met2 (4 statements,
+  2 layers). An identical repeat is tolerated; a differing repeat is a
+  named refusal (documented in the module docs).
+- hd carries three further layer statements the brief did not list —
+  `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP` (4 each) —
+  without enumerated skips for which hd cannot parse at all. They are
+  skip-recorded like the other enumerated kinds, and
+  `ANTENNAMODEL` is censused under the layer-level `ANTENNA*` prefix.
+
+`VIARULE … GENERATE` remains record-skip only in this slice (25 per
+file, dropped by `write_lef`): no via-rule model is retained yet, and the
+census is what makes that loss visible. The original macro LEFs are
+unchanged by this slice and still refuse at the undeclared-layer check
+(fd_sc_hd: `line 17: unknown layer 'li1' in PORT of PIN 'A1_N' …`,
+exit 1) — merging tech + macro LEFs is the next slice.
+
+Gates (targeted project crate only; workspace tests were not run):
+`cargo test -p icstudio-project` — 256 lib + 47 integration tests pass
+(including the 16 new synthetic tests in
+`rust/icstudio-project/tests/lef_tech_widening.rs`, which assert the
+census order above on a tech-shaped inline fixture, spacing-table
+round-trips, MINWIDTH/MINENCLOSEDAREA/ENCLOSURE retention, VIA DEFAULT,
+OVERLAP numbering invariance, the old-style byte-identical golden, and
+the remaining named refusals); `cargo clippy -p icstudio-project
+--all-targets` clean; `rustfmt --edition 2024 --check` clean on
+`lefdef.rs` and the new test file.
