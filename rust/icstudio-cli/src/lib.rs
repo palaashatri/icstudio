@@ -61,11 +61,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1606,11 +1606,15 @@ fn commit_manager_mutation(
 /// arm about the selected trajectory (HB absent/`0` steps,
 /// PSS shooting when `--pnoise-steps N > 0`), so experiment
 /// measures carry the same defaults -- MOSFET flicker
-/// included at KF = 1e-25. Experiments gain NO referral flags:
-/// input referral is deferred on the experiment arms, which
-/// construct the measure analysis mechanically with
-/// `input_source: None, conversion_sideband: 0` (referral off,
-/// exactly as a legacy `simulate --analysis pnoise` run).
+/// included at KF = 1e-25. The `experiment` arms also gain the
+/// optional referral pair (`--pnoise-input-source NAME` plus the
+/// optional signed `--pnoise-conversion-sideband K`, default
+/// carrier `0` when the probe is given; documented on the
+/// experiment arms below): with a probe the measured value is
+/// the pair-referred density (the square root of the first
+/// `inputReferred` sample), otherwise the legacy output density
+/// above, with the referral-off experiment measure
+/// byte-identical to a legacy `simulate --analysis pnoise` run.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -2310,7 +2314,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -3454,7 +3458,20 @@ fn append_supply_to_history_descriptor(
 /// defaults (MOSFET flicker under the POST convention,
 /// KF = 1e-25 representative, not process data; resistor and
 /// diode flicker zero), exactly as in
-/// `simulate --analysis pnoise`.
+/// `simulate --analysis pnoise`. The PNoise variant also
+/// carries the optional referral pair
+/// (`--pnoise-input-source NAME` kept exactly as given, `None`
+/// when absent, plus `--pnoise-conversion-sideband K` through
+/// the signed [`optional_i32`] parser, default `0`): with a
+/// probe the measure value is instead the pair-referred
+/// density `sqrt(inputReferred first sample)` in the probe
+/// kind's unit (`V/sqrt(Hz)` for a voltage-source probe,
+/// `A/sqrt(Hz)` for a current-source probe -- the square root
+/// of the referred PSD in `V^2/Hz` resp. `A^2/Hz`), read via
+/// `icstudio_spice::pnoise_referred_density`; the typed probe
+/// resolves per evaluation like the DC/PAC sources (see
+/// [`bound_experiment_dc_analysis`]) and the sideband composes
+/// with either trajectory (`--pnoise-steps` HB or PSS).
 /// Each of the PAC/PXF/PNoise variants also carries its
 /// `trajectory_steps` (`--pac-steps`/`--pxf-steps`/
 /// `--pnoise-steps`, steps per LO period): `0` (absent or
@@ -3527,6 +3544,13 @@ enum ExperimentPssMeasure {
         harmonics: usize,
         freq: f64,
         trajectory_steps: usize,
+        /// Typed referral probe exactly as given (`None` =
+        /// referral off, the legacy output-density measure).
+        input_source: Option<String>,
+        /// Typed conversion sideband `κ` (absent = carrier `0`;
+        /// meaningful only with a probe -- the parse stage
+        /// refuses a sideband occurrence without one).
+        conversion_sideband: i32,
     },
 }
 
@@ -3978,9 +4002,14 @@ enum ExperimentPssMeasure {
 ///     documented on every arm.
 /// 22. Mutual exclusion, prior measure modes versus PNoise: any
 ///     `--pnoise-period`, `--pnoise-harmonics`, `--pnoise-freq`,
-///     or `--pnoise-steps` flag present (peeked, not yet
-///     consumed; the conditional steps suffixes of step 19
-///     apply here too) together with a
+///     `--pnoise-steps`, `--pnoise-input-source`, or
+///     `--pnoise-conversion-sideband` flag present (peeked, not yet
+///     consumed; the conditional steps/referral suffixes of step 19
+///     apply here too -- the presence-keyed list spelling gains
+///     `/--pnoise-input-source` and/or
+///     `/--pnoise-conversion-sideband` after `--pnoise-freq` iff
+///     those flags are present, then `/--pnoise-steps` iff present,
+///     so the legacy spellings stay byte-identical) together with a
 ///     valid driven pair is the named usage error `{command}
 ///     --pss-period/--pnoise-period are mutually exclusive;
 ///     --pss-period/--pss-time-step and
@@ -4031,7 +4060,10 @@ enum ExperimentPssMeasure {
 ///     --pnoise-freq must be given together`, or the generalized
 ///     form), before any PNoise value (or missing value) is
 ///     inspected. `--pnoise-steps` alone is the same refusal
-///     naming `--pnoise-steps` against `--pnoise-period`.
+///     naming `--pnoise-steps` against `--pnoise-period`, and a
+///     referral flag alone (`--pnoise-input-source` or
+///     `--pnoise-conversion-sideband` without the trio) is the
+///     same refusal naming that flag against `--pnoise-period`.
 /// 24. PNoise values, consumed in the validator order -- period
 ///     through [`required_positive_number`] (finite, strictly
 ///     positive seconds), harmonics through the shared
@@ -4044,16 +4076,46 @@ enum ExperimentPssMeasure {
 ///     `ac_frequencies` builds a one-point sweep, refused when it
 ///     lands on `f + k*f0 = 0`, `|k| <= H`, within relative
 ///     tolerance `1e-9` -- see [`pnoise_dc_crossing`]). Then
-///     the trajectory-steps sub-stage LAST (step 18's, verbatim,
-///     for `--pnoise-steps` against this stage's parsed
-///     harmonics). There is
+///     the referral sub-stage (the landed validator's order,
+///     before the trajectory steps): the probe through
+///     `take_option` verbatim (a blank/whitespace-only value
+///     is the named `{command} requires a non-empty
+///     --pnoise-input-source value` usage error, the PXF
+///     probe precedent -- the landed store validator's blank
+///     refusal in flag voice), checked at its consumption
+///     before the sideband; then the sideband through the
+///     shared [`optional_i32`] signed parser (absent =
+///     carrier `0`), its `-10..=10` range and `|κ| <= H` cap
+///     (the validator's two pure-value mirrors, in flag
+///     voice), and the pair rule -- a nonzero sideband
+///     without a probe is the named usage error `{command}
+///     --pnoise-conversion-sideband requires
+///     --pnoise-input-source NAME` (the `simulate --analysis
+///     pnoise` pair rule, in experiment flag voice), while
+///     an explicit `0` without a probe is the carrier
+///     referral-off pair and stays valid, exactly as in the
+///     validator and the core. With a probe, the derived-axis
+///     mirrors fire as named usage errors, in this order: a
+///     derived input frequency `f_in = f_out - κ*f0` that is
+///     not finite and positive, and a derived `f_in` landing
+///     on a DC crossing `f_in + k*f0 = 0` within the same
+///     relative tolerance `1e-9` (the conversion-axis mirror
+///     of the output-axis check above, through
+///     [`pnoise_dc_crossing`] on `f_in`). Then
+///     the trajectory-steps sub-stage LAST (step 18's,
+///     verbatim, for `--pnoise-steps` against this stage's
+///     parsed harmonics); referral composes with either
+///     trajectory. There is
 ///     no progression bound for a single frequency. The remaining
-///     core-only constraint -- the graded work cap
-///     (`points * block^3`, here one point, needing the circuit
-///     unknown count) and the shared HB block cap -- is NOT
+///     core-only constraints -- the graded work cap
+///     (`points * block^3`, here one point, doubled by the
+///     referral's forward PXF solve when a probe is given,
+///     needing the circuit unknown count), the shared HB block
+///     cap, probe existence after bound resolution, and a
+///     zero/non-finite forward gain -- are NOT
 ///     pre-checked here, following the PXF stage's philosophy
 ///     exactly (pure values mirrored at parse, circuit-dependent
-///     validation left to the core): it surfaces by name at run
+///     validation left to the core): they surface by name at run
 ///     time through each arm's usual per-evaluation failure
 ///     routing, with nothing persisted for a failed evaluation,
 ///     documented on every arm. All named usage errors above are
@@ -4097,12 +4159,18 @@ enum ExperimentPssMeasure {
 /// exclusion and the step-20 grouping (both peeked) beat every
 /// PXF missing value, and each PXF flag's missing value beats the
 /// later PXF flags' value checks. The PNoise flags are consumed
-/// only in step 24, in period-then-harmonics-then-freq order: the
-/// step-22 mutual exclusion and the step-23 grouping (both
-/// peeked) beat every PNoise missing value, and each PNoise
-/// flag's missing value beats the later PNoise flags' value
-/// checks. Each mode's steps flag is consumed last in its
-/// stage (after that stage's progression/DC-crossing checks),
+/// only in step 24, in period-then-harmonics-then-freq-then-
+/// input-source-then-conversion-sideband-then-steps order
+/// (the landed validator's order): the step-22 mutual
+/// exclusion and the step-23 grouping (both peeked) beat
+/// every PNoise missing value, and each PNoise flag's
+/// missing value beats the later PNoise flags' value checks
+/// (the blank-probe check fires with the probe's consumption,
+/// before the sideband's missing value). Each mode's steps
+/// flag is consumed last in its stage (after that stage's
+/// progression/DC-crossing checks; in the PNoise stage the
+/// referral sub-stage precedes it, so a valueless steps flag
+/// loses to every earlier value error in its stage),
 /// so a valueless steps flag loses to every earlier value
 /// error in its stage and beats the later stages' peeks.
 /// Every rejection is reported before any schematic
@@ -4980,15 +5048,35 @@ fn optional_pss(
     // the PAC stage: alone it is the grouping refusal, with any
     // prior mode it is that mode's mutual-exclusion refusal.
     let pnoise_steps_present = args.iter().any(|arg| arg == "--pnoise-steps");
-    if pnoise_present_flags.iter().any(|present| *present) || pnoise_steps_present {
-        const PNOISE_LIST: &str = "--pnoise-period/--pnoise-harmonics/--pnoise-freq";
-        const PNOISE_LIST_WITH_STEPS: &str =
-            "--pnoise-period/--pnoise-harmonics/--pnoise-freq/--pnoise-steps";
-        let pnoise_list = if pnoise_steps_present {
-            PNOISE_LIST_WITH_STEPS
-        } else {
-            PNOISE_LIST
-        };
+    // The referral flags' presence counts as PNoise mode
+    // presence too (the optional-key peek precedent): alone
+    // either is the grouping refusal below, with any prior mode
+    // it is that mode's mutual-exclusion refusal, naming the
+    // presence-keyed list spelling.
+    let pnoise_input_source_present = args.iter().any(|arg| arg == "--pnoise-input-source");
+    let pnoise_sideband_present = args.iter().any(|arg| arg == "--pnoise-conversion-sideband");
+    if pnoise_present_flags.iter().any(|present| *present)
+        || pnoise_steps_present
+        || pnoise_input_source_present
+        || pnoise_sideband_present
+    {
+        // Presence-keyed list spelling: the legacy trio, then
+        // the referral flags (input source, then sideband) iff
+        // present, then the steps suffix iff present -- so a
+        // legacy invocation (no referral, no steps) and a
+        // steps-only invocation keep their byte-identical
+        // spellings.
+        let mut pnoise_list = "--pnoise-period/--pnoise-harmonics/--pnoise-freq".to_string();
+        if pnoise_input_source_present {
+            pnoise_list.push_str("/--pnoise-input-source");
+        }
+        if pnoise_sideband_present {
+            pnoise_list.push_str("/--pnoise-conversion-sideband");
+        }
+        if pnoise_steps_present {
+            pnoise_list.push_str("/--pnoise-steps");
+        }
+        let pnoise_list = pnoise_list.as_str();
         if driven.is_some() {
             return Err(usage(format!(
                 "{command} --pss-period/--pnoise-period are mutually exclusive; \
@@ -5069,7 +5157,11 @@ fn optional_pss(
     // all-or-none by peeked presence (the step-7 DC / step-17 PAC
     // / step-20 PXF peek precedent), before any PNoise value (or
     // missing value) is inspected.
-    let pnoise = if pnoise_present_flags.iter().all(|present| !*present) && !pnoise_steps_present {
+    let pnoise = if pnoise_present_flags.iter().all(|present| !*present)
+        && !pnoise_steps_present
+        && !pnoise_input_source_present
+        && !pnoise_sideband_present
+    {
         None
     } else if pnoise_present_flags.iter().all(|present| *present) {
         // Step 24: PNoise values in validator order, then the
@@ -5088,11 +5180,97 @@ fn optional_pss(
                  tolerance 1e-9, f0 = {f0:e} Hz, harmonics = {harmonics})"
             )));
         }
-        // Step 24a: the trajectory-steps sub-stage, LAST in the
-        // PNoise stage (the PAC stage's step 18a verbatim,
-        // against this stage's parsed harmonics): shared
-        // `optional_usize` shape, then the `pnoiseSteps`
-        // floor/cap mirror.
+        // Step 24a: the referral sub-stage (the landed
+        // validator's order: after the trio values and the
+        // output-axis DC-crossing mirror, before the
+        // trajectory steps): the probe through `take_option`
+        // verbatim (a blank probe is the named non-empty
+        // refusal, the PXF probe precedent -- the validator's
+        // non-blank rule in flag voice), checked at its
+        // consumption before the sideband; then the sideband
+        // through the shared signed `optional_i32` parser the
+        // `simulate --analysis pnoise` arm uses (absent =
+        // carrier `0`), its `-10..=10` range and `|κ| <= H`
+        // cap (the validator's two pure-value mirrors, in
+        // flag voice), and the pair rule (a nonzero sideband
+        // without a probe is the named usage error below --
+        // the simulate pair rule, in experiment flag voice;
+        // an explicit `0` without a probe is the carrier
+        // referral-off pair and stays valid, exactly as in
+        // the validator and the core); then, with a probe,
+        // the derived-axis mirrors -- `f_in > 0` and no
+        // derived DC crossing -- each a pure function of the
+        // parsed values, named before any load or run. The
+        // typed probe is kept exactly as given for the
+        // descriptor; bound resolution happens per evaluation
+        // in `bound_experiment_dc_analysis`.
+        let requested_input_source = take_option(args, "--pnoise-input-source")?;
+        if let Some(requested) = &requested_input_source
+            && requested.trim().is_empty()
+        {
+            return Err(usage(format!(
+                "{command} requires a non-empty --pnoise-input-source value"
+            )));
+        }
+        let requested_sideband = optional_i32(args, "--pnoise-conversion-sideband")?;
+        let kappa = requested_sideband.unwrap_or(0);
+        if !(-10..=10).contains(&kappa) {
+            return Err(usage(format!(
+                "{command} --pnoise-conversion-sideband must be between -10 \
+                 and 10, found '{kappa}'"
+            )));
+        }
+        if kappa.unsigned_abs() as usize > harmonics {
+            return Err(usage(format!(
+                "{command} --pnoise-conversion-sideband must be between \
+                 -{harmonics} and {harmonics} (|κ| <= --pnoise-harmonics), \
+                 found '{kappa}'"
+            )));
+        }
+        if requested_input_source.is_none() && kappa != 0 {
+            return Err(usage(format!(
+                "{command} --pnoise-conversion-sideband requires \
+                 --pnoise-input-source NAME"
+            )));
+        }
+        if requested_input_source.is_some() {
+            let f0 = 1.0 / period;
+            let f_in = freq - kappa as f64 * f0;
+            if !f_in.is_finite() || f_in <= 0.0 {
+                return Err(usage(format!(
+                    "{command} --pnoise-conversion-sideband must give a \
+                     positive derived input frequency, found --pnoise-period \
+                     '{period}', --pnoise-freq '{freq}' and \
+                     --pnoise-conversion-sideband '{kappa}': derived input \
+                     frequency f_in = {f_in:e} Hz (f_in = --pnoise-freq - \
+                     κ*f0 with κ = {kappa} and f0 = {f0:e} Hz) must be \
+                     finite and positive (Hz); choose a \
+                     --pnoise-conversion-sideband/--pnoise-freq pair whose \
+                     derived f_in is positive"
+                )));
+            }
+            if let Some((k, crossing_f0)) = pnoise_dc_crossing(period, harmonics, f_in) {
+                return Err(usage(format!(
+                    "{command} --pnoise-conversion-sideband derived input \
+                     frequency must not cross DC at a sideband, found \
+                     --pnoise-period '{period}', --pnoise-freq '{freq}' and \
+                     --pnoise-conversion-sideband '{kappa}': derived input \
+                     frequency {f_in:e} Hz crosses DC at sideband k = {k} \
+                     (f_in + k*f0 = 0 within relative tolerance 1e-9, \
+                     f0 = {crossing_f0:e} Hz, harmonics = {harmonics})"
+                )));
+            }
+        }
+        let input_source = requested_input_source;
+        let conversion_sideband = if input_source.is_some() { kappa } else { 0 };
+        // Step 24b: the trajectory-steps sub-stage, LAST
+        // within the PNoise stage (the PAC stage's step 18a
+        // verbatim, against this stage's parsed harmonics):
+        // shared `optional_usize` shape, then the `pnoiseSteps`
+        // floor/cap mirror. Referral composes with either
+        // trajectory: steps `> 0` with a probe is valid (the
+        // graded work cap, doubled by the referral forward
+        // solve, is core-at-run).
         let trajectory_steps = optional_usize(args, "--pnoise-steps")?;
         validate_experiment_trajectory_steps(
             "--pnoise-steps",
@@ -5105,6 +5283,8 @@ fn optional_pss(
             harmonics,
             freq,
             trajectory_steps,
+            input_source,
+            conversion_sideband,
         })
     } else {
         let first_present = if pnoise_present_flags.iter().any(|present| *present) {
@@ -5112,6 +5292,10 @@ fn optional_pss(
                 .iter()
                 .position(|present| *present)
                 .expect("some PNoise flag present")]
+        } else if pnoise_input_source_present {
+            "--pnoise-input-source"
+        } else if pnoise_sideband_present {
+            "--pnoise-conversion-sideband"
         } else {
             "--pnoise-steps"
         };
@@ -5314,9 +5498,11 @@ fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, 
 /// `points == 1`, `output_node` set to the caller's `measure`
 /// node -- the noise-experiments precedent, since only the
 /// measure node's density is defined -- the selected
-/// `trajectory_steps`, and referral off
-/// (`input_source: None, conversion_sideband: 0`: experiments
-/// gain no referral flags, deferred), else
+/// `trajectory_steps`, and the referral pair threaded
+/// verbatim from the typed flags (the typed `input_source`
+/// resolved per evaluation by [`bound_experiment_dc_analysis`],
+/// `conversion_sideband` the carrier `0` when referral is
+/// off), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
@@ -5514,6 +5700,8 @@ fn experiment_measure_analysis(
             harmonics,
             freq,
             trajectory_steps,
+            input_source,
+            conversion_sideband,
         }) => icstudio_spice::Analysis::Pnoise {
             period,
             harmonics,
@@ -5525,13 +5713,19 @@ fn experiment_measure_analysis(
             stop_frequency: freq,
             points: 1,
             // Trajectory selection threaded verbatim (the PAC
-            // arm's rule).
+            // arm's rule): referral composes with either
+            // trajectory (HB absent/`0`, PSS when `> 0`).
             trajectory_steps,
-            // Referral deferred on the experiment arms: no
-            // referral flags exist here, so the measure analysis
-            // is built mechanically with referral off.
-            input_source: None,
-            conversion_sideband: 0,
+            // Referral pair threaded verbatim from the typed
+            // flags (the probe resolved per evaluation by
+            // `bound_experiment_dc_analysis`); referral off is
+            // the legacy `None`/`0` pair byte-identically.
+            conversion_sideband: if input_source.is_some() {
+                conversion_sideband
+            } else {
+                0
+            },
+            input_source,
         },
         None => icstudio_spice::Analysis::Op,
     }
@@ -5602,12 +5796,21 @@ fn experiment_measure_analysis(
 /// one-sided periodic output PSD in V^2/Hz, full mode), through
 /// [`icstudio_spice::pnoise_node_density`] -- the documented
 /// invented PNoise measure definition (density at the requested
-/// frequency about the HB trajectory, never an interpolation
-/// between swept frequencies and never a fallback to another
-/// analysis; the helper's single-point bound accepts exactly the
-/// one-point sweep [`experiment_measure_analysis`] builds with
-/// the measure node as the run's output node, and a multi-point
-/// trace is a named error there).
+/// frequency about the selected trajectory, never an
+/// interpolation between swept frequencies and never a fallback
+/// to another analysis; the helper's single-point bound accepts
+/// exactly the one-point sweep [`experiment_measure_analysis`]
+/// builds with the measure node as the run's output node, and a
+/// multi-point trace is a named error there); with a referral
+/// probe, instead the pair-referred density -- the square root
+/// of the first `inputReferred` sample (the full output density
+/// at the output frequency divided by the squared forward PXF
+/// conversion gain `|G_{p,κ}(f_in)|^2` of the probe at the
+/// derived input frequency) in the probe kind's unit
+/// (`V/sqrt(Hz)` for a voltage-source probe, `A/sqrt(Hz)` for a
+/// current-source probe), through
+/// `icstudio_spice::pnoise_referred_density` -- never a fallback
+/// to the output density when referral is on.
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
@@ -5650,9 +5853,17 @@ fn experiment_measure_voltage(
             return icstudio_spice::pxf_first_k0_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
-        Some(ExperimentPssMeasure::Pnoise { .. }) => {
-            return icstudio_spice::pnoise_node_density(run_summary, measure)
-                .map_err(|error| error.message().to_string());
+        Some(ExperimentPssMeasure::Pnoise { input_source, .. }) => {
+            // Referral on (a typed probe is present): the
+            // pair-referred density, never the output density.
+            // Referral off: the legacy output density unchanged.
+            return if input_source.is_some() {
+                icstudio_spice::pnoise_referred_density(run_summary, measure)
+                    .map_err(|error| error.message().to_string())
+            } else {
+                icstudio_spice::pnoise_node_density(run_summary, measure)
+                    .map_err(|error| error.message().to_string())
+            };
         }
         Some(_) => {
             return icstudio_spice::pss_endpoint_node_voltage(run_summary, measure)
@@ -5743,13 +5954,19 @@ fn experiment_measure_voltage(
 /// order, typed names verbatim like the DC source, and the
 /// `pxfSteps` member only when positive, after `pxfPoints`).
 /// When the PNoise trio was present it gains
-/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseSteps":STEPS]`
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ[,"pnoiseInputSource":NAME,"pnoiseConversionSideband":κ][,"pnoiseSteps":STEPS]`
 /// appended LAST in the same position (period/freq at their
 /// shared [`json_number`] spellings, harmonics as a plain
 /// integer -- keyed on trio presence, after the PXF sextet's
-/// position; the `pnoiseSteps` member only when positive, after
-/// `pnoiseFreq`), so absent PNoise is byte-identical to the legacy
-/// descriptor and every prior hash keeps its continuity.
+/// position; the referral members only when a probe was given
+/// (both members whenever referral is on, the sideband spelled
+/// at its parsed value -- an explicit carrier `0` and an
+/// omitted sideband therefore hash identically -- the typed
+/// probe through [`json_string`] exactly as given, after
+/// `pnoiseFreq`); the `pnoiseSteps` member only when positive,
+/// after `pnoiseFreq` (and after the referral members when
+/// referral is on)), so absent PNoise is byte-identical to the
+/// legacy descriptor and every prior hash keeps its continuity.
 /// The
 /// structural `devicePackage` selection is validation-only and never
 /// appears in a descriptor, so a measure pair/quad/flag/sextet is the last
@@ -5885,17 +6102,34 @@ fn append_pss_to_history_descriptor(
             harmonics,
             freq,
             trajectory_steps,
+            input_source,
+            conversion_sideband,
         } => {
-            // Fragment order: period, harmonics, freq, then steps
-            // (only when `> 0`, the PAC arm's presence-keyed
-            // rule -- after the trio's last existing key).
+            // Fragment order: period, harmonics, freq, then the
+            // referral members (only when referral is on -- a
+            // typed probe is present and non-blank -- both
+            // members whenever referral is on, the sideband at
+            // its parsed integer, so an explicit carrier `0`
+            // and an omitted sideband hash identically; the
+            // typed probe through `json_string` exactly as
+            // given, like the DC source), then steps (only when
+            // `> 0`, the PAC arm's presence-keyed rule -- after
+            // the trio's last existing key, referral included).
+            let referral = match &input_source {
+                Some(source) if !source.is_empty() => format!(
+                    ",\"pnoiseInputSource\":{},\"pnoiseConversionSideband\":{}",
+                    json_string(source),
+                    conversion_sideband
+                ),
+                _ => String::new(),
+            };
             let steps = if trajectory_steps > 0 {
                 format!(",\"pnoiseSteps\":{trajectory_steps}")
             } else {
                 String::new()
             };
             format!(
-                "{base},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}{steps}}}",
+                "{base},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}{referral}{steps}}}",
                 json_number(period),
                 json_number(freq)
             )
@@ -6037,7 +6271,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -7056,7 +7290,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -8072,7 +8306,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -9188,7 +9422,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -10593,9 +10827,22 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// `1..=10`, and no DC-crossing output frequency (the landed
 /// validator's pure-value mirror) -- are refused by name with
 /// the validator's wording before any flag is synthesized from
-/// them. The core-only graded work cap is not mirrored at
-/// synthesis: it surfaces by name at run time through the arm's
-/// usual failure routing.
+/// them. A spec with the optional `"pnoiseInputSource"` (and
+/// the optional signed `"pnoiseConversionSideband"`) likewise
+/// synthesizes `--pnoise-input-source` with the exact stored
+/// text and `--pnoise-conversion-sideband` with the canonical
+/// signed-integer text, each only when its key is present
+/// (an explicit sideband `0` with a source included), after
+/// the trio flags and before `--persist` on every kind (see
+/// [`experiment_setup_pnoise_arg`]); a referral key alone
+/// counts as PNoise presence for the mutuals and the trio
+/// grouping, a nonzero sideband without a source, a blank source,
+/// `|κ| > H`, a non-positive derived input frequency, and a
+/// derived-axis DC crossing are refused by name at synthesis
+/// with the validator's wording. The core-only graded work
+/// cap (doubled with referral on) is not mirrored at
+/// synthesis: it surfaces by name at run time through the
+/// arm's usual failure routing.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -11618,37 +11865,89 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
 /// it lands on `f + k*f0 = 0` within relative tolerance `1e-9`,
 /// through [`pnoise_dc_crossing`], with the validator's wording
 /// naming the stored texts and saying "output frequency").
-/// The optional `pnoiseSteps` key counts as PNoise presence,
-/// does not join the required-together group, and is
-/// validated last (after the DC-crossing rejection) through
-/// [`experiment_setup_steps_arg`]; its canonical text is
-/// returned whenever present (explicit `0` included) so
-/// synthesis emits `--pnoise-steps` after `--pnoise-freq`. The
-/// core-only graded work cap is not mirrored here: it needs the
-/// circuit unknown count and surfaces by name at run time (see
-/// [`optional_pss`]). The store validator applies the same named
-/// refusals at save and at open on every kind, so this is the
-/// same refusal if a spec ever reaches synthesis unvalidated;
+/// The optional referral keys count as PNoise presence too
+/// (alone, each is the grouping refusal above, naming the
+/// first present key in `pnoisePeriod`, `pnoiseHarmonics`,
+/// `pnoiseFreq`, `pnoiseInputSource`,
+/// `pnoiseConversionSideband`, `pnoiseSteps` order), do not
+/// join the required-together group, and are validated after
+/// the trio values (including the output DC-crossing
+/// rejection) and before the steps key, mirroring the direct
+/// arm's referral sub-stage and the landed validator's order:
+/// a present `pnoiseInputSource` must be a string
+/// (`'pnoiseInputSource' must be a string`) and non-blank
+/// (`'pnoiseInputSource' must be a non-blank string` -- the
+/// `trim().is_empty()` rule, so `""` and whitespace-only are
+/// refused while any other string is kept verbatim); a
+/// present `pnoiseConversionSideband` must be a signed
+/// integer (`'pnoiseConversionSideband' must be a signed
+/// 64-bit integer`) in `-10..=10`
+/// (`'pnoiseConversionSideband' must be between -10 and 10,
+/// found '<text>'`) and within the harmonic cap
+/// (`'pnoiseConversionSideband' must be between -<H> and <H>
+/// (|pnoiseConversionSideband| <= pnoiseHarmonics), found
+/// '<text>'`); a nonzero sideband without a source is the
+/// validator's long pair refusal (`'pnoiseConversionSideband'
+/// requires 'pnoiseInputSource': ...`), while an explicit
+/// `0` without a source is the valid carrier referral-off
+/// pair; with referral on, the derived input frequency
+/// `f_in = pnoiseFreq - κ*f0` must be finite and positive
+/// (`'pnoiseConversionSideband' must give a positive derived
+/// input frequency, found ...`) and clear of every DC crossing
+/// (`'pnoiseConversionSideband' derived input frequency must
+/// not cross DC at a sideband, found ...`), each refused by
+/// name with the stored texts (the pure-value mirrors above,
+/// on the derived axis). The optional `pnoiseSteps` key
+/// counts as PNoise presence, does not join the
+/// required-together group, and is validated last within the
+/// group through [`experiment_setup_steps_arg`]; its
+/// canonical text is returned whenever present (explicit `0`
+/// included) so synthesis emits `--pnoise-steps` after
+/// `--pnoise-freq` (and after the referral flags when
+/// present). The returned input-source text is the
+/// stored text verbatim whenever the key is present, and the
+/// sideband's canonical signed-integer text whenever its key
+/// is present (explicit `0` included), so synthesis emits
+/// each flag iff its key is present, after `--pnoise-freq`.
+/// The core-only graded work cap (doubled with referral on)
+/// is not mirrored here: it needs the circuit unknown count
+/// and surfaces by name at run time (see [`optional_pss`]).
+/// The store validator applies the same named refusals at
+/// save and at open on every kind, so this is the same
+/// refusal if a spec ever reaches synthesis unvalidated;
 /// the CLI never drops any key.
 fn experiment_setup_pnoise_arg(
     spec: &JsonValue,
 ) -> Result<Option<ExperimentSetupPnoiseArg>, String> {
     let keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
     let present: Vec<bool> = keys.iter().map(|key| spec.get(key).is_some()).collect();
-    // `pnoiseSteps` alone counts as present (the grouping
-    // refusal below names it), the PXF precedent.
+    // `pnoiseSteps`, `pnoiseInputSource`, and
+    // `pnoiseConversionSideband` alone each count as present
+    // (the grouping refusal below names the first present in
+    // period/harmonics/freq/input/sideband/steps order), the
+    // PXF precedent.
+    let input_source_value = spec.get("pnoiseInputSource");
+    let sideband_value = spec.get("pnoiseConversionSideband");
     let steps_present = spec.get("pnoiseSteps").is_some();
-    if present.iter().all(|present| !*present) && !steps_present {
+    if present.iter().all(|present| !*present)
+        && input_source_value.is_none()
+        && sideband_value.is_none()
+        && !steps_present
+    {
         return Ok(None);
     }
     if present.iter().any(|present| !*present) {
-        let first_present = if steps_present && present.iter().all(|present| !*present) {
-            "pnoiseSteps"
-        } else {
+        let first_present = if present.iter().any(|present| *present) {
             keys[present
                 .iter()
                 .position(|present| *present)
                 .expect("some PNoise key present")]
+        } else if input_source_value.is_some() {
+            "pnoiseInputSource"
+        } else if sideband_value.is_some() {
+            "pnoiseConversionSideband"
+        } else {
+            "pnoiseSteps"
         };
         let first_missing = keys[present
             .iter()
@@ -11701,16 +12000,140 @@ fn experiment_setup_pnoise_arg(
              f0 = {f0:e} Hz, harmonics = {harmonics_value})"
         ));
     }
-    // The optional trajectory-steps key, last within the PNoise
-    // group (the validator's sub-stage order).
+    // The referral sub-stage (the landed validator's order:
+    // after the trio values including the output-axis DC
+    // crossing, before the trajectory-steps key): the source
+    // string and its blank rule first; then the signed
+    // sideband, its `-10..=10` range, its `|κ| <= H` cap, and
+    // the pair rule (a nonzero sideband without a source is
+    // refused with the validator's long wording; an explicit
+    // `0` without a source is the carrier referral-off pair
+    // and stays valid); then -- with referral on -- the
+    // derived-axis positivity and DC-crossing mirrors, each
+    // with the validator's wording naming the stored texts.
+    let input_source = match input_source_value {
+        Some(value) => {
+            let text = experiment_string_value(value, "pnoiseInputSource")?;
+            if text.trim().is_empty() {
+                return Err("'pnoiseInputSource' must be a non-blank string".to_string());
+            }
+            Some(text.to_string())
+        }
+        None => None,
+    };
+    let mut kappa: i64 = 0;
+    let mut sideband_text = "0";
+    let sideband = match sideband_value {
+        Some(value) => {
+            let parsed = experiment_setup_signed_integer_arg(value, "pnoiseConversionSideband")?;
+            // The signed parse already proved the value is a
+            // JSON number, so its stored text is available for
+            // the named range/pair/derived refusals.
+            let found = match value {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => {
+                    return Err(
+                        "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string()
+                    );
+                }
+            };
+            sideband_text = found;
+            if !(-10..=10).contains(&parsed) {
+                return Err(format!(
+                    "'pnoiseConversionSideband' must be between -10 and 10, \
+                     found '{found}'"
+                ));
+            }
+            if parsed.unsigned_abs() > harmonics_value {
+                return Err(format!(
+                    "'pnoiseConversionSideband' must be between \
+                     -{harmonics_value} and {harmonics_value} \
+                     (|pnoiseConversionSideband| <= pnoiseHarmonics), \
+                     found '{found}'"
+                ));
+            }
+            if input_source_value.is_none() && parsed != 0 {
+                return Err(format!(
+                    "'pnoiseConversionSideband' requires 'pnoiseInputSource': \
+                     pnoiseConversionSideband '{found}' is nonzero while \
+                     pnoiseInputSource is absent; name the independent source \
+                     element to drive with a unit phasor for the referral \
+                     (pnoiseInputSource), or set pnoiseConversionSideband to 0 \
+                     or absent with pnoiseInputSource absent for referral off"
+                ));
+            }
+            kappa = parsed;
+            Some(parsed.to_string())
+        }
+        None => None,
+    };
+    if input_source.is_some() {
+        let f0 = 1.0 / period;
+        let f_in = freq - kappa as f64 * f0;
+        if !f_in.is_finite() || f_in <= 0.0 {
+            return Err(format!(
+                "'pnoiseConversionSideband' must give a positive derived input \
+                 frequency, found pnoisePeriod '{period_text}', pnoiseFreq \
+                 '{freq_text}' and pnoiseConversionSideband \
+                 '{sideband_text}': derived input frequency f_in = {f_in:e} Hz \
+                 (f_in = pnoiseFreq - κ*f0 with κ = {kappa} and f0 = {f0:e} Hz) \
+                 must be finite and positive (Hz); choose a \
+                 pnoiseConversionSideband/pnoiseFreq pair whose derived f_in \
+                 is positive"
+            ));
+        }
+        if let Some((k, crossing_f0)) = pnoise_dc_crossing(period, harmonics_value as usize, f_in) {
+            return Err(format!(
+                "'pnoiseConversionSideband' derived input frequency must not \
+                 cross DC at a sideband, found pnoisePeriod '{period_text}', \
+                 pnoiseFreq '{freq_text}' and pnoiseConversionSideband \
+                 '{sideband_text}': derived input frequency {f_in:e} Hz \
+                 crosses DC at sideband k = {k} (f_in + k*f0 = 0 within \
+                 relative tolerance 1e-9, f0 = {crossing_f0:e} Hz, harmonics = \
+                 {harmonics_value})"
+            ));
+        }
+    }
+    // The optional trajectory-steps key, last within the
+    // PNoise group (the validator's sub-stage order).
     let steps =
         experiment_setup_steps_arg(spec, "pnoiseSteps", "pnoiseHarmonics", harmonics_value)?;
     Ok(Some((
         period_text.to_string(),
         harmonics_value.to_string(),
         freq_text.to_string(),
+        input_source,
+        sideband,
         steps,
     )))
+}
+
+/// The stored signed-integer value of a saved spec key
+/// (`pnoiseConversionSideband`): an integer-valued JSON
+/// number in `i64` range, canonicalized to its `i64` value
+/// (so spellings like `-1.0` synthesize as `-1`, exactly as
+/// [`experiment_integer_value`] canonicalizes `42.0` to
+/// `42`). A wrong-typed, non-finite, non-integer, or
+/// out-of-range value is refused as `'<label>' must be a
+/// signed 64-bit integer`.
+fn experiment_setup_signed_integer_arg(value: &JsonValue, label: &str) -> Result<i64, String> {
+    let invalid = || format!("'{label}' must be a signed 64-bit integer");
+    let JsonValue::Number(raw) = value else {
+        return Err(invalid());
+    };
+    if let Ok(integer) = raw.parse::<i64>() {
+        return Ok(integer);
+    }
+    match raw.parse::<f64>() {
+        Ok(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && (i64::MIN as f64..=i64::MAX as f64).contains(&number) =>
+        {
+            Ok(number as i64)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 /// All stored PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise measure selections of a saved experiment spec,
@@ -11821,9 +12244,18 @@ type ExperimentSetupPxfArg = (
 
 /// The PNoise synthesis selection of a saved spec, in synthesis
 /// order (see [`experiment_setup_pnoise_arg`]): period text,
-/// canonical harmonics text, freq text, canonical `pnoiseSteps`
-/// integer text when present.
-type ExperimentSetupPnoiseArg = (String, String, String, Option<String>);
+/// canonical harmonics text, freq text, stored
+/// `pnoiseInputSource` text when present, canonical signed
+/// `pnoiseConversionSideband` integer text when present,
+/// canonical `pnoiseSteps` integer text when present.
+type ExperimentSetupPnoiseArg = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
     let driven = experiment_setup_pss_arg(spec)?;
@@ -12103,15 +12535,26 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
     if spec.get("pnoisePeriod").is_some()
         || spec.get("pnoiseHarmonics").is_some()
         || spec.get("pnoiseFreq").is_some()
+        || spec.get("pnoiseInputSource").is_some()
+        || spec.get("pnoiseConversionSideband").is_some()
         || spec.get("pnoiseSteps").is_some()
     {
-        const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
-        const PNOISE_KEYS_WITH_STEPS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps";
-        let pnoise_keys = if spec.get("pnoiseSteps").is_some() {
-            PNOISE_KEYS_WITH_STEPS
-        } else {
-            PNOISE_KEYS
-        };
+        // Presence-keyed key-group spelling (mirroring the
+        // direct arm's list in `optional_pss`): the legacy
+        // trio, then the referral keys iff present, then
+        // `/pnoiseSteps` iff present -- legacy (and steps-only)
+        // spellings stay byte-identical.
+        let mut pnoise_keys = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq".to_string();
+        if spec.get("pnoiseInputSource").is_some() {
+            pnoise_keys.push_str("/pnoiseInputSource");
+        }
+        if spec.get("pnoiseConversionSideband").is_some() {
+            pnoise_keys.push_str("/pnoiseConversionSideband");
+        }
+        if spec.get("pnoiseSteps").is_some() {
+            pnoise_keys.push_str("/pnoiseSteps");
+        }
+        let pnoise_keys = pnoise_keys.as_str();
         if driven.is_some() {
             return Err(format!(
                 "'pssPeriod'/'pnoisePeriod' are mutually exclusive; \
@@ -12366,10 +12809,28 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
                 }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
+            if let Some((
+                pnoise_period,
+                pnoise_harmonics,
+                pnoise_freq,
+                pnoise_input_source,
+                pnoise_sideband,
+                pnoise_steps,
+            )) = pss_pnoise
+            {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                // Referral flags after the trio flags, each iff
+                // its stored key is present (an explicit
+                // sideband `0` with a source included), before
+                // `--persist`.
+                if let Some(pnoise_input_source) = pnoise_input_source {
+                    experiment_push_arg(&mut argv, "--pnoise-input-source", pnoise_input_source);
+                }
+                if let Some(pnoise_sideband) = pnoise_sideband {
+                    experiment_push_arg(&mut argv, "--pnoise-conversion-sideband", pnoise_sideband);
+                }
                 if let Some(pnoise_steps) = pnoise_steps {
                     experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
                 }
@@ -12510,10 +12971,28 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
                 }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
+            if let Some((
+                pnoise_period,
+                pnoise_harmonics,
+                pnoise_freq,
+                pnoise_input_source,
+                pnoise_sideband,
+                pnoise_steps,
+            )) = pss_pnoise
+            {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                // Referral flags after the trio flags, each iff
+                // its stored key is present (an explicit
+                // sideband `0` with a source included), before
+                // `--persist`.
+                if let Some(pnoise_input_source) = pnoise_input_source {
+                    experiment_push_arg(&mut argv, "--pnoise-input-source", pnoise_input_source);
+                }
+                if let Some(pnoise_sideband) = pnoise_sideband {
+                    experiment_push_arg(&mut argv, "--pnoise-conversion-sideband", pnoise_sideband);
+                }
                 if let Some(pnoise_steps) = pnoise_steps {
                     experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
                 }
@@ -12702,10 +13181,28 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
                 }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
+            if let Some((
+                pnoise_period,
+                pnoise_harmonics,
+                pnoise_freq,
+                pnoise_input_source,
+                pnoise_sideband,
+                pnoise_steps,
+            )) = pss_pnoise
+            {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                // Referral flags after the trio flags, each iff
+                // its stored key is present (an explicit
+                // sideband `0` with a source included), before
+                // `--persist`.
+                if let Some(pnoise_input_source) = pnoise_input_source {
+                    experiment_push_arg(&mut argv, "--pnoise-input-source", pnoise_input_source);
+                }
+                if let Some(pnoise_sideband) = pnoise_sideband {
+                    experiment_push_arg(&mut argv, "--pnoise-conversion-sideband", pnoise_sideband);
+                }
                 if let Some(pnoise_steps) = pnoise_steps {
                     experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
                 }
@@ -12850,10 +13347,28 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pxf-steps", pxf_steps);
                 }
             }
-            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq, pnoise_steps)) = pss_pnoise {
+            if let Some((
+                pnoise_period,
+                pnoise_harmonics,
+                pnoise_freq,
+                pnoise_input_source,
+                pnoise_sideband,
+                pnoise_steps,
+            )) = pss_pnoise
+            {
                 experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
                 experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
                 experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
+                // Referral flags after the trio flags, each iff
+                // its stored key is present (an explicit
+                // sideband `0` with a source included), before
+                // `--persist`.
+                if let Some(pnoise_input_source) = pnoise_input_source {
+                    experiment_push_arg(&mut argv, "--pnoise-input-source", pnoise_input_source);
+                }
+                if let Some(pnoise_sideband) = pnoise_sideband {
+                    experiment_push_arg(&mut argv, "--pnoise-conversion-sideband", pnoise_sideband);
+                }
                 if let Some(pnoise_steps) = pnoise_steps {
                     experiment_push_arg(&mut argv, "--pnoise-steps", pnoise_steps);
                 }
@@ -14360,13 +14875,17 @@ fn resolve_supply_source(
 /// duplicate that only appears once spellings resolve to one
 /// bound name passes to the core, which refuses it by name at run
 /// time); the descriptor and stored `pxfInputSources` keep the
-/// caller's typed names exactly as given. A PNoise analysis
-/// needs no source resolution either: its only circuit name, the
-/// output node, is the measure node set verbatim at build time
-/// by [`experiment_measure_analysis`] (the Noise precedent), and
-/// its referral pair is mechanically off there
-/// (`input_source: None, conversion_sideband: 0`), so it passes
-/// through unchanged like Noise.
+/// caller's typed names exactly as given. The PNoise sibling
+/// resolution (shared fn, factored here rather than a second
+/// copy): a PNoise analysis's typed referral probe resolves
+/// exactly as the DC source does -- instance or flattened
+/// name to the bound name, unmatched verbatim to the core's
+/// unknown-source refusal -- except `None` (referral off),
+/// which stays `None`; the output node needs none (it is the
+/// measure node set verbatim at build time by
+/// [`experiment_measure_analysis`], the Noise precedent); the
+/// descriptor and stored `pnoiseInputSource` keep the caller's
+/// typed name exactly as given.
 fn bound_experiment_dc_analysis(
     analysis: &icstudio_spice::Analysis,
     top_circuit: &icstudio_netlist::Circuit,
@@ -14443,6 +14962,44 @@ fn bound_experiment_dc_analysis(
                 stop_frequency: *stop_frequency,
                 points: *points,
                 trajectory_steps: *trajectory_steps,
+            })
+        }
+        icstudio_spice::Analysis::Pnoise {
+            period,
+            harmonics,
+            output_node,
+            start_frequency,
+            stop_frequency,
+            points,
+            trajectory_steps,
+            input_source,
+            conversion_sideband,
+        } => {
+            // The DC/PAC precedent, siblinged onto PNoise
+            // referral: a typed probe instance name or a
+            // flattened bound name resolves to the flattened
+            // bound name; an unmatched name passes verbatim to
+            // the core's unknown-source refusal; `None` (and,
+            // unreachable through the parse/synthesis surfaces,
+            // an empty `Some`) stays as given for the core's
+            // blank-probe refusal. The output node (the measure
+            // node) and the sideband pass through verbatim.
+            let resolved = match input_source {
+                Some(source) if !source.is_empty() => {
+                    Some(resolve_supply_source(top_circuit, source)?)
+                }
+                other => other.clone(),
+            };
+            Ok(icstudio_spice::Analysis::Pnoise {
+                period: *period,
+                harmonics: *harmonics,
+                output_node: output_node.clone(),
+                start_frequency: *start_frequency,
+                stop_frequency: *stop_frequency,
+                points: *points,
+                trajectory_steps: *trajectory_steps,
+                input_source: resolved,
+                conversion_sideband: *conversion_sideband,
             })
         }
         other => Ok(other.clone()),
@@ -21979,11 +22536,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N]]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -30810,6 +31367,39 @@ mod tests {
     /// Thevenin combination grows toward the fixed 1k load).
     fn pnoise_density_gradient_analytic(r_ohms: f64) -> f64 {
         noise_density_gradient_analytic(r_ohms)
+    }
+
+    /// Input-referred periodic noise density at `out` of the
+    /// [`pnoise_experiment_project`] fixture referred to the
+    /// voltage probe `V1` at the carrier (`κ = 0`), in
+    /// V/sqrt(Hz) -- the unit
+    /// [`icstudio_spice::pnoise_referred_density`] returns for a
+    /// voltage-source probe (the square root of the referred PSD
+    /// in V^2/Hz). Derivation, in-test: the forward gain of the
+    /// unit voltage probe `V1` at `in` to `out` is the resistive
+    /// divider `G = 1000 / (r + 1000)` (dimensionless V/V; no
+    /// reactive elements, so `|G|^2` is frequency-independent
+    /// and the `κ = 0` derived axis coincides with the output
+    /// axis); the full output PSD is
+    /// `S_out = (pnoise_density_analytic(r))^2 = 4 k T Rth`; the
+    /// pair-referred PSD is `S_in = S_out / |G|^2` -- exactly
+    /// the OP `input_referred` PSD of the same circuit with
+    /// input source `V1` (the same divider gain at the
+    /// operating point) -- so the referred density is
+    /// `pnoise_density_analytic(r) / G`.
+    fn pnoise_referred_density_analytic(r_ohms: f64) -> f64 {
+        pnoise_density_analytic(r_ohms) / (1000.0 / (r_ohms + 1000.0))
+    }
+
+    /// d(referred density)/dR of
+    /// [`pnoise_referred_density_analytic`] at `r_ohms`: the
+    /// closed form is `sqrt(4 k T r (r + 1000) / 1000)`, so the
+    /// logarithmic derivative is
+    /// `0.5 * (1/r + 1/(r + 1000))` -- positive: the referred
+    /// density rises with the series resistance (the `r(r+1000)`
+    /// factor grows even as the divider gain falls).
+    fn pnoise_referred_density_gradient_analytic(r_ohms: f64) -> f64 {
+        pnoise_referred_density_analytic(r_ohms) * 0.5 * (1.0 / r_ohms + 1.0 / (r_ohms + 1000.0))
     }
 
     /// The expected PNoise-extended history descriptor for a
@@ -47695,6 +48285,8 @@ mod tests {
                     harmonics: 2,
                     freq: 1200.0,
                     trajectory_steps: 0,
+                    input_source: None,
+                    conversion_sideband: 0,
                 }),
             ),
             pnoise_desc
@@ -48685,6 +49277,1010 @@ mod tests {
             let message = failure_text(error);
             assert!(message.contains(&needle), "{label}: {message}");
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pnoise_referred_density_matches_analytic_and_persists() {
+        // Referral e2e on the resistive fixture: with
+        // `--pnoise-input-source V1` (typed schematic instance
+        // name) at the default carrier `κ = 0`, the measure is
+        // the pair-referred density
+        // `sqrt(inputReferred first sample)` in V/sqrt(Hz),
+        // asserted against the in-test OP-referred closed form
+        // ([`pnoise_referred_density_analytic`]: output density
+        // divided by the divider gain). Explicit `κ = 0` equals
+        // the omitted sideband byte-for-byte (output and
+        // descriptor hash); the flattened bound spelling
+        // `V_V1` resolves to the same bound probe (same measure
+        // values and persisted run ids); referral composes
+        // with the PSS trajectory steps; a persisted referral
+        // run stores the `inputReferred` signal (unit `V^2/Hz`
+        // for the voltage probe, derived axis == output axis
+        // at `κ = 0`) with the output density unchanged from
+        // referral off.
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let trio = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+        let referral = ["--pnoise-input-source", "V1"];
+        let base = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k,3k", "out");
+
+        // Referral off baseline (output density) + persisted.
+        let mut off_args = base.clone();
+        off_args.extend(trio.iter().copied());
+        off_args.push("--persist");
+        let (status, off_out, err) = run_capture(&off_args);
+        assert_eq!(status, 0, "{err}");
+        let off_values = corners_values(&off_out);
+        for (actual, r_ohms) in off_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pnoise_density_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "off rval={r_ohms}: {actual} vs analytic {expected}"
+            );
+        }
+        let off_run_id = summary(&off_out)
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array")[0]
+            .as_str()
+            .expect("off run id")
+            .to_string();
+        let off_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&off_run_id))
+                .expect("persisted off pnoise manifest");
+        assert_eq!(off_stored.manifest().analysis, "pnoise");
+        let off_density = off_stored
+            .signals()
+            .get("outputDensity")
+            .expect("off outputDensity signal")
+            .values
+            .clone();
+        assert!(
+            off_stored.signals().get("inputReferred").is_none(),
+            "referral-off run must persist no inputReferred signal"
+        );
+
+        // Referral on at the default carrier, persisted.
+        let mut on_args = base.clone();
+        on_args.extend(trio.iter().copied());
+        on_args.extend(referral.iter().copied());
+        let (status, on_out, err) = run_capture(&on_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&on_out)
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{on_out}"
+        );
+        let on_values = corners_values(&on_out);
+        for ((actual, off_actual), r_ohms) in on_values
+            .iter()
+            .zip(off_values.iter())
+            .zip([1000.0, 2000.0, 3000.0])
+        {
+            let expected = pnoise_referred_density_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "referred rval={r_ohms}: {actual} vs analytic {expected} (1% band)"
+            );
+            assert!(
+                *actual > *off_actual,
+                "referred density {actual} must exceed the output density {off_actual} (divider gain < 1)"
+            );
+        }
+        let mut on_persist_args = on_args.clone();
+        on_persist_args.push("--persist");
+        let (status, on_persist_out, err) = run_capture(&on_persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&on_persist_out), on_values);
+        let on_run_id = summary(&on_persist_out)
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array")[0]
+            .as_str()
+            .expect("on run id")
+            .to_string();
+        assert_ne!(on_run_id, off_run_id, "referral folds into the run id");
+        let on_stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&on_run_id))
+                .expect("persisted referral pnoise manifest");
+        assert_eq!(on_stored.manifest().analysis, "pnoise");
+        assert_eq!(
+            on_stored
+                .signals()
+                .get("outputDensity")
+                .expect("on outputDensity signal")
+                .values,
+            off_density,
+            "referral on must not perturb the output density"
+        );
+        let referred_signal = on_stored
+            .signals()
+            .get("inputReferred")
+            .expect("persisted inputReferred signal");
+        assert_eq!(referred_signal.unit, "V^2/Hz");
+        assert_eq!(referred_signal.axis, [1200.0]);
+        assert_eq!(referred_signal.values.len(), 1);
+        let expected_psd = pnoise_referred_density_analytic(1000.0).powi(2);
+        let relative = (referred_signal.values[0] - expected_psd).abs() / expected_psd;
+        assert!(
+            relative <= 0.02,
+            "persisted referred PSD {} vs analytic {expected_psd:e} (rel {relative:e})",
+            referred_signal.values[0]
+        );
+
+        // Explicit `--pnoise-conversion-sideband 0` with the
+        // probe is the carrier default: byte-identical output.
+        let mut zero_args = on_args.clone();
+        zero_args.extend(["--pnoise-conversion-sideband", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(zero_out, on_out, "explicit κ=0 output byte-identical");
+
+        // Explicit `0` WITHOUT a probe is the legacy pair:
+        // byte-identical to referral off.
+        let mut legacy_zero_args = base.clone();
+        legacy_zero_args.extend(trio.iter().copied());
+        legacy_zero_args.extend(["--pnoise-conversion-sideband", "0"]);
+        let (status, legacy_zero_out, err) = run_capture(&legacy_zero_args);
+        assert_eq!(status, 0, "{err}");
+        let mut off_plain_args = base.clone();
+        off_plain_args.extend(trio.iter().copied());
+        let (status, off_plain_out, err) = run_capture(&off_plain_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            legacy_zero_out, off_plain_out,
+            "explicit κ=0 without probe is the referral-off output"
+        );
+
+        // Typed vs flattened probe spelling: same measure
+        // output byte-identically (values only) and same
+        // persisted run ids (the bound resolution folds the
+        // resolved probe name into the analysis identity).
+        let mut flat_args = on_persist_args.clone();
+        for arg in flat_args.iter_mut() {
+            if *arg == "V1" {
+                *arg = "V_V1";
+            }
+        }
+        let (status, flat_out, err) = run_capture(&flat_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(flat_out, on_persist_out, "typed == flattened output");
+        assert_eq!(
+            summary(&flat_out).get("persistedRuns"),
+            summary(&on_persist_out).get("persistedRuns"),
+            "typed == flattened persisted run ids"
+        );
+
+        // Referral composes with the PSS trajectory
+        // (`--pnoise-steps 100`): the same analytic referred
+        // density about the shooting trajectory (2% band, the
+        // PSS-trajectory precedent).
+        let mut pss_args = on_args.clone();
+        pss_args.extend(["--pnoise-steps", "100"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&pss_out)
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{pss_out}"
+        );
+        for (actual, r_ohms) in corners_values(&pss_out)
+            .iter()
+            .zip([1000.0, 2000.0, 3000.0])
+        {
+            let expected = pnoise_referred_density_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.02 * expected,
+                "PSS referred rval={r_ohms}: {actual} vs analytic {expected} (2% band)"
+            );
+        }
+
+        // Descriptors: referral appends both members after
+        // `pnoiseFreq` (the sideband at its parsed value -- the
+        // explicit-`0` and omitted spellings hash identically,
+        // and both differ from the referral-off trio hash);
+        // with steps, `pnoiseSteps` rides last.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpnoise", "rval", &values, "out");
+        let off_desc = extended_pnoise_descriptor(&legacy, PNOISE_FRAGMENT);
+        let referral_fragment = format!(
+            "{PNOISE_FRAGMENT},\"pnoiseInputSource\":\"V1\",\"pnoiseConversionSideband\":0"
+        );
+        let on_desc = extended_pnoise_descriptor(&legacy, &referral_fragment);
+        let pss_desc = extended_pnoise_descriptor(
+            &legacy,
+            &format!("{referral_fragment},\"pnoiseSteps\":100"),
+        );
+        let measure = |input_source: Option<&str>, kappa: i32, steps: usize| {
+            Some(ExperimentPssMeasure::Pnoise {
+                period: 1e-3,
+                harmonics: 2,
+                freq: 1200.0,
+                trajectory_steps: steps,
+                input_source: input_source.map(str::to_string),
+                conversion_sideband: kappa,
+            })
+        };
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), measure(None, 0, 0)),
+            off_desc
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), measure(Some("V1"), 0, 0)),
+            on_desc
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), measure(Some("V1"), 0, 100)),
+            pss_desc
+        );
+        assert_ne!(
+            experiment_history_input_hash(&on_desc),
+            experiment_history_input_hash(&off_desc),
+            "referral on must hash differently from referral off"
+        );
+        assert_eq!(
+            experiment_history_input_hash(&on_desc),
+            experiment_history_input_hash(&on_desc),
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pnoise_referred_precedence_and_rejections_before_any_run() {
+        // Direct-arm referral precedence: PNoise mutual
+        // exclusion (referral presence peeked) wins over the
+        // trio grouping; grouping names a lone referral flag
+        // against the first missing trio key; then trio values
+        // (period/harmonics/freq/output DC), then the referral
+        // values in the landed validator's order (source
+        // blank, sideband integer, `-10..=10` range, `|κ| <= H`
+        // cap, nonzero-without-probe pair, derived positivity,
+        // derived DC), then the trajectory steps. Every row is
+        // a named usage error before any load/run: nothing is
+        // measured, persisted, or recorded.
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k", "out");
+        let trio = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+        let grouping_tail = "--pnoise-period, --pnoise-harmonics and --pnoise-freq \
+                             must be given together";
+        let rows: Vec<(Vec<&str>, &str, &str)> = vec![
+            (
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pnoise-input-source",
+                    "V1",
+                ],
+                "--pss-period/--pnoise-period are mutually exclusive",
+                "--pnoise-period/--pnoise-harmonics/--pnoise-freq/--pnoise-input-source",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                    "--pnoise-conversion-sideband",
+                    "1",
+                ],
+                "--pxf-period/--pnoise-period are mutually exclusive",
+                "--pnoise-period/--pnoise-harmonics/--pnoise-freq/--pnoise-conversion-sideband",
+            ),
+            (
+                vec!["--pnoise-input-source", "V1"],
+                "--pnoise-input-source requires --pnoise-period",
+                grouping_tail,
+            ),
+            (
+                vec!["--pnoise-conversion-sideband", "1"],
+                "--pnoise-conversion-sideband requires --pnoise-period",
+                grouping_tail,
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-input-source",
+                    "  ",
+                ],
+                "requires a non-empty --pnoise-input-source value",
+                "non-empty --pnoise-input-source",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-conversion-sideband",
+                    "1",
+                ],
+                "--pnoise-conversion-sideband requires --pnoise-input-source NAME",
+                "--pnoise-input-source NAME",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-conversion-sideband",
+                    "11",
+                ],
+                "--pnoise-conversion-sideband must be between -10 and 10, found '11'",
+                "found '11'",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-input-source",
+                    "V1",
+                    "--pnoise-conversion-sideband",
+                    "3",
+                ],
+                "--pnoise-conversion-sideband must be between -2 and 2",
+                "found '3'",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-input-source",
+                    "V1",
+                    "--pnoise-conversion-sideband",
+                    "2",
+                ],
+                "must give a positive derived input frequency",
+                "(f_in = --pnoise-freq",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "10",
+                    "--pnoise-freq",
+                    "12000",
+                    "--pnoise-input-source",
+                    "V1",
+                    "--pnoise-conversion-sideband",
+                    "2",
+                ],
+                "--pnoise-conversion-sideband derived input frequency must not \
+                 cross DC at a sideband",
+                "crosses DC at sideband k = -10",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-input-source",
+                    "V1",
+                    "--pnoise-conversion-sideband",
+                    "1.5",
+                ],
+                "--pnoise-conversion-sideband requires an integer, found '1.5'",
+                "found '1.5'",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                    "--pnoise-input-source",
+                    "V1",
+                    "--pnoise-conversion-sideband",
+                    "3",
+                    "--pnoise-steps",
+                ],
+                "--pnoise-conversion-sideband must be between -2 and 2",
+                "found '3'",
+            ),
+        ];
+        for (flags, needle, also) in &rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+            assert!(err.contains(also), "{flags:?}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{flags:?}: {err}");
+        }
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+
+        // A valid lone referral trio runs (and an explicit
+        // sideband `0` without a probe stays the legacy
+        // referral-off measure, byte-identical output).
+        let mut valid_args = experiment_corners_args(&path, "rpnoise", "rval", "1k", "out");
+        valid_args.extend(trio.iter().copied());
+        valid_args.extend(["--pnoise-conversion-sideband", "0"]);
+        let (status, off_out, err) = run_capture(&valid_args);
+        assert_eq!(status, 0, "{err}");
+        let mut referral_args = experiment_corners_args(&path, "rpnoise", "rval", "1k", "out");
+        referral_args.extend(trio.iter().copied());
+        referral_args.extend(["--pnoise-input-source", "V1"]);
+        let (status, on_out, err) = run_capture(&referral_args);
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(on_out, off_out, "referral changes the measured value");
+        let expected_off = pnoise_density_analytic(1000.0);
+        let actual_off = corners_values(&off_out)[0];
+        assert!(
+            (actual_off - expected_off).abs() <= 0.01 * expected_off,
+            "explicit-0-off {actual_off} vs analytic {expected_off}"
+        );
+        let expected_on = pnoise_referred_density_analytic(1000.0);
+        let actual_on = corners_values(&on_out)[0];
+        assert!(
+            (actual_on - expected_on).abs() <= 0.01 * expected_on,
+            "referral {actual_on} vs analytic {expected_on}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_yield_optimize_sensitivity_pnoise_referred() {
+        // The remaining arms under referral measure the
+        // pair-referred density: montecarlo/yield samples
+        // match the analytic referred density at each draw
+        // (yield passes every sample inside the widened
+        // analytic bracket where OP passes none), optimize
+        // reports a finite honest objective at density scale
+        // (no movement asserted, the noise precedent), and
+        // sensitivity reports the analytic referred gradient
+        // (sign and 10% band).
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let referral_flags = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+            "--pnoise-input-source",
+            "V1",
+        ];
+
+        // Montecarlo: referred samples at each draw.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rpnoise",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let mut mc_args = mc_base.clone();
+        mc_args.extend(referral_flags.iter().copied());
+        let (status, mc_out, err) = run_capture(&mc_args);
+        assert_eq!(status, 0, "{err}");
+        let mc_parsed = summary(&mc_out);
+        assert_eq!(
+            mc_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{mc_out}"
+        );
+        for sample in mc_parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("referred samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("referred value");
+            let expected = pnoise_referred_density_analytic(drawn);
+            assert!(
+                (value - expected).abs() <= 0.01 * expected,
+                "drawn rval {drawn}: referred {value} vs analytic {expected} (1% band)"
+            );
+        }
+
+        // Yield: the spec brackets every analytic referred
+        // density for rval in [1000, 3000] with a 2% margin
+        // (the referred density is monotonic in rval, so the
+        // bracket is [referred(1000), referred(3000)] widened
+        // by 2%).
+        let spec_low = pnoise_referred_density_analytic(1000.0) * 0.98;
+        let spec_high = pnoise_referred_density_analytic(3000.0) * 1.02;
+        let spec_text = format!("{spec_low}:{spec_high}");
+        let yield_base = experiment_yield_args(
+            &path,
+            "rpnoise",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            &spec_text,
+        );
+        let mut yield_args = yield_base.clone();
+        yield_args.extend(referral_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_args);
+        assert_eq!(status, 0, "{err}");
+        let yield_parsed = summary(&yield_out);
+        assert_eq!(
+            yield_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            yield_parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+
+        // Optimize: finite honest objective only (at referred
+        // density scale ~1e-9..1e-8 the projected gradient is
+        // far below the default tolerance, so convergence at
+        // the start is expected and movement is not asserted).
+        let target_value = pnoise_referred_density_analytic(2000.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(referral_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "rpnoise",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite referred objective");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+
+        // Sensitivity: referred nominal and gradient at
+        // rval = 1000 against the analytic derivative.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(referral_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "rpnoise", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("referred nominal");
+        let expected_nominal = pnoise_referred_density_analytic(1000.0);
+        assert!(
+            (nominal - expected_nominal).abs() <= 0.01 * expected_nominal,
+            "referred nominal {nominal} vs analytic {expected_nominal} (1% band): {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("referred sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("referred gradient");
+        let expected_gradient = pnoise_referred_density_gradient_analytic(1000.0);
+        assert!(
+            gradient.is_finite() && gradient > 0.0,
+            "gradient {gradient} vs analytic {expected_gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.10 * expected_gradient.abs(),
+            "pnoise gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("pnoise relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.10 * expected_value.abs(),
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pnoise_referral_runs_like_direct() {
+        // Saved referral round-trip: the stored
+        // `pnoiseInputSource`/`pnoiseConversionSideband` texts
+        // synthesize `--pnoise-input-source` /
+        // `--pnoise-conversion-sideband` after the trio flags
+        // and before `--persist` on every kind, so the saved
+        // run is the direct referral arm's byte-identical twin
+        // (including descriptors/hashes). An explicit sideband
+        // `0` without a source synthesizes the valid carrier
+        // referral-off pair and hashes the legacy trio
+        // descriptor. Synthesis-level refusals mirror the
+        // landed validator's wordings (referral keys alone
+        // count as PNoise presence for the mutuals/grouping).
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-pnoise-referral-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        const REF_SPEC: &str = "\"pnoisePeriod\":0.001,\"pnoiseHarmonics\":2,\"pnoiseFreq\":1200,\"pnoiseInputSource\":\"V1\",\"pnoiseConversionSideband\":-1";
+        for (kind, text) in [
+            (
+                "corners",
+                format!(
+                    r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{REF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "montecarlo",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{REF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "yield",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{REF_SPEC},"spec":{{"low":0,"high":1}},"persist":true}}"#
+                ),
+            ),
+            (
+                "optimize",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","target":0.5,"parameters":[{{"name":"rval","low":500,"high":3000,"start":1000}}],{REF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "sensitivity",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","parameters":["rval"],{REF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "corners",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseInputSource":"V1","pnoiseConversionSideband":0,"persist":true}"#.to_string(),
+            ),
+            (
+                "corners",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseInputSource":"V1","persist":true}"#.to_string(),
+            ),
+            (
+                "corners",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseConversionSideband":0,"persist":true}"#.to_string(),
+            ),
+        ] {
+            let argv =
+                experiment_setup_argv(&root, "corners-pnoise-referral-setup", &argv_spec(kind, &text))
+                    .unwrap_or_else(|error| panic!("{kind} referral spec synthesizes: {error:?}"));
+            let index_of = |flag: &str| {
+                argv.iter()
+                    .position(|arg| arg == flag)
+                    .unwrap_or_else(|| panic!("{kind} synthesized {flag}: {argv:?}"))
+            };
+            assert!(
+                index_of("--pnoise-freq") < index_of("--persist"),
+                "{kind}: {argv:?}"
+            );
+            if text.contains("\"pnoiseInputSource\"") {
+                assert_eq!(argv[index_of("--pnoise-input-source") + 1], "V1", "{kind}: {argv:?}");
+                assert!(
+                    index_of("--pnoise-freq") < index_of("--pnoise-input-source"),
+                    "{kind}: {argv:?}"
+                );
+            } else {
+                assert!(
+                    !argv.contains(&"--pnoise-input-source".to_string()),
+                    "{kind}: {argv:?}"
+                );
+            }
+            if text.contains("\"pnoiseConversionSideband\"") {
+                let expected = if text.contains("\"pnoiseConversionSideband\":-1") {
+                    "-1"
+                } else {
+                    "0"
+                };
+                assert_eq!(
+                    argv[index_of("--pnoise-conversion-sideband") + 1],
+                    expected,
+                    "{kind}: {argv:?}"
+                );
+            } else {
+                assert!(
+                    !argv.contains(&"--pnoise-conversion-sideband".to_string()),
+                    "{kind}: {argv:?}"
+                );
+            }
+        }
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        const TRIO: &str = "\"pnoisePeriod\":0.001,\"pnoiseHarmonics\":2,\"pnoiseFreq\":1200";
+        for (label, text, needle) in [
+            (
+                "input alone",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoiseInputSource":"V1"}"#.to_string(),
+                "'pnoiseInputSource' requires 'pnoisePeriod'; pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together".to_string(),
+            ),
+            (
+                "sideband alone",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoiseConversionSideband":1}"#.to_string(),
+                "'pnoiseConversionSideband' requires 'pnoisePeriod'; pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together".to_string(),
+            ),
+            (
+                "driven + referral alone",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pssPeriod":0.001,"pssTimeStep":5e-6,"pnoiseInputSource":"V1"}"#.to_string(),
+                "'pssPeriod'/'pnoisePeriod' are mutually exclusive; pssPeriod/pssTimeStep and pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseInputSource must not be given together".to_string(),
+            ),
+            (
+                "pxf + referral trio",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2,{TRIO},"pnoiseInputSource":"V1","pnoiseConversionSideband":1}}"#),
+                "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints and pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseInputSource/pnoiseConversionSideband must not be given together".to_string(),
+            ),
+            (
+                "blank source",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":"  "}}"#),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                "source wrong type",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":1}}"#),
+                "'pnoiseInputSource' must be a string".to_string(),
+            ),
+            (
+                "sideband string",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":"V1","pnoiseConversionSideband":"1"}}"#),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                "sideband non-integer",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":"V1","pnoiseConversionSideband":1.5}}"#),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                "sideband out of -10..10",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":"V1","pnoiseConversionSideband":11}}"#),
+                "'pnoiseConversionSideband' must be between -10 and 10, found '11'".to_string(),
+            ),
+            (
+                "sideband over harmonic cap",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":"V1","pnoiseConversionSideband":3}}"#),
+                "'pnoiseConversionSideband' must be between -2 and 2 (|pnoiseConversionSideband| <= pnoiseHarmonics), found '3'".to_string(),
+            ),
+            (
+                "nonzero sideband without source",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseConversionSideband":1}}"#),
+                "'pnoiseConversionSideband' requires 'pnoiseInputSource': pnoiseConversionSideband '1' is nonzero while pnoiseInputSource is absent".to_string(),
+            ),
+            (
+                "derived f_in non-positive",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{TRIO},"pnoiseInputSource":"V1","pnoiseConversionSideband":2}}"#),
+                "'pnoiseConversionSideband' must give a positive derived input frequency, found pnoisePeriod '0.001', pnoiseFreq '1200' and pnoiseConversionSideband '2'".to_string(),
+            ),
+            (
+                "derived DC crossing",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":10,"pnoiseFreq":12000,"pnoiseInputSource":"V1","pnoiseConversionSideband":2}"#.to_string(),
+                "'pnoiseConversionSideband' derived input frequency must not cross DC at a sideband".to_string(),
+            ),
+        ] {
+            let error = experiment_setup_argv(
+                &root,
+                "corners-pnoise-referral-setup",
+                &argv_spec("corners", &text),
+            )
+            .expect_err(&format!("{label} must be refused"));
+            let message = failure_text(error);
+            assert!(message.contains(&needle), "{label}: {message}");
+        }
+
+        // Full round-trip, referral on with explicit carrier
+        // `0`: saved == direct byte-identically, descriptor
+        // hashes counted (two history lines).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pnoise-referral-spec.json",
+            r#"{"schematic":"rpnoise","param":"rval","values":["1k","2k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseInputSource":"V1","pnoiseConversionSideband":0,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pnoise-referral-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text = std::fs::read_to_string(experiment_setup_stored_file(
+            &root,
+            "corners-pnoise-referral-setup",
+        ))
+        .expect("stored setup text");
+        for needle in [
+            "\"pnoiseInputSource\":\"V1\"",
+            "\"pnoiseConversionSideband\":0",
+        ] {
+            assert!(
+                stored_text.contains(needle),
+                "stored text lost {needle}: {stored_text}"
+            );
+        }
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pnoise-referral-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--pnoise-period",
+            "0.001",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+            "--pnoise-input-source",
+            "V1",
+            "--pnoise-conversion-sideband",
+            "0",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let first_id = summary(&saved_out)
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array")[0]
+            .as_str()
+            .expect("persisted run id")
+            .to_string();
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&first_id))
+                .expect("persisted referral pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        assert!(stored.signals().get("inputReferred").is_some());
+
+        // Full round-trip, explicit sideband `0` WITHOUT a
+        // source (the valid carrier referral-off pair): saved
+        // == direct byte-identically, legacy trio descriptor.
+        let spec_off = experiment_setup_spec_file(
+            &root,
+            "corners-pnoise-referral-off-spec.json",
+            r#"{"schematic":"rpnoise","param":"rval","values":["1k","2k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseConversionSideband":0,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pnoise-referral-off-setup",
+            "corners",
+            &spec_off,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_off_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pnoise-referral-off-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_off_args = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k", "out");
+        direct_off_args.extend([
+            "--pnoise-period",
+            "0.001",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+            "--pnoise-conversion-sideband",
+            "0",
+            "--persist",
+        ]);
+        let (status, direct_off_out, err) = run_capture(&direct_off_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_off_out, direct_off_out);
+        assert_ne!(saved_off_out, saved_out);
+
+        // Four history lines in order: referral-on saved +
+        // direct (referral descriptor, the explicit-`0`
+        // spelling folding to the same parsed pair), then
+        // explicit-`0`-off saved + direct (legacy trio).
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpnoise", "rval", &values, "out");
+        let referral_fragment = format!(
+            "{PNOISE_FRAGMENT},\"pnoiseInputSource\":\"V1\",\"pnoiseConversionSideband\":0"
+        );
+        let on_desc = extended_pnoise_descriptor(&legacy, &referral_fragment);
+        let off_desc = extended_pnoise_descriptor(&legacy, PNOISE_FRAGMENT);
+        assert_history_hashes(
+            &root,
+            &[on_desc.clone(), on_desc, off_desc.clone(), off_desc],
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
