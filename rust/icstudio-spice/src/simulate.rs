@@ -2034,6 +2034,112 @@ pub fn pac_k0_node_magnitude(
     Ok(magnitude)
 }
 
+/// The first-probe `k = 0` PXF magnitude of `node` at the first input
+/// frequency: `|V(node)|` of the first probe's `k = 0` sideband at
+/// `start_frequency` of a PXF measure run.
+///
+/// This is the measure value under a PXF experiment: the first
+/// probe's `k = 0` sideband magnitude at the measure node at the
+/// first input frequency, read from the PXF summary sweep preview
+/// signal `<node>|mag|`. This definition is the documented
+/// invented-but-precise measure semantics for the PXF mode, in the
+/// same precedent as [`pac_k0_node_magnitude`], [`ac_node_magnitude`]
+/// and [`noise_node_density`]: the first probe's `k = 0` magnitude at
+/// the first input frequency, never an interpolation between swept
+/// frequencies, never another probe's column, and never a fallback
+/// to another sideband or another analysis.
+///
+/// The summary shape it adapts to, read from the landed code: a PXF
+/// summary carries a [`PxfSummary`] block (`summary.pxf`, with the LO
+/// period, harmonic count, resolved probe list, input-point count,
+/// and convergence counters -- no per-sideband traces) together with
+/// a sweep summary holding one `<node>|mag|` signal per non-ground
+/// node over the input-frequency axis, built by `pxf_k0_summary` in
+/// the PXF arm of `run_bound` from the FIRST probe's (list order)
+/// `k = 0` sideband magnitudes (`<node>|mag|` is the PAC preview
+/// contract; the persisted result set carries every probe and
+/// sideband as `{probe}|<node>|sb{k:+d}|mag|`, which this helper
+/// never reads). The strict gate is therefore the block's presence
+/// together with a sweep (mirroring [`pac_k0_node_magnitude`]).
+///
+/// First-probe / first-frequency semantics, pinned to the code: the
+/// PXF arm builds the input-frequency axis with the core's
+/// `ac_frequencies` (`start_frequency`/`stop_frequency`/`points`,
+/// log-spaced), whose first element is exactly `start_frequency`
+/// (index 0 is the start endpoint; a single point is `[start]`).
+/// `pxf_k0_summary` feeds those frequencies and the first probe's
+/// per-frequency `k = 0` magnitudes to `signal_summary`, whose
+/// `first` is `values.first()` -- the first probe's magnitude at the
+/// first input frequency -- and whose bounded `preview` is built by
+/// `sample_indices`, which always includes index 0 (the `kept == 1`
+/// case returns `[0]`, and the striding case maps preview index 0 to
+/// sample index 0), so `preview[0]` is provably `(axis[0], first)`:
+/// the preview downsampling can never drop or replace the first
+/// point. This helper therefore returns [`SignalSummary::first`],
+/// the first-probe first-frequency sample, and -- like
+/// [`pac_k0_node_magnitude`] -- carries no multi-point refusal: the
+/// preview is multi-point by design, and the first sample is defined
+/// at every point count. The preview is first-probe only by the
+/// landed contract, so a second probe's magnitudes are never read
+/// here (they live only in the persisted result set and in an
+/// independent single-probe PAC run).
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no PXF sweep traces (a non-PXF run: no PXF
+///   block, or no sweep at all, as for an operating-point summary;
+///   OP, DC, tran, PSS, HB, AC, PAC, and noise summaries all land
+///   here, never falling back to operating-point voltages, a DC
+///   summary, a PAC preview (which carries the same `<node>|mag|`
+///   names), or a tran/PSS/HB/AC sweep whose traces look similar);
+/// - `node` has no `<node>|mag|` magnitude signal in the sweep
+///   traces (including a node dropped by the
+///   [`MAX_SUMMARY_SIGNALS`] cap, and a plainly named trace: only
+///   the first probe's `k = 0` preview magnitude signal counts);
+/// - the node's magnitude trace is empty;
+/// - the first-probe first-frequency magnitude value itself is
+///   non-finite.
+pub fn pxf_first_k0_node_magnitude(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    if summary.pxf.is_none() || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no PXF sweep traces for analysis '{}'; \
+             pxf first-probe k=0 node magnitude requires a PXF run summary",
+            summary.analysis
+        )));
+    }
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal_name = format!("{node}|mag|");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == signal_name)
+        .ok_or_else(|| {
+            SimulationError::runtime(format!(
+                "unknown node '{node}' in PXF sweep traces \
+                 (expected magnitude signal '{signal_name}')"
+            ))
+        })?;
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "PXF first-probe k=0 magnitude trace for node '{node}' ('{signal_name}') is empty"
+        )));
+    }
+    // `first` is provably the first-probe first-frequency sample and
+    // equals `preview[0].1` (see the docs above); multi-point
+    // previews are the design here, so no single-point bound applies.
+    let magnitude = signal.first;
+    if !magnitude.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "PXF first-probe k=0 magnitude for node '{node}' is a non-finite value {magnitude}"
+        )));
+    }
+    Ok(magnitude)
+}
+
 /// One bounded signal as JSON: statistics plus the strided preview.
 fn signal_json(signal: &SignalSummary) -> String {
     let preview = signal
@@ -7748,6 +7854,231 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pxf_first_k0_node_magnitude_is_the_first_probe_first_frequency_sample_via_run_bound() {
+        // The LTI two-probe PXF fixture (`pxf_rc_two_probe_circuit` /
+        // `pxf_test_analysis`: probes VPROBE then IPROBE, R = 1 k,
+        // C = 1 uF, input frequencies 300..1700 Hz over two points,
+        // so the first input frequency is the 300 Hz start). For
+        // this LTI circuit the first probe's `k = 0` column
+        // reproduces the independent single-probe PAC run for
+        // VPROBE, and its analytic magnitude at the out node at
+        // 300 Hz is `1 / sqrt(1 + (f_start/fc)^2)` with
+        // fc = 159.15... Hz (the `pac_k0_node_magnitude` test's
+        // analytic pin, band 1e-6 for the 1e-12 S gmin shunt).
+        // The summary preview is first-probe only by the landed
+        // contract (`pxf_k0_summary`): the helper must equal the
+        // VPROBE PAC first sample and differ from the IPROBE PAC
+        // first sample (a 1 A drive at out, so its magnitude is the
+        // ~468-ohm parallel impedance, orders away from ~0.468).
+        const BAND: f64 = 1.0e-6;
+        let root = package_unique_temp();
+        let (circuit, period) = pxf_rc_two_probe_circuit();
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &pxf_test_analysis(period),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pxf summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pxf");
+        assert!(summary.pxf().is_some());
+        assert_eq!(
+            summary.pxf().expect("pxf counters").input_sources,
+            vec!["VPROBE".to_string(), "IPROBE".to_string()]
+        );
+        let sweep = summary.sweep().expect("pxf sweep");
+        assert_eq!(sweep.points, 2, "two-point input sweep");
+        assert_eq!(sweep.start, 300.0, "first input frequency is the start");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out|mag|")
+            .expect("out first-probe k=0 magnitude signal");
+        assert_eq!(signal.samples, 2, "multi-point preview by design");
+        assert_eq!(signal.preview[0].0, 300.0, "preview[0] axis is the start");
+        assert_eq!(signal.preview[0].1, signal.first);
+
+        // Independent single-probe PAC runs pin the probe identity:
+        // the preview (and therefore the helper) is VPROBE's column
+        // bitwise, and is not IPROBE's column.
+        let pac_v = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_test_analysis_for(period, "VPROBE"),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let pac_i = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_test_analysis_for(period, "IPROBE"),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+
+        let magnitude = pxf_first_k0_node_magnitude(&summary, "out").unwrap();
+        assert_eq!(magnitude, signal.first);
+        assert_eq!(magnitude, signal.preview[0].1);
+        assert_eq!(magnitude, pac_k0_node_magnitude(&pac_v, "out").unwrap());
+        let second = pac_k0_node_magnitude(&pac_i, "out").unwrap();
+        println!("pxf first-probe k=0 magnitude {magnitude}, second probe {second}");
+        assert_ne!(magnitude, second, "preview is first-probe only");
+        assert!(
+            (magnitude - second).abs() > 1.0,
+            "first-probe {magnitude} vs second-probe {second} must differ materially"
+        );
+        let cutoff = 1.0 / (2.0 * std::f64::consts::PI * 1e-3);
+        let expected = 1.0 / (1.0 + (300.0 / cutoff).powi(2)).sqrt();
+        assert!(
+            (magnitude - expected).abs() <= BAND,
+            "analytic first-probe k=0 magnitude at start_frequency {magnitude} vs {expected}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pxf_first_k0_node_magnitude_names_no_pxf_missing_node_empty_and_non_finite() {
+        const NO_PXF: &str = "summary has no PXF sweep traces for analysis";
+        const REQUIRES: &str = "pxf first-probe k=0 node magnitude requires a PXF run summary";
+        // An operating-point summary has node voltages but no sweep
+        // and no PXF block: the named no-PXF-sweep error, never a
+        // fallback to the OP voltage.
+        let op = endpoint_test_summary("op", None, None);
+        let error = pxf_first_k0_node_magnitude(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), format!("{NO_PXF} 'op'; {REQUIRES}"));
+
+        let times = vec![0.0, 1.0];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        // AC and PAC summaries carry `<node>|mag|` traces too, but
+        // neither carries a PXF block: the strict PXF-block gate
+        // refuses each by name, never falling back to the PAC
+        // preview (whose first sample the PAC helper would read).
+        let ac_signal = signal_summary("out|mag|", "V", &[1_000.0], &[0.5]);
+        let ac_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![ac_signal],
+        };
+        let ac = endpoint_test_summary("ac", None, Some(ac_sweep));
+        let error = pxf_first_k0_node_magnitude(&ac, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PXF} 'ac'; {REQUIRES}"));
+        let mut pac = endpoint_test_summary("pac", None, Some(sweep()));
+        pac.pac = Some(endpoint_pac_block());
+        let error = pxf_first_k0_node_magnitude(&pac, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), format!("{NO_PXF} 'pac'; {REQUIRES}"));
+
+        // A pxf-named summary with neither block nor sweep, one with
+        // a block but no sweep, and one with a sweep but no block,
+        // are likewise refused.
+        let bare = endpoint_test_summary("pxf", None, None);
+        let error = pxf_first_k0_node_magnitude(&bare, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PXF} 'pxf'; {REQUIRES}"));
+        let mut block_only = endpoint_test_summary("pxf", None, None);
+        block_only.pxf = Some(endpoint_pxf_block());
+        let error = pxf_first_k0_node_magnitude(&block_only, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PXF} 'pxf'; {REQUIRES}"));
+        let sweep_only = endpoint_test_summary("pxf", None, Some(sweep()));
+        let error = pxf_first_k0_node_magnitude(&sweep_only, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PXF} 'pxf'; {REQUIRES}"));
+
+        // A valid multi-point PXF sweep: the first-probe
+        // first-frequency sample, not the last and not a selection
+        // among points.
+        let valid_signal = signal_summary("out|mag|", "V", &[300.0, 1_700.0], &[0.5, 0.25]);
+        assert_eq!(valid_signal.first, valid_signal.preview[0].1);
+        assert_eq!(valid_signal.preview[0].0, 300.0);
+        let valid_sweep = SweepSummary {
+            points: 2,
+            sampled: 2,
+            start: 300.0,
+            stop: 1_700.0,
+            truncated: false,
+            signals: vec![valid_signal],
+        };
+        let mut valid = endpoint_test_summary("pxf", None, Some(valid_sweep));
+        valid.pxf = Some(endpoint_pxf_block());
+        assert_eq!(pxf_first_k0_node_magnitude(&valid, "out").unwrap(), 0.5);
+
+        // Missing node in an otherwise valid PXF sweep: the refusal
+        // names the expected `<node>|mag|` magnitude lookup.
+        let error = pxf_first_k0_node_magnitude(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'nope' in PXF sweep traces \
+             (expected magnitude signal 'nope|mag|')"
+        );
+
+        // A plainly named trace is not a magnitude signal: only
+        // `<node>|mag|` counts, so a tran-shaped `out` trace under a
+        // pxf block is still the named unknown-node refusal.
+        let mut plain = endpoint_test_summary("pxf", None, Some(sweep()));
+        plain.pxf = Some(endpoint_pxf_block());
+        let error = pxf_first_k0_node_magnitude(&plain, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "unknown node 'out' in PXF sweep traces \
+             (expected magnitude signal 'out|mag|')"
+        );
+
+        // Empty trace for the named node.
+        let empty_signal = signal_summary("out|mag|", "V", &[], &[]);
+        assert_eq!(empty_signal.samples, 0);
+        let empty_sweep = SweepSummary {
+            points: 0,
+            sampled: 0,
+            start: 0.0,
+            stop: 0.0,
+            truncated: false,
+            signals: vec![empty_signal],
+        };
+        let mut empty = endpoint_test_summary("pxf", None, Some(empty_sweep));
+        empty.pxf = Some(endpoint_pxf_block());
+        let error = pxf_first_k0_node_magnitude(&empty, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "PXF first-probe k=0 magnitude trace for node 'out' ('out|mag|') is empty"
+        );
+
+        // A non-finite first magnitude is a named error, never a
+        // silently returned NaN (later samples stay finite here).
+        let failed_signal = signal_summary("out|mag|", "V", &[300.0, 1_700.0], &[f64::NAN, 0.5]);
+        assert!(failed_signal.first.is_nan());
+        let failed_sweep = SweepSummary {
+            points: 2,
+            sampled: 2,
+            start: 300.0,
+            stop: 1_700.0,
+            truncated: false,
+            signals: vec![failed_signal],
+        };
+        let mut failed = endpoint_test_summary("pxf", None, Some(failed_sweep));
+        failed.pxf = Some(endpoint_pxf_block());
+        let error = pxf_first_k0_node_magnitude(&failed, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "PXF first-probe k=0 magnitude for node 'out' is a non-finite value NaN"
+        );
     }
 
     #[test]

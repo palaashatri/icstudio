@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,7 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
+//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
 //!
 //! A spec of any kind may also carry the all-or-none optional keys
 //! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
@@ -266,7 +266,7 @@
 //! in each branch's ordering after the HB pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then device-package
 //! pair, then the driven PSS pair, then the autonomous PSS pair, then
-//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`. Precedence pinned
+//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`. Precedence pinned
 //! by the ordering: the driven/autonomous mutual exclusion wins over
 //! the PSS/HB mutual exclusion, which wins over the DC mutual
 //! exclusion, which wins over the DC pairing, which wins over the DC
@@ -275,7 +275,9 @@
 //! the AC mutual exclusion, which wins over the `acFreq` value, which
 //! wins over the noise mutual exclusion, which wins over the
 //! `noiseFreq` value, which wins over the PAC mutual exclusion, the
-//! PAC grouping, the PAC values, and `persist`.
+//! PAC grouping, the PAC values, wins over the PXF mutual
+//! exclusion, the PXF grouping, and the PXF values, and wins over
+//! `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `tranStop` and `tranStep`: a fixed-step transient stop time and
@@ -323,7 +325,7 @@
 //! quad and before `persist`: temperature, then `modelPackage`, then
 //! supply, then device-package pair, then the driven PSS pair, then
 //! the autonomous PSS pair, then the HB pair, then the DC quad, then
-//! the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then `persist`.
+//! the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `acFreq`: a small-signal AC frequency in hertz, threaded into every
@@ -369,12 +371,13 @@
 //! then `modelPackage`, then supply, then device-package pair, then
 //! the driven PSS pair, then the autonomous PSS pair, then the HB
 //! pair, then the DC quad, then the tran pair, then the AC frequency,
-//! then the noise frequency, then the PAC keys, then `persist`. Precedence pinned by
+//! then the noise frequency, then the PAC keys, then the PXF keys, then `persist`. Precedence pinned by
 //! the ordering: every earlier check (including all tran errors)
 //! wins over the AC mutual exclusion, which wins over the `acFreq`
 //! value, which wins over the noise mutual exclusion, the
 //! `noiseFreq` value, the PAC mutual exclusion, the PAC grouping,
-//! the PAC values, and `persist`.
+//! the PAC values, the PXF mutual exclusion, the PXF grouping, the
+//! PXF values, and `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `noiseFreq`: a small-signal noise frequency in hertz, threaded
@@ -432,11 +435,12 @@
 //! then device-package pair, then the driven PSS pair, then the
 //! autonomous PSS pair, then the HB pair, then the DC quad, then the
 //! tran pair, then the AC frequency, then the noise frequency, then
-//! the PAC keys, then `persist`. Precedence pinned by the ordering:
+//! the PAC keys, then the PXF keys, then `persist`. Precedence pinned by the ordering:
 //! every earlier check (including all tran and AC errors) wins over
 //! the noise mutual exclusion, which wins over the `noiseFreq`
 //! value, which wins over the PAC mutual exclusion, the PAC grouping,
-//! the PAC values, and `persist`.
+//! the PAC values, wins over the PXF mutual exclusion, the PXF
+//! grouping, and the PXF values, and wins over `persist`.
 //!
 //! A spec of any kind may also carry the required-together keys
 //! `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
@@ -525,12 +529,131 @@
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
 //! then the DC quad, then the tran pair, then the AC frequency, then
-//! the noise frequency, then the PAC keys, then `persist`.
+//! the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
 //! Precedence pinned by the ordering: every earlier check (including
 //! all tran, AC, and noise errors -- a `noiseFreq` error wins over a
 //! PAC/noise mutual-exclusion refusal) wins over the PAC mutual
 //! exclusion, which wins over the PAC grouping, which wins over the
-//! PAC values, which win over `persist`.
+//! PAC values, which win over the PXF mutual exclusion, the PXF
+//! grouping, and the PXF values, which win over `persist`.
+//!
+//! A spec of any kind may also carry the required-together keys
+//! `pxfPeriod`, `pxfHarmonics`, `pxfInputSources`,
+//! `pxfStartFrequency`, `pxfStopFrequency`, and `pxfPoints`: a
+//! periodic-transfer-function (PXF) stimulus -- LO period in
+//! seconds, retained sideband count, the named probe sources
+//! driven in turn, and a log-spaced input-frequency sweep from
+//! `pxfStartFrequency` to `pxfStopFrequency` over `pxfPoints`
+//! points per probe -- threaded into every measure evaluation by
+//! the surfaces as a PXF run about the HB trajectory whose measure
+//! value is the documented invented-but-precise PXF definition:
+//! the FIRST probe's `k = 0` sideband magnitude at the measure
+//! node at the first input frequency, which is
+//! `pxfStartFrequency` by the core `ac_frequencies` construction,
+//! read from the PXF summary sweep's `<node>|mag|` preview first
+//! sample (`icstudio_spice::pxf_first_k0_node_magnitude`). The
+//! summary preview is the first probe's `k = 0` preview only (the
+//! landed `pxf_k0_summary` contract; the persisted result set
+//! carries every probe as `{probe}|<node>|sb{k:+d}|mag|`, which
+//! the measure never reads), multi-point by design, and the first
+//! sample is defined at every point count, so -- like PAC -- there
+//! is no multi-point refusal. The PXF keys are mutually exclusive
+//! with every prior measure selection: after the PAC keys above
+//! have been validated, a spec carrying any PXF key together with
+//! any of `pssPeriod`/`pssTimeStep` (driven wording first), then
+//! any of `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, then any of `dcSource`/`dcStart`/
+//! `dcStop`/`dcStep`, then any of `tranStop`/`tranStep`, then
+//! `acFreq`, then `noiseFreq`, then any PAC key, is refused at
+//! save (and at read) with `'pssPeriod'/'pxfPeriod' are mutually
+//! exclusive; pssPeriod/pssTimeStep and
+//! pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints
+//! must not be given together` (or the autonomous / HB / DC / tran
+//! / AC / noise / PAC analog naming the prior selection against
+//! the full PXF key list), before the PXF grouping or any PXF
+//! value is examined and before `persist`. The six keys must be
+//! given together: any one present without all six is refused
+//! before any PXF value is examined, naming the first present key
+//! and the first missing key in `pxfPeriod`, `pxfHarmonics`,
+//! `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`,
+//! `pxfPoints` order (a present `null` counts as present for the
+//! mutual exclusion and the grouping and is then wrong-typed):
+//! `'<present>' requires '<missing>'; pxfPeriod, pxfHarmonics,
+//! pxfInputSources, pxfStartFrequency, pxfStopFrequency and
+//! pxfPoints must be given together`, mirroring the PAC voice.
+//! When all six keys are present, `pxfPeriod` must be a finite
+//! number (otherwise `'pxfPeriod' must be a finite number`, the
+//! wording of [`experiment_number_value`]) and positive
+//! (otherwise `'pxfPeriod' must be positive, found '<text>'`);
+//! `pxfHarmonics` must be an integer in `1..=10` through
+//! [`experiment_integer_value`] (otherwise `'pxfHarmonics' must be
+//! an unsigned 64-bit integer`, with an integral out-of-range
+//! value refused as `'pxfHarmonics' must be between 1 and 10,
+//! found '<text>'`, the `pacHarmonics` wording);
+//! `pxfInputSources` must be a JSON array of strings (otherwise
+//! `'pxfInputSources' must be an array`, or, for a non-string
+//! element, `'pxfInputSources[<i>]' must be a string` -- the
+//! [`experiment_array_value`]/[`experiment_string_value`]
+//! mechanism the `values`/`parameters` arrays use) with no blank
+//! entry (an element that is empty or whitespace-only is refused
+//! as `'pxfInputSources[<i>]' must be a non-blank string` -- the
+//! core's `trim().is_empty()` rule exactly), between 1 and 8
+//! entries (otherwise `'pxfInputSources' must contain between 1
+//! and 8 entries, found '<count>'`), and no duplicate probe
+//! (otherwise `'pxfInputSources' contains duplicate probe
+//! '<name>' at indices <earlier> and <later>` -- verbatim string
+//! equality exactly as the core checks it, no trim-folding and no
+//! case folding, so `"VPROBE"` and `"VPROBE "` are distinct here
+//! and at run time; the core's check order -- blank, count,
+//! duplicates -- is mirrored after the element type check);
+//! `pxfStartFrequency` and `pxfStopFrequency` must each be finite
+//! and positive (`'<key>' must be a finite number` / `'<key>' must
+//! be positive, found '<text>'`); and `pxfPoints` must be an
+//! integer in `1..=64` through [`experiment_integer_value`]
+//! (otherwise `'pxfPoints' must be an unsigned 64-bit integer`,
+//! with an integral out-of-range value refused as `'pxfPoints'
+//! must be between 1 and 64, found '<text>'`). The progression
+//! bound mirrors the core `ac_frequencies` rule `0 < start <=
+//! stop` as a pure function of the two stored frequencies (each
+//! already proved finite and positive): `pxfStopFrequency` must
+//! not be less than `pxfStartFrequency`, refused with
+//! `'pxfStopFrequency' must be greater than or equal to
+//! 'pxfStartFrequency', found pxfStartFrequency '<start text>'
+//! and pxfStopFrequency '<stop text>'`, in the PAC progression
+//! voice. The DC-crossing rejection IS mirrored here (unlike PAC
+//! above), because it is a pure function of the stored values:
+//! the swept input frequencies are the core `ac_frequencies`
+//! log-spaced vector (endpoints exact; a single point is the
+//! start), reconstructed exactly as the core builds it, and each
+//! frequency landing on `f_in + k*f0 = 0` for some
+//! `|k| <= pxfHarmonics` within the core's relative tolerance
+//! `1e-9` (`f0 = 1/pxfPeriod`) is refused, after the progression
+//! bound, with `'pxfStartFrequency'/'pxfStopFrequency' must not
+//! cross DC at a sideband, found pxfPeriod '<text>',
+//! pxfStartFrequency '<text>' and pxfStopFrequency '<text>':
+//! input frequency <freq:e> Hz crosses DC at sideband k = <k>
+//! (f_in + k*f0 = 0 within relative tolerance 1e-9, f0 = <f0:e>
+//! Hz, harmonics = <H>)`. The remaining PXF bounds are NOT
+//! mirrored here: the graded TOTAL work cap
+//! (`probes * points * ((2H + 1) * n)^3 <= 2e9`, needing the
+//! circuit unknown count `n`, as does the shared HB block cap
+//! `(2H + 1) * n <= 900`) and the probe-existence check are
+//! enforced at run time by the core's `PxfOptions::validate` and
+//! bound-circuit resolution, named through the simulate arm
+//! channels. All six PXF keys absent stays valid everywhere
+//! (byte-identical legacy specs). The check applies on every kind
+//! (corners, montecarlo, optimize, sensitivity, and yield), at
+//! the same point in each branch's ordering after the PAC keys
+//! and before `persist`: temperature, then `modelPackage`, then
+//! supply, then device-package pair, then the driven PSS pair,
+//! then the autonomous PSS pair, then the HB pair, then the DC
+//! quad, then the tran pair, then the AC frequency, then the
+//! noise frequency, then the PAC keys, then the PXF keys, then
+//! `persist`. Precedence pinned by the ordering: every earlier
+//! check (including all tran, AC, noise, and PAC errors -- a PAC
+//! error wins over a PXF/PAC mutual-exclusion refusal) wins over
+//! the PXF mutual exclusion, which wins over the PXF grouping,
+//! which wins over the PXF values, which win over `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -581,8 +704,19 @@
 //! harmonics in `1..=10`, integer points in `1..=64`, stop not less
 //! than start) with an optional string `pacInputSource` on every
 //! kind, mutually exclusive with every prior measure selection --
-//! the DC-crossing and graded-work-cap bounds stay runtime-only, in
-//! the core's `PacOptions::validate`). Full
+//! the PAC DC-crossing and graded-work-cap bounds stay runtime-only,
+//! in the core's `PacOptions::validate` -- and a required-together
+//! `pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/
+//! `pxfStopFrequency`/`pxfPoints` set (finite positive period and
+//! frequencies, integer harmonics in `1..=10`, an array of 1..=8
+//! distinct non-blank probe strings, integer points in `1..=64`,
+//! stop not less than start, and no DC-crossing input frequency --
+//! the DC-crossing rule is mirrored here as a pure function of the
+//! stored values, at the core's `1e-9` relative tolerance) on every
+//! kind, mutually exclusive with every prior measure selection
+//! including PAC -- the PXF graded total-work cap, block cap, and
+//! probe-existence bounds stay runtime-only, in the core's
+//! `PxfOptions::validate` and bound-circuit resolution). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -620,7 +754,11 @@
 //! `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/
 //! `pacPoints` handling with the optional `pacInputSource` (also on
 //! every kind, mutually exclusive with every prior measure
-//! selection).
+//! selection), and the validated required-together
+//! `pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/
+//! `pxfStopFrequency`/`pxfPoints` handling (also on every kind,
+//! mutually exclusive with every prior measure selection including
+//! PAC).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -2563,6 +2701,347 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
     Ok(())
 }
 
+/// Relative tolerance of the mirrored PXF DC-crossing rejection:
+/// the core's `PAC_DC_CROSSING_REL_TOL` in `icstudio-spice`'s `pac`
+/// module, copied exactly (the validator cannot depend on spice,
+/// which already depends on this crate).
+const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
+
+/// Required-together PXF keys on every kind, mutually exclusive with
+/// every prior measure selection: all six absent is valid (the
+/// legacy non-PXF measure, byte-identical specs when every prior
+/// selection is also absent); any PXF key present alongside any
+/// driven key, then any autonomous key, then any HB key, then any
+/// DC key, then any tran key, then `acFreq`, then `noiseFreq`, then
+/// any PAC key is refused by name before the PXF grouping or any
+/// PXF value is examined (`'pssPeriod'/'pxfPeriod' are mutually
+/// exclusive; pssPeriod/pssTimeStep and
+/// pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints
+/// must not be given together`, or the autonomous / HB / DC / tran /
+/// AC / noise / PAC analog, the last naming `pacPeriod` against the
+/// full PXF key list). Every kind branch calls this immediately
+/// after [`experiment_validate_optional_pac_keys`], so every earlier
+/// check (including all tran, AC, noise, and PAC errors -- a PAC
+/// error wins over a PXF/PAC mutual-exclusion refusal) wins over
+/// the PXF mutual exclusion, the PXF mutual exclusion wins over the
+/// PXF grouping, the PXF values, and `persist`, and the PXF values
+/// win over `persist`. The six keys `pxfPeriod`, `pxfHarmonics`,
+/// `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`, and
+/// `pxfPoints` must be given together: any of them present without
+/// all six is refused by name before any PXF value is examined,
+/// naming the first present key and the first missing key in that
+/// order (a present `null` counts as present for the mutual
+/// exclusion and the grouping and is then wrong-typed) --
+/// `'<present>' requires '<missing>'; pxfPeriod, pxfHarmonics,
+/// pxfInputSources, pxfStartFrequency, pxfStopFrequency and
+/// pxfPoints must be given together`, mirroring
+/// [`experiment_validate_optional_pac_keys`]'s and the DC quad's
+/// voice. When all six keys are present, `pxfPeriod` must be a
+/// finite number ([`experiment_number_value`]'s `'pxfPeriod' must
+/// be a finite number`) and positive (`'pxfPeriod' must be
+/// positive, found '<text>'`, naming the stored number text);
+/// `pxfHarmonics` must be an integer in `1..=10` through
+/// [`experiment_integer_value`] (`'pxfHarmonics' must be an
+/// unsigned 64-bit integer` for a present string, `null`, boolean,
+/// non-finite number text such as `1e999`, or non-integer number),
+/// with an integral out-of-range value refused as
+/// `'pxfHarmonics' must be between 1 and 10, found '<text>'` (the
+/// `pacHarmonics` range wording); `pxfInputSources` must be a JSON
+/// array ([`experiment_array_value`]'s `'pxfInputSources' must be
+/// an array`) of strings (each element through
+/// [`experiment_string_value`] with its index label,
+/// `'pxfInputSources[<i>]' must be a string`), with no blank entry
+/// (`'<i>' must be a non-blank string` with the indexed label --
+/// the core's blank rule exactly: `trim().is_empty()`, so `""` and
+/// whitespace-only entries are refused while any other string is
+/// kept verbatim, matching `PxfOptions::validate` in
+/// `icstudio-spice`'s `pac` module), between 1 and 8 entries
+/// (`'pxfInputSources' must contain between 1 and 8 entries, found
+/// '<count>'`), and no duplicate probe (`'pxfInputSources'
+/// contains duplicate probe '<name>' at indices <earlier> and
+/// <later>` -- the core's duplicate rule exactly: verbatim string
+/// equality, no trimming and no case folding, so `"VPROBE"` and
+/// `"VPROBE "` are distinct here and at run time, and the core's
+/// check order -- blank entries, then count, then duplicates -- is
+/// mirrored after the element type check); `pxfStartFrequency`
+/// and `pxfStopFrequency` must each be finite (`'<key>' must be a
+/// finite number`) and positive (`'<key>' must be positive, found
+/// '<text>'`); and `pxfPoints` must be an integer in `1..=64`
+/// (`'pxfPoints' must be an unsigned 64-bit integer`), with an
+/// integral out-of-range value refused as `'pxfPoints' must be
+/// between 1 and 64, found '<text>'` (the `pacPoints` wording).
+/// The progression bound mirrors the core `ac_frequencies` rule
+/// `0 < start <= stop` as a pure function of the two stored
+/// frequencies (each already proved finite and positive above):
+/// `pxfStopFrequency` must not be less than `pxfStartFrequency`,
+/// refused with `'pxfStopFrequency' must be greater than or equal
+/// to 'pxfStartFrequency', found pxfStartFrequency '<start text>'
+/// and pxfStopFrequency '<stop text>'` in the PAC progression
+/// voice. The DC-crossing rejection IS mirrored here, because it
+/// is a pure function of the stored values: the swept input
+/// frequencies are the core `ac_frequencies` log-spaced vector over
+/// `pxfStartFrequency..=pxfStopFrequency` at `pxfPoints` points
+/// (endpoints exact; a single point is the start), reconstructed
+/// exactly as the core builds it, and each frequency is refused
+/// when it lands on a DC crossing `f_in + k*f0 = 0` for some
+/// `|k| <= pxfHarmonics` within the core's relative tolerance
+/// [`PXF_DC_CROSSING_REL_TOL`] (`1e-9` of the larger of the two
+/// compared frequencies, `f0 = 1/pxfPeriod`) -- refused with
+/// `'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a
+/// sideband, found pxfPeriod '<text>', pxfStartFrequency '<text>'
+/// and pxfStopFrequency '<text>': input frequency <freq:e> Hz
+/// crosses DC at sideband k = <k> (f_in + k*f0 = 0 within relative
+/// tolerance 1e-9, f0 = <f0:e> Hz, harmonics = <H>)`, after the
+/// progression bound. NOT mirrored (core-at-run, needing the
+/// circuit): the graded TOTAL work cap
+/// (`probes * points * ((2H + 1) * n)^3 <= 2e9`, needing the
+/// circuit unknown count `n`, as does the shared HB block cap
+/// `(2H + 1) * n <= 900`) and the probe-existence check (each
+/// named probe must be an independent source of the bound
+/// circuit); `PxfOptions::validate` and bound-circuit resolution
+/// enforce those at run time, named through the simulate arm
+/// channels. The measure value is the documented
+/// invented-but-precise PXF definition: the FIRST probe's `k = 0`
+/// sideband magnitude at the measure node at the first input
+/// frequency -- `pxfStartFrequency` by the `ac_frequencies`
+/// construction -- read from the PXF summary sweep's
+/// `<node>|mag|` preview first sample
+/// (`icstudio_spice::pxf_first_k0_node_magnitude`); the preview is
+/// the first probe's `k = 0` preview only by the landed contract
+/// and is multi-point by design, so the first sample is defined at
+/// every point count and no single-point bound applies.
+fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String> {
+    /// Stored-spec spelling of the PXF key group as it appears in
+    /// the mutual-exclusion refusals.
+    const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+                            pxfStopFrequency/pxfPoints";
+    let keys = [
+        ("pxfPeriod", spec.get("pxfPeriod")),
+        ("pxfHarmonics", spec.get("pxfHarmonics")),
+        ("pxfInputSources", spec.get("pxfInputSources")),
+        ("pxfStartFrequency", spec.get("pxfStartFrequency")),
+        ("pxfStopFrequency", spec.get("pxfStopFrequency")),
+        ("pxfPoints", spec.get("pxfPoints")),
+    ];
+    if keys.iter().all(|(_, value)| value.is_none()) {
+        return Ok(());
+    }
+    if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+        return Err(format!(
+            "'pssPeriod'/'pxfPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+        return Err(format!(
+            "'pssAutoPeriod'/'pxfPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+        return Err(format!(
+            "'hbPeriod'/'pxfPeriod' are mutually exclusive; \
+             hbPeriod/hbHarmonics and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("dcSource").is_some()
+        || spec.get("dcStart").is_some()
+        || spec.get("dcStop").is_some()
+        || spec.get("dcStep").is_some()
+    {
+        return Err(format!(
+            "'dcSource'/'pxfPeriod' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+        return Err(format!(
+            "'tranStop'/'pxfPeriod' are mutually exclusive; \
+             tranStop/tranStep and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("acFreq").is_some() {
+        return Err(format!(
+            "'acFreq'/'pxfPeriod' are mutually exclusive; \
+             acFreq and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("noiseFreq").is_some() {
+        return Err(format!(
+            "'noiseFreq'/'pxfPeriod' are mutually exclusive; \
+             noiseFreq and {PXF_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("pacPeriod").is_some()
+        || spec.get("pacHarmonics").is_some()
+        || spec.get("pacStartFrequency").is_some()
+        || spec.get("pacStopFrequency").is_some()
+        || spec.get("pacPoints").is_some()
+        || spec.get("pacInputSource").is_some()
+    {
+        return Err(format!(
+            "'pacPeriod'/'pxfPeriod' are mutually exclusive; \
+             pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/\
+             pacInputSource and {PXF_KEYS} must not be given together"
+        ));
+    }
+    // The six keys are required-together (all-or-none).
+    if keys.iter().any(|(_, value)| value.is_none()) {
+        let present = keys
+            .iter()
+            .find(|(_, value)| value.is_some())
+            .map(|(name, _)| *name)
+            .expect("a PXF key is present");
+        let missing = keys
+            .iter()
+            .find(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .expect("a PXF key is missing");
+        return Err(format!(
+            "'{present}' requires '{missing}'; pxfPeriod, pxfHarmonics, \
+             pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
+             must be given together"
+        ));
+    }
+    let period = keys[0].1.expect("all PXF keys present");
+    let harmonics = keys[1].1.expect("all PXF keys present");
+    let sources = keys[2].1.expect("all PXF keys present");
+    let start = keys[3].1.expect("all PXF keys present");
+    let stop = keys[4].1.expect("all PXF keys present");
+    let points = keys[5].1.expect("all PXF keys present");
+    let period_text = experiment_number_value(period, "pxfPeriod")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is the core PXF period bound.
+    let period_value = period_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !period_value.is_finite() || period_value <= 0.0 {
+        return Err(format!(
+            "'pxfPeriod' must be positive, found '{period_text}'"
+        ));
+    }
+    let harmonics_value = experiment_integer_value(harmonics, "pxfHarmonics")?;
+    if !(1..=10).contains(&harmonics_value) {
+        // `experiment_integer_value` already proved the value is a
+        // JSON number, so its stored text is available for the named
+        // range refusal (the `pacHarmonics` precedent).
+        let found = match harmonics {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pxfHarmonics' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pxfHarmonics' must be between 1 and 10, found '{found}'"
+        ));
+    }
+    // The probe list: an array of non-blank, distinct strings. The
+    // blank, count, and duplicate rules mirror the core PXF
+    // validation exactly (see the doc comment): blank is the
+    // core's `trim().is_empty()`, duplicate is verbatim string
+    // equality with no trimming or case folding, and the core's
+    // check order (blank, count, duplicates) is kept after the
+    // element type check.
+    let entries = experiment_array_value(sources, "pxfInputSources")?;
+    let mut probes: Vec<&str> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("pxfInputSources[{index}]");
+        let text = experiment_string_value(entry, &label)?;
+        if text.trim().is_empty() {
+            return Err(format!("'{label}' must be a non-blank string"));
+        }
+        probes.push(text);
+    }
+    if !(1..=8).contains(&probes.len()) {
+        return Err(format!(
+            "'pxfInputSources' must contain between 1 and 8 entries, found '{}'",
+            probes.len()
+        ));
+    }
+    for later in 0..probes.len() {
+        for earlier in 0..later {
+            if probes[earlier] == probes[later] {
+                return Err(format!(
+                    "'pxfInputSources' contains duplicate probe '{}' at indices \
+                     {earlier} and {later}",
+                    probes[later]
+                ));
+            }
+        }
+    }
+    let start_text = experiment_number_value(start, "pxfStartFrequency")?;
+    let start_value = start_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !start_value.is_finite() || start_value <= 0.0 {
+        return Err(format!(
+            "'pxfStartFrequency' must be positive, found '{start_text}'"
+        ));
+    }
+    let stop_text = experiment_number_value(stop, "pxfStopFrequency")?;
+    let stop_value = stop_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !stop_value.is_finite() || stop_value <= 0.0 {
+        return Err(format!(
+            "'pxfStopFrequency' must be positive, found '{stop_text}'"
+        ));
+    }
+    let points_value = experiment_integer_value(points, "pxfPoints")?;
+    if !(1..=64).contains(&points_value) {
+        let found = match points {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pxfPoints' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pxfPoints' must be between 1 and 64, found '{found}'"
+        ));
+    }
+    // The `ac_frequencies` progression bound (each bound already
+    // proved finite and positive above), in the PAC progression
+    // voice.
+    if stop_value < start_value {
+        return Err(format!(
+            "'pxfStopFrequency' must be greater than or equal to \
+             'pxfStartFrequency', found pxfStartFrequency '{start_text}' \
+             and pxfStopFrequency '{stop_text}'"
+        ));
+    }
+    // The DC-crossing rejection, mirrored exactly (see the doc
+    // comment): reconstruct the core's log-spaced input-frequency
+    // vector (endpoints exact; a single point is the start), then
+    // refuse any frequency landing on `f_in + k*f0 = 0` within the
+    // core's relative tolerance.
+    let points_count = points_value as usize;
+    let frequencies: Vec<f64> = if points_count == 1 {
+        vec![start_value]
+    } else {
+        let ratio = stop_value / start_value;
+        (0..points_count)
+            .map(|index| {
+                if index == 0 {
+                    start_value
+                } else if index == points_count - 1 {
+                    stop_value
+                } else {
+                    start_value * ratio.powf(index as f64 / (points_count - 1) as f64)
+                }
+            })
+            .collect()
+    };
+    let f0 = 1.0 / period_value;
+    for frequency in &frequencies {
+        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PXF_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+            if (frequency - crossing).abs() <= tolerance {
+                return Err(format!(
+                    "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a \
+                     sideband, found pxfPeriod '{period_text}', pxfStartFrequency \
+                     '{start_text}' and pxfStopFrequency '{stop_text}': input \
+                     frequency {frequency:e} Hz crosses DC at sideband k = {k} \
+                     (f_in + k*f0 = 0 within relative tolerance \
+                     {PXF_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
+                     {harmonics_value})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -2709,6 +3188,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
+            experiment_validate_optional_pxf_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2730,6 +3210,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
+            experiment_validate_optional_pxf_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -2792,6 +3273,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
+            experiment_validate_optional_pxf_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2817,6 +3299,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_ac_freq(spec)?;
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
+            experiment_validate_optional_pxf_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -7820,6 +8303,718 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-pac-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pxf_keys_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        // A full PXF extra (the six required keys), built from raw
+        // JSON value texts so wrong-type cases stay exact.
+        let pxf = |period: &str,
+                   harmonics: &str,
+                   sources: &str,
+                   start: &str,
+                   stop: &str,
+                   points: &str| {
+            format!(
+                r##","pxfPeriod":{period},"pxfHarmonics":{harmonics},"pxfInputSources":{sources},"pxfStartFrequency":{start},"pxfStopFrequency":{stop},"pxfPoints":{points}"##
+            )
+        };
+        let two_probes = r#"["VPROBE","IPROBE"]"#;
+        let valid_pxf = pxf("1e-3", "1", two_probes, "300", "1700", "2");
+        let valid_pac = r##","pacPeriod":1e-3,"pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2"##;
+        // A valid PXF extra with one required key omitted.
+        let pxf_missing = |missing: &str| {
+            let entries = [
+                ("pxfPeriod", "1e-3"),
+                ("pxfHarmonics", "1"),
+                ("pxfInputSources", r#"["VPROBE","IPROBE"]"#),
+                ("pxfStartFrequency", "300"),
+                ("pxfStopFrequency", "1700"),
+                ("pxfPoints", "2"),
+            ];
+            let mut extra = String::new();
+            for (key, value) in entries {
+                if key != missing {
+                    extra.push_str(&format!(r##","{key}":{value}"##));
+                }
+            }
+            extra
+        };
+        const MUTUAL_DRIVEN_PXF: &str = "'pssPeriod'/'pxfPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_AUTO_PXF: &str = "'pssAutoPeriod'/'pxfPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_HB_PXF: &str = "'hbPeriod'/'pxfPeriod' are mutually exclusive; \
+             hbPeriod/hbHarmonics and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_DC_PXF: &str = "'dcSource'/'pxfPeriod' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_TRAN_PXF: &str = "'tranStop'/'pxfPeriod' are mutually exclusive; \
+             tranStop/tranStep and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_AC_PXF: &str = "'acFreq'/'pxfPeriod' are mutually exclusive; \
+             acFreq and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_NOISE_PXF: &str = "'noiseFreq'/'pxfPeriod' are mutually exclusive; \
+             noiseFreq and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const MUTUAL_PAC_PXF: &str = "'pacPeriod'/'pxfPeriod' are mutually exclusive; \
+             pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/\
+             pacInputSource and pxfPeriod/pxfHarmonics/pxfInputSources/\
+             pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together";
+        const GROUP_SUFFIX: &str = "pxfPeriod, pxfHarmonics, pxfInputSources, \
+             pxfStartFrequency, pxfStopFrequency and pxfPoints must be given together";
+        const PAC_GROUP_SUFFIX: &str = "pacPeriod, pacHarmonics, pacStartFrequency, \
+             pacStopFrequency and pacPoints must be given together";
+        // The DC-crossing refusal for a 1 kHz first input frequency
+        // at period 1e-3 (f0 = 1000 Hz, sideband k = -1), stated
+        // with the stored texts and the core's 1e-9 tolerance.
+        const DC_CROSSING_300_1700: &str = "'pxfStartFrequency'/'pxfStopFrequency' \
+             must not cross DC at a sideband, found pxfPeriod '1e-3', \
+             pxfStartFrequency '1000' and pxfStopFrequency '1700': input \
+             frequency 1e3 Hz crosses DC at sideband k = -1 \
+             (f_in + k*f0 = 0 within relative tolerance 1e-9, f0 = 1e3 Hz, \
+             harmonics = 1)";
+        // Absent, a valid six-key PXF set, and valid variants (a
+        // single probe; verbatim-distinct probes `"VPROBE"` /
+        // `"VPROBE "` -- the core's duplicate rule is exact string
+        // equality, no trim-folding; equal start/stop; a frequency
+        // just outside the DC-crossing tolerance) round-trip
+        // save/open on every kind with their exact stored texts
+        // preserved, the array in compact canonical spelling; the
+        // absent specs store no PXF key at all (byte-identical
+        // legacy).
+        let root = temporary("pxf-keys-ok");
+        for (kind, template) in templates {
+            for (suffix, extra, needle) in [
+                ("absent", "".to_string(), None),
+                (
+                    "six",
+                    valid_pxf.clone(),
+                    Some(r#""pxfInputSources":["VPROBE","IPROBE"]"#),
+                ),
+                (
+                    "single",
+                    pxf("1e-3", "1", r#"["VPROBE"]"#, "300", "1700", "2"),
+                    Some(r#""pxfInputSources":["VPROBE"]"#),
+                ),
+                (
+                    "space-distinct",
+                    pxf("1e-3", "1", r#"["VPROBE","VPROBE "]"#, "300", "1700", "2"),
+                    Some(r#""pxfInputSources":["VPROBE","VPROBE "]"#),
+                ),
+                (
+                    "equal",
+                    pxf("1e-3", "10", two_probes, "300", "300", "1"),
+                    Some(r#""pxfStopFrequency":300"#),
+                ),
+                (
+                    "near-crossing",
+                    pxf("1e-3", "1", two_probes, "1000.000002", "1700", "2"),
+                    Some(r#""pxfStartFrequency":1000.000002"#),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}: {}",
+                    experiment_validate_spec(kind, &spec).unwrap_err()
+                );
+                let name = format!("{kind}-pxf-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                match needle {
+                    Some(needle) => {
+                        assert!(text.contains(needle), "{kind} {suffix}: {text}");
+                    }
+                    None => {
+                        assert!(!text.contains("pxfPeriod"), "{kind}: {text}");
+                        assert!(!text.contains("pxfInputSources"), "{kind}: {text}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Each missing required key (and a present null alone) is
+        // the named pairing refusal -- first present key and first
+        // missing key in key order -- at validate, at save
+        // (storing nothing), and at open of a hand-written stored
+        // file, on every kind.
+        let missing_cases: Vec<(String, String)> = vec![
+            (
+                pxf_missing("pxfPeriod"),
+                format!("'pxfHarmonics' requires 'pxfPeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pxf_missing("pxfHarmonics"),
+                format!("'pxfPeriod' requires 'pxfHarmonics'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pxf_missing("pxfInputSources"),
+                format!("'pxfPeriod' requires 'pxfInputSources'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pxf_missing("pxfStartFrequency"),
+                format!("'pxfPeriod' requires 'pxfStartFrequency'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pxf_missing("pxfStopFrequency"),
+                format!("'pxfPeriod' requires 'pxfStopFrequency'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pxf_missing("pxfPoints"),
+                format!("'pxfPeriod' requires 'pxfPoints'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pxfPoints":2"##.to_string(),
+                format!("'pxfPoints' requires 'pxfPeriod'; {GROUP_SUFFIX}"),
+            ),
+            // A present null counts as present for the grouping (and
+            // is then not examined as a value).
+            (
+                r##","pxfPeriod":null"##.to_string(),
+                format!("'pxfPeriod' requires 'pxfHarmonics'; {GROUP_SUFFIX}"),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &missing_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pxf-keys-missing");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), *needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+        // The same missing-key refusals fire at open on every kind.
+        let root = temporary("pxf-keys-missing-open");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (index, (extra, needle)) in missing_cases.iter().enumerate() {
+                let name = format!("missing{index}-pxf-{kind}");
+                let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Wrong-typed, non-finite, out-of-range, misordered,
+        // malformed-probe-list, and DC-crossing values are the
+        // named refusals on every kind, storing nothing. The probe
+        // cases pin the core's exact semantics: blank is
+        // `trim().is_empty()`, duplicates are verbatim equality
+        // (indices named), and the check order is element type,
+        // blank, count, duplicates.
+        let value_cases: Vec<(String, String)> = vec![
+            (
+                pxf(r#""1e-3""#, "1", two_probes, "300", "1700", "2"),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pxf("null", "1", two_probes, "300", "1700", "2"),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pxf("1e999", "1", two_probes, "300", "1700", "2"),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                pxf("0", "1", two_probes, "300", "1700", "2"),
+                "'pxfPeriod' must be positive, found '0'".to_string(),
+            ),
+            (
+                pxf("-1e-3", "1", two_probes, "300", "1700", "2"),
+                "'pxfPeriod' must be positive, found '-1e-3'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1.5", two_probes, "300", "1700", "2"),
+                "'pxfHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pxf("1e-3", r#""5""#, two_probes, "300", "1700", "2"),
+                "'pxfHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pxf("1e-3", "null", two_probes, "300", "1700", "2"),
+                "'pxfHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pxf("1e-3", "0", two_probes, "300", "1700", "2"),
+                "'pxfHarmonics' must be between 1 and 10, found '0'".to_string(),
+            ),
+            (
+                pxf("1e-3", "11", two_probes, "300", "1700", "2"),
+                "'pxfHarmonics' must be between 1 and 10, found '11'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", r#""VPROBE""#, "300", "1700", "2"),
+                "'pxfInputSources' must be an array".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", "123", "300", "1700", "2"),
+                "'pxfInputSources' must be an array".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", "null", "300", "1700", "2"),
+                "'pxfInputSources' must be an array".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", r#"["VPROBE",123]"#, "300", "1700", "2"),
+                "'pxfInputSources[1]' must be a string".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", r#"["VPROBE",null]"#, "300", "1700", "2"),
+                "'pxfInputSources[1]' must be a string".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", r#"[""]"#, "300", "1700", "2"),
+                "'pxfInputSources[0]' must be a non-blank string".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", r#"["VPROBE","  "]"#, "300", "1700", "2"),
+                "'pxfInputSources[1]' must be a non-blank string".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", "[]", "300", "1700", "2"),
+                "'pxfInputSources' must contain between 1 and 8 entries, found '0'".to_string(),
+            ),
+            (
+                pxf(
+                    "1e-3",
+                    "1",
+                    r#"["P1","P2","P3","P4","P5","P6","P7","P8","P9"]"#,
+                    "300",
+                    "1700",
+                    "2",
+                ),
+                "'pxfInputSources' must contain between 1 and 8 entries, found '9'".to_string(),
+            ),
+            (
+                pxf(
+                    "1e-3",
+                    "1",
+                    r#"["VPROBE","IPROBE","VPROBE"]"#,
+                    "300",
+                    "1700",
+                    "2",
+                ),
+                "'pxfInputSources' contains duplicate probe 'VPROBE' at indices 0 and 2"
+                    .to_string(),
+            ),
+            (
+                pxf("1e-3", "1", r#"["IPROBE","IPROBE"]"#, "300", "1700", "2"),
+                "'pxfInputSources' contains duplicate probe 'IPROBE' at indices 0 and 1"
+                    .to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, r#""300""#, "1700", "2"),
+                "'pxfStartFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "null", "1700", "2"),
+                "'pxfStartFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "1e999", "1700", "2"),
+                "'pxfStartFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "0", "1700", "2"),
+                "'pxfStartFrequency' must be positive, found '0'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "-300", "1700", "2"),
+                "'pxfStartFrequency' must be positive, found '-300'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", r#""1700""#, "2"),
+                "'pxfStopFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "1e999", "2"),
+                "'pxfStopFrequency' must be a finite number".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "0", "2"),
+                "'pxfStopFrequency' must be positive, found '0'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "-1700", "2"),
+                "'pxfStopFrequency' must be positive, found '-1700'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "1700", "0"),
+                "'pxfPoints' must be between 1 and 64, found '0'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "1700", "65"),
+                "'pxfPoints' must be between 1 and 64, found '65'".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "1700", "1.5"),
+                "'pxfPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "1700", r#""2""#),
+                "'pxfPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "300", "1700", "null"),
+                "'pxfPoints' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pxf("1e-3", "1", two_probes, "1700", "300", "2"),
+                "'pxfStopFrequency' must be greater than or equal to \
+                 'pxfStartFrequency', found pxfStartFrequency '1700' \
+                 and pxfStopFrequency '300'"
+                    .to_string(),
+            ),
+            // DC-crossing mirrored: the first frequency is exactly
+            // the k = -1 crossing (f0 = 1000 Hz at period 1e-3).
+            (
+                pxf("1e-3", "1", two_probes, "1000", "1700", "2"),
+                DC_CROSSING_300_1700.to_string(),
+            ),
+            // A single-point sweep sitting on the crossing refuses
+            // the same way, harmonics named as stored.
+            (
+                pxf("1e-3", "2", two_probes, "1000", "1000", "1"),
+                "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a \
+                 sideband, found pxfPeriod '1e-3', pxfStartFrequency '1000' \
+                 and pxfStopFrequency '1000': input frequency 1e3 Hz crosses \
+                 DC at sideband k = -1 (f_in + k*f0 = 0 within relative \
+                 tolerance 1e-9, f0 = 1e3 Hz, harmonics = 2)"
+                    .to_string(),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &value_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pxf-keys-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), *needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Any PXF key together with either PSS pair, the HB pair,
+        // the DC quad, the tran pair, `acFreq`, `noiseFreq`, or any
+        // PAC key is the named PXF mutual-exclusion refusal on
+        // every kind, driven wording first, then autonomous, then
+        // HB, then DC, then tran, then AC, then noise, then PAC.
+        // The mutual exclusion fires before the PXF grouping and
+        // values: an incomplete PXF set (and a wrong-typed PXF
+        // value) alongside a prior selection still gets the mutual
+        // wording.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    format!(r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{valid_pxf}"##),
+                    MUTUAL_DRIVEN_PXF,
+                ),
+                (
+                    format!(r##","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11{valid_pxf}"##),
+                    MUTUAL_AUTO_PXF,
+                ),
+                (
+                    format!(r##","hbPeriod":1.25e-3,"hbHarmonics":5{valid_pxf}"##),
+                    MUTUAL_HB_PXF,
+                ),
+                (
+                    format!(
+                        r##","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3{valid_pxf}"##
+                    ),
+                    MUTUAL_DC_PXF,
+                ),
+                (
+                    format!(r##","tranStop":0.0011,"tranStep":0.00001{valid_pxf}"##),
+                    MUTUAL_TRAN_PXF,
+                ),
+                (format!(r##","acFreq":1000{valid_pxf}"##), MUTUAL_AC_PXF),
+                (
+                    format!(r##","noiseFreq":1000{valid_pxf}"##),
+                    MUTUAL_NOISE_PXF,
+                ),
+                (format!(r##"{valid_pac}{valid_pxf}"##), MUTUAL_PAC_PXF),
+                // Incomplete PXF set + prior selection: mutual wins
+                // over grouping.
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pxfPeriod":1e-3"##.to_string(),
+                    MUTUAL_DRIVEN_PXF,
+                ),
+                (
+                    r##","acFreq":1000,"pxfPoints":2"##.to_string(),
+                    MUTUAL_AC_PXF,
+                ),
+                // Wrong-typed PXF value + prior selection: mutual
+                // wins over the value.
+                (
+                    format!(
+                        r##","tranStop":0.0011,"tranStep":0.00001{}"##,
+                        pxf(r#""bad""#, "1", two_probes, "300", "1700", "2")
+                    ),
+                    MUTUAL_TRAN_PXF,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pxf-keys-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): every PAC error wins over
+        // the PXF mutual exclusion; the PXF mutual exclusion wins
+        // over the PXF grouping, the PXF values, and `persist`; the
+        // PXF grouping wins over the PXF values and `persist`; the
+        // PXF values (including the progression bound and the
+        // mirrored DC-crossing bound) win over `persist`; a valid
+        // PXF set with a bad `persist` reaches `persist`.
+        let ordering: Vec<(String, String)> = vec![
+            // A PAC grouping error wins over the PXF/PAC mutual.
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":1e-3{valid_pxf}}}"#
+                ),
+                format!("'pacPeriod' requires 'pacHarmonics'; {PAC_GROUP_SUFFIX}"),
+            ),
+            // A PAC value error wins over the PXF/PAC mutual.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":"bad","pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2{valid_pxf}}}"##
+                ),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+            // PXF mutual (noise) wins over grouping and `persist`.
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,"pxfPeriod":1e-3,"persist":"yes"}"#.to_string(),
+                MUTUAL_NOISE_PXF.to_string(),
+            ),
+            // PXF mutual (driven) wins over values and `persist`.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{},"persist":"yes"}}"##,
+                    pxf(r#""bad""#, "1", two_probes, "300", "1700", "2")
+                ),
+                MUTUAL_DRIVEN_PXF.to_string(),
+            ),
+            // PXF grouping wins over values and `persist`.
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPoints":2,"persist":"yes"}"#.to_string(),
+                format!("'pxfPoints' requires 'pxfPeriod'; {GROUP_SUFFIX}"),
+            ),
+            // PXF values win over `persist`.
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    pxf(r#""bad""#, "1", two_probes, "300", "1700", "2")
+                ),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"#,
+                    pxf("1e-3", "1", two_probes, "1700", "300", "2")
+                ),
+                "'pxfStopFrequency' must be greater than or equal to \
+                 'pxfStartFrequency', found pxfStartFrequency '1700' \
+                 and pxfStopFrequency '300'"
+                    .to_string(),
+            ),
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"#,
+                    pxf("1e-3", "1", two_probes, "1000", "1700", "2")
+                ),
+                DC_CROSSING_300_1700.to_string(),
+            ),
+            // A valid PXF set reaches `persist`.
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pxf},"persist":"yes"}}"#
+                ),
+                "'persist' must be a boolean".to_string(),
+            ),
+        ];
+        for (text, needle) in &ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored
+        // file on every kind; absent and valid PXF specs (exact
+        // text preserved, array spelling compact) open.
+        let root = temporary("pxf-keys-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-pxf-{kind}"), "".to_string()),
+                (format!("good-pxf-{kind}"), valid_pxf.clone()),
+                (
+                    format!("good-pxf-space-{kind}"),
+                    pxf("1e-3", "1", r#"["VPROBE","VPROBE "]"#, "300", "1700", "2"),
+                ),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "bad-points",
+                    pxf("1e-3", "1", two_probes, "300", "1700", "65"),
+                    "'pxfPoints' must be between 1 and 64, found '65'".to_string(),
+                ),
+                (
+                    "missing-points",
+                    pxf_missing("pxfPoints"),
+                    format!("'pxfPeriod' requires 'pxfPoints'; {GROUP_SUFFIX}"),
+                ),
+                (
+                    "start-after-stop",
+                    pxf("1e-3", "1", two_probes, "1700", "300", "2"),
+                    "'pxfStopFrequency' must be greater than or equal to \
+                     'pxfStartFrequency', found pxfStartFrequency '1700' \
+                     and pxfStopFrequency '300'"
+                        .to_string(),
+                ),
+                (
+                    "sources-not-array",
+                    pxf("1e-3", "1", r#""VPROBE""#, "300", "1700", "2"),
+                    "'pxfInputSources' must be an array".to_string(),
+                ),
+                (
+                    "sources-duplicate",
+                    pxf(
+                        "1e-3",
+                        "1",
+                        r#"["VPROBE","IPROBE","VPROBE"]"#,
+                        "300",
+                        "1700",
+                        "2",
+                    ),
+                    "'pxfInputSources' contains duplicate probe 'VPROBE' at indices 0 and 2"
+                        .to_string(),
+                ),
+                (
+                    "dc-crossing",
+                    pxf("1e-3", "1", two_probes, "1000", "1700", "2"),
+                    DC_CROSSING_300_1700.to_string(),
+                ),
+                (
+                    "driven-and-pxf",
+                    format!(r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{valid_pxf}"##),
+                    MUTUAL_DRIVEN_PXF.to_string(),
+                ),
+                (
+                    "pac-and-pxf",
+                    format!(r##"{valid_pac}{valid_pxf}"##),
+                    MUTUAL_PAC_PXF.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-pxf-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),
