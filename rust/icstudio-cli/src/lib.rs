@@ -56,7 +56,7 @@ Commands:\n\
 \x20   hb: --period S --harmonics N\n\
 \x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]\n\
 \x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]\n\
-\x20   pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N]\n\
+\x20   pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K]\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1131,7 +1131,8 @@ fn commit_manager_mutation(
 /// `--start-frequency/--stop-frequency/--points` (pxf; `--pxf-steps`
 /// optional, see the PXF paragraph below),
 /// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
-/// (pnoise; `--output-node` optional and `--pnoise-steps` optional,
+/// (pnoise; `--output-node`/`--pnoise-steps` optional and the
+/// referral pair `--input-source`/`--conversion-sideband` optional,
 /// see the PNOISE paragraph below),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
@@ -1490,7 +1491,10 @@ fn commit_manager_mutation(
 /// noise-parameters temperature knob on this surface.
 /// Cost is PAC per point with NO source multiplier (one adjoint
 /// LU per output frequency, independent of the noise-source
-/// count), plus one shared trajectory. `--period` and
+/// count), plus one shared trajectory -- doubled for the graded
+/// work budget when referral is on (one forward PXF LU per
+/// output frequency more; see the referral paragraph below).
+/// `--period` and
 /// `--start-frequency`/`--stop-frequency` take
 /// `required_positive_number` validation, `--harmonics` takes
 /// the shared HB `required_harmonics`, and `--points` takes the
@@ -1512,7 +1516,55 @@ fn commit_manager_mutation(
 /// output node is the core's named `unknown output node '<name>'`
 /// runtime refusal, exactly as the noise arm surfaces its own
 /// unknown output node (this surface does not pre-check the name
-/// against a loaded circuit). Ordering (`start <= stop`), the
+/// against a loaded circuit). Input referral (optional):
+/// `--input-source NAME` names the referral probe `p` and
+/// `--conversion-sideband K` (a signed integer, default `0` --
+/// the carrier -- when the probe is given without the flag)
+/// names the conversion sideband `κ`, parsed after
+/// `--pnoise-steps` (with `--output-node`, exactly as the pac
+/// arm parses its `--input-source` last, after `--pac-steps`).
+/// With a probe the run additionally reports the D1
+/// pair-referred density
+/// `S_in^(κ)(f_in) = S_out^full(f_out) / |G_{p,κ}(f_in)|^2` over
+/// `f_out = f_in + κ*f0`, i.e. the full output density at the
+/// (positive) output frequency attributed SSB-style to the
+/// derived input frequency `f_in = f_out - κ*f0` through the
+/// forward PXF conversion gain `G_{p,κ}` of a unit phasor at
+/// the probe in block 0: only the `κ` sideband of that gain
+/// refers the density, positive signed outputs only (every
+/// `f_out` and every derived `f_in` must be finite and
+/// positive), and the `outputDensity` itself is unchanged.
+/// The probe name resolves exactly as the pac arm's
+/// `--input-source` does -- through `source_circuit` /
+/// `resolve_independent_source` (schematic instance name or
+/// flattened/netlisted name; an unknown name is the named
+/// `unknown independent source '<name>'; available: ...` usage
+/// error) -- and, following that arm's blank handling, a
+/// present blank/whitespace value is NOT treated as absent (a
+/// present `--input-source` has no first-source default here):
+/// it resolves against no element and names the available
+/// sources as a usage error, rather than reaching the core's
+/// blank-probe refusal. Absent `--input-source` is referral
+/// off (the legacy `None`/`0` pair byte-identically: no
+/// referral identity token, no referral summary keys, no
+/// `inputReferred` signal). A nonzero `--conversion-sideband`
+/// without `--input-source` is the named usage error
+/// `simulate --analysis pnoise --conversion-sideband requires
+/// --input-source NAME` (the core rule that a nonzero `κ`
+/// requires its probe, pre-checked here naming both flags; an
+/// explicit `0` without a probe is the legacy pair), and the
+/// sideband takes a signed-integer parser mirroring
+/// `required_usize`'s wording (`--conversion-sideband requires
+/// an integer, found '<text>'`; a valueless occurrence is the
+/// shared `--conversion-sideband requires a value`). The
+/// `|κ| <= harmonics` bound is NOT pre-validated here: it is
+/// core validation at run time, as are a derived `f_in <= 0`,
+/// a derived-axis DC crossing (named under the core's
+/// `PNoise conversion` label), and a zero/non-finite forward
+/// gain -- the zero-gain named refusal (for example a ground
+/// output node, whose gain is structurally zero). The graded
+/// work cap counts the referral (`points * block^3 * 2` with
+/// referral on, the `x2` budget above). Ordering (`start <= stop`), the
 /// points cap (at most 64), the graded work cap, and DC-crossing
 /// rejections are likewise core validation, surfaced as named
 /// runtime errors: this surface pre-validates only the flag
@@ -1536,7 +1588,13 @@ fn commit_manager_mutation(
 /// persisted PNOISE run's manifest is `analysis == "pnoise"`,
 /// with the full-mode density persisted as the single
 /// `outputDensity` signal (unit `V^2/Hz`, the OP-noise precedent)
-/// over the output-frequency axis. Bounded scope is inherited
+/// over the output-frequency axis; with referral on it also
+/// persists the pair-referred density as the `inputReferred`
+/// signal over the derived input-frequency axis, its unit
+/// following the probe kind (`V^2/Hz` for a voltage-source
+/// probe, `A^2/Hz` for a current-source probe), and the
+/// `pnoise` summary block gains its referral keys only then.
+/// Bounded scope is inherited
 /// from HB/PAC unchanged, per trajectory (sine-only LO on the
 /// HB trajectory, the driven-PSS source rules on the PSS
 /// trajectory), plus the core block cap, the DC-crossing
@@ -1548,7 +1606,11 @@ fn commit_manager_mutation(
 /// arm about the selected trajectory (HB absent/`0` steps,
 /// PSS shooting when `--pnoise-steps N > 0`), so experiment
 /// measures carry the same defaults -- MOSFET flicker
-/// included at KF = 1e-25.
+/// included at KF = 1e-25. Experiments gain NO referral flags:
+/// input referral is deferred on the experiment arms, which
+/// construct the measure analysis mechanically with
+/// `input_source: None, conversion_sideband: 0` (referral off,
+/// exactly as a legacy `simulate --analysis pnoise` run).
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1884,6 +1946,27 @@ fn simulate_command(
             // surface does not pre-check the name). Ordering, the
             // points/work caps, and DC-crossing checks stay in
             // core validation.
+            //
+            // Input referral is parsed after `--pnoise-steps` as
+            // the last sub-stage, mirroring the pac arm's
+            // `--input-source` position (parsed there after
+            // `--pac-steps`): `--output-node`, then the referral
+            // probe `--input-source`, then
+            // `--conversion-sideband`. A present probe resolves
+            // through `source_circuit`/`resolve_independent_source`
+            // exactly as pac's does (schematic instance or
+            // flattened/netlisted name; an unknown -- or blank,
+            // pac-style: a present value is resolved verbatim,
+            // never defaulted -- name names the available
+            // sources). Absent is referral off (`None`). The
+            // sideband defaults to the carrier `0` when a probe
+            // is given; a nonzero sideband without a probe is
+            // the named usage error below (the core pair rule,
+            // pre-checked naming both flags), while an explicit
+            // `0` without a probe is the legacy pair. The
+            // `|κ| <= harmonics` bound, derived-`f_in` positivity
+            // and DC-crossing, and zero-gain refusals stay core
+            // validation at run time.
             let period = required_positive_number(args, "--period")?;
             let harmonics = required_harmonics(args, "--harmonics")?;
             let start_frequency = required_positive_number(args, "--start-frequency")?;
@@ -1891,6 +1974,34 @@ fn simulate_command(
             let points = required_usize(args, "--points")?;
             let trajectory_steps = optional_usize(args, "--pnoise-steps")?;
             let output_node = take_option(args, "--output-node")?.unwrap_or_default();
+            let requested_input_source = take_option(args, "--input-source")?;
+            let conversion_sideband = optional_i32(args, "--conversion-sideband")?;
+            if requested_input_source.is_none() && conversion_sideband.unwrap_or(0) != 0 {
+                return Err(usage(
+                    "simulate --analysis pnoise --conversion-sideband requires \
+                     --input-source NAME",
+                ));
+            }
+            let (input_source, conversion_sideband) = match requested_input_source {
+                Some(requested) => {
+                    let circuit = source_circuit(
+                        &path,
+                        schematic.as_deref(),
+                        netlist_path.as_deref(),
+                        netlist_arg.as_deref(),
+                        &package,
+                        &device_package_binding,
+                        &devices,
+                        &param_overrides,
+                        &verilog_a_modules,
+                    )?;
+                    (
+                        Some(resolve_independent_source(&circuit, &requested)?.0),
+                        conversion_sideband.unwrap_or(0),
+                    )
+                }
+                None => (None, 0),
+            };
             icstudio_spice::Analysis::Pnoise {
                 period,
                 harmonics,
@@ -1899,6 +2010,8 @@ fn simulate_command(
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             }
         }
         "ac" => icstudio_spice::Analysis::Ac {
@@ -2089,6 +2202,8 @@ fn simulate_command(
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    input_source,
+                    conversion_sideband,
                 } => icstudio_spice::SimulationRequest::pnoise(
                     name.clone(),
                     period,
@@ -2098,6 +2213,8 @@ fn simulate_command(
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    input_source,
+                    conversion_sideband,
                 )
                 .with_device_package(device_package_binding.clone())
                 .with_model_package(package)
@@ -2670,6 +2787,10 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
+/// Input referral is deferred on the experiment arms: there are
+/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
+/// flags, and the measure analysis is built mechanically with
+/// referral off (`input_source: None, conversion_sideband: 0`).
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
@@ -5192,8 +5313,10 @@ fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, 
 /// as `start_frequency == stop_frequency == freq` with
 /// `points == 1`, `output_node` set to the caller's `measure`
 /// node -- the noise-experiments precedent, since only the
-/// measure node's density is defined -- and the selected
-/// `trajectory_steps`), else
+/// measure node's density is defined -- the selected
+/// `trajectory_steps`, and referral off
+/// (`input_source: None, conversion_sideband: 0`: experiments
+/// gain no referral flags, deferred), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
@@ -5404,6 +5527,11 @@ fn experiment_measure_analysis(
             // Trajectory selection threaded verbatim (the PAC
             // arm's rule).
             trajectory_steps,
+            // Referral deferred on the experiment arms: no
+            // referral flags exist here, so the measure analysis
+            // is built mechanically with referral off.
+            input_source: None,
+            conversion_sideband: 0,
         },
         None => icstudio_spice::Analysis::Op,
     }
@@ -6347,6 +6475,10 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
+/// Input referral is deferred on the experiment arms: there are
+/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
+/// flags, and the measure analysis is built mechanically with
+/// referral off (`input_source: None, conversion_sideband: 0`).
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
@@ -7370,6 +7502,10 @@ fn experiment_montecarlo_json(
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
+/// Input referral is deferred on the experiment arms: there are
+/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
+/// flags, and the measure analysis is built mechanically with
+/// referral off (`input_source: None, conversion_sideband: 0`).
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
@@ -8385,6 +8521,10 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
+/// Input referral is deferred on the experiment arms: there are
+/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
+/// flags, and the measure analysis is built mechanically with
+/// referral off (`input_source: None, conversion_sideband: 0`).
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
@@ -9501,6 +9641,10 @@ fn experiment_optimize_json(
 /// is included exactly as in `simulate --analysis pnoise`;
 /// resistor and diode flicker are zero, and
 /// capacitor/inductor/Verilog-A remain excluded by name.
+/// Input referral is deferred on the experiment arms: there are
+/// no `--pnoise-input-source`/`--pnoise-conversion-sideband`
+/// flags, and the measure analysis is built mechanically with
+/// referral off (`input_source: None, conversion_sideband: 0`).
 /// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
@@ -14219,8 +14363,10 @@ fn resolve_supply_source(
 /// caller's typed names exactly as given. A PNoise analysis
 /// needs no source resolution either: its only circuit name, the
 /// output node, is the measure node set verbatim at build time
-/// by [`experiment_measure_analysis`] (the Noise precedent), so
-/// it passes through unchanged like Noise.
+/// by [`experiment_measure_analysis`] (the Noise precedent), and
+/// its referral pair is mechanically off there
+/// (`input_source: None, conversion_sideband: 0`), so it passes
+/// through unchanged like Noise.
 fn bound_experiment_dc_analysis(
     analysis: &icstudio_spice::Analysis,
     top_circuit: &icstudio_netlist::Circuit,
@@ -21605,6 +21751,27 @@ fn optional_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError>
     })
 }
 
+/// An optional signed-integer option value (`--conversion-sideband`):
+/// the [`optional_usize`] shape validation over `i32` (there is no
+/// other signed-integer parser on this command). Absent is `None`
+/// (the caller supplies its default); a present value must be
+/// signed-integer text (the `required_usize` wording without the
+/// non-negative bound, echoing the input: `--conversion-sideband
+/// requires an integer, found '<text>'`), and a valueless
+/// occurrence never reaches here ([`take_option`] already reports
+/// `--conversion-sideband requires a value`). The semantic range
+/// (`|κ| <= harmonics`) is deliberately NOT pre-validated here --
+/// it is core validation at run time, exactly as `--points` leaves
+/// its caps to the core.
+fn optional_i32(args: &mut Vec<String>, name: &str) -> Result<Option<i32>, CliError> {
+    let Some(text) = take_option(args, name)? else {
+        return Ok(None);
+    };
+    text.parse::<i32>()
+        .map(Some)
+        .map_err(|_| usage(format!("{name} requires an integer, found '{text}'")))
+}
+
 /// Removes a valueless flag, reporting whether it was present.
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     match args.iter().position(|arg| arg == name) {
@@ -21801,7 +21968,7 @@ mod tests {
             "hb: --period S --harmonics N",
             "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]",
             "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]",
-            "pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N]",
+            "pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K]",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -28512,6 +28679,616 @@ mod tests {
             "zero points",
         );
 
+        // No rejected invocation started a run: nothing persisted.
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_input_referred_rc_matches_analytic_op_referred() {
+        // Referral e2e on the LTI RC fixture (`pac_rc_project`:
+        // 1 kHz sine LO `V1` at `in`, `R1` 1 k `in`->`out`, `C1`
+        // 1 uF `out`->0, zero current probe `IPROBE` at `out`):
+        // with `--input-source IPROBE` (typed schematic instance
+        // name) at the default carrier `κ = 0`, the persisted
+        // `inputReferred` must reproduce the OP-referred density
+        // derived in-test, the `outputDensity` must be unchanged
+        // from the referral-off run, and the run id must differ
+        // (explicit `κ = 0` equals the default-`0` run). The
+        // OP-referred derivation: `IPROBE` is a current probe,
+        // so the forward gain at `f_in = f_out = f` is the
+        // output-node impedance to AC ground (`V1` ideal),
+        // `G = Z_out(f)` with `|G|^2 = R^2 / (1 + (2 pi f R C)^2)`
+        // in ohm^2, and the resistor's output density is
+        // `S_out(f) = 4 k T R / (1 + (2 pi f R C)^2)` (the
+        // resistor test above), so the referred density is
+        // `S_out / |G|^2 = 4 k T / R` in A^2/Hz, the OP noise
+        // current-probe unit. Band: persisted values are exact
+        // direct LU solves (the density test's 1e-7 persisted
+        // band: GMIN shunt plus LU rounding); the referred
+        // quotient inherits the density and gain^2 errors, so
+        // 1e-6 relative is asserted -- orders of margin over
+        // either component, and far below the O(1) factor any
+        // wrong probe/sideband/unit would introduce.
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--output-node",
+            "out",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ];
+        let run_id_of = |out: &str| {
+            summary(out)
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string()
+        };
+        let stored_of = |run_id: &str| {
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(run_id))
+                .expect("persisted pnoise referral manifest")
+        };
+        const KB: f64 = 1.380649e-23;
+        let analytic_referred = |frequency: f64| {
+            let wc = 2.0 * std::f64::consts::PI * frequency * 1.0e3 * 1.0e-6;
+            let output = 4.0 * KB * 300.15 * 1.0e3 / (1.0 + wc * wc);
+            let gain_squared = 1.0e3 * 1.0e3 / (1.0 + wc * wc);
+            output / gain_squared
+        };
+        // Referral off (legacy): no referral summary keys, no
+        // persisted `inputReferred` signal.
+        let mut off_args = base.clone();
+        off_args.push("--persist");
+        let (status, off_out, err) = run_capture(&off_args);
+        assert_eq!(status, 0, "{err}");
+        let off_run_id = run_id_of(&off_out);
+        let off_block = summary(&off_out)
+            .get("pnoise")
+            .expect("pnoise block")
+            .clone();
+        for key in [
+            "inputSource",
+            "conversionSideband",
+            "integratedInputVariance",
+        ] {
+            assert!(
+                off_block.get(key).is_none(),
+                "referral-off pnoise block must not carry '{key}': {off_block:?}"
+            );
+        }
+        let off_stored = stored_of(&off_run_id);
+        assert_eq!(off_stored.manifest().analysis, "pnoise");
+        assert!(
+            off_stored.signals().get("inputReferred").is_none(),
+            "referral-off run must persist no inputReferred signal"
+        );
+        let off_density = off_stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted outputDensity signal")
+            .values
+            .clone();
+        // Referral on at the default carrier: distinct run id,
+        // referral summary keys (the resolved bound probe name,
+        // `κ = 0`, the integrated referred variance), the
+        // unchanged output density, and the analytic referred
+        // density on the derived (= output, at `κ = 0`) axis.
+        let mut on_args = base.clone();
+        on_args.extend(["--input-source", "IPROBE", "--persist"]);
+        let (status, on_out, err) = run_capture(&on_args);
+        assert_eq!(status, 0, "{err}");
+        let on_run_id = run_id_of(&on_out);
+        assert_ne!(on_run_id, off_run_id, "referral folds into the run id");
+        let on_block = summary(&on_out)
+            .get("pnoise")
+            .expect("pnoise block")
+            .clone();
+        assert_eq!(
+            on_block.get("inputSource").and_then(|value| value.as_str()),
+            Some("I_IPROBE"),
+            "referral probe resolves to its bound name: {on_block:?}"
+        );
+        assert_eq!(
+            on_block
+                .get("conversionSideband")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let integrated_input = on_block
+            .get("integratedInputVariance")
+            .and_then(|value| value.as_f64())
+            .expect("integratedInputVariance");
+        let referred_const = 4.0 * KB * 300.15 / 1.0e3;
+        let expected_integrated =
+            0.5 * (referred_const * 1200.0 + referred_const * 1800.0) * (1800.0_f64 / 1200.0).ln();
+        let rel = (integrated_input - expected_integrated).abs() / expected_integrated;
+        assert!(
+            integrated_input.is_finite() && integrated_input > 0.0 && rel <= 1.0e-5,
+            "integratedInputVariance {integrated_input:e} vs analytic trapezoid \
+             {expected_integrated:e} (rel {rel:e}, summary rounding band)"
+        );
+        let on_stored = stored_of(&on_run_id);
+        assert_eq!(on_stored.manifest().analysis, "pnoise");
+        let on_density = on_stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted referral-on outputDensity signal");
+        assert_eq!(
+            on_density.values, off_density,
+            "referral on must not perturb the output density"
+        );
+        let referred_signal = on_stored
+            .signals()
+            .get("inputReferred")
+            .expect("persisted inputReferred signal");
+        assert_eq!(referred_signal.unit, "A^2/Hz");
+        assert_eq!(referred_signal.axis, [1200.0, 1800.0]);
+        assert_eq!(referred_signal.values.len(), 2);
+        for (frequency, value) in [1200.0, 1800.0]
+            .into_iter()
+            .zip(referred_signal.values.iter())
+        {
+            let expected = analytic_referred(frequency);
+            let relative = (value - expected).abs() / expected;
+            println!(
+                "pnoise referral rc persisted f={frequency}: S_in={value:e} \
+                 analytic={expected:e} rel={relative:e}"
+            );
+            assert!(
+                value.is_finite() && relative <= 1.0e-6,
+                "persisted f={frequency}: {value:e} vs analytic OP-referred \
+                 {expected:e} (rel {relative:e})"
+            );
+        }
+        // Explicit `--conversion-sideband 0` with the probe is
+        // the documented carrier default: byte-identical to
+        // omitting the flag (the steps-0 precedent).
+        let mut zero_args = base.clone();
+        zero_args.extend([
+            "--input-source",
+            "IPROBE",
+            "--conversion-sideband",
+            "0",
+            "--persist",
+        ]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(run_id_of(&zero_out), on_run_id, "explicit κ=0 run id");
+        assert_eq!(zero_out, on_out, "explicit κ=0 output byte-identical");
+        // Explicit `--conversion-sideband 0` WITHOUT a probe is
+        // the legacy pair (`None`, `0`): byte-identical to
+        // referral off (only a nonzero sideband names the
+        // missing probe -- see the validation test).
+        let mut legacy_zero_args = base.clone();
+        legacy_zero_args.extend(["--conversion-sideband", "0", "--persist"]);
+        let (status, legacy_zero_out, err) = run_capture(&legacy_zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            run_id_of(&legacy_zero_out),
+            off_run_id,
+            "explicit κ=0 without probe is the legacy run id"
+        );
+        assert_eq!(
+            legacy_zero_out, off_out,
+            "explicit κ=0 without probe output byte-identical"
+        );
+        // The `--param` flattened path threads the same
+        // referral pair (pac-steps precedent).
+        let mut param_args = base.clone();
+        param_args.extend(["--input-source", "IPROBE", "--param", "UNUSED=1"]);
+        let (status, param_out, err) = run_capture(&param_args);
+        assert_eq!(status, 0, "{err}");
+        let param_block = summary(&param_out);
+        assert_eq!(
+            param_block
+                .get("pnoise")
+                .and_then(|block| block.get("inputSource"))
+                .and_then(|value| value.as_str()),
+            Some("I_IPROBE"),
+            "--param path must thread the referral probe: {param_out}"
+        );
+        assert_eq!(
+            param_block
+                .get("pnoise")
+                .and_then(|block| block.get("conversionSideband"))
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "--param path must thread the default carrier: {param_out}"
+        );
+        // The netlist path threads the same pair (verbatim
+        // probe name, analytic referred spot).
+        let file = root.join("rc_pnoise_referral.spice");
+        std::fs::write(
+            &file,
+            "pnoise referral rc\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=sine:0,1,1k,0,0\n\
+             R1 in out 1k\n\
+             C1 out 0 1u\n\
+             IPROBE out 0 0\n\
+             .ends top\n",
+        )
+        .expect("write pnoise referral deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--output-node",
+            "out",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--input-source",
+            "IPROBE",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed
+                .get("pnoise")
+                .and_then(|block| block.get("inputSource"))
+                .and_then(|value| value.as_str()),
+            Some("IPROBE"),
+            "netlist referral probe is verbatim: {out}"
+        );
+        let netlist_run_id = run_id_of(&out);
+        let netlist_stored = stored_of(&netlist_run_id);
+        let netlist_referred = netlist_stored
+            .signals()
+            .get("inputReferred")
+            .expect("persisted netlist inputReferred signal");
+        assert_eq!(netlist_referred.unit, "A^2/Hz");
+        assert_eq!(netlist_referred.axis, [1200.0, 1800.0]);
+        for (frequency, value) in [1200.0, 1800.0]
+            .into_iter()
+            .zip(netlist_referred.values.iter())
+        {
+            let expected = analytic_referred(frequency);
+            let relative = (value - expected).abs() / expected;
+            println!("pnoise referral netlist persisted f={frequency}: rel={relative:e}");
+            assert!(
+                relative <= 1.0e-6,
+                "netlist persisted f={frequency}: {value:e} vs analytic \
+                 {expected:e} (rel {relative:e})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_input_referred_diode_mixer_discrimination() {
+        // Diode-mixer spot (the spice IR-G3 gate fixture shape
+        // through the netlist path): the switching diode
+        // detector (`V1` sine 1 V offset, 0.3 V amplitude,
+        // 1 kHz -> `R1` 1 k -> `out`, `D1` to ground on the
+        // default card `IS=1e-14 N=1`, `R2` 1 k and `C1` 100 nF
+        // to ground, current probe `IPROBE` at `out`) converts
+        // probe energy, so at `f_out = 125 Hz` the `κ = -1`
+        // referred density (derived `f_in = 1125 Hz`) must be
+        // finite and discriminate from the carrier-referred
+        // `κ = 0` density (`f_in = 125 Hz`) by the IR-G3 factor
+        // (asserted `> 5`; the core gate measured ~22x at the
+        // same fixture). The full output density at `f_out`
+        // is sideband-independent and must agree between the
+        // two referral runs. The trajectory is the PSS shooting
+        // one (`--pnoise-steps 100` at `H = 5`, the spice gate's
+        // harmonic count): the HB trajectory of this fixture is
+        // refused by name at the CLI's hardcoded Moderate
+        // accuracy (`H = 5` tail ~832x, and `H = 10` still ~22x
+        // over the gate), which the PSS trajectory does not
+        // impose; the linearized conversion gains -- hence the
+        // discrimination -- are trajectory-method independent
+        // for this converged periodic trajectory.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = root.join("diode_pnoise_referral.spice");
+        std::fs::write(
+            &file,
+            "pnoise referral diode detector\n\
+             .model dmod D (IS=1e-14 N=1)\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=sine:1,0.3,1k,0,0\n\
+             R1 in out 1k\n\
+             D1 out 0 dmod\n\
+             R2 out 0 1k\n\
+             C1 out 0 100n\n\
+             IPROBE out 0 0\n\
+             .ends top\n",
+        )
+        .expect("write diode referral deck");
+        let run_kappa = |kappa: &str| {
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                path.as_str(),
+                "--netlist",
+                &file.to_string_lossy(),
+                "--analysis",
+                "pnoise",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--pnoise-steps",
+                "100",
+                "--output-node",
+                "out",
+                "--start-frequency",
+                "125",
+                "--stop-frequency",
+                "125",
+                "--points",
+                "1",
+                "--input-source",
+                "IPROBE",
+                "--conversion-sideband",
+                kappa,
+                "--persist",
+            ]);
+            assert_eq!(status, 0, "kappa={kappa}: {err}");
+            let parsed = summary(&out);
+            let run_id = parsed
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string();
+            assert_eq!(
+                parsed
+                    .get("pnoise")
+                    .and_then(|block| block.get("conversionSideband"))
+                    .and_then(|value| value.as_i64()),
+                Some(kappa.parse::<i64>().expect("kappa literal")),
+                "kappa={kappa} summary sideband: {out}"
+            );
+            let stored =
+                icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                    .expect("persisted diode referral manifest");
+            assert_eq!(stored.manifest().analysis, "pnoise");
+            let referred = stored
+                .signals()
+                .get("inputReferred")
+                .expect("persisted diode inputReferred signal")
+                .clone();
+            let density = stored
+                .signals()
+                .get("outputDensity")
+                .expect("persisted diode outputDensity signal")
+                .clone();
+            (run_id, referred, density)
+        };
+        let (run_minus1, referred_minus1, density_minus1) = run_kappa("-1");
+        let (run_0, referred_0, density_0) = run_kappa("0");
+        assert_ne!(run_minus1, run_0, "sideband folds into the run id");
+        assert_eq!(referred_minus1.unit, "A^2/Hz");
+        assert_eq!(
+            referred_minus1.axis,
+            [1125.0],
+            "derived f_in = f_out - κ*f0"
+        );
+        assert_eq!(referred_0.axis, [125.0]);
+        assert_eq!(density_minus1.axis, [125.0]);
+        assert_eq!(
+            density_minus1.values, density_0.values,
+            "full output density is sideband-independent"
+        );
+        let (value_minus1, value_0) = (referred_minus1.values[0], referred_0.values[0]);
+        let ratio = value_minus1 / value_0;
+        println!(
+            "pnoise referral diode f_out=125: referred(-1)={value_minus1:e} \
+             (f_in=1125) referred(0)={value_0:e} (f_in=125) ratio={ratio:e}"
+        );
+        assert!(
+            value_minus1.is_finite() && value_minus1 > 0.0,
+            "kappa=-1 referred density must be finite and positive"
+        );
+        assert!(
+            value_0.is_finite() && value_0 > 0.0,
+            "kappa=0 referred density must be finite and positive"
+        );
+        assert!(
+            ratio > 5.0,
+            "diode mixer discrimination referred(-1)/referred(0) = {ratio:e} must exceed 5"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_referral_rejects_named_usage_and_core_refusals() {
+        // Referral validation shapes: the pairing and the
+        // sideband shape are CLI usage errors (named, with the
+        // usage text); an unknown or blank probe names the
+        // available sources (the pac arm's resolution,
+        // verbatim -- a present blank is not the absent
+        // referral-off default); and the semantic bounds
+        // (`|κ| > H`, derived `f_in <= 0`, derived-axis DC
+        // crossing, zero-gain ground output) are core refusals
+        // named at run time (no usage text).
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let valid: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--output-node",
+            "out",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--persist",
+        ];
+        fn set_value<'a>(mut arguments: Vec<&'a str>, flag: &str, value: &'a str) -> Vec<&'a str> {
+            let at = arguments
+                .iter()
+                .position(|token| *token == flag)
+                .unwrap_or_else(|| panic!("flag {flag}"));
+            arguments[at + 1] = value;
+            arguments
+        }
+        let expect_usage = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+        let expect_runtime = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+        // A nonzero sideband without a probe names both flags.
+        for value in ["-1", "1"] {
+            let mut arguments = valid.clone();
+            arguments.extend(["--conversion-sideband", value]);
+            expect_usage(
+                &arguments,
+                "--conversion-sideband requires --input-source",
+                &format!("sideband={value} without probe"),
+            );
+        }
+        // The sideband shape is the signed-integer usage error
+        // (with a probe present, so the pairing cannot fire).
+        for value in ["abc", "1.5"] {
+            let mut arguments = valid.clone();
+            arguments.extend(["--input-source", "IPROBE", "--conversion-sideband", value]);
+            expect_usage(
+                &arguments,
+                &format!("--conversion-sideband requires an integer, found '{value}'"),
+                &format!("sideband={value}"),
+            );
+        }
+        // A valueless sideband is the shared take_option error.
+        let mut arguments = valid.clone();
+        arguments.extend(["--input-source", "IPROBE", "--conversion-sideband"]);
+        expect_usage(
+            &arguments,
+            "--conversion-sideband requires a value",
+            "valueless --conversion-sideband",
+        );
+        // An unknown probe names the available sources.
+        let mut arguments = valid.clone();
+        arguments.extend(["--input-source", "NOPE"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1, "unknown probe");
+        assert!(out.is_empty(), "unknown probe");
+        assert!(
+            err.contains("unknown independent source 'NOPE'"),
+            "unknown probe: {err}"
+        );
+        assert!(err.contains("available:"), "unknown probe: {err}");
+        assert!(err.contains("V_V1"), "unknown probe available list: {err}");
+        assert!(err.contains("Usage: icstudio"), "unknown probe: {err}");
+        // A present blank probe follows the pac arm verbatim:
+        // it resolves against no element (it is not treated as
+        // absent) and names the available sources.
+        let mut arguments = valid.clone();
+        arguments.extend(["--input-source", " "]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1, "blank probe");
+        assert!(out.is_empty(), "blank probe");
+        assert!(
+            err.contains("unknown independent source ' '"),
+            "blank probe: {err}"
+        );
+        assert!(err.contains("available:"), "blank probe: {err}");
+        assert!(err.contains("Usage: icstudio"), "blank probe: {err}");
+        // `|κ| > H`: the core harmonic-cap refusal at run time.
+        let mut arguments = valid.clone();
+        arguments.extend(["--input-source", "IPROBE", "--conversion-sideband", "3"]);
+        expect_runtime(
+            &arguments,
+            "conversion_sideband 3 exceeds the harmonic cap",
+            "|kappa|>H",
+        );
+        // Derived `f_in <= 0`: `f_out = 125 Hz`, `κ = +1`,
+        // `f0 = 1000 Hz` derives `-875 Hz`.
+        let arguments = set_value(
+            set_value(
+                set_value(valid.clone(), "--start-frequency", "125"),
+                "--stop-frequency",
+                "125",
+            ),
+            "--points",
+            "1",
+        );
+        let mut arguments = arguments;
+        arguments.extend(["--input-source", "IPROBE", "--conversion-sideband", "1"]);
+        expect_runtime(
+            &arguments,
+            "PNoise conversion derived input frequency",
+            "derived f_in<=0",
+        );
+        // Derived-axis DC crossing: `H = 5`, `f_out = 10000 Hz`
+        // clears the output axis, but `κ = +5` derives
+        // `f_in = 5000 Hz`, which crosses DC at `k = -5` on the
+        // derived axis.
+        let arguments = set_value(
+            set_value(
+                set_value(
+                    set_value(valid.clone(), "--harmonics", "5"),
+                    "--start-frequency",
+                    "10000",
+                ),
+                "--stop-frequency",
+                "10000",
+            ),
+            "--points",
+            "1",
+        );
+        let mut arguments = arguments;
+        arguments.extend(["--input-source", "IPROBE", "--conversion-sideband", "5"]);
+        expect_runtime(
+            &arguments,
+            "PNoise conversion input frequency",
+            "derived dc crossing",
+        );
+        // Zero-gain ground output: a ground output node's
+        // forward gain is structurally zero.
+        let arguments = set_value(valid.clone(), "--output-node", "0");
+        let mut arguments = arguments;
+        arguments.extend(["--input-source", "IPROBE"]);
+        expect_runtime(&arguments, "zero gain", "zero-gain ground output");
         // No rejected invocation started a run: nothing persisted.
         assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
