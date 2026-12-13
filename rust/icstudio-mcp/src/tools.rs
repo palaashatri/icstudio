@@ -893,9 +893,10 @@ impl McpServer {
     /// unknown node name is deliberately NOT pre-checked here: it
     /// surfaces as the core's named runtime `unknown output node
     /// '<name>'` refusal (`-32001`). Thermal noise only:
-    /// resistors and MOSFETs are included; flicker noise is
-    /// excluded, and diode (and capacitor/inductor/Verilog-A)
-    /// noise is excluded by name. Stray-argument discipline
+    /// resistors and MOSFETs are included, and Shockley diodes
+    /// (shot+thermal) are included; flicker excluded phase 1,
+    /// and capacitor/inductor/Verilog-A noise is excluded by
+    /// name. Stray-argument discipline
     /// mirrors `pac`/`pxf`, with the family lists extended to
     /// `pnoise`: a `period` present with a legacy analysis is
     /// `-32602` naming `period` (now listing `pnoise` among the

@@ -1458,13 +1458,14 @@ fn commit_manager_mutation(
 /// fraction remain in the core solution and this surface's
 /// summary block carries the maximum cross-term fraction.
 /// Thermal (white) noise only: the included source classes are
-/// resistors and MOSFETs (Level-1 and BSIM4-subset thermal);
-/// flicker noise is excluded, and the Shockley diode,
-/// capacitors, inductors, and Verilog-A instances are excluded
-/// by name (noiseless here, exactly as in OP noise -- their
-/// names and classes are reported in the summary block's
-/// included/excluded counts and class lists, never silently
-/// counted as noise sources). The `4 k T` prefactors use the
+/// resistors and MOSFETs (Level-1 and BSIM4-subset thermal)
+/// and Shockley diodes (shot+thermal); flicker excluded
+/// phase 1, and capacitors, inductors, and Verilog-A instances
+/// are excluded by name (noiseless here, exactly as in OP
+/// noise -- their names and classes are reported in the
+/// summary block's included/excluded counts and class lists,
+/// never silently counted as noise sources). The `4 k T`
+/// prefactors use the
 /// circuit's effective (HB-context) temperature, so a
 /// `--temperature-celsius` corner applies through the core.
 /// Cost is PAC per point with NO source multiplier (one adjoint

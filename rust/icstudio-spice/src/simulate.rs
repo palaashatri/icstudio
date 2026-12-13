@@ -296,11 +296,12 @@ pub enum Analysis {
     /// per-frequency cross-term fraction remain available in the
     /// core [`crate::PnoiseSolution`]; the summary block carries
     /// the maximum cross-term fraction. Thermal (white) noise
-    /// only: flicker noise is excluded, and the Shockley diode,
-    /// capacitors, inductors, and Verilog-A instances are
-    /// excluded by name (noiseless here, exactly as in OP noise);
-    /// the included classes are resistors and MOSFETs (Level-1
-    /// and BSIM4-subset thermal). The core is handed
+    /// only: flicker excluded phase 1, and capacitors,
+    /// inductors, and Verilog-A instances are excluded by name
+    /// (noiseless here, exactly as in OP noise); the included
+    /// classes are resistors and MOSFETs (Level-1 and
+    /// BSIM4-subset thermal) and Shockley diodes
+    /// (shot+thermal). The core is handed
     /// `NoiseParameters::default()`; its `temperature_k` is
     /// validated but superseded inside the core by the circuit's
     /// effective (HB-context) temperature for every `4 k T`
@@ -1600,10 +1601,11 @@ pub struct PxfSummary {
 /// [`Analysis::Pnoise`]): the diagonal density and per-frequency
 /// fraction stay in the core solution, and this block carries
 /// `cross_term_max_fraction`, the maximum fraction over the
-/// output frequencies. Flicker, diode, capacitor, inductor, and
-/// Verilog-A noise are excluded by name; the included/excluded
-/// counts and class lists are the core solution's metadata
-/// verbatim. The `residual_ratio`/`tail_ratio` pair is the adjoint
+/// output frequencies. Flicker excluded phase 1, and capacitor,
+/// inductor, and Verilog-A noise are excluded by name; the
+/// included/excluded counts and class lists are the core
+/// solution's metadata verbatim. The `residual_ratio`/`tail_ratio`
+/// pair is the adjoint
 /// block acceptance (reported tail, as in PAC); the `hb_*` fields
 /// and the `trajectory` / `trajectory_phase_time` /
 /// `pss_period_evaluations` fields mirror the solution's (see
@@ -1652,17 +1654,18 @@ pub struct PnoiseSummary {
     /// HB highest-retained-harmonic tail ratio (reported)
     /// (PSS path: `0.0`).
     pub hb_tail_ratio: f64,
-    /// Number of included (thermal-noise) sources: resistors and
-    /// MOSFETs (Level-1 and BSIM4-subset thermal).
+    /// Number of included (thermal-noise) sources: resistors,
+    /// MOSFETs (Level-1 and BSIM4-subset thermal), and Shockley
+    /// diodes (shot+thermal).
     pub included_source_count: usize,
-    /// Number of excluded-by-name sources: diodes, capacitors,
+    /// Number of excluded-by-name sources: capacitors,
     /// inductors, and Verilog-A instances.
     pub excluded_source_count: usize,
     /// Included source-class names actually present, in
     /// first-appearance order (e.g. `resistor thermal`).
     pub included_source_classes: Vec<String>,
     /// Excluded source-class names actually present, in
-    /// first-appearance order (e.g. `diode`, `capacitor`).
+    /// first-appearance order (e.g. `capacitor`, `inductor`).
     pub excluded_source_classes: Vec<String>,
     /// Maximum over the output frequencies of the cross-term
     /// fraction `(full - diagonal) / full` (`0` where `full`
