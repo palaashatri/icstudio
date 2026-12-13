@@ -3094,7 +3094,7 @@ fn complex_mosfet(
 /// ([`DiodeModel::validate`]) names the offending field, and this wrapper
 /// names the device. `Circuit::diode` stays infallible, so this is the
 /// guard that keeps hand-built circuits honest.
-fn validate_diode_card(name: &str, model: &DiodeModel) -> Result<(), SimError> {
+pub(crate) fn validate_diode_card(name: &str, model: &DiodeModel) -> Result<(), SimError> {
     model
         .validate()
         .map_err(|error| invalid(format!("diode '{name}' has an invalid card: {error}")))

@@ -143,7 +143,7 @@ use crate::{
     SimError, Waveform, bsim4_operating_point, diode_current_at_temperature, forward_frame,
     invalid,
     linalg::{Matrix, solve_real},
-    mosfet_operating_point_at_temperature, physical_charges,
+    mosfet_operating_point_at_temperature, physical_charges, validate_diode_card,
 };
 
 /// Hard cap on the harmonic block size `(2H + 1) * n` (circuit unknowns
@@ -627,7 +627,10 @@ fn stamp_mosfet_conduction(
 /// unknown vector; only its node-voltage prefix is read, exactly as
 /// the per-sample loop in [`hb_evaluate`] read it. The diode
 /// exponential-cap zero-Jacobian rule and both charge stamps are
-/// carried verbatim from that loop.
+/// carried verbatim from that loop. Diode cards are validated once
+/// at context construction (`hb_context_inner`, the only builder of
+/// the `context` every caller passes), so this seam evaluates
+/// without re-validating per sample.
 pub(crate) type SampleDeviceTerms = (Vec<f64>, Matrix<f64>, Matrix<f64>, Vec<f64>, Vec<f64>);
 
 pub(crate) fn sample_device_terms(
@@ -914,7 +917,9 @@ pub(crate) struct NoiseIntensity {
 /// temperature) for every `4 k T` prefactor, and `gamma` is
 /// [`NoiseParameters::gamma`]. `NoiseParameters::temperature_k`
 /// is not consulted by this seam (it is validated by the caller;
-/// the flicker numerator carries no `T` prefactor).
+/// the flicker numerator carries no `T` prefactor). Diode cards
+/// are validated once at context construction (`hb_context_inner`),
+/// as in [`sample_device_terms`].
 /// Capacitors, inductors, independent sources, and
 /// Verilog-A instances contribute no intensity here (they are
 /// noiseless in the [`crate::noise`] model as well). The signed
@@ -1695,7 +1700,24 @@ impl Circuit {
                         }
                     }
                 }
-                Element::Diode { .. } => {
+                Element::Diode { name, model, .. } => {
+                    // Solve-entry card guard, hoisted once per diode
+                    // element at context construction: this is the
+                    // single choke point every per-sample consumer
+                    // (`sample_device_terms` for HB/PAC conversion and
+                    // `sample_noise_intensities` for PNoise) passes
+                    // through before its first
+                    // `diode_current_at_temperature` call (all of them
+                    // take the `HbContext` built here), so validating
+                    // here keeps no sampling seam able to evaluate an
+                    // unchecked card -- the evaluator's exponential
+                    // clamp would panic on the NaN critical voltage a
+                    // non-positive emission/saturation current
+                    // produces -- while the per-sample loops (samples
+                    // x Newton iterations) pay no repeated validation.
+                    // Mirrors the operating-point/AC stamp guard in
+                    // `lib.rs` (`validate_diode_card`).
+                    validate_diode_card(name, model)?;
                     has_nonlinear = true;
                 }
                 Element::Mosfet { model, .. } => {

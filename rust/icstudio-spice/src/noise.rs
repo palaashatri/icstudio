@@ -113,7 +113,7 @@
 use crate::{
     Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point,
     diode_current_at_temperature, invalid, linalg::solve_complex,
-    mosfet_operating_point_at_temperature,
+    mosfet_operating_point_at_temperature, validate_diode_card,
 };
 use icstudio_models::{
     BOLTZMANN_CONSTANT, ELECTRON_CHARGE, NOMINAL_TEMPERATURE_K, OXIDE_RELATIVE_PERMITTIVITY,
@@ -432,7 +432,7 @@ impl Circuit {
             .position(|name| name == output_node)
             .ok_or_else(|| invalid(format!("unknown node '{output_node}'")))?;
         let operating_point = self.operating_point()?;
-        let sources = self.noise_sources(&operating_point, parameters);
+        let sources = self.noise_sources(&operating_point, parameters)?;
         // The input is driven at unit amplitude; its stored AC phasor is not
         // used, so a source left at zero still defines the transfer function.
         let gain_rhs = self.driven_rhs(input_source, Complex::real(1.0))?;
@@ -470,11 +470,15 @@ impl Circuit {
     }
 
     /// Every noise current source of the circuit at the operating point.
+    ///
+    /// Refuses an invalid diode card by name from the diode arm
+    /// (before its evaluator call), mirroring the operating-point/AC
+    /// stamp guard in `lib.rs`.
     fn noise_sources(
         &self,
         point: &crate::Solution,
         parameters: &NoiseParameters,
-    ) -> Vec<NoiseSource> {
+    ) -> Result<Vec<NoiseSource>, SimError> {
         let four_kt = 4.0 * BOLTZMANN_CONSTANT * parameters.temperature_k;
         // Noise-effective device temperature for the device
         // evaluations below: the circuit temperature when one is set
@@ -566,11 +570,20 @@ impl Circuit {
                     });
                 }
                 Element::Diode {
+                    name,
                     anode,
                     cathode,
                     model,
-                    ..
                 } => {
+                    // Solve-entry card guard, before the evaluator:
+                    // an unchecked hand-built card must never reach
+                    // `diode_current_at_temperature` through this arm
+                    // (its exponential clamp panics on the NaN
+                    // critical voltage from a non-positive
+                    // emission/saturation current), independently of
+                    // the guarded operating-point solve that precedes
+                    // this arm. Mirrors the stamp guard in `lib.rs`.
+                    validate_diode_card(name, model)?;
                     let vd = point.voltage_at(*anode) - point.voltage_at(*cathode);
                     // At-temperature evaluator at the circuit-effective
                     // temperature: the same temperature (and the same
@@ -602,7 +615,7 @@ impl Circuit {
                 _ => {}
             }
         }
-        sources
+        Ok(sources)
     }
 }
 

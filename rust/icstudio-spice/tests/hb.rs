@@ -1661,3 +1661,112 @@ fn commensurate_named_rejections_are_named() {
     big.resistor("RLAST", nodes[49], ground, 1_000.0);
     expect_hb_rejection(&big, &hb_options(1.0e-3, 10), &["block cap", "900"]);
 }
+
+/// [`diode_detector`] shape with a caller-supplied diode card, for the
+/// invalid-card gates below appended to this file.
+fn diode_detector_with_model(model: DiodeModel) -> (Circuit, f64) {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_waveform(
+        "V1",
+        input,
+        ground,
+        Waveform::Sine {
+            offset: 1.0,
+            amplitude: 0.3,
+            frequency: 1.0e3,
+            delay: 0.0,
+            damping: 0.0,
+        },
+    );
+    circuit.resistor("R1", input, output, 1_000.0);
+    circuit.diode("D1", output, ground, model);
+    circuit.resistor("R2", output, ground, 1_000.0);
+    circuit.capacitor("C1", output, ground, 1.0e-7);
+    (circuit, 1.0e-3)
+}
+
+#[test]
+fn hb_refuses_invalid_diode_card_by_name() {
+    // A hand-built invalid diode card (the infallible `Circuit::diode`
+    // builder accepts it) must be refused by name at HB entry, never
+    // reach the diode evaluator's exponential clamp as a panic.
+    for (label, model, needle) in [
+        (
+            "emission=-1",
+            DiodeModel {
+                emission: -1.0,
+                ..DiodeModel::default()
+            },
+            "diode 'D1' has an invalid card: diode model emission \
+             coefficient N must be finite and positive, got -1",
+        ),
+        (
+            "IS=0",
+            DiodeModel {
+                saturation_current: 0.0,
+                ..DiodeModel::default()
+            },
+            "diode 'D1' has an invalid card: diode model saturation \
+             current IS must be finite and positive, got 0",
+        ),
+    ] {
+        let (circuit, period) = diode_detector_with_model(model);
+        let error = circuit
+            .harmonic_balance(&hb_options(period, 2), AccuracyMode::Moderate)
+            .unwrap_err();
+        println!("HB invalid diode card {label}: {error}");
+        assert!(
+            error.to_string().contains(needle),
+            "HB {label} must name the invalid card {needle:?}, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn pnoise_via_hb_refuses_invalid_diode_card_by_name() {
+    // PNoise about the HB trajectory inherits the same HB-entry guard:
+    // the trajectory solve is the first consumer of the card, and the
+    // per-sample intensity seam must never evaluate it unguarded.
+    for (label, model, needle) in [
+        (
+            "emission=-1",
+            DiodeModel {
+                emission: -1.0,
+                ..DiodeModel::default()
+            },
+            "diode 'D1' has an invalid card: diode model emission \
+             coefficient N must be finite and positive, got -1",
+        ),
+        (
+            "IS=0",
+            DiodeModel {
+                saturation_current: 0.0,
+                ..DiodeModel::default()
+            },
+            "diode 'D1' has an invalid card: diode model saturation \
+             current IS must be finite and positive, got 0",
+        ),
+    ] {
+        let (circuit, period) = diode_detector_with_model(model);
+        let options = icstudio_spice::PnoiseOptions {
+            period,
+            harmonics: 2,
+            output_node: "out".to_string(),
+            output_frequencies: vec![1_700.0],
+            noise: icstudio_spice::NoiseParameters::default(),
+            input_source: None,
+            conversion_sideband: 0,
+        };
+        let error = circuit
+            .periodic_noise(&options, AccuracyMode::Moderate)
+            .unwrap_err();
+        println!("PNoise/HB invalid diode card {label}: {error}");
+        assert!(
+            error.to_string().contains(needle),
+            "PNoise {label} must name the invalid card {needle:?}, got: {error}"
+        );
+    }
+}

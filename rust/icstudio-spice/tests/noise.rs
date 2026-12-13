@@ -1401,3 +1401,57 @@ fn bsim4_op_noise_gm_uses_circuit_temperature() {
         }
     }
 }
+
+/// Biased diode stage for the invalid-card gate appended below: `V1`
+/// drives `in`, `R1` feeds `out`, and `D1` (caller-supplied card) plus
+/// a load resistor sit at `out`.
+fn diode_noise_circuit(model: DiodeModel) -> Circuit {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("V1", input, ground, 1.0);
+    circuit.resistor("R1", input, output, 1_000.0);
+    circuit.diode("D1", output, ground, model);
+    circuit.resistor("R2", output, ground, 1_000.0);
+    circuit
+}
+
+#[test]
+fn op_noise_refuses_invalid_diode_card_by_name() {
+    // A hand-built invalid diode card (the infallible `Circuit::diode`
+    // builder accepts it) must be refused by name on the OP-noise
+    // path, never reach the diode evaluator's exponential clamp as a
+    // panic inside the noise diode arm.
+    for (label, model, needle) in [
+        (
+            "emission=-1",
+            DiodeModel {
+                emission: -1.0,
+                ..DiodeModel::default()
+            },
+            "diode 'D1' has an invalid card: diode model emission \
+             coefficient N must be finite and positive, got -1",
+        ),
+        (
+            "IS=0",
+            DiodeModel {
+                saturation_current: 0.0,
+                ..DiodeModel::default()
+            },
+            "diode 'D1' has an invalid card: diode model saturation \
+             current IS must be finite and positive, got 0",
+        ),
+    ] {
+        let circuit = diode_noise_circuit(model);
+        let parameters = NoiseParameters::default();
+        let error = circuit
+            .noise_with_parameters("out", "V1", 1.0e3, 1.0e3, 1, &parameters)
+            .unwrap_err();
+        println!("OP-noise invalid diode card {label}: {error}");
+        assert!(
+            error.to_string().contains(needle),
+            "OP-noise {label} must name the invalid card {needle:?}, got: {error}"
+        );
+    }
+}
