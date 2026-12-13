@@ -319,7 +319,10 @@ pub fn from_netlist(
 /// become [`crate::Element::Bsim4Mosfet`]. Instance `w`/`l` parameters
 /// override the card dimensions for BSIM4 devices (Level-1 keeps the
 /// historical default of 1.0 when they are absent). An unknown model name is
-/// an error, never a default.
+/// an error, never a default. A BSIM4 card carrying a nonzero binning
+/// coefficient (`LVTH0`/`WVTH0`/`PVTH0`/`LK1`/`WK1`/`PK1`/`LU0`/`WU0`/`PU0`)
+/// is refused by name at bind time -- the subset implements no binning
+/// interpolation (see [`Bsim4Subset::binning_refusal`]).
 ///
 /// Diode (`D`) instances bind from the package's
 /// [`DeviceModel::Diode`] cards: the diode-model map is derived from
@@ -910,6 +913,24 @@ fn bind_package_mosfet(
                     instance.name, card.width, card.length
                 )));
             }
+            // Binning honesty: a nonzero VTH0/K1/U0 binning coefficient
+            // would change the effective parameter at this instance's
+            // geometry in a full BSIM4 evaluation, and the subset
+            // implements no binning interpolation -- so refuse by the
+            // coefficient's name instead of binding a card that
+            // silently drops it. Zero/absent coefficients (and any
+            // declared BINUNIT/geometry range, which are inert alone)
+            // bind unchanged. The refusal is unit-independent: no
+            // BINUNIT conversion is applied to instance W/L here.
+            if let Some((parameter, value)) = card.binning_refusal() {
+                return Err(SimError(format!(
+                    "instance '{}' (model '{}', W={}, L={}) has nonzero BSIM4 binning coefficient {parameter}={value}: \
+                     the BSIM4-subset evaluator implements no binning interpolation for {parameter} \
+                     at the instance geometry, so binding it would silently drop {parameter}; \
+                     refuse instead (zero or absent binning coefficients bind unchanged)",
+                    instance.name, instance.model_or_value, card.width, card.length
+                )));
+            }
             circuit.bsim4_mosfet(&instance.name, drain, gate, source, bulk, card);
         }
         DeviceModel::Diode(_) => {
@@ -1120,7 +1141,10 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
 /// field names: `VTH0 K1 ETA0 NFACTOR U0 VSAT LAMBDA W L TOXE PHI TEMP
 /// KT1 UTE UA RDS CGSO CGDO CJ PB JUNCTION_LENGTH KF AF` (`TEMP` sets
 /// `temperature_k`; `JUNCTION_LENGTH` is the subset spelling of
-/// `junction_length`; `KF`/`AF` set the per-device flicker overrides).
+/// `junction_length`; `KF`/`AF` set the per-device flicker overrides),
+/// plus the stage-b geometry/binning declarations stored on the card:
+/// `BINUNIT LMIN LMAX WMIN WMAX PMIN PMAX LVTH0 WVTH0 PVTH0 LK1 WK1 PK1
+/// LU0 WU0 PU0` (see the binning bullet below).
 /// Brace-expression values (`CGSO={...}`) are never evaluated: for a
 /// mapped parameter they are a named parse error.
 ///
@@ -1141,10 +1165,34 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
 ///   BSIM4 version and is not BSIM4-conformant, so any `VERSION` value is
 ///   refused by name, and `TNOM` is accepted only at the subset's fixed
 ///   nominal temperature ([`icstudio_models::NOMINAL_TEMPERATURE_K`]).
-/// - Selector parameters (`CAPMOD`, `MOBMOD`, `NOIMOD`, `FNOIMOD`,
-///   `BINUNIT`, and the other BSIM4 mode switches) are always refused by
-///   name with their card value: the subset implements no selector mode
-///   to select between, so no value is a safe subset value.
+/// - Geometry/binning declarations: `BINUNIT` is accepted only as `1`
+///   or `2` and stored verbatim (any other value refuses by name);
+///   `LMIN`/`LMAX`/`WMIN`/`WMAX`/`PMIN`/`PMAX` are stored as written in
+///   subset units (m), inert alone; and the nine `VTH0`/`K1`/`U0`
+///   binning coefficients (`LVTH0`/`WVTH0`/`PVTH0`, `LK1`/`WK1`/`PK1`,
+///   `LU0`/`WU0`/`PU0`) are stored verbatim. No `BINUNIT` conversion is
+///   applied anywhere in the subset: the declared range/unit never
+///   change an evaluation, zero coefficients are inert, and any
+///   nonzero coefficient is refused by name at bind time (see
+///   [`Bsim4Subset::binning_refusal`]) instead of being silently dropped
+///   by an evaluator with no binning interpolation. Binning
+///   coefficients for parameters outside `VTH0`/`K1`/`U0` (e.g. `LVSAT`,
+///   `LMLT`/`WMLT`) remain unsupported parameters below.
+/// - Selector parameters are named modes, classified against the subset
+///   equations (public BSIM4 manual selector table for the `0` meanings):
+///   the provably-off values `IGCMOD=0`, `IGBMOD=0`, `RBODYMOD=0`,
+///   `TRNQSMOD=0`, `ACNQSMOD=0`, and `RGATEMOD=0` are accepted (the subset
+///   has no gate tunnelling, no substrate-resistance network, quasi-static
+///   charges with no charge-deficit NQS model, and no gate resistance, so
+///   `0` is semantically the subset behaviour and stores nothing); every
+///   nonzero value of those, and every value of `CAPMOD`, `MOBMOD`,
+///   `NOIMOD`, `FNOIMOD`, `TNOIMOD`, `RDSMOD`, `DIOMOD`, `TEMPMOD`,
+///   `PERMOD`, and `GEOMOD`, refuses by name with the subset reason: no
+///   value of those selectors is provably the subset's documented
+///   equations (Level-1 Ward-Dutton charges, `UA`-degradation mobility,
+///   constant `RDS`, depletion-only junctions, fixed-`TNOM` `KT1`/`UTE`
+///   temperature law, engine `KF`/`AF` noise, `W·junction_length`
+///   junction area), so none is silently mapped onto them.
 /// - Any other parameter is an error naming it, in textual card order --
 ///   the first unsupported parameter in the card is the one named. Real
 ///   foundry BSIM4 cards (hundreds of binning, geometry, noise, and
@@ -1201,11 +1249,91 @@ pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimEr
                     )));
                 }
             }
-            "CAPMOD" | "MOBMOD" | "NOIMOD" | "FNOIMOD" | "TNOIMOD" | "BINUNIT" | "RDSMOD"
-            | "IGCMOD" | "IGBMOD" | "RBODYMOD" | "TRNQSMOD" | "ACNQSMOD" | "DIOMOD" | "TEMPMOD"
-            | "PERMOD" | "GEOMOD" | "RGATEMOD" => {
+            // BINUNIT: a declared binning-unit mode, stored verbatim.
+            // Only the two subset spellings (1, 2) are declarations the
+            // subset names; no conversion is applied from the declared
+            // unit (geometry is stored as written in m, and nonzero
+            // binning coefficients refuse at bind time for every unit).
+            "BINUNIT" => {
+                let value = bsim4_model_value(&name, key, raw)?;
+                if value != 1.0 && value != 2.0 {
+                    return Err(SimError(format!(
+                        "unsupported BSIM4 selector parameter '{key}={raw}' in model '{name}': the BSIM4-subset card accepts BINUNIT only as 1 or 2 (stored verbatim as the declared binning-unit mode, with no unit conversion applied); omit BINUNIT or set it to 1 or 2"
+                    )));
+                }
+                card.binunit = Some(value);
+            }
+            // Provably-off selectors: value 0 is semantically the subset
+            // behaviour (no gate tunnelling, no substrate-resistance
+            // network, no charge-deficit NQS model, no gate resistance),
+            // so it parses and stores nothing -- the parsed card is the
+            // otherwise-equal card without the selector. Any nonzero
+            // value selects a mechanism the subset does not implement.
+            "IGCMOD" | "IGBMOD" | "RBODYMOD" | "TRNQSMOD" | "ACNQSMOD" | "RGATEMOD" => {
+                let value = bsim4_model_value(&name, key, raw)?;
+                if value != 0.0 {
+                    let mechanism = match key.as_str() {
+                        "IGCMOD" => {
+                            "gate-to-channel tunnelling current (subset gate current is zero)"
+                        }
+                        "IGBMOD" => {
+                            "gate-to-substrate tunnelling current (subset gate current is zero)"
+                        }
+                        "RBODYMOD" => {
+                            "a substrate resistance network (subset bulk terminal is ideal)"
+                        }
+                        "TRNQSMOD" => {
+                            "a transient charge-deficit NQS model (subset charges are quasi-static Q(V))"
+                        }
+                        "ACNQSMOD" => {
+                            "an AC charge-deficit NQS model (subset AC stamps the conductive point only)"
+                        }
+                        _ => "a gate resistance (subset gate terminal has no series resistance)",
+                    };
+                    return Err(SimError(format!(
+                        "unsupported BSIM4 selector parameter '{key}={raw}' in model '{name}': the BSIM4-subset card implements no {key} selector (it has no {mechanism}, so only {key}=0 is the subset behaviour); omit {key} or set it to 0"
+                    )));
+                }
+            }
+            // Remaining selectors: no value is provably the subset's
+            // documented equations, so every value refuses by name with
+            // the subset reason for that selector.
+            "CAPMOD" | "MOBMOD" | "NOIMOD" | "FNOIMOD" | "TNOIMOD" | "RDSMOD" | "DIOMOD"
+            | "TEMPMOD" | "PERMOD" | "GEOMOD" => {
+                let reason = match key.as_str() {
+                    "CAPMOD" => {
+                        "subset charges are the documented Level-1 Ward-Dutton partition, not a BSIM4 CAPMOD charge/CV mode"
+                    }
+                    "MOBMOD" => {
+                        "subset mobility is the documented U0 temperature power law with UA degradation, not a BSIM4 MOBMOD mobility mode"
+                    }
+                    "NOIMOD" => {
+                        "subset noise uses the engine KF/AF flicker and thermal terms, not a BSIM4 NOIMOD noise model"
+                    }
+                    "FNOIMOD" => {
+                        "subset flicker is the engine KF/AF term (with per-device KF/AF overrides), not a BSIM4 FNOIMOD flicker mode"
+                    }
+                    "TNOIMOD" => {
+                        "subset thermal noise is the engine thermal term, not a BSIM4 TNOIMOD charge-based thermal-noise mode"
+                    }
+                    "RDSMOD" => {
+                        "subset RDS is a constant series resistance, not a BSIM4 RDSMOD bias-dependent Rds(V) mode"
+                    }
+                    "DIOMOD" => {
+                        "subset junctions are depletion charges only (CJ/PB), with no BSIM4 DIOMOD junction diode-current model"
+                    }
+                    "TEMPMOD" => {
+                        "subset temperature law is the documented KT1/UTE factors at the fixed TNOM, not a BSIM4 TEMPMOD mode"
+                    }
+                    "PERMOD" => {
+                        "subset junction area is W times junction_length with no PS/PD perimeter for PERMOD to select"
+                    }
+                    _ => {
+                        "subset has no geometry-dependent S/D diffusion parasitics for GEOMOD to select"
+                    }
+                };
                 return Err(SimError(format!(
-                    "unsupported BSIM4 selector parameter '{key}={raw}' in model '{name}': the BSIM4-subset card implements no {key} selector (its equations are the fixed documented subset in Bsim4Subset, with no BSIM4 {key} mode to select); omit {key}"
+                    "unsupported BSIM4 selector parameter '{key}={raw}' in model '{name}': the BSIM4-subset card implements no {key} selector ({reason}); omit {key}"
                 )));
             }
             // PMOS threshold magnitude (the Level-1 `VTO` rule): the
@@ -1236,6 +1364,26 @@ pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimEr
             "JUNCTION_LENGTH" => card.junction_length = bsim4_model_value(&name, key, raw)?,
             "KF" => card.flicker_kf = Some(bsim4_model_value(&name, key, raw)?),
             "AF" => card.flicker_af = Some(bsim4_model_value(&name, key, raw)?),
+            // Declared geometry range: stored as written in subset
+            // units (m), inert alone (see Bsim4Subset range fields).
+            "LMIN" => card.lmin = Some(bsim4_model_value(&name, key, raw)?),
+            "LMAX" => card.lmax = Some(bsim4_model_value(&name, key, raw)?),
+            "WMIN" => card.wmin = Some(bsim4_model_value(&name, key, raw)?),
+            "WMAX" => card.wmax = Some(bsim4_model_value(&name, key, raw)?),
+            "PMIN" => card.pmin = Some(bsim4_model_value(&name, key, raw)?),
+            "PMAX" => card.pmax = Some(bsim4_model_value(&name, key, raw)?),
+            // VTH0/K1/U0 binning coefficients: stored verbatim. Zero is
+            // inert; nonzero is refused by name at bind time (see
+            // Bsim4Subset::binning_refusal), never silently dropped.
+            "LVTH0" => card.lvth0 = bsim4_model_value(&name, key, raw)?,
+            "WVTH0" => card.wvth0 = bsim4_model_value(&name, key, raw)?,
+            "PVTH0" => card.pvth0 = bsim4_model_value(&name, key, raw)?,
+            "LK1" => card.lk1 = bsim4_model_value(&name, key, raw)?,
+            "WK1" => card.wk1 = bsim4_model_value(&name, key, raw)?,
+            "PK1" => card.pk1 = bsim4_model_value(&name, key, raw)?,
+            "LU0" => card.lu0 = bsim4_model_value(&name, key, raw)?,
+            "WU0" => card.wu0 = bsim4_model_value(&name, key, raw)?,
+            "PU0" => card.pu0 = bsim4_model_value(&name, key, raw)?,
             other => {
                 return Err(SimError(format!(
                     "unsupported BSIM4 model parameter '{other}' in model '{name}'"
@@ -1245,7 +1393,7 @@ pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimEr
     }
     if let Err(error) = card.validate() {
         return Err(SimError(format!(
-            "bsim4 model '{name}' is not a valid card ({error}; check for non-finite or non-physical parameters such as U0<=0, TOXE<=0, UA<0 or RDS<0)"
+            "bsim4 model '{name}' is not a valid card ({error}; check for non-finite or non-physical parameters such as U0<=0, TOXE<=0, UA<0, RDS<0, BINUNIT outside 1..2, or a geometry range with a negative bound or MIN>MAX)"
         )));
     }
     Ok((name, card))

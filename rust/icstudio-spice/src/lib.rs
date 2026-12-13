@@ -1151,7 +1151,14 @@ impl Circuit {
     ///
     /// Width and length come from the card (`card.width`, `card.length`);
     /// polarity comes from `card.kind` and is applied inside the card
-    /// evaluation, so no caller-side mirroring is needed for PMOS.
+    /// evaluation, so no caller-side mirroring is needed for PMOS. A card
+    /// carrying a nonzero binning coefficient (see
+    /// [`Bsim4Subset::binning_refusal`]) cannot be added: the subset
+    /// implements no binning interpolation, so evaluating it would
+    /// silently drop the coefficient. The netlist binder refuses such
+    /// cards with a named error before reaching this builder; this
+    /// assert is the programmatic-card guard, in the same
+    /// programmer-error voice as the dimension assert below.
     #[allow(clippy::too_many_arguments)]
     pub fn bsim4_mosfet(
         &mut self,
@@ -1166,6 +1173,13 @@ impl Circuit {
             card.width > 0.0 && card.length > 0.0,
             "BSIM4 MOSFET dimensions must be positive"
         );
+        if let Some((parameter, value)) = card.binning_refusal() {
+            panic!(
+                "BSIM4 MOSFET '{name}' carries nonzero binning coefficient {parameter}={value}: \
+                 the BSIM4-subset evaluator implements no binning interpolation, \
+                 so such a card must be refused at bind time, not evaluated"
+            );
+        }
         self.push(Element::Bsim4Mosfet {
             name: name.to_string(),
             drain,
@@ -3550,6 +3564,16 @@ fn bsim4_operating_point(
     bulk: f64,
     card: &Bsim4Subset,
 ) -> MosfetPoint {
+    // The binder (and the `bsim4_mosfet` builder guard) refuse cards
+    // with a nonzero binning coefficient; reaching this evaluator with
+    // one means a card was mutated after binding, which must not pass
+    // silently in a debug build.
+    debug_assert!(
+        card.binning_refusal().is_none(),
+        "BSIM4-subset evaluator reached with nonzero binning coefficient {:?}: \
+         binning is refused at bind time (see Bsim4Subset::binning_refusal)",
+        card.binning_refusal()
+    );
     let currents = card.terminal_currents(gate - source, drain - source, bulk - source);
     MosfetPoint {
         current: currents.id,

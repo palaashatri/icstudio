@@ -21,7 +21,13 @@
 //! experiment engine has a modern-style MOS card with DIBL, body effect,
 //! subthreshold conduction, velocity saturation, channel-length modulation,
 //! temperature dependence, mobility degradation, and series resistance,
-//! implemented from public literature.
+//! implemented from public literature. Geometry/binning declarations
+//! (`BINUNIT`, `LMIN`/`LMAX`/`WMIN`/`WMAX`/`PMIN`/`PMAX`, and the
+//! `VTH0`/`K1`/`U0` binning coefficients) are stored fields only: the
+//! range and unit declaration are inert, zero coefficients are inert,
+//! and a nonzero coefficient is refused by name at bind time via
+//! [`Bsim4Subset::binning_refusal`] because the evaluator implements
+//! no binning interpolation for them.
 //!
 //! # Device-model packages
 //!
@@ -275,6 +281,70 @@ pub struct Bsim4Subset {
     /// Per-device flicker exponent override (`AF`): `None` falls back
     /// to the analysis-global AF independently of `flicker_kf`.
     pub flicker_af: Option<f64>,
+    /// Declared BSIM4 binning-unit selector (`BINUNIT`), stored verbatim
+    /// as written (`1.0` or `2.0` when present; `None` when absent).
+    /// The subset applies *no* unit conversion from this declaration:
+    /// geometry bounds below are stored in subset units (m) exactly as
+    /// written, and every nonzero binning coefficient below is refused
+    /// at bind time regardless of the declared unit (see
+    /// [`Bsim4Subset::binning_refusal`]), so the declared value never
+    /// changes an evaluation. (Public BSIM3/BSIM4 manuals describe
+    /// `BINUNIT=1` as microns in the binning equation and other values
+    /// as metres, while real Sky130 cards carry `BINUNIT=2` together
+    /// with metre-scale bounds -- one more reason this subset stores
+    /// the declaration and converts nothing instead of asserting a
+    /// conversion the card evidence contradicts.)
+    pub binunit: Option<f64>,
+    /// Minimum channel length of the declared bin range (`LMIN`), in m
+    /// as written; `None` when absent. Stored and validated only: alone
+    /// it is inert (the evaluator never reads it), and with zero binning
+    /// coefficients a card binds for an instance outside the declared
+    /// range exactly as a card with no range would.
+    pub lmin: Option<f64>,
+    /// Maximum channel length of the declared bin range (`LMAX`), in m
+    /// as written; inert alone, like [`Bsim4Subset::lmin`].
+    pub lmax: Option<f64>,
+    /// Minimum channel width of the declared bin range (`WMIN`), in m
+    /// as written; inert alone, like [`Bsim4Subset::lmin`].
+    pub wmin: Option<f64>,
+    /// Maximum channel width of the declared bin range (`WMAX`), in m
+    /// as written; inert alone, like [`Bsim4Subset::lmin`].
+    pub wmax: Option<f64>,
+    /// Minimum perimeter of the declared range (`PMIN`) as written;
+    /// inert alone, like [`Bsim4Subset::lmin`].
+    pub pmin: Option<f64>,
+    /// Maximum perimeter of the declared range (`PMAX`) as written;
+    /// inert alone, like [`Bsim4Subset::lmin`].
+    pub pmax: Option<f64>,
+    /// `VTH0` length-binning coefficient (`LVTH0`), stored verbatim.
+    /// Zero (the default) is inert; any nonzero value makes
+    /// [`Bsim4Subset::binning_refusal`] name this parameter and the
+    /// binder refuse the card instead of silently dropping it.
+    pub lvth0: f64,
+    /// `VTH0` width-binning coefficient (`WVTH0`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub wvth0: f64,
+    /// `VTH0` length-by-width binning coefficient (`PVTH0`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub pvth0: f64,
+    /// `K1` length-binning coefficient (`LK1`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub lk1: f64,
+    /// `K1` width-binning coefficient (`WK1`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub wk1: f64,
+    /// `K1` length-by-width binning coefficient (`PK1`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub pk1: f64,
+    /// `U0` length-binning coefficient (`LU0`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub lu0: f64,
+    /// `U0` width-binning coefficient (`WU0`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub wu0: f64,
+    /// `U0` length-by-width binning coefficient (`PU0`); see
+    /// [`Bsim4Subset::lvth0`].
+    pub pu0: f64,
 }
 
 impl Default for Bsim4Subset {
@@ -304,6 +374,22 @@ impl Default for Bsim4Subset {
             junction_length: DEMO_JUNCTION_LENGTH,
             flicker_kf: None,
             flicker_af: None,
+            binunit: None,
+            lmin: None,
+            lmax: None,
+            wmin: None,
+            wmax: None,
+            pmin: None,
+            pmax: None,
+            lvth0: 0.0,
+            wvth0: 0.0,
+            pvth0: 0.0,
+            lk1: 0.0,
+            wk1: 0.0,
+            pk1: 0.0,
+            lu0: 0.0,
+            wu0: 0.0,
+            pu0: 0.0,
         }
     }
 }
@@ -406,7 +492,103 @@ impl Bsim4Subset {
                 "BSIM4 subset AF must be finite, got {af}"
             )));
         }
+        // Binning-unit declaration: only the two subset spellings are
+        // stored (see the `binunit` field); validation rejects any
+        // other declared value rather than storing a mode the subset
+        // does not name.
+        if let Some(binunit) = self.binunit
+            && binunit != 1.0
+            && binunit != 2.0
+        {
+            return Err(invalid_error(format!(
+                "BSIM4 subset BINUNIT must be 1 or 2 when declared, got {binunit}"
+            )));
+        }
+        // Declared geometry range: finite and non-negative, with each
+        // declared minimum not above its declared maximum. The range
+        // is inert in evaluation (see the range fields); this only
+        // rejects a self-contradictory declaration.
+        for (name, value) in [
+            ("LMIN", self.lmin),
+            ("LMAX", self.lmax),
+            ("WMIN", self.wmin),
+            ("WMAX", self.wmax),
+            ("PMIN", self.pmin),
+            ("PMAX", self.pmax),
+        ] {
+            if let Some(value) = value
+                && (!value.is_finite() || value < 0.0)
+            {
+                return Err(invalid_error(format!(
+                    "BSIM4 subset {name} must be finite and non-negative, got {value}"
+                )));
+            }
+        }
+        for (name, minimum, maximum) in [
+            ("L", self.lmin, self.lmax),
+            ("W", self.wmin, self.wmax),
+            ("P", self.pmin, self.pmax),
+        ] {
+            if let (Some(minimum), Some(maximum)) = (minimum, maximum)
+                && minimum > maximum
+            {
+                return Err(invalid_error(format!(
+                    "BSIM4 subset {name}MIN ({minimum}) must not exceed {name}MAX ({maximum})"
+                )));
+            }
+        }
+        // Binning coefficients: finite (any sign/value is *stored*;
+        // nonzero values are refused by the binder, not here, so a
+        // parsed card can carry them into that named refusal).
+        for (name, value) in [
+            ("LVTH0", self.lvth0),
+            ("WVTH0", self.wvth0),
+            ("PVTH0", self.pvth0),
+            ("LK1", self.lk1),
+            ("WK1", self.wk1),
+            ("PK1", self.pk1),
+            ("LU0", self.lu0),
+            ("WU0", self.wu0),
+            ("PU0", self.pu0),
+        ] {
+            if !value.is_finite() {
+                return Err(invalid_error(format!("BSIM4 subset {name} is not finite")));
+            }
+        }
         Ok(())
+    }
+
+    /// The first nonzero binning coefficient of the `VTH0`/`K1`/`U0`
+    /// families, as `(parameter name, value)`, in the documented order
+    /// `LVTH0 WVTH0 PVTH0 LK1 WK1 PK1 LU0 WU0 PU0`; `None` when every
+    /// coefficient is zero or absent-the-default.
+    ///
+    /// The subset evaluator implements no geometry-dependent binning
+    /// interpolation, so it reads none of these fields: a zero
+    /// coefficient is inert and a card whose coefficients are all zero
+    /// evaluates bit-identically to the otherwise-equal card without
+    /// the binning fields. A nonzero coefficient, by contrast, would
+    /// change the effective `VTH0`/`K1`/`U0` at some instance geometry
+    /// in a full BSIM4 evaluation, so binders must refuse the card by
+    /// the name returned here instead of silently dropping the
+    /// coefficient (see `bind_package_mosfet` in `icstudio-spice`).
+    /// The refusal is unit-independent -- a nonzero coefficient is
+    /// refused for every declared `BINUNIT` -- so no binning-unit
+    /// conversion is ever applied.
+    pub fn binning_refusal(&self) -> Option<(&'static str, f64)> {
+        [
+            ("LVTH0", self.lvth0),
+            ("WVTH0", self.wvth0),
+            ("PVTH0", self.pvth0),
+            ("LK1", self.lk1),
+            ("WK1", self.wk1),
+            ("PK1", self.pk1),
+            ("LU0", self.lu0),
+            ("WU0", self.wu0),
+            ("PU0", self.pu0),
+        ]
+        .into_iter()
+        .find(|(_, value)| *value != 0.0)
     }
 
     /// Threshold magnitude at forward-frame `(Vds, Vbs)` including body
@@ -967,6 +1149,93 @@ mod tests {
             },
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn binning_defaults_are_inert_and_nonzero_names_first_coefficient() {
+        let plain = Bsim4Subset::default();
+        assert_eq!(plain.binunit, None);
+        assert_eq!(
+            (
+                plain.lmin, plain.lmax, plain.wmin, plain.wmax, plain.pmin, plain.pmax
+            ),
+            (None, None, None, None, None, None)
+        );
+        assert_eq!(plain.binning_refusal(), None);
+        plain.validate().unwrap();
+
+        // A declared range/unit with every coefficient zero is inert:
+        // the evaluation is bit-identical to the default card.
+        let declared = Bsim4Subset {
+            binunit: Some(2.0),
+            lmin: Some(8.0e-6),
+            lmax: Some(2.02e-5),
+            wmin: Some(7.0e-6),
+            wmax: Some(1.01e-3),
+            ..plain
+        };
+        declared.validate().unwrap();
+        assert_eq!(declared.binning_refusal(), None);
+        assert_eq!(
+            declared.drain_current(1.0, 0.8, -0.1),
+            plain.drain_current(1.0, 0.8, -0.1)
+        );
+        assert_eq!(
+            declared.terminal_charges(1.0, 0.8, -0.1),
+            plain.terminal_charges(1.0, 0.8, -0.1)
+        );
+
+        // Nonzero coefficients are stored (validate passes) and named
+        // in documented family order, first nonzero wins.
+        let binned = Bsim4Subset {
+            wvth0: 1.0e-7,
+            lvth0: -2.0e-7,
+            pu0: 3.0e-14,
+            ..plain
+        };
+        binned.validate().unwrap();
+        assert_eq!(binned.binning_refusal(), Some(("LVTH0", -2.0e-7)));
+        let u0_only = Bsim4Subset {
+            pu0: 3.0e-14,
+            ..plain
+        };
+        assert_eq!(u0_only.binning_refusal(), Some(("PU0", 3.0e-14)));
+
+        // Declaration validation names the offending parameter.
+        for (card, name) in [
+            (
+                Bsim4Subset {
+                    binunit: Some(3.0),
+                    ..plain
+                },
+                "BINUNIT",
+            ),
+            (
+                Bsim4Subset {
+                    lmin: Some(-1.0e-6),
+                    ..plain
+                },
+                "LMIN",
+            ),
+            (
+                Bsim4Subset {
+                    lmin: Some(2.0e-5),
+                    lmax: Some(8.0e-6),
+                    ..plain
+                },
+                "LMIN",
+            ),
+            (
+                Bsim4Subset {
+                    lk1: f64::NAN,
+                    ..plain
+                },
+                "LK1",
+            ),
+        ] {
+            let error = card.validate().unwrap_err();
+            assert!(error.0.contains(name), "{name}: {error}");
         }
     }
 }

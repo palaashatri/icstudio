@@ -10,10 +10,21 @@
 //! `sky130_fd_pr__nfet_01v8.spice` (lines 48-133) in
 //! `libs.tech/combined/continuous/models_fet/`. Census of each first
 //! block (86 physical lines, `+` continuations, spaced `key = value`):
-//! 254 key=value pairs, all distinct; 15 map to subset fields by name
-//! (5.9%), 18 are LEVEL/VERSION/selector parameters, and 221 distinct
-//! parameters are unsupported -- far outside the subset, so the strict
-//! parser refuses instead of silently dropping them.
+//! 254 key=value pairs, all distinct. Stage-b recount (identical for
+//! both blocks): 15 map to subset fields by name (5.9%); LEVEL=54
+//! routes (1); 4 geometry bounds (`LMIN`/`LMAX`/`WMIN`/`WMAX`, nonzero:
+//! 8E-6/2.02E-5/7E-6/1.01E-3) and `BINUNIT=2` are now accepted and
+//! stored; the nine `VTH0`/`K1`/`U0` binning coefficients
+//! (`LVTH0`/`WVTH0`/`PVTH0`/`LK1`/`WK1`/`PK1`/`LU0`/`WU0`/`PU0`) are
+//! absent (0 present) and `PMIN`/`PMAX`/`NOIMOD` are absent; of the 16
+//! present selectors, 5 carry a provably-off accepted-zero value
+//! (`IGCMOD`/`IGBMOD`/`TRNQSMOD`/`ACNQSMOD`/`RGATEMOD`, all `=0`) and
+//! 10 refuse by name; `VERSION=4.5` refuses (no version declared);
+//! the remaining 217 distinct parameters are unsupported -- far
+//! outside the subset, so the strict parser still refuses the real
+//! cards wholesale, now at `VERSION` (the first refused token as
+//! written, after the accepted geometry bounds) instead of silently
+//! dropping anything.
 
 use icstudio_models::{Bsim4Subset, DeviceModel, DeviceModelPackage, MosfetKind};
 use icstudio_netlist::SpiceParser;
@@ -25,7 +36,10 @@ use icstudio_spice::{Element, from_netlist_with_model_package};
 const SUBSET_CARD: &str = ".model nsub nmos LEVEL=54 VTH0=0.45 K1=0.55 ETA0=0.06 \
     NFACTOR=1.35 U0=410 VSAT=9.5e4 LAMBDA=0.03 W=3e-6 L=1.5e-6 TOXE=2.1e-9 \
     PHI=0.62 TEMP=310.15 KT1=-0.0011 UTE=-1.6 UA=1e-9 RDS=25 CGSO=3e-10 \
-    CGDO=2.5e-10 CJ=1.8e-3 PB=0.85 JUNCTION_LENGTH=2.5e-7 KF=4e-25 AF=1.8 TNOM=300.15";
+    CGDO=2.5e-10 CJ=1.8e-3 PB=0.85 JUNCTION_LENGTH=2.5e-7 KF=4e-25 AF=1.8 TNOM=300.15 \
+    BINUNIT=2 LMIN=8e-6 LMAX=2.02e-5 WMIN=7e-6 WMAX=1.01e-3 PMIN=0 PMAX=0 \
+    LVTH0=0 WVTH0=0 PVTH0=0 LK1=0 WK1=0 PK1=0 LU0=0 WU0=0 PU0=0 \
+    IGCMOD=0 IGBMOD=0 RBODYMOD=0 TRNQSMOD=0 ACNQSMOD=0 RGATEMOD=0";
 
 fn subset_card() -> Bsim4Subset {
     parse_bsim4_model_card(SUBSET_CARD).unwrap().1
@@ -59,6 +73,15 @@ fn synthetic_subset_card_parses_all_mapped_fields() {
     assert_eq!(card.junction_length, 2.5e-7);
     assert_eq!(card.flicker_kf, Some(4.0e-25));
     assert_eq!(card.flicker_af, Some(1.8));
+    // Stage-b declarations: stored verbatim, zero coefficients inert.
+    assert_eq!(card.binunit, Some(2.0));
+    assert_eq!(card.lmin, Some(8.0e-6));
+    assert_eq!(card.lmax, Some(2.02e-5));
+    assert_eq!(card.wmin, Some(7.0e-6));
+    assert_eq!(card.wmax, Some(1.01e-3));
+    assert_eq!(card.pmin, Some(0.0));
+    assert_eq!(card.pmax, Some(0.0));
+    assert_eq!(card.binning_refusal(), None);
     card.validate().unwrap();
 }
 
@@ -92,9 +115,12 @@ fn unknown_parameters_are_named_in_textual_order() {
         error.0,
         "unsupported BSIM4 model parameter 'ZZZ' in model 'nsub'"
     );
-    // PJ (no subset/BSIM4 junction-length spelling in the card evidence)
-    // and a binning parameter are unknowns by the same rule.
-    for key in ["PJ", "LMIN", "LVTH0"] {
+    // PJ (no subset/BSIM4 junction-length spelling in the card evidence),
+    // a binning coefficient for a non-core parameter (LVSAT), and a
+    // binning scale (LMLT) are unknowns by the same rule: stage b
+    // accepts only the VTH0/K1/U0 coefficient families (see
+    // bsim_binning.rs), and LMIN/LVTH0 themselves now parse (above).
+    for key in ["PJ", "LVSAT", "LMLT"] {
         let error = parse_bsim4_model_card(&format!(".model nsub nmos {key}=1")).unwrap_err();
         assert!(error.0.contains(&format!("'{key}'")), "{key}: {error}");
     }
@@ -139,12 +165,13 @@ fn level_version_tnom_and_selector_bounds_are_pinned() {
         error.0.contains("TNOM=30") && error.0.contains("300.15"),
         "{error}"
     );
-    // Selectors have no safe subset value: every one refuses naming the
-    // parameter, its card value, and the missing subset selector.
+    // Refused selectors refuse naming the parameter, its card value, and
+    // the missing subset selector (full per-selector table in
+    // bsim_binning.rs). IGCMOD=1 refuses as a nonzero provably-off
+    // selector; BINUNIT is no longer in this class (below).
     for (key, value) in [
         ("CAPMOD", "2"),
         ("MOBMOD", "1"),
-        ("BINUNIT", "1"),
         ("FNOIMOD", "1"),
         ("NOIMOD", "0"),
         ("IGCMOD", "1"),
@@ -156,6 +183,27 @@ fn level_version_tnom_and_selector_bounds_are_pinned() {
                 && error.0.contains(&format!("no {key} selector")),
             "{key}={value}: {error}"
         );
+    }
+    // BINUNIT: 1 and 2 are the accepted declared modes (stored
+    // verbatim); every other value refuses by name.
+    for value in [1.0, 2.0] {
+        let (_, card) =
+            parse_bsim4_model_card(&format!(".model nsub nmos LEVEL=54 BINUNIT={value}")).unwrap();
+        assert_eq!(card.binunit, Some(value));
+    }
+    for value in [0.0, 3.0] {
+        let error = parse_bsim4_model_card(&format!(".model nsub nmos LEVEL=54 BINUNIT={value}"))
+            .unwrap_err();
+        assert!(error.0.contains(&format!("'BINUNIT={value}'")), "{error}");
+    }
+    // Provably-off selectors at 0 parse to the otherwise-equal card.
+    for key in [
+        "IGCMOD", "IGBMOD", "RBODYMOD", "TRNQSMOD", "ACNQSMOD", "RGATEMOD",
+    ] {
+        let (_, with) =
+            parse_bsim4_model_card(&format!(".model nsub nmos LEVEL=54 {key}=0")).unwrap();
+        let (_, without) = parse_bsim4_model_card(".model nsub nmos LEVEL=54").unwrap();
+        assert_eq!(with, without, "{key}=0 must store nothing");
     }
 }
 
@@ -193,8 +241,9 @@ fn pmos_cards_parse_and_invalid_cards_are_refused_by_name() {
 /// Verbatim first `.model` block of Sky130 `sky130_fd_pr__pfet_01v8.spice`
 /// (line 42; 86 physical lines of the file's 48 binned blocks). Its type
 /// token is `pmos`, now accepted by the parser (it sets the card's
-/// `kind`), so the census-pinned refusal fires at the first unsupported
-/// *parameter* -- `LMIN`, second token after `LEVEL = 54`, exactly as in
+/// `kind`), and stage b accepts the following geometry bounds
+/// (`LMIN`/`LMAX`/`WMIN`/`WMAX`), so the census-pinned refusal fires at
+/// the first refused token as written -- `VERSION = 4.5`, exactly as in
 /// the nfet block below.
 const SKY130_PFET_01V8_FIRST_MODEL: &str = r#".model pshort_model.1 pmos
 + level = 54 lmin = 8E-6 lmax = 2.02E-5 wmin = 7E-6
@@ -284,10 +333,12 @@ const SKY130_PFET_01V8_FIRST_MODEL: &str = r#".model pshort_model.1 pmos
 + steta0 = 0 lodeta0 = 1"#;
 
 /// Verbatim first `.model` block of Sky130 `sky130_fd_pr__nfet_01v8.spice`
-/// (line 48; 86 physical lines). Census: 254 distinct parameters, 15
-/// mapped by name (5.9%), 18 LEVEL/VERSION/selectors, 221 unsupported;
-/// the first unsupported parameter as written is `LMIN` (second token,
-/// after `LEVEL = 54`).
+/// (line 48; 86 physical lines). Census per the file header: 254
+/// distinct parameters, 15 mapped by name (5.9%), 4 geometry bounds +
+/// `BINUNIT=2` + 5 accepted-zero selectors newly stored, 0 of the 9
+/// core binning coefficients present, 10 selectors + `VERSION`
+/// refused by name, 217 otherwise unsupported; the first refused
+/// token as written is `VERSION` (after the accepted geometry bounds).
 const SKY130_NFET_01V8_FIRST_MODEL: &str = r#".model nshort_model.1 nmos
 + level = 54 lmin = 8E-6 lmax = 2.02E-5 wmin = 7E-6
 + wmax = 1.01E-3 version = 4.5
@@ -377,15 +428,23 @@ const SKY130_NFET_01V8_FIRST_MODEL: &str = r#".model nshort_model.1 nmos
 
 #[test]
 fn real_sky130_cards_refuse_with_census_pinned_errors() {
+    // Stage-b pin: the geometry bounds before VERSION are now accepted
+    // and stored, so the wholesale refusal of the real cards fires at
+    // VERSION (the subset declares no BSIM4 version) -- still a named
+    // refusal of the whole card, never a partial application.
     let error = parse_bsim4_model_card(SKY130_PFET_01V8_FIRST_MODEL).unwrap_err();
     assert_eq!(
         error.0,
-        "unsupported BSIM4 model parameter 'LMIN' in model 'pshort_model.1'"
+        "unsupported VERSION=4.5 in BSIM4 model 'pshort_model.1': \
+         the BSIM4-subset card declares no BSIM4 version and is not BSIM4-conformant, \
+         so no VERSION value can be accepted for it; omit VERSION"
     );
     let error = parse_bsim4_model_card(SKY130_NFET_01V8_FIRST_MODEL).unwrap_err();
     assert_eq!(
         error.0,
-        "unsupported BSIM4 model parameter 'LMIN' in model 'nshort_model.1'"
+        "unsupported VERSION=4.5 in BSIM4 model 'nshort_model.1': \
+         the BSIM4-subset card declares no BSIM4 version and is not BSIM4-conformant, \
+         so no VERSION value can be accepted for it; omit VERSION"
     );
 }
 
@@ -439,6 +498,22 @@ fn deck_model_binds_like_the_programmatic_package() {
         junction_length: 2.5e-7,
         flicker_kf: Some(4.0e-25),
         flicker_af: Some(1.8),
+        binunit: Some(2.0),
+        lmin: Some(8.0e-6),
+        lmax: Some(2.02e-5),
+        wmin: Some(7.0e-6),
+        wmax: Some(1.01e-3),
+        pmin: Some(0.0),
+        pmax: Some(0.0),
+        lvth0: 0.0,
+        wvth0: 0.0,
+        pvth0: 0.0,
+        lk1: 0.0,
+        wk1: 0.0,
+        pk1: 0.0,
+        lu0: 0.0,
+        wu0: 0.0,
+        pu0: 0.0,
     };
     assert_eq!(subset_card(), literal);
 

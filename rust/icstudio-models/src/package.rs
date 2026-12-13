@@ -187,6 +187,10 @@ impl DiodeModel {
 }
 
 /// One compact model card selectable by a netlist model name.
+// Cards are `Copy` values by design throughout the engine (bound
+// elements, package caches), so the BSIM4 variant is not boxed despite
+// the subset card's size.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeviceModel {
     /// Level-1 (Shichman-Hodges) MOSFET card.
@@ -383,6 +387,22 @@ impl DeviceModelPackage {
             junction_length: crate::DEMO_JUNCTION_LENGTH,
             flicker_kf: None,
             flicker_af: None,
+            binunit: None,
+            lmin: None,
+            lmax: None,
+            wmin: None,
+            wmax: None,
+            pmin: None,
+            pmax: None,
+            lvth0: 0.0,
+            wvth0: 0.0,
+            pvth0: 0.0,
+            lk1: 0.0,
+            wk1: 0.0,
+            pk1: 0.0,
+            lu0: 0.0,
+            wu0: 0.0,
+            pu0: 0.0,
         };
         // Exact mirror: identical magnitudes, only the polarity differs.
         let pmos = Bsim4Subset {
