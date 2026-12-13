@@ -34,7 +34,8 @@ use icstudio_spice::{
     ac_node_magnitude, dc_endpoint_node_voltage, device_model_package, device_package,
     hb_endpoint_node_voltage, load_circuit, load_circuit_with_device_package, mosfet_model,
     noise_node_density, pac_k0_node_magnitude, parse_spice_value, parse_verilog_a,
-    pss_endpoint_node_voltage, run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    pss_endpoint_node_voltage, pxf_first_k0_node_magnitude,
+    run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
     tran_endpoint_node_voltage,
 };
@@ -1965,7 +1966,21 @@ impl McpServer {
     /// `pacInputSource` must be a string (absent, empty, or
     /// whitespace-only selects the core default first independent
     /// source), and `pacStopFrequency` must be at least
-    /// `pacStartFrequency`.
+    /// `pacStartFrequency`. Any PSS/HB/DC/Tran/AC/Noise/PAC key
+    /// together with any PXF key is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the six
+    /// PXF keys are all-or-none (any one present without all six is
+    /// refused naming the first present and first missing key),
+    /// `pxfPeriod`/`pxfStartFrequency`/`pxfStopFrequency` are finite
+    /// positive numbers, `pxfHarmonics` is an integer in 1..=10,
+    /// `pxfInputSources` is an array of 1 to 8 distinct non-blank
+    /// source-name strings (duplicates and over-cap lists refused
+    /// by name, mirroring the project validator), `pxfPoints` is an
+    /// integer in 1..=64, `pxfStopFrequency` must be at least
+    /// `pxfStartFrequency`, and no swept input frequency may cross
+    /// DC at a sideband (the validator's pure-value DC-crossing
+    /// mirror); the graded work cap and probe existence remain
+    /// core-at-run refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -1979,11 +1994,15 @@ impl McpServer {
     /// `acFreq`), for Noise [`noise_node_density`] (the
     /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
     /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
-    /// magnitude at `pacStartFrequency`, the first input frequency)
+    /// magnitude at `pacStartFrequency`, the first input frequency),
+    /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
+    /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
+    /// input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
+    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -2611,7 +2630,21 @@ impl McpServer {
     /// `pacInputSource` must be a string (absent, empty, or
     /// whitespace-only selects the core default first independent
     /// source), and `pacStopFrequency` must be at least
-    /// `pacStartFrequency`.
+    /// `pacStartFrequency`. Any PSS/HB/DC/Tran/AC/Noise/PAC key
+    /// together with any PXF key is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the six
+    /// PXF keys are all-or-none (any one present without all six is
+    /// refused naming the first present and first missing key),
+    /// `pxfPeriod`/`pxfStartFrequency`/`pxfStopFrequency` are finite
+    /// positive numbers, `pxfHarmonics` is an integer in 1..=10,
+    /// `pxfInputSources` is an array of 1 to 8 distinct non-blank
+    /// source-name strings (duplicates and over-cap lists refused
+    /// by name, mirroring the project validator), `pxfPoints` is an
+    /// integer in 1..=64, `pxfStopFrequency` must be at least
+    /// `pxfStartFrequency`, and no swept input frequency may cross
+    /// DC at a sideband (the validator's pure-value DC-crossing
+    /// mirror); the graded work cap and probe existence remain
+    /// core-at-run refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2625,11 +2658,15 @@ impl McpServer {
     /// `acFreq`), for Noise [`noise_node_density`] (the
     /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
     /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
-    /// magnitude at `pacStartFrequency`, the first input frequency)
+    /// magnitude at `pacStartFrequency`, the first input frequency),
+    /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
+    /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
+    /// input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
+    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -3238,7 +3275,21 @@ impl McpServer {
     /// `pacInputSource` must be a string (absent, empty, or
     /// whitespace-only selects the core default first independent
     /// source), and `pacStopFrequency` must be at least
-    /// `pacStartFrequency`.
+    /// `pacStartFrequency`. Any PSS/HB/DC/Tran/AC/Noise/PAC key
+    /// together with any PXF key is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the six
+    /// PXF keys are all-or-none (any one present without all six is
+    /// refused naming the first present and first missing key),
+    /// `pxfPeriod`/`pxfStartFrequency`/`pxfStopFrequency` are finite
+    /// positive numbers, `pxfHarmonics` is an integer in 1..=10,
+    /// `pxfInputSources` is an array of 1 to 8 distinct non-blank
+    /// source-name strings (duplicates and over-cap lists refused
+    /// by name, mirroring the project validator), `pxfPoints` is an
+    /// integer in 1..=64, `pxfStopFrequency` must be at least
+    /// `pxfStartFrequency`, and no swept input frequency may cross
+    /// DC at a sideband (the validator's pure-value DC-crossing
+    /// mirror); the graded work cap and probe existence remain
+    /// core-at-run refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3252,11 +3303,15 @@ impl McpServer {
     /// `acFreq`), for Noise [`noise_node_density`] (the
     /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
     /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
-    /// magnitude at `pacStartFrequency`, the first input frequency)
+    /// magnitude at `pacStartFrequency`, the first input frequency),
+    /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
+    /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
+    /// input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
+    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -3885,7 +3940,21 @@ impl McpServer {
     /// `pacInputSource` must be a string (absent, empty, or
     /// whitespace-only selects the core default first independent
     /// source), and `pacStopFrequency` must be at least
-    /// `pacStartFrequency`.
+    /// `pacStartFrequency`. Any PSS/HB/DC/Tran/AC/Noise/PAC key
+    /// together with any PXF key is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the six
+    /// PXF keys are all-or-none (any one present without all six is
+    /// refused naming the first present and first missing key),
+    /// `pxfPeriod`/`pxfStartFrequency`/`pxfStopFrequency` are finite
+    /// positive numbers, `pxfHarmonics` is an integer in 1..=10,
+    /// `pxfInputSources` is an array of 1 to 8 distinct non-blank
+    /// source-name strings (duplicates and over-cap lists refused
+    /// by name, mirroring the project validator), `pxfPoints` is an
+    /// integer in 1..=64, `pxfStopFrequency` must be at least
+    /// `pxfStartFrequency`, and no swept input frequency may cross
+    /// DC at a sideband (the validator's pure-value DC-crossing
+    /// mirror); the graded work cap and probe existence remain
+    /// core-at-run refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3899,11 +3968,15 @@ impl McpServer {
     /// `acFreq`), for Noise [`noise_node_density`] (the
     /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
     /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
-    /// magnitude at `pacStartFrequency`, the first input frequency)
+    /// magnitude at `pacStartFrequency`, the first input frequency),
+    /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
+    /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
+    /// input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
+    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -4574,7 +4647,21 @@ impl McpServer {
     /// `pacInputSource` must be a string (absent, empty, or
     /// whitespace-only selects the core default first independent
     /// source), and `pacStopFrequency` must be at least
-    /// `pacStartFrequency`.
+    /// `pacStartFrequency`. Any PSS/HB/DC/Tran/AC/Noise/PAC key
+    /// together with any PXF key is likewise `-32602` mutually
+    /// exclusive naming both modes (driven wording first); the six
+    /// PXF keys are all-or-none (any one present without all six is
+    /// refused naming the first present and first missing key),
+    /// `pxfPeriod`/`pxfStartFrequency`/`pxfStopFrequency` are finite
+    /// positive numbers, `pxfHarmonics` is an integer in 1..=10,
+    /// `pxfInputSources` is an array of 1 to 8 distinct non-blank
+    /// source-name strings (duplicates and over-cap lists refused
+    /// by name, mirroring the project validator), `pxfPoints` is an
+    /// integer in 1..=64, `pxfStopFrequency` must be at least
+    /// `pxfStartFrequency`, and no swept input frequency may cross
+    /// DC at a sideband (the validator's pure-value DC-crossing
+    /// mirror); the graded work cap and probe existence remain
+    /// core-at-run refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -4588,11 +4675,15 @@ impl McpServer {
     /// `acFreq`), for Noise [`noise_node_density`] (the
     /// output-referred noise density in V/sqrt(Hz) at `noiseFreq`), or
     /// for PAC [`pac_k0_node_magnitude`] (the `k = 0` sideband
-    /// magnitude at `pacStartFrequency`, the first input frequency)
+    /// magnitude at `pacStartFrequency`, the first input frequency),
+    /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
+    /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
+    /// input frequency)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
-    /// `acFreq`, `noiseFreq`, and the PAC group), every run is the
+    /// `acFreq`, `noiseFreq`, the PAC group, and the PXF group),
+    /// every run is the
     /// legacy operating
     /// point byte-identically.
     /// `devicePackage`/`pdkRegistry` are the optional structural
@@ -7349,6 +7440,83 @@ pub(crate) const EXPERIMENT_NOISE_PAC_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pac
     pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource must not be \
     given together";
 
+/// The driven-PSS/PXF both-modes refusal shared by the direct
+/// `experiment.*` handlers and the saved-experiment synthesis,
+/// verbatim from the project validator's PXF check
+/// (`experiment_validate_optional_pxf_keys` in `icstudio-project`):
+/// the driven pair and any PXF key (the six required keys) are
+/// mutually exclusive, naming both modes (driven wording first).
+pub(crate) const EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION: &str = "'pssPeriod'/'pxfPeriod' are \
+    mutually exclusive; pssPeriod/pssTimeStep and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The autonomous-PSS/PXF both-modes refusal, verbatim from the
+/// project validator's PXF check (the autonomous analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the autonomous pair and
+/// any PXF key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION: &str = "'pssAutoPeriod'/'pxfPeriod' \
+    are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The HB/PXF both-modes refusal, verbatim from the project
+/// validator's PXF check (the HB analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the HB pair and any PXF
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION: &str = "'hbPeriod'/'pxfPeriod' are \
+    mutually exclusive; hbPeriod/hbHarmonics and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The DC-quad/PXF both-modes refusal, verbatim from the project
+/// validator's PXF check (the DC analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the DC quad and any PXF
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION: &str = "'dcSource'/'pxfPeriod' are \
+    mutually exclusive; dcSource/dcStart/dcStop/dcStep and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The Tran-pair/PXF both-modes refusal, verbatim from the project
+/// validator's PXF check (the Tran analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the Tran pair and any
+/// PXF key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION: &str = "'tranStop'/'pxfPeriod' are \
+    mutually exclusive; tranStop/tranStep and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The AC/PXF both-modes refusal, verbatim from the project
+/// validator's PXF check (the AC analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): `acFreq` and any PXF
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION: &str = "'acFreq'/'pxfPeriod' are \
+    mutually exclusive; acFreq and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The Noise/PXF both-modes refusal, verbatim from the project
+/// validator's PXF check (the Noise analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): `noiseFreq` and any PXF
+/// key are mutually exclusive, naming both modes.
+pub(crate) const EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION: &str = "'noiseFreq'/'pxfPeriod' are \
+    mutually exclusive; noiseFreq and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
+/// The PAC/PXF both-modes refusal, verbatim from the project
+/// validator's PXF check (the PAC analog of
+/// [`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`]): the PAC group (the five
+/// required keys or `pacInputSource`) and any PXF key are mutually
+/// exclusive, naming both modes (PAC wording first, as the last
+/// prior mode in the PXF check's mutual-exclusion order).
+pub(crate) const EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION: &str = "'pacPeriod'/'pxfPeriod' are \
+    mutually exclusive; \
+    pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and \
+    pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be \
+    given together";
+
 /// Derives the autonomous-PSS fixed step count from a period and its
 /// step divisor: `steps = round(period / time_step)` as `u32` (the
 /// count [`SimulationRequest::pss_autonomous`] carries). The raw
@@ -7401,11 +7569,15 @@ fn pss_autonomous_steps_per_period(
 /// (`acFreq`, the node voltage magnitude at that one frequency), the
 /// single-frequency noise argument (`noiseFreq`, the
 /// output-referred noise density in V/sqrt(Hz) at that one
-/// frequency), or the periodic-AC group
+/// frequency), the periodic-AC group
 /// (`pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`
 /// required together, with the optional `pacInputSource`, measuring
-/// the `k = 0` sideband magnitude at the first input frequency).
-/// All eight are mutually
+/// the `k = 0` sideband magnitude at the first input frequency), or
+/// the periodic-transfer-functions group
+/// (`pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/`pxfStopFrequency`/`pxfPoints`
+/// required together, measuring the first probe's `k = 0` sideband
+/// magnitude at the first input frequency).
+/// All nine are mutually
 /// exclusive by construction ([`optional_experiment_pss`] refuses any
 /// two together), so one enum value carries whichever is present.
 #[derive(Debug, Clone, PartialEq)]
@@ -7516,6 +7688,38 @@ enum ExperimentPss {
         /// Input-frequency points (`pacPoints`), 1..=64.
         points: usize,
     },
+    /// Periodic transfer functions (PXF): the first probe's `k = 0`
+    /// sideband magnitude at the measure node at the first input
+    /// frequency (`start`, in hertz;
+    /// [`pxf_first_k0_node_magnitude`]), about the harmonic-balance
+    /// trajectory at the LO `period` (seconds, finite and positive)
+    /// truncated to `harmonics` sidebands each way (1..=10). The six
+    /// required keys are given together; `input_sources` are the
+    /// caller's schematic instance names (or their bound element
+    /// names), kept exactly as typed, in list order, and resolved
+    /// per evaluation (see `bound_experiment_analysis`). There is
+    /// no default probe: `input_sources` must name 1..=8 distinct
+    /// non-blank independent sources, refused by name while
+    /// validating (the pure-value mirror in
+    /// [`optional_experiment_pss`]).
+    Pxf {
+        /// LO period in seconds (`pxfPeriod`), finite and positive.
+        period: f64,
+        /// Retained sidebands each way (`pxfHarmonics`), 1..=10.
+        harmonics: usize,
+        /// Probe source instance/bound names (`pxfInputSources`), in
+        /// list order; the measure reads the first entry's `k = 0`
+        /// column.
+        input_sources: Vec<String>,
+        /// First input frequency in hertz (`pxfStartFrequency`),
+        /// finite and positive; the measure is taken here.
+        start: f64,
+        /// Last input frequency in hertz (`pxfStopFrequency`),
+        /// finite and positive, at least `start`.
+        stop: f64,
+        /// Input-frequency points per probe (`pxfPoints`), 1..=64.
+        points: usize,
+    },
 }
 
 /// Reads the paired optional periodic-measure arguments of the
@@ -7608,6 +7812,39 @@ enum ExperimentPss {
 /// independent source at run time); then the progression
 /// bound `pacStopFrequency >= pacStartFrequency` (the validator's
 /// wording), mirroring the project validator's PAC check exactly.
+/// Finally the periodic-transfer-functions group: any PXF key
+/// (`pxfPeriod`, `pxfHarmonics`, `pxfInputSources`,
+/// `pxfStartFrequency`, `pxfStopFrequency`, or `pxfPoints`) with any
+/// driven key (driven wording first), autonomous key, HB key, DC
+/// key, Tran key, AC key, `noiseFreq`, or any PAC key is refused
+/// naming both modes
+/// ([`EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION`] and analogs), before the
+/// PXF grouping or any PXF value; then the six required keys are
+/// all-or-none (the first present key requires the first missing
+/// key, in
+/// `pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/`pxfStopFrequency`/`pxfPoints`
+/// order); then the values in the validator's order: `pxfPeriod`
+/// as a finite positive number
+/// ([`required_positive_finite_number`]), `pxfHarmonics` as a
+/// bounded integer 1..=10 ([`required_hb_harmonics_for`]),
+/// `pxfInputSources` as an array of non-blank source-name strings
+/// (the shape discipline of [`required_pxf_input_sources`],
+/// generalized to this key), extended with the validator's
+/// pure-value mirrors: at most 8 entries and no duplicate probe
+/// (verbatim equality), refused with the validator's wordings;
+/// `pxfStartFrequency`/`pxfStopFrequency` as finite positive
+/// numbers ([`required_positive_finite_number`]); `pxfPoints` as a
+/// bounded integer 1..=64 ([`required_bounded_integer_for`]); then
+/// the progression bound `pxfStopFrequency >= pxfStartFrequency`
+/// (the validator's wording); then the validator's mirrored
+/// DC-crossing rejection (the swept log-spaced input frequencies
+/// reconstructed exactly as the core `ac_frequencies` builds them,
+/// refused when any lands on `f_in + k*f0 = 0` within the core
+/// relative tolerance `1e-9`), mirroring the project validator's
+/// PXF check (`experiment_validate_optional_pxf_keys`) exactly.
+/// NOT mirrored here (core-at-run, needing the bound circuit): the
+/// graded total work cap and the probe-existence check (each named
+/// probe must be an independent source of the bound circuit).
 /// Callers validate this before the active-project check, exactly like
 /// `temperatureCelsius`.
 fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, String> {
@@ -8033,14 +8270,108 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     } else {
         None
     };
-    Ok(pac_values
+    // The PXF mutual exclusions, mirroring the project validator's
+    // PXF check (`experiment_validate_optional_pxf_keys`, which runs
+    // immediately after the PAC check): any PXF key -- the six
+    // required keys -- together with any key of a mode validated
+    // above is refused naming both modes, driven wording first,
+    // before the PXF grouping or any PXF value. A present prior
+    // mode that was invalid already refused above (its
+    // pairing/values stage), so validated-value presence here is
+    // exactly the prior mode's presence; in particular a PAC error
+    // wins over the PXF/PAC mutual exclusion.
+    let pxf_keys = [
+        ("pxfPeriod", object.get("pxfPeriod")),
+        ("pxfHarmonics", object.get("pxfHarmonics")),
+        ("pxfInputSources", object.get("pxfInputSources")),
+        ("pxfStartFrequency", object.get("pxfStartFrequency")),
+        ("pxfStopFrequency", object.get("pxfStopFrequency")),
+        ("pxfPoints", object.get("pxfPoints")),
+    ];
+    let pxf_present = pxf_keys.iter().any(|(_, value)| value.is_some());
+    if pxf_present && driven_values.is_some() {
+        return Err(EXPERIMENT_PSS_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && autonomous_values.is_some() {
+        return Err(EXPERIMENT_PSS_AUTO_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && hb_values.is_some() {
+        return Err(EXPERIMENT_HB_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && dc_values.is_some() {
+        return Err(EXPERIMENT_DC_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && tran_values.is_some() {
+        return Err(EXPERIMENT_TRAN_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && ac_values.is_some() {
+        return Err(EXPERIMENT_AC_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && noise_values.is_some() {
+        return Err(EXPERIMENT_NOISE_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    if pxf_present && pac_values.is_some() {
+        return Err(EXPERIMENT_PAC_PXF_MUTUAL_EXCLUSION.to_string());
+    }
+    let pxf_values = if pxf_present {
+        // The six required keys are all-or-none (the validator's
+        // grouping, verbatim).
+        if pxf_keys.iter().any(|(_, value)| value.is_none()) {
+            let present = pxf_keys
+                .iter()
+                .find(|(_, value)| value.is_some())
+                .map(|(name, _)| *name)
+                .expect("a PXF key is present");
+            let missing = pxf_keys
+                .iter()
+                .find(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .expect("a PXF key is missing");
+            return Err(format!(
+                "'{present}' requires '{missing}'; pxfPeriod, pxfHarmonics, \
+                 pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
+                 must be given together"
+            ));
+        }
+        // The validator's value order: `pxfPeriod`, `pxfHarmonics`,
+        // `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`,
+        // `pxfPoints`, then the progression bound, then the mirrored
+        // DC-crossing rejection.
+        let period = required_positive_finite_number(object, "pxfPeriod")?;
+        let harmonics = required_hb_harmonics_for(object, "pxfHarmonics")?;
+        let input_sources = required_experiment_pxf_input_sources(object)?;
+        let start = required_positive_finite_number(object, "pxfStartFrequency")?;
+        let stop = required_positive_finite_number(object, "pxfStopFrequency")?;
+        let points = required_bounded_integer_for(object, "pxfPoints", 1, 64)?;
+        if stop < start {
+            return Err(format!(
+                "'pxfStopFrequency' must be greater than or equal to \
+                 'pxfStartFrequency', found pxfStartFrequency '{start}' \
+                 and pxfStopFrequency '{stop}'"
+            ));
+        }
+        if let Some(message) = pxf_dc_crossing_refusal(period, harmonics, start, stop, points) {
+            return Err(message);
+        }
+        Some(ExperimentPss::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        })
+    } else {
+        None
+    };
+    Ok(pxf_values.or(pac_values
         .or(noise_values)
         .or(ac_values)
         .or(tran_values)
         .or(dc_values)
         .or(hb_values)
         .or(autonomous_values)
-        .or(driven_values))
+        .or(driven_values)))
 }
 
 /// Whether the DC sweep from `start` to `stop` in positive `step`
@@ -8069,6 +8400,72 @@ fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
     }
 }
 
+/// Relative tolerance of the mirrored PXF DC-crossing rejection:
+/// the core's `PAC_DC_CROSSING_REL_TOL` in `icstudio-spice`'s `pac`
+/// module, copied exactly (the project validator mirrors the same
+/// constant; see `PXF_DC_CROSSING_REL_TOL` in `icstudio-project`).
+const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
+
+/// The mirrored PXF DC-crossing refusal for an already-validated
+/// PXF group (finite positive `period`/`start`/`stop` with
+/// `stop >= start`, `harmonics` in 1..=10, `points` in 1..=64):
+/// reconstructs the core's log-spaced input-frequency vector
+/// exactly as `ac_frequencies` in `icstudio-spice` builds it
+/// (endpoints exact; a single point is the start), then refuses
+/// the first frequency landing on a DC crossing
+/// `f_in + k*f0 = 0` for some `|k| <= harmonics` within
+/// [`PXF_DC_CROSSING_REL_TOL`] of the larger compared frequency
+/// (`f0 = 1/period`), in the project validator's wording, with the
+/// three stored values rendered from the parsed numbers (the
+/// direct-call precedent of the PXF progression refusal above).
+/// Returns `None` when no swept frequency crosses DC. Mirrors
+/// `experiment_validate_optional_pxf_keys` in `icstudio-project`
+/// exactly, including the frequency iteration order and the
+/// `k = -harmonics..=harmonics` sideband order.
+fn pxf_dc_crossing_refusal(
+    period: f64,
+    harmonics: usize,
+    start: f64,
+    stop: f64,
+    points: usize,
+) -> Option<String> {
+    let frequencies: Vec<f64> = if points == 1 {
+        vec![start]
+    } else {
+        let ratio = stop / start;
+        (0..points)
+            .map(|index| {
+                if index == 0 {
+                    start
+                } else if index == points - 1 {
+                    stop
+                } else {
+                    start * ratio.powf(index as f64 / (points - 1) as f64)
+                }
+            })
+            .collect()
+    };
+    let f0 = 1.0 / period;
+    for frequency in &frequencies {
+        for k in -(harmonics as i64)..=(harmonics as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PXF_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+            if (frequency - crossing).abs() <= tolerance {
+                return Some(format!(
+                    "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a \
+                     sideband, found pxfPeriod '{period}', pxfStartFrequency \
+                     '{start}' and pxfStopFrequency '{stop}': input \
+                     frequency {frequency:e} Hz crosses DC at sideband k = {k} \
+                     (f_in + k*f0 = 0 within relative tolerance \
+                     {PXF_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
+                     {harmonics})"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// The analysis every `experiment.*` measure/persist evaluation runs
 /// under: the legacy operating point when no periodic pair was given,
 /// else driven PSS over one stimulus `period` on the fixed `time_step`
@@ -8094,7 +8491,14 @@ fn dc_sweep_point_count_exceeds(start: f64, stop: f64, step: f64) -> bool {
 /// `input_source` here is the caller's instance name, resolved to
 /// the bound element name per evaluation by
 /// [`bound_experiment_analysis`], with the empty string selecting
-/// the core default).
+/// the core default), or a periodic-transfer-functions (PXF)
+/// analysis at the LO `period`/`harmonics` over the input
+/// frequencies `start..=stop` at `points` points per probe (the
+/// measure is the first probe's `k = 0` sideband magnitude at
+/// `start`, [`pxf_first_k0_node_magnitude`]; each name in
+/// `input_sources` here is the caller's instance name, resolved to
+/// its bound element name per evaluation by
+/// [`bound_experiment_analysis`], in list order).
 /// The DC
 /// `source` here is the caller's schematic instance name; each
 /// evaluation resolves it to the flattened bound element name with
@@ -8157,6 +8561,21 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             stop_frequency: stop,
             points,
         },
+        Some(ExperimentPss::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        }) => Analysis::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start_frequency: start,
+            stop_frequency: stop,
+            points,
+        },
         None => Analysis::Op,
     }
 }
@@ -8170,7 +8589,12 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
 /// the core PAC probe matching expects (a typed instance name or an
 /// already-bound element name; an absent, empty, or whitespace-only
 /// `pacInputSource` collapses to the empty string here so the core
-/// default selects the first independent source). Any other analysis
+/// default selects the first independent source), and likewise every
+/// name in a PXF analysis's `input_sources` list to the bound element
+/// name the core PXF probe matching expects for that probe (a typed
+/// instance name or an already-bound element name, resolved per
+/// entry with [`resolve_bound_supply_source`]; list order and any
+/// duplicates are preserved verbatim by the mapping). Any other analysis
 /// is returned cloned
 /// unchanged, byte-identical. Unresolved names pass through verbatim
 /// so spice's named unknown-source refusal surfaces as-is in the
@@ -8179,6 +8603,10 @@ fn bound_experiment_analysis<'a>(
     analysis: &Analysis,
     instance_names: impl Iterator<Item = &'a String>,
 ) -> Analysis {
+    // Collected once so the PXF arm can resolve every probe name
+    // against the same instance list (the DC/PAC arms resolve their
+    // single name against it identically).
+    let instance_names: Vec<&'a String> = instance_names.collect();
     match analysis {
         Analysis::Dc {
             source,
@@ -8186,7 +8614,7 @@ fn bound_experiment_analysis<'a>(
             stop,
             step,
         } => Analysis::Dc {
-            source: resolve_bound_supply_source(instance_names, source),
+            source: resolve_bound_supply_source(instance_names.iter().copied(), source),
             start: *start,
             stop: *stop,
             step: *step,
@@ -8204,8 +8632,26 @@ fn bound_experiment_analysis<'a>(
             input_source: if input_source.trim().is_empty() {
                 String::new()
             } else {
-                resolve_bound_supply_source(instance_names, input_source)
+                resolve_bound_supply_source(instance_names.iter().copied(), input_source)
             },
+            start_frequency: *start_frequency,
+            stop_frequency: *stop_frequency,
+            points: *points,
+        },
+        Analysis::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start_frequency,
+            stop_frequency,
+            points,
+        } => Analysis::Pxf {
+            period: *period,
+            harmonics: *harmonics,
+            input_sources: input_sources
+                .iter()
+                .map(|source| resolve_bound_supply_source(instance_names.iter().copied(), source))
+                .collect(),
             start_frequency: *start_frequency,
             stop_frequency: *stop_frequency,
             points: *points,
@@ -8244,7 +8690,14 @@ fn bound_experiment_analysis<'a>(
 /// CLI descriptor decision, mirrored: an absent source and an
 /// explicit empty one produce the identical descriptor and hash;
 /// a whitespace-only source is non-empty as typed and spells its
-/// member, while still resolving to the core default at run time).
+/// member, while still resolving to the core default at run time);
+/// the PXF group appends
+/// `,"pxfPeriod":<number>,"pxfHarmonics":<int>,"pxfInputSources":[<escaped>,...],"pxfStartFrequency":<number>,"pxfStopFrequency":<number>,"pxfPoints":<int>`
+/// last, after the PAC group's position, with the numbers in the
+/// shared history spelling, the counts as plain integers, and the
+/// probe list as a JSON array with no spaces, each name spelled
+/// exactly as typed through [`json_string`] and list order
+/// preserved (the first entry is the measured probe).
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -8362,6 +8815,31 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             ));
             extended
         }
+        Some(ExperimentPss::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        }) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            let sources = input_sources
+                .iter()
+                .map(|source| json_string(source))
+                .collect::<Vec<_>>()
+                .join(",");
+            extended.push_str(&format!(
+                ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\"pxfInputSources\":[{sources}],\
+                 \"pxfStartFrequency\":{},\"pxfStopFrequency\":{},\"pxfPoints\":{points}}}",
+                experiment_history_number(*period),
+                experiment_history_number(*start),
+                experiment_history_number(*stop)
+            ));
+            extended
+        }
         None => descriptor,
     }
 }
@@ -8380,9 +8858,12 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
 /// `tranStop`), [`ac_node_magnitude`] for `acFreq` (the node
 /// voltage magnitude at `acFreq`), [`noise_node_density`] for
 /// `noiseFreq` (the output-referred noise density in V/sqrt(Hz) at
-/// `noiseFreq`), or [`pac_k0_node_magnitude`] for the PAC group (the
+/// `noiseFreq`), [`pac_k0_node_magnitude`] for the PAC group (the
 /// `k = 0` sideband magnitude at `pacStartFrequency`, the first
-/// input frequency). Each helper's named runtime errors
+/// input frequency), or [`pxf_first_k0_node_magnitude`] for the PXF
+/// group (the first probe's `k = 0` sideband magnitude at
+/// `pxfStartFrequency`, the first input frequency). Each helper's
+/// named runtime errors
 /// surface verbatim, so each arm's existing
 /// per-slot/objective/whole-call failure routing carries them
 /// unchanged.
@@ -8393,6 +8874,10 @@ fn experiment_measure_voltage(
     pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Pxf { .. }) => {
+            return pxf_first_k0_node_magnitude(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Pac { .. }) => {
             return pac_k0_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -8704,8 +9189,9 @@ fn required_hb_harmonics_for(object: &JsonValue, key: &str) -> Result<usize, Str
 }
 
 /// Reads the required bounded integer named by `key` in
-/// `minimum..=maximum` (`pacPoints` for the `experiment.*` PAC group,
-/// 1..=64), naming `key` on every refusal -- missing, wrong-typed
+/// `minimum..=maximum` (`pacPoints`/`pxfPoints` for the
+/// `experiment.*` PAC/PXF groups, 1..=64), naming `key` on every
+/// refusal -- missing, wrong-typed
 /// (including `null`, a boolean, or a string such as `"5"`),
 /// non-integer (such as `1.5`), or out of range -- so the refusal is
 /// `-32602` before the active-project check, like
@@ -8748,7 +9234,15 @@ fn required_bounded_integer_for(
 /// Mirrors the `verilogA` array discipline
 /// ([`optional_string_array`] / [`string_array`]).
 fn required_pxf_input_sources(object: &JsonValue) -> Result<Vec<String>, String> {
-    let key = "inputSources";
+    required_pxf_input_sources_for(object, "inputSources")
+}
+
+/// Reads the required PXF probe list named by `key` (`inputSources`
+/// for the `simulate` `pxf` arm, `pxfInputSources` for the
+/// `experiment.*` PXF group): the shape discipline of
+/// [`required_pxf_input_sources`] under the given key name, naming
+/// `key` (and `key[index]` for element refusals) on every refusal.
+fn required_pxf_input_sources_for(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {
     let member = object.get(key).ok_or_else(|| {
         format!(
             "invalid '{key}': missing JSON array field '{key}'; expected an array \
@@ -8782,6 +9276,43 @@ fn required_pxf_input_sources(object: &JsonValue) -> Result<Vec<String>, String>
             ));
         }
         sources.push(source.to_string());
+    }
+    Ok(sources)
+}
+
+/// Reads the `experiment.*` PXF probe list (`pxfInputSources`):
+/// the shape discipline of [`required_pxf_input_sources_for`]
+/// (an array of non-blank strings; an empty array is refused by
+/// the shape helper), extended with the landed project validator's
+/// pure-value mirrors, in the validator's wordings and check order
+/// (element type/blank during the shape pass, then count, then
+/// duplicates): at most 8 entries
+/// (`'pxfInputSources' must contain between 1 and 8 entries, found
+/// '<count>'`) and no duplicate probe (verbatim string equality;
+/// `'pxfInputSources' contains duplicate probe '<name>' at indices
+/// <earlier> and <later>`). Probe existence (each name must be an
+/// independent source of the bound circuit) is NOT checked here:
+/// it remains a core-at-run named refusal, surfacing verbatim
+/// through the measure/persist evaluation (see
+/// `bound_experiment_analysis`).
+fn required_experiment_pxf_input_sources(object: &JsonValue) -> Result<Vec<String>, String> {
+    let sources = required_pxf_input_sources_for(object, "pxfInputSources")?;
+    if !(1..=8).contains(&sources.len()) {
+        return Err(format!(
+            "'pxfInputSources' must contain between 1 and 8 entries, found '{}'",
+            sources.len()
+        ));
+    }
+    for later in 0..sources.len() {
+        for earlier in 0..later {
+            if sources[earlier] == sources[later] {
+                return Err(format!(
+                    "'pxfInputSources' contains duplicate probe '{}' at indices \
+                     {earlier} and {later}",
+                    sources[later]
+                ));
+            }
+        }
     }
     Ok(sources)
 }
