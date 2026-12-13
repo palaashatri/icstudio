@@ -767,8 +767,20 @@ impl McpServer {
     /// `points` through [`required_usize`] exactly as for `ac` --
     /// every refusal `-32602` naming the field (`period` before
     /// `harmonics` before `inputSource` before `startFrequency`
-    /// before `stopFrequency` before `points`) and checked before
-    /// the active-project `-32003`. `inputSource` is optional,
+    /// before `stopFrequency` before `points`), and `pacSteps`
+    /// after `points` through [`optional_usize`] with the refusal
+    /// `-32602` naming `pacSteps` (wrong type, negative, or
+    /// non-integer, including `null`), checked before the
+    /// active-project `-32003`. `pacSteps` is optional: absent or
+    /// `0` keeps the HB trajectory (the legacy run identity,
+    /// byte-identical), while a positive value selects the PSS
+    /// (shooting) trajectory with that many steps per LO period
+    /// (the core runtime range `[4*harmonics+1, 20000]` is a named
+    /// `-32001` refusal, mirroring the `points` cap philosophy:
+    /// MCP checks shape only). A pulse-waveform LO is supported
+    /// only in PSS-trajectory mode; HB mode refuses it by name
+    /// from the core. PSS trajectory adds shooting cost over the
+    /// HB trajectory. `inputSource` is optional,
     /// mirroring the landed core `resolve` contract (an empty
     /// `input_source` selects the first independent source, like
     /// the noise input-source default): absent or empty (including
@@ -777,9 +789,13 @@ impl McpServer {
     /// Stray-argument discipline mirrors `hb`, with the family
     /// lists extended to `pac`: a `period` present with a legacy
     /// analysis is `-32602` naming `period` (now listing `pac`
-    /// among the analyses that take it), and a `harmonics` present
+    /// among the analyses that take it), a `harmonics` present
     /// with any known analysis other than `hb`/`pac` is `-32602`
-    /// naming `harmonics`. The existing adaptive guard rejects
+    /// naming `harmonics`, and a `pacSteps` present with any known
+    /// analysis other than `pac` (including `pxf`/`hb`) is
+    /// `-32602` naming `pacSteps` — the analysis-specific
+    /// argument precedent of `period`/`harmonics`, never silently
+    /// ignored. The existing adaptive guard rejects
     /// `pac` with `adaptive` as `-32602` ("adaptive is only
     /// supported for tran analysis"), before the `-32003`, exactly
     /// as for `hb`. Accuracy, solver, temperature, `verilogA`, and
@@ -788,9 +804,12 @@ impl McpServer {
     /// `netlist`), because all branches share the one analysis
     /// value; a `pac` summary carries the `pac` counters block
     /// plus the `k = 0` sweep preview, and a persisted run carries
-    /// the full `<node>|sb{k:+}|mag|` sideband signals. The
-    /// `experiment.*` tools gain no `pac` arguments in this slice
-    /// (documented deferred, as for `hb`).
+    /// the full `<node>|sb{k:+}|mag|` sideband signals, and a
+    /// PSS-trajectory summary alone carries the core trajectory
+    /// keys (`trajectory`/`trajectorySteps`/`trajectoryPhaseTime`/
+    /// `pssPeriodEvaluations`, PSS mode only). The
+    /// `experiment.*` tools gain no `pac` trajectory argument
+    /// (HB-only, documented deferred, as for `hb`).
     ///
     /// The `pxf` analysis is bounded periodic transfer functions:
     /// the PAC sideband block system solved in turn for each named
@@ -800,8 +819,14 @@ impl McpServer {
     /// validate exactly as for `pac` (through the same helpers,
     /// every refusal `-32602` naming the field — `period` before
     /// `harmonics` before `inputSources` before `startFrequency`
-    /// before `stopFrequency` before `points` — checked before the
-    /// active-project `-32003`). Unlike `pac` there is no default
+    /// before `stopFrequency` before `points`, and `pxfSteps`
+    /// after `points` — checked before the active-project
+    /// `-32003`). `pxfSteps` mirrors `pacSteps`: absent or `0`
+    /// keeps the HB trajectory (legacy identity byte-identical),
+    /// a positive value selects the PSS trajectory with that many
+    /// steps per period (core runtime range
+    /// `[4*harmonics+1, 20000]` a named `-32001`; pulse LO only in
+    /// PSS mode; shooting cost added). Unlike `pac` there is no default
     /// probe: `inputSources` is required and must be a non-empty
     /// array of non-blank source-name strings (missing, empty,
     /// non-array, a non-string element, and a blank element are all
@@ -817,9 +842,12 @@ impl McpServer {
     /// the runtime cap). Stray-argument discipline mirrors `pac`,
     /// with the family lists extended to `pxf`: a `period` present
     /// with a legacy analysis is `-32602` naming `period` (now
-    /// listing `pxf` among the analyses that take it), and a
+    /// listing `pxf` among the analyses that take it), a
     /// `harmonics` present with any known analysis other than
-    /// `hb`/`pac`/`pxf` is `-32602` naming `harmonics`. The existing
+    /// `hb`/`pac`/`pxf` is `-32602` naming `harmonics`, and a
+    /// `pxfSteps` present with any known analysis other than
+    /// `pxf` (including `pac`/`hb`) is `-32602` naming `pxfSteps`.
+    /// The existing
     /// adaptive guard rejects `pxf` with `adaptive` as `-32602`
     /// ("adaptive is only supported for tran analysis"), before the
     /// `-32003`, exactly as for `pac`. Accuracy, solver,
@@ -829,11 +857,14 @@ impl McpServer {
     /// branches share the one analysis value; a `pxf` summary
     /// carries the `pxf` counters block plus the first probe's
     /// `k = 0` sweep preview, and a persisted run carries the full
-    /// `{probe}|<node>|sb{k:+}|mag|` signals for every probe. Cost
-    /// is `probes * points` dense LU solves about one shared HB
-    /// trajectory (no multi-RHS reuse). The `experiment.*` tools
-    /// gain no `pxf` arguments in this slice (documented deferred,
-    /// as for `pac`).
+    /// `{probe}|<node>|sb{k:+}|mag|` signals for every probe, and
+    /// a PSS-trajectory summary alone carries the core trajectory
+    /// keys (PSS mode only). Cost
+    /// is `probes * points` dense LU solves about one shared
+    /// trajectory — HB by default, PSS shooting when `pxfSteps`
+    /// is positive (no multi-RHS reuse). The `experiment.*` tools
+    /// gain no `pxf` trajectory argument (HB-only, documented
+    /// deferred, as for `pac`).
     ///
     /// Schematic-branch `pac`/`pxf` input-source resolution: on the
     /// plain stored-schematic branch only (below), a non-empty
@@ -1163,6 +1194,38 @@ impl McpServer {
                 "invalid 'harmonics': 'harmonics' is only supported for hb, pac, and pxf analysis",
             );
         }
+        // `pacSteps`/`pxfSteps` are analysis-specific like
+        // `period`/`harmonics` above: present with any other known
+        // analysis (including each other and `hb`), either is
+        // refused by name here (before the `-32003`), never
+        // silently ignored. An unknown analysis name falls
+        // through to the unsupported-analysis refusal below.
+        if analysis.as_str() != "pac"
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pxf" | "ac" | "noise"
+            )
+            && arguments.get("pacSteps").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'pacSteps': 'pacSteps' is only supported for pac analysis",
+            );
+        }
+        if analysis.as_str() != "pxf"
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pac" | "ac" | "noise"
+            )
+            && arguments.get("pxfSteps").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'pxfSteps': 'pxfSteps' is only supported for pxf analysis",
+            );
+        }
         let package_name = match optional_string(arguments, "package") {
             Ok(Some(package)) => package,
             Ok(None) => "sky130_style".to_string(),
@@ -1376,6 +1439,14 @@ impl McpServer {
                     Ok(value) => value,
                     Err(message) => return error_response(id, -32602, &message),
                 };
+                // After `points`, mirroring the validation order:
+                // absent/`0` is the HB legacy trajectory, positive
+                // is the PSS trajectory step count (core range
+                // enforced at run time).
+                let trajectory_steps = match optional_trajectory_steps(arguments, "pacSteps") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
                 Analysis::Pac {
                     period,
                     harmonics,
@@ -1383,6 +1454,7 @@ impl McpServer {
                     start_frequency,
                     stop_frequency,
                     points,
+                    trajectory_steps,
                 }
             }
             "pxf" => {
@@ -1417,6 +1489,11 @@ impl McpServer {
                     Ok(value) => value,
                     Err(message) => return error_response(id, -32602, &message),
                 };
+                // After `points`, exactly as for `pac` (see above).
+                let trajectory_steps = match optional_trajectory_steps(arguments, "pxfSteps") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
                 Analysis::Pxf {
                     period,
                     harmonics,
@@ -1424,6 +1501,7 @@ impl McpServer {
                     start_frequency,
                     stop_frequency,
                     points,
+                    trajectory_steps,
                 }
             }
             "ac" => {
@@ -1823,6 +1901,7 @@ impl McpServer {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } => SimulationRequest::pac(
                 name,
                 period,
@@ -1831,6 +1910,7 @@ impl McpServer {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             )
             .with_device_package(binding_package_name)
             .with_model_package(model_package_name)
@@ -1845,6 +1925,7 @@ impl McpServer {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } => SimulationRequest::pxf(
                 name,
                 period,
@@ -1853,6 +1934,7 @@ impl McpServer {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             )
             .with_device_package(binding_package_name)
             .with_model_package(model_package_name)
@@ -8560,6 +8642,9 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start_frequency: start,
             stop_frequency: stop,
             points,
+            // Experiments are HB-only: no trajectory argument
+            // (documented deferred).
+            trajectory_steps: 0,
         },
         Some(ExperimentPss::Pxf {
             period,
@@ -8575,6 +8660,9 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             start_frequency: start,
             stop_frequency: stop,
             points,
+            // Experiments are HB-only: no trajectory argument
+            // (documented deferred).
+            trajectory_steps: 0,
         },
         None => Analysis::Op,
     }
@@ -8626,6 +8714,7 @@ fn bound_experiment_analysis<'a>(
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         } => Analysis::Pac {
             period: *period,
             harmonics: *harmonics,
@@ -8637,6 +8726,7 @@ fn bound_experiment_analysis<'a>(
             start_frequency: *start_frequency,
             stop_frequency: *stop_frequency,
             points: *points,
+            trajectory_steps: *trajectory_steps,
         },
         Analysis::Pxf {
             period,
@@ -8645,6 +8735,7 @@ fn bound_experiment_analysis<'a>(
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         } => Analysis::Pxf {
             period: *period,
             harmonics: *harmonics,
@@ -8655,6 +8746,7 @@ fn bound_experiment_analysis<'a>(
             start_frequency: *start_frequency,
             stop_frequency: *stop_frequency,
             points: *points,
+            trajectory_steps: *trajectory_steps,
         },
         other => other.clone(),
     }
@@ -9332,6 +9424,24 @@ pub(crate) fn optional_number(object: &JsonValue, key: &str, default: f64) -> Re
             .as_f64()
             .ok_or_else(|| "JSON value is not a number".to_string()),
         None => Ok(default),
+    }
+}
+
+/// Reads an optional trajectory-step count (`pacSteps`/`pxfSteps`
+/// for the `simulate` `pac`/`pxf` arms): absent is `0` (the HB
+/// legacy trajectory), and a present value (including `null`)
+/// must be a non-negative integer through [`optional_usize`] (the
+/// `points` parser precedent), with every refusal `-32602` naming
+/// `key` before the active-project check. The core range
+/// (`[4*harmonics+1, 20000]` for positive values) is deliberately
+/// NOT checked here: it is a named core runtime refusal (the
+/// `pac` points-cap precedent).
+fn optional_trajectory_steps(object: &JsonValue, key: &str) -> Result<usize, String> {
+    match optional_usize(object, key, 0) {
+        Ok(steps) => Ok(steps),
+        Err(message) => Err(format!(
+            "invalid '{key}': {message}; expected a non-negative integer"
+        )),
     }
 }
 
